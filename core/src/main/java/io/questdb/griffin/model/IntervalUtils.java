@@ -3985,16 +3985,17 @@ public final class IntervalUtils {
                             }
                         }
 
-                        // Evaluate the date expression
-                        long resolvedTimestamp = DateExpressionEvaluator.evaluate(
-                                timestampDriver, seq, elementStart, exprEnd, nowTimestamp, errorPos
+                        // Parse and evaluate the date expression once
+                        final long encoded = DateVariableExpr.parseEncoded(seq, elementStart, exprEnd, errorPos);
+                        long resolvedTimestamp = DateExpressionEvaluator.evaluateEncoded(
+                                timestampDriver, encoded, nowTimestamp, errorPos, errorPos + (exprEnd - 1) - elementStart
                         );
 
                         // The expression, not its value, decides whether the element is a whole day or a
                         // point in time, so a point in time that falls exactly on midnight keeps its time
                         StringSink dateVarSink = tlDateVarSink.get();
                         dateVarSink.clear();
-                        if (DateVariableExpr.isDayLevel(DateVariableExpr.parseEncoded(seq, elementStart, exprEnd, errorPos))) {
+                        if (DateVariableExpr.isDayLevel(encoded)) {
                             if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, resolvedTimestamp)) {
                                 throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
                             }
@@ -4496,22 +4497,20 @@ public final class IntervalUtils {
             throw SqlException.$(errorPos + rangeOpPos - elementStart, "Empty end expression in date range");
         }
 
-        // Evaluate start and end timestamps
-        long startTimestamp = DateExpressionEvaluator.evaluate(
-                timestampDriver, seq, elementStart, startExprHi, nowTimestamp, errorPos
+        // Parse and evaluate start and end timestamps once (preserving left-to-right error order)
+        final long startEncoded = DateVariableExpr.parseEncoded(seq, elementStart, startExprHi, errorPos);
+        long startTimestamp = DateExpressionEvaluator.evaluateEncoded(
+                timestampDriver, startEncoded, nowTimestamp, errorPos, errorPos + (startExprHi - 1) - elementStart
         );
-        long endTimestamp = DateExpressionEvaluator.evaluate(
-                timestampDriver, seq, endExprLo, endExprHi, nowTimestamp, errorPos
+        final long endEncoded = DateVariableExpr.parseEncoded(seq, endExprLo, endExprHi, errorPos);
+        long endTimestamp = DateExpressionEvaluator.evaluateEncoded(
+                timestampDriver, endEncoded, nowTimestamp, errorPos, errorPos + (endExprHi - 1) - endExprLo
         );
 
         // The expression, not its value, decides whether an endpoint is a whole day or a point in
         // time, so a point in time that falls exactly on midnight stays a point in time
-        final boolean isStartDay = DateVariableExpr.isDayLevel(
-                DateVariableExpr.parseEncoded(seq, elementStart, startExprHi, errorPos)
-        );
-        final boolean isEndDay = DateVariableExpr.isDayLevel(
-                DateVariableExpr.parseEncoded(seq, endExprLo, endExprHi, errorPos)
-        );
+        final boolean isStartDay = DateVariableExpr.isDayLevel(startEncoded);
+        final boolean isEndDay = DateVariableExpr.isDayLevel(endEncoded);
         long startDay = isStartDay ? DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0) : Numbers.LONG_NULL;
         if (isStartDay && !DateExpressionEvaluator.isFullDayInRange(timestampDriver, startDay)) {
             throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));

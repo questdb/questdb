@@ -2416,6 +2416,78 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPerRowDateVariableExpressionsWithStringAndVarchar() throws Exception {
+        final boolean isParallelFilterEnabled = sqlExecutionContext.isParallelFilterEnabled();
+        assertMemoryLeak(() -> {
+            execute(
+                    "CREATE TABLE t ("
+                            + "ts TIMESTAMP, ts2 TIMESTAMP, ts_ns TIMESTAMP_NS, "
+                            + "str_col STRING, vc_col VARCHAR, tier SYMBOL, tz_col STRING"
+                            + ") TIMESTAMP(ts) PARTITION BY DAY"
+            );
+            execute(
+                    "INSERT INTO t VALUES "
+                            + "('2025-01-23T15:00:00.000000Z', '2025-01-23T15:00:00.000000Z', '2025-01-23T15:00:00.000000000Z', '$today', '$today', 'cold', 'UTC'),"
+                            + "('2025-01-24T00:00:00.000000Z', '2025-01-24T00:00:00.000000Z', '2025-01-24T00:00:00.000000000Z', '$today + 0h', '$today + 0h', 'cold', 'UTC'),"
+                            + "('2025-01-24T10:00:00.000000Z', '2025-01-24T10:00:00.000000Z', '2025-01-24T10:00:00.000000000Z', '$now - 1h..$now', '$now - 1h..$now', 'hot', 'UTC'),"
+                            + "('2025-01-24T15:00:00.000000Z', '2025-01-24T15:00:00.000000Z', '2025-01-24T15:00:00.000000000Z', '$now - 1h..$now', '$now - 1h..$now', 'hot', 'UTC'),"
+                            + "('2025-01-24T15:15:00.000000Z', '2025-01-24T15:15:00.000000Z', '2025-01-24T15:15:00.000000000Z', '$today', '$today', 'cold', 'UTC')"
+            );
+            execute("CREATE TABLE t_nul (ts TIMESTAMP, s STRING, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_nul VALUES ('2025-01-24T15:00:00.000000Z', '$today + 1\u0000', '$today + 1\u0000')");
+            try {
+                for (boolean isParallel : new boolean[]{true, false}) {
+                    sqlExecutionContext.setParallelFilterEnabled(isParallel);
+
+                    // Mid-day "now"
+                    setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-24T15:30:00.000000Z"));
+                    for (String col : new String[]{"ts", "ts2", "ts_ns"}) {
+                        final String suffix = "ts_ns".equals(col) ? "000Z" : "Z";
+                        final String expectedThree = "count\tmin\tmax\n3\t2025-01-24T00:00:00.000000" + suffix + "\t2025-01-24T15:15:00.000000" + suffix + "\n";
+                        final String expectedTwo = "count\tmin\tmax\n2\t2025-01-23T15:00:00.000000" + suffix + "\t2025-01-24T10:00:00.000000" + suffix + "\n";
+                        final String expectedFour = "count\tmin\tmax\n4\t2025-01-24T00:00:00.000000" + suffix + "\t2025-01-24T15:15:00.000000" + suffix + "\n";
+
+                        assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM t WHERE " + col + " IN str_col")
+                                .noLeakCheck().noRandomAccess().expectSize().returns(expectedThree);
+                        assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM t WHERE " + col + " IN vc_col")
+                                .noLeakCheck().noRandomAccess().expectSize().returns(expectedThree);
+                        assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM t WHERE " + col + " NOT IN str_col")
+                                .noLeakCheck().noRandomAccess().expectSize().returns(expectedTwo);
+                        assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM t WHERE " + col + " IN CASE WHEN tier = 'hot' THEN '$now - 1h..$now' ELSE '$today' END")
+                                .noLeakCheck().noRandomAccess().expectSize().returns(expectedThree);
+                        assertQuery("SELECT count(), min(" + col + "), max(" + col + ") FROM t WHERE " + col + " IN concat('$today@', tz_col)")
+                                .noLeakCheck().noRandomAccess().expectSize().returns(expectedFour);
+                    }
+
+                    // Exact midnight "now": $now and $today + 0h must stay points in time, not full days.
+                    setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-24T00:00:00.000000Z"));
+                    assertQuery("SELECT count(), min(ts), max(ts) FROM t WHERE ts IN str_col")
+                            .noLeakCheck().noRandomAccess().expectSize()
+                            .returns("count\tmin\tmax\n2\t2025-01-24T00:00:00.000000Z\t2025-01-24T15:15:00.000000Z\n");
+                    assertQuery("SELECT count(), min(ts), max(ts) FROM t WHERE ts IN CASE WHEN tier = 'hot' THEN '$now' ELSE '$today + 0h' END")
+                            .noLeakCheck().noRandomAccess().expectSize()
+                            .returns("count\tmin\tmax\n1\t2025-01-24T00:00:00.000000Z\t2025-01-24T00:00:00.000000Z\n");
+
+                    // NUL char unit must fail consistently as literal, bind variable, STRING column, and VARCHAR column.
+                    final String literalSql = "SELECT count() FROM t_nul WHERE ts IN '$today + 1\u0000'";
+                    assertExceptionNoLeakCheck(literalSql, literalSql.indexOf('\'') + 10, "Invalid time unit: \u0000");
+                    for (boolean isVarchar : new boolean[]{false, true}) {
+                        setTickExprBindVariable("$today + 1\u0000", isVarchar);
+                        assertExceptionNoLeakCheck("SELECT count() FROM t_nul WHERE ts IN $1", 38, "Invalid time unit: \u0000");
+                    }
+                    bindVariableService.clear();
+                    assertExceptionNoLeakCheck("SELECT count() FROM t_nul WHERE ts IN s", 38, "Invalid time unit: \u0000");
+                    assertExceptionNoLeakCheck("SELECT count() FROM t_nul WHERE ts IN vc", 38, "Invalid time unit: \u0000");
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testPointInTimeRangeElementDayFilterFollowsNowOfEachRun() throws Exception {
         // A query that holds a range between two points in time with a day filter of its element
         // applies the day filter on the day of each run: compiled on Sunday 2025-01-19, the query

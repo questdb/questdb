@@ -45,6 +45,13 @@ public class DateVariableExpr {
     public static final byte VAR_TODAY = 1;
     public static final byte VAR_TOMORROW = 2;
     public static final byte VAR_YESTERDAY = 3;
+    // Bit layout of parseEncoded() (bits 59-0; bits 63-60 reserved for CompiledTickExpression tags/flags):
+    // varType[59:58] | isBusinessDays[57] | hasOffset[56] | offsetUnit[55:40] | offsetValue[31:0]
+    static final long BD_BIT = 1L << 57;
+    static final long HAS_OFFSET_BIT = 1L << 56;
+    static final long OFFSET_MASK = 0xFFFFFFFFL;
+    static final int UNIT_SHIFT = 40;
+    static final int VAR_SHIFT = 58;
 
     private final boolean isBusinessDays;
     private final char offsetUnit; // 0 if no offset
@@ -67,20 +74,8 @@ public class DateVariableExpr {
      * @return resolved timestamp in the driver's units
      */
     public long evaluate(TimestampDriver driver, long now) {
-        long base = DateExpressionEvaluator.evaluateVar(driver, varType, now);
-        if (base == Numbers.LONG_NULL) {
-            throw CairoException.nonCritical().put(DateExpressionEvaluator.timestampRangeErrorMessage(driver));
-        }
-        if (offsetUnit == 0 && !isBusinessDays) {
-            return base;
-        }
-        long result;
-        if (isBusinessDays) {
-            result = DateExpressionEvaluator.safeAddBusinessDays(driver, base, offsetValue);
-        } else {
-            char normalizedUnit = (offsetUnit == 'D') ? 'd' : offsetUnit;
-            result = DateExpressionEvaluator.safeAdd(driver, base, normalizedUnit, offsetValue);
-        }
+        final long encoded = encode(varType, offsetUnit, offsetValue, isBusinessDays, isBusinessDays || offsetUnit != 0);
+        final long result = DateExpressionEvaluator.evaluateEncoded(driver, encoded, now);
         if (result == Numbers.LONG_NULL) {
             throw CairoException.nonCritical().put(DateExpressionEvaluator.timestampRangeErrorMessage(driver));
         }
@@ -98,8 +93,11 @@ public class DateVariableExpr {
      * Bits outside the expression encoding, such as the tag of a compiled IR element, are ignored.
      */
     public static boolean hasKnownOffsetUnit(TimestampDriver driver, long encoded) {
-        final char unit = (char) ((encoded >>> 40) & 0xFFFF);
-        return unit == 0 || driver.add(0, unit == 'D' ? 'd' : unit, 1) != Numbers.LONG_NULL;
+        if ((encoded & (HAS_OFFSET_BIT | BD_BIT)) != HAS_OFFSET_BIT) {
+            return true;
+        }
+        final char unit = (char) ((encoded >>> UNIT_SHIFT) & 0xFFFF);
+        return driver.add(0, unit == 'D' ? 'd' : unit, 1) != Numbers.LONG_NULL;
     }
 
     /**
@@ -112,16 +110,15 @@ public class DateVariableExpr {
      * Bits outside the expression encoding, such as the tag of a compiled IR element, are ignored.
      */
     public static boolean isDayLevel(long encoded) {
-        if (((encoded >>> 58) & 0x3) == VAR_NOW) {
+        if (((encoded >>> VAR_SHIFT) & 0x3) == VAR_NOW) {
             return false;
         }
-        if ((encoded & (1L << 57)) != 0) {
-            // business days
+        if ((encoded & (HAS_OFFSET_BIT | BD_BIT)) != HAS_OFFSET_BIT) {
+            // no offset or business days
             return true;
         }
-        return switch ((char) ((encoded >>> 40) & 0xFFFF)) {
-            // 0 is no offset
-            case 0, 'd', 'D', 'w', 'M', 'y' -> true;
+        return switch ((char) ((encoded >>> UNIT_SHIFT) & 0xFFFF)) {
+            case 'd', 'D', 'w', 'M', 'y' -> true;
             default -> false;
         };
     }
@@ -130,7 +127,7 @@ public class DateVariableExpr {
      * Parses a date variable expression directly into the compiled IR encoding.
      * No object allocation.
      * <p>
-     * Layout: varType[59:58] | isBusinessDays[57] | offsetUnit[55:40] | offsetValue[31:0]
+     * Layout: varType[59:58] | isBusinessDays[57] | hasOffset[56] | offsetUnit[55:40] | offsetValue[31:0]
      *
      * @param seq      the expression string
      * @param lo       start index (must point to '$')
@@ -158,7 +155,7 @@ public class DateVariableExpr {
         }
 
         if (opPos >= hi) {
-            return encode(varType, (char) 0, 0, false);
+            return encode(varType, (char) 0, 0, false, false);
         }
 
         char op = seq.charAt(opPos);
@@ -218,7 +215,7 @@ public class DateVariableExpr {
             if (unitStart + 2 != hi) {
                 throw SqlException.$(errorPos + unitStart + 2 - lo, "Unexpected characters after unit");
             }
-            return encode(varType, (char) 0, offsetValue, true);
+            return encode(varType, (char) 0, offsetValue, true, true);
         }
 
         // Single-character units
@@ -226,14 +223,15 @@ public class DateVariableExpr {
             throw SqlException.$(errorPos + unitStart + 1 - lo, "Unexpected characters after unit");
         }
 
-        return encode(varType, unitChar, offsetValue, false);
+        return encode(varType, unitChar, offsetValue, false, true);
     }
 
-    private static long encode(byte varType, char offsetUnit, int offsetValue, boolean isBusinessDays) {
-        return ((long) (varType & 0x3) << 58)
-                | (isBusinessDays ? (1L << 57) : 0L)
-                | ((long) (offsetUnit & 0xFFFF) << 40)
-                | (offsetValue & 0xFFFFFFFFL);
+    private static long encode(byte varType, char offsetUnit, int offsetValue, boolean isBusinessDays, boolean hasOffset) {
+        return ((long) (varType & 0x3) << VAR_SHIFT)
+                | (isBusinessDays ? BD_BIT : 0L)
+                | (hasOffset ? HAS_OFFSET_BIT : 0L)
+                | ((long) (offsetUnit & 0xFFFF) << UNIT_SHIFT)
+                | (offsetValue & OFFSET_MASK);
     }
 
     private static byte parseVarType(CharSequence seq, int lo, int hi, int errorPos) throws SqlException {

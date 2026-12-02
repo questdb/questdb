@@ -125,12 +125,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private static final long HDR_DAY_MASK = 0x7FL;
     private static final long HDR_DWE_BIT = 1L << 23;
 
-    // ---- Expr encoding (bits 59-0) ----
-    private static final long IR_BD_BIT = 1L << 57;
-    private static final long IR_OFFSET_MASK = 0xFFFFFFFFL;
-    private static final int IR_UNIT_SHIFT = 40;
-    private static final int IR_VAR_SHIFT = 58;
-
     private static final int SATURDAY = 6;
     private static final long TAG_MASK = 0xC000_0000_0000_0000L;
     private static final int SUNDAY = 7;
@@ -340,10 +334,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private static boolean isFixedOffsetExpr(long encoded) {
-        if ((encoded & IR_BD_BIT) != 0) {
+        if ((encoded & DateVariableExpr.BD_BIT) != 0) {
             return false;
         }
-        final char unit = (char) ((encoded >>> IR_UNIT_SHIFT) & 0xFFFF);
+        final char unit = (char) ((encoded >>> DateVariableExpr.UNIT_SHIFT) & 0xFFFF);
         return unit != 'M' && unit != 'y';
     }
     /**
@@ -613,7 +607,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 } else {
                     pointVarCount++;
                 }
-                if (((word >>> IR_VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW) {
+                if (((word >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW) {
                     hasNowBase = true;
                 } else {
                     hasFixedDayBase = true;
@@ -634,8 +628,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 }
                 final long endWord = ir.getQuick(pos + 1);
                 rangeCount++;
-                final boolean isStartNow = ((word >>> IR_VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
-                final boolean isEndNow = ((endWord >>> IR_VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
+                final boolean isStartNow = ((word >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
+                final boolean isEndNow = ((endWord >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
                 if (isStartNow || isEndNow) {
                     hasNowBase = true;
                 }
@@ -1010,12 +1004,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * overflow (after rolling back {@code out} to {@code outStart}).
      */
     private int emitRange(long startEncoded, long endEncoded, LongList out, int outStart, int mergedEnd) {
-        long start = evaluateExpr(startEncoded);
+        long start = DateExpressionEvaluator.evaluateEncoded(timestampDriver, startEncoded, now);
         if (start == Numbers.LONG_NULL) {
             failTimestampOverflow(out, outStart);
             return -1;
         }
-        long end = evaluateExpr(endEncoded);
+        long end = DateExpressionEvaluator.evaluateEncoded(timestampDriver, endEncoded, now);
         if (end == Numbers.LONG_NULL) {
             failTimestampOverflow(out, outStart);
             return -1;
@@ -1200,7 +1194,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private boolean emitSingleVar(long encoded, LongList out, int outStart) {
-        long timestamp = evaluateExpr(encoded);
+        long timestamp = DateExpressionEvaluator.evaluateEncoded(timestampDriver, encoded, now);
         if (timestamp == Numbers.LONG_NULL) {
             return failTimestampOverflow(out, outStart);
         }
@@ -1218,25 +1212,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             out.add(timestamp, timestamp);
         }
         return true;
-    }
-
-    private long evaluateExpr(long encoded) {
-        byte varType = (byte) ((encoded >>> IR_VAR_SHIFT) & 0x3);
-        long base = DateExpressionEvaluator.evaluateVar(timestampDriver, varType, now);
-        if (base == Numbers.LONG_NULL) {
-            return Numbers.LONG_NULL;
-        }
-        char offsetUnit = (char) ((encoded >>> IR_UNIT_SHIFT) & 0xFFFF);
-        boolean isBusinessDays = (encoded & IR_BD_BIT) != 0;
-        if (offsetUnit == 0 && !isBusinessDays) {
-            return base;
-        }
-        int offsetValue = (int) (encoded & IR_OFFSET_MASK);
-        if (isBusinessDays) {
-            return DateExpressionEvaluator.safeAddBusinessDays(timestampDriver, base, offsetValue);
-        }
-        char normalizedUnit = (offsetUnit == 'D') ? 'd' : offsetUnit;
-        return DateExpressionEvaluator.safeAdd(timestampDriver, base, normalizedUnit, offsetValue);
     }
 
     private boolean failFullDayOverflow(LongList out, int outStart) {
@@ -1354,14 +1329,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private long evaluateFixedExprAtZero(long encoded) {
-        final int varType = (int) ((encoded >>> IR_VAR_SHIFT) & 0x3);
+        final int varType = (int) ((encoded >>> DateVariableExpr.VAR_SHIFT) & 0x3);
         final long base = switch (varType) {
             case DateVariableExpr.VAR_YESTERDAY -> -timestampDriver.fromDays(1);
             case DateVariableExpr.VAR_TOMORROW -> timestampDriver.fromDays(1);
             default -> 0L;
         };
-        final char offsetUnit = (char) ((encoded >>> IR_UNIT_SHIFT) & 0xFFFF);
-        final int offsetValue = (int) (encoded & IR_OFFSET_MASK);
+        final char offsetUnit = (char) ((encoded >>> DateVariableExpr.UNIT_SHIFT) & 0xFFFF);
+        final int offsetValue = (int) (encoded & DateVariableExpr.OFFSET_MASK);
         return addFixedPeriodExact(base, offsetUnit, offsetValue);
     }
 

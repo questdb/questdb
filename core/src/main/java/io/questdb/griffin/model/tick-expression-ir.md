@@ -147,18 +147,19 @@ occupies bits 59–0, leaving bits 63–60 free for tag/flags:
 
 ```
 bit 63                                                              bit 0
- ┤tag/flags┤varType┤BD┤      ┤── offsetUnit ──┤          ┤──── offsetValue ────┤
- [63    60] [59 58] [57] [56] [55          40]  [39 .. 32] [31                0]
+ ┤tag/flags┤varType┤BD┤HO┤── offsetUnit ──┤          ┤──── offsetValue ────┤
+ [63    60] [59 58] [57][56][55         40]  [39 .. 32] [31                0]
 ```
 
 | Bits    | Field          | Description                              |
 |---------|----------------|------------------------------------------|
 | 59 – 58 | `varType`     | `0`=NOW, `1`=TODAY, `2`=TOMORROW, `3`=YESTERDAY |
 | 57      | `isBusinessDays` | Offset is in business days            |
+| 56      | `hasOffset`   | Offset is present (distinguishes no offset from unit `\0`) |
 | 55 – 40 | `offsetUnit`  | Unit char (`h`, `d`, `M`, etc.) or `0` if no offset |
 | 31 – 0  | `offsetValue` | Signed int offset amount (stored as 32-bit pattern) |
 
-Bits 63–60 and 56 and 39–32 are available for element-level flags.
+Bits 63–60 and 39–32 are available for element-level flags.
 
 ### SINGLE_VAR — 1 long
 
@@ -167,7 +168,7 @@ long[0]:  [63-62] = 00 (TAG_SINGLE_VAR)
           [59-0]  = encoded expr
 ```
 
-At runtime, `evaluateExpr(long)` decodes the variable type and offset, computes
+At runtime, `DateExpressionEvaluator.evaluateEncoded` decodes the variable type and offset, computes
 the base timestamp (`$now` → now, `$today` → start of day, etc.), then applies
 the offset.
 

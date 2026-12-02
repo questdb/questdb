@@ -29,7 +29,6 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
-import io.questdb.std.NumericException;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.nanotime.Nanos;
@@ -98,115 +97,8 @@ public class DateExpressionEvaluator {
             long nowTimestamp,
             int errorPos
     ) throws SqlException {
-        // Caller already trims whitespace and verifies first char is '$'
-        // Find end of variable name (until space, '+', '-', or end)
-        // This supports both "$today + 5d" (with spaces) and "$today+5d" (compact)
-        int varEnd = lo + 1;
-        for (; varEnd < hi; varEnd++) {
-            char c = expression.charAt(varEnd);
-            if (c == ' ' || c == '+' || c == '-') {
-                break;
-            }
-        }
-
-        // Resolve base variable
-        long baseTimestamp = resolveVariable(timestampDriver, expression, lo, varEnd, nowTimestamp, errorPos);
-
-        // Check for arithmetic operator (skip any spaces first)
-        int opPos = varEnd;
-        while (opPos < hi && expression.charAt(opPos) == ' ') {
-            opPos++;
-        }
-
-        if (opPos >= hi) {
-            // No arithmetic, just return the base value
-            return baseTimestamp;
-        }
-
-        char op = expression.charAt(opPos);
-        if (op != '+' && op != '-') {
-            throw SqlException.$(errorPos + opPos - lo, "Expected '+' or '-' operator");
-        }
-
-        // Parse the offset value (skip any spaces after operator)
-        int offsetStart = opPos + 1;
-        while (offsetStart < hi && expression.charAt(offsetStart) == ' ') {
-            offsetStart++;
-        }
-
-        if (offsetStart >= hi) {
-            throw SqlException.$(errorPos + opPos - lo, "Expected number after operator");
-        }
-
-        // Find end of number (underscores are allowed as separators, e.g. 10_000)
-        int numEnd = offsetStart;
-        for (; numEnd < hi; numEnd++) {
-            char c = expression.charAt(numEnd);
-            if (c != '_' && !Chars.isAsciiDigit(c)) {
-                break;
-            }
-        }
-
-        if (numEnd == offsetStart) {
-            throw SqlException.$(errorPos + offsetStart - lo, "Expected number after operator");
-        }
-
-        int offsetValue;
-        try {
-            offsetValue = Numbers.parseInt(expression, offsetStart, numEnd);
-        } catch (NumericException e) {
-            throw SqlException.$(errorPos + offsetStart - lo, "Invalid number in date expression");
-        }
-
-        if (op == '-') {
-            offsetValue = -offsetValue;
-        }
-
-        // Parse unit
-        int unitStart = numEnd;
-        while (unitStart < hi && expression.charAt(unitStart) == ' ') {
-            unitStart++;
-        }
-
-        if (unitStart >= hi) {
-            throw SqlException.$(errorPos + numEnd - lo, "Expected time unit after number");
-        }
-
-        // Check for 'bd' (business days) first, then single-character units
-        int remaining = hi - unitStart;
-        char unitChar = expression.charAt(unitStart);
-
-        // Check for 'bd' (business days) - case insensitive
-        if (remaining >= 2 && (unitChar | 32) == 'b' && (expression.charAt(unitStart + 1) | 32) == 'd') {
-            // Check for unexpected trailing characters
-            if (unitStart + 2 != hi) {
-                throw SqlException.$(errorPos + unitStart + 2 - lo, "Unexpected characters after unit");
-            }
-            long result = safeAddBusinessDays(timestampDriver, baseTimestamp, offsetValue);
-            if (result == Numbers.LONG_NULL) {
-                throw SqlException.$(errorPos, timestampRangeErrorMessage(timestampDriver));
-            }
-            return result;
-        }
-
-        // Single-character units - check for trailing characters
-        if (unitStart + 1 != hi) {
-            throw SqlException.$(errorPos + unitStart + 1 - lo, "Unexpected characters after unit");
-        }
-
-        // Handle single-character units using timestampDriver.add()
-        // Supported: y (years), M (months), w (weeks), d (days), h (hours),
-        //            m (minutes), s (seconds), T (millis), u (micros), n (nanos)
-        // Note: 'd' is case-insensitive for backward compatibility
-        char normalizedUnit = (unitChar == 'D') ? 'd' : unitChar;
-        if (timestampDriver.add(0, normalizedUnit, 1) == Numbers.LONG_NULL) {
-            throw SqlException.$(errorPos + unitStart - lo, "Invalid time unit: ").put(unitChar);
-        }
-        long result = safeAdd(timestampDriver, baseTimestamp, normalizedUnit, offsetValue);
-        if (result == Numbers.LONG_NULL) {
-            throw SqlException.$(errorPos, timestampRangeErrorMessage(timestampDriver));
-        }
-        return result;
+        final long encoded = DateVariableExpr.parseEncoded(expression, lo, hi, errorPos);
+        return evaluateEncoded(timestampDriver, encoded, nowTimestamp, errorPos, errorPos + (hi - 1) - lo);
     }
 
     /**
@@ -303,6 +195,50 @@ public class DateExpressionEvaluator {
             }
         }
         return false;
+    }
+
+    /**
+     * Evaluates a pre-parsed {@link DateVariableExpr#parseEncoded} expression using only long
+     * arithmetic. Returns {@link Numbers#LONG_NULL} if the offset unit is unknown or the result
+     * overflows valid timestamp bounds.
+     */
+    static long evaluateEncoded(TimestampDriver driver, long encoded, long now) {
+        final byte varType = (byte) ((encoded >>> DateVariableExpr.VAR_SHIFT) & 0x3);
+        final long base = evaluateVar(driver, varType, now);
+        if (base == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        if ((encoded & DateVariableExpr.HAS_OFFSET_BIT) == 0) {
+            return base;
+        }
+        final int offsetValue = (int) (encoded & DateVariableExpr.OFFSET_MASK);
+        if ((encoded & DateVariableExpr.BD_BIT) != 0) {
+            return safeAddBusinessDays(driver, base, offsetValue);
+        }
+        final char unitChar = (char) ((encoded >>> DateVariableExpr.UNIT_SHIFT) & 0xFFFF);
+        final char normalizedUnit = (unitChar == 'D') ? 'd' : unitChar;
+        if (offsetValue == 0) {
+            return driver.add(0, normalizedUnit, 1) != Numbers.LONG_NULL ? base : Numbers.LONG_NULL;
+        }
+        return safeAdd(driver, base, normalizedUnit, offsetValue);
+    }
+
+    /**
+     * Evaluates a pre-parsed {@link DateVariableExpr#parseEncoded} expression and throws a
+     * {@link SqlException} on an unknown offset unit or timestamp overflow.
+     */
+    static long evaluateEncoded(
+            TimestampDriver driver,
+            long encoded,
+            long now,
+            int errorPos,
+            int unitErrorPos
+    ) throws SqlException {
+        final long result = evaluateEncoded(driver, encoded, now);
+        if (result != Numbers.LONG_NULL) {
+            return result;
+        }
+        throw evaluateEncodedError(driver, encoded, now, errorPos, unitErrorPos);
     }
 
     static long evaluateVar(TimestampDriver driver, byte varType, long now) {
@@ -477,6 +413,24 @@ public class DateExpressionEvaluator {
         return (int) Math.floorMod(days + 3, 7) + 1;
     }
 
+    private static SqlException evaluateEncodedError(
+            TimestampDriver driver,
+            long encoded,
+            long now,
+            int errorPos,
+            int unitErrorPos
+    ) {
+        final byte varType = (byte) ((encoded >>> DateVariableExpr.VAR_SHIFT) & 0x3);
+        if (evaluateVar(driver, varType, now) == Numbers.LONG_NULL) {
+            return SqlException.$(errorPos, timestampRangeErrorMessage(driver));
+        }
+        if (!DateVariableExpr.hasKnownOffsetUnit(driver, encoded)) {
+            final char unitChar = (char) ((encoded >>> DateVariableExpr.UNIT_SHIFT) & 0xFFFF);
+            return SqlException.$(unitErrorPos, "Invalid time unit: ").put(unitChar);
+        }
+        return SqlException.$(errorPos, timestampRangeErrorMessage(driver));
+    }
+
     private static boolean isVarBoundary(CharSequence seq, int pos, int lim) {
         char c = seq.charAt(pos);
         if (Chars.isAsciiLetter(c)) {
@@ -485,69 +439,6 @@ public class DateExpressionEvaluator {
             return (c == 'T' || c == 't') && isTimeSuffixStart(seq, pos + 1, lim);
         }
         return true;
-    }
-
-    private static long resolveVariable(
-            TimestampDriver timestampDriver,
-            CharSequence expression,
-            int lo,
-            int hi,
-            long nowTimestamp,
-            int errorPos
-    ) throws SqlException {
-        int varStart = lo + 1; // skip '$'
-        byte varType = -1;
-        switch (hi - varStart) {
-            case 3:
-                if ((expression.charAt(varStart) | 32) == 'n'
-                        && (expression.charAt(varStart + 1) | 32) == 'o'
-                        && (expression.charAt(varStart + 2) | 32) == 'w') {
-                    varType = DateVariableExpr.VAR_NOW;
-                }
-                break;
-            case 5:
-                if ((expression.charAt(varStart) | 32) == 't'
-                        && (expression.charAt(varStart + 1) | 32) == 'o'
-                        && (expression.charAt(varStart + 2) | 32) == 'd'
-                        && (expression.charAt(varStart + 3) | 32) == 'a'
-                        && (expression.charAt(varStart + 4) | 32) == 'y') {
-                    varType = DateVariableExpr.VAR_TODAY;
-                }
-                break;
-            case 8:
-                if ((expression.charAt(varStart) | 32) == 't'
-                        && (expression.charAt(varStart + 1) | 32) == 'o'
-                        && (expression.charAt(varStart + 2) | 32) == 'm'
-                        && (expression.charAt(varStart + 3) | 32) == 'o'
-                        && (expression.charAt(varStart + 4) | 32) == 'r'
-                        && (expression.charAt(varStart + 5) | 32) == 'r'
-                        && (expression.charAt(varStart + 6) | 32) == 'o'
-                        && (expression.charAt(varStart + 7) | 32) == 'w') {
-                    varType = DateVariableExpr.VAR_TOMORROW;
-                }
-                break;
-            case 9:
-                if ((expression.charAt(varStart) | 32) == 'y'
-                        && (expression.charAt(varStart + 1) | 32) == 'e'
-                        && (expression.charAt(varStart + 2) | 32) == 's'
-                        && (expression.charAt(varStart + 3) | 32) == 't'
-                        && (expression.charAt(varStart + 4) | 32) == 'e'
-                        && (expression.charAt(varStart + 5) | 32) == 'r'
-                        && (expression.charAt(varStart + 6) | 32) == 'd'
-                        && (expression.charAt(varStart + 7) | 32) == 'a'
-                        && (expression.charAt(varStart + 8) | 32) == 'y') {
-                    varType = DateVariableExpr.VAR_YESTERDAY;
-                }
-                break;
-        }
-        if (varType < 0) {
-            throw SqlException.$(errorPos, "Unknown date variable: ").put(expression.subSequence(lo, hi));
-        }
-        final long result = evaluateVar(timestampDriver, varType, nowTimestamp);
-        if (result == Numbers.LONG_NULL) {
-            throw SqlException.$(errorPos, timestampRangeErrorMessage(timestampDriver));
-        }
-        return result;
     }
 
     private static long safeAddCalendar(TimestampDriver driver, long base, char unit, int offsetValue) {

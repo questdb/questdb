@@ -5389,7 +5389,7 @@ public class TickExprTest {
         // error and position of the parser instead, as the SQL compiles and when the query runs.
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final String[] units = {
-                "x", "q", "b", "H", "S", "Y", "W", "U", "N", "t", "-", "+", "!", "%", "\u00b5", "\u00e9"
+                "x", "q", "b", "H", "S", "Y", "W", "U", "N", "t", "-", "+", "!", "%", "\u00b5", "\u00e9", "\u0000"
         };
         // ? stands for the unit
         final String[] expressions = {
@@ -7971,6 +7971,35 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableNullCharUnitEncodingAndErrors() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+
+        // Bare $today has no offset (hasOffset bit = 0); $today + 1\0 and $today + 0\0 carry an
+        // offset whose unit char is '\0', which must not collide with the no-offset sentinel.
+        final long bareToday = DateVariableExpr.parseEncoded("$today", 0, 6, 0);
+        Assert.assertTrue(DateVariableExpr.isDayLevel(bareToday));
+        Assert.assertTrue(DateVariableExpr.hasKnownOffsetUnit(timestampDriver, bareToday));
+
+        for (String expr : new String[]{"$today + 1\u0000", "$today + 0\u0000", "$now - 1\u0000", "$now - 0\u0000"}) {
+            final long encoded = DateVariableExpr.parseEncoded(expr, 0, expr.length(), 0);
+            Assert.assertFalse(expr, DateVariableExpr.isDayLevel(encoded));
+            Assert.assertFalse(expr, DateVariableExpr.hasKnownOffsetUnit(timestampDriver, encoded));
+            try {
+                DateExpressionEvaluator.evaluate(timestampDriver, expr, 0, expr.length(), now, 5);
+                Assert.fail("evaluate should fail for: " + expr);
+            } catch (SqlException e) {
+                TestUtils.assertEquals("Invalid time unit: \u0000", e.getFlyweightMessage());
+                Assert.assertEquals(5 + expr.length() - 1, e.getPosition());
+            }
+        }
+
+        // Compile-time error precedence over unknown '\0' unit matches other unknown units.
+        assertCompileError("$today + 1\u0000@Bogus/Zone", "invalid timezone: Bogus/Zone");
+        assertCompileError("$today + 1\u0000..$bogus", "Unknown date variable: $bogus");
+    }
+
+    @Test
     public void testDateVariableNumberOverflow() {
         // Number too large for int
         assertBracketIntervalError("[$today + 99999999999d]", "Invalid number in date expression");
@@ -10403,6 +10432,49 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableSyntaxErrorPrecedesOverflowAtExtremeNow() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final Object[][] cases = {
+                {"$today * 5d", 7, "Expected '+' or '-' operator"},
+                {"$today +", 7, "Expected number after operator"},
+                {"$today + 5", 10, "Expected time unit after number"},
+                {"$today + 5bx", 11, "Unexpected characters after unit"},
+                {"$today + 5dabc", 11, "Unexpected characters after unit"},
+                {"$yesterday * 1d", 11, "Expected '+' or '-' operator"},
+                {"$tomorrow * 1d", 10, "Expected '+' or '-' operator"}
+        };
+        for (long extremeNow : new long[]{Long.MIN_VALUE + 1, Long.MAX_VALUE}) {
+            for (Object[] c : cases) {
+                final String expr = (String) c[0];
+                final int expectedPos = 100 + (int) c[1];
+                final String expectedMsg = (String) c[2];
+                out.clear();
+                try {
+                    parseTickExprWithNow(timestampDriver, expr, 0, expr.length(), 100, out, extremeNow);
+                    Assert.fail("parse should fail: " + expr);
+                } catch (SqlException e) {
+                    TestUtils.assertEquals(expr, expectedMsg, e.getFlyweightMessage());
+                    Assert.assertEquals(expr, expectedPos, e.getPosition());
+                }
+                try {
+                    IntervalUtils.compileTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 100);
+                    Assert.fail("compile should fail: " + expr);
+                } catch (SqlException e) {
+                    TestUtils.assertEquals(expr, expectedMsg, e.getFlyweightMessage());
+                    Assert.assertEquals(expr, expectedPos, e.getPosition());
+                }
+                try {
+                    DateExpressionEvaluator.evaluate(timestampDriver, expr, 0, expr.length(), extremeNow, 100);
+                    Assert.fail("evaluate should fail: " + expr);
+                } catch (SqlException e) {
+                    TestUtils.assertEquals(expr, expectedMsg, e.getFlyweightMessage());
+                    Assert.assertEquals(expr, expectedPos, e.getPosition());
+                }
+            }
+        }
+    }
+
+    @Test
     public void testDateVariableToday() throws SqlException {
         // [$today] should resolve to full day
         assertBracketIntervalWithNow(
@@ -10644,6 +10716,60 @@ public class TickExprTest {
                 "[$yesterday]",
                 "2026-01-22T10:30:00.000000Z"
         );
+    }
+
+    @Test
+    public void testDateVariableZeroOffsetAndRangeErrorOrder() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final long midnight = timestampDriver.startOfDay(now, 0);
+
+        // Zero offsets with valid units keep day vs point-in-time semantics.
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T23:59:59.999999Z}]",
+                "$today + 0d",
+                "2024-01-02T10:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T00:00:00.000000Z}]",
+                "$today + 0h",
+                "2024-01-02T10:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T10:00:00.000000Z, hi=2024-01-02T10:00:00.000000Z}]",
+                "$now - 0h",
+                "2024-01-02T10:00:00.000000Z"
+        );
+        assertParsedAndCompiledWithNow(
+                "[{lo=2024-01-02T00:00:00.000000Z, hi=2024-01-02T23:59:59.999999Z}]",
+                "$today + 0bd",
+                "2024-01-02T10:00:00.000000Z"
+        );
+        Assert.assertEquals(midnight, new DateVariableExpr(DateVariableExpr.VAR_TODAY, 'h', 0, false).evaluate(timestampDriver, now));
+        try {
+            new DateVariableExpr(DateVariableExpr.VAR_TODAY, 'x', 0, false).evaluate(timestampDriver, now);
+            Assert.fail("DateVariableExpr.evaluate should fail for unknown unit even with zero offset");
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date expression timestamp is outside valid");
+        }
+
+        // Left-to-right range evaluation fails on start's unknown unit before parsing end.
+        out.clear();
+        try {
+            parseTickExprWithNow(timestampDriver, "$today + 1H..$bogus", 0, "$today + 1H..$bogus".length(), 7, out, now);
+            Assert.fail("parse should fail on start expression's unknown unit");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Invalid time unit: H", e.getFlyweightMessage());
+            Assert.assertEquals(17, e.getPosition());
+        }
+        out.clear();
+        try {
+            parseTickExprWithNow(timestampDriver, "$today + 1\u0000..$bogus", 0, "$today + 1\u0000..$bogus".length(), 7, out, now);
+            Assert.fail("parse should fail on start expression's NUL unit");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Invalid time unit: \u0000", e.getFlyweightMessage());
+            Assert.assertEquals(17, e.getPosition());
+        }
     }
 
     @Test
