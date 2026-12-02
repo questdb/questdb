@@ -2109,14 +2109,14 @@ public final class IntervalUtils {
                 // For imprecise dates: lo is at midnight, hi is at end of last day
                 // No clamping needed since currentDay is always within [loDay, hiDay]
                 int startDow = timestampDriver.getDayOfWeek(loDay) - 1; // 0-6
-                long currentDay = timestampDriver.addDays(loDay, daysToFirstMatch(startDow, dayFilterMask));
+                long currentDay = DateExpressionEvaluator.safeAddDays(timestampDriver, loDay, daysToFirstMatch(startDow, dayFilterMask));
 
-                while (currentDay <= hiDay) {
+                while (currentDay != Numbers.LONG_NULL && currentDay <= hiDay) {
                     out.setQuick(writeIdx++, currentDay);
                     out.setQuick(writeIdx++, timestampDriver.endOfDay(currentDay));
 
                     int currentDow = timestampDriver.getDayOfWeek(currentDay) - 1;
-                    currentDay = timestampDriver.addDays(currentDay, nextMatchingDayStride(currentDow, dayFilterMask));
+                    currentDay = DateExpressionEvaluator.safeAddDays(timestampDriver, currentDay, nextMatchingDayStride(currentDow, dayFilterMask));
                 }
             }
         }
@@ -2881,11 +2881,11 @@ public final class IntervalUtils {
             long loDay = timestampDriver.startOfDay(lo, 0);
             long hiDay = timestampDriver.startOfDay(hi, 0);
             long currentDay = loDay;
-            while (currentDay <= hiDay) {
+            while (currentDay != Numbers.LONG_NULL && currentDay <= hiDay) {
                 if (effectiveDayMask == 0 || (effectiveDayMask & (1 << (timestampDriver.getDayOfWeek(currentDay) - 1))) != 0) {
                     tmp.add(currentDay);
                 }
-                currentDay = timestampDriver.addDays(currentDay, 1);
+                currentDay = DateExpressionEvaluator.safeAddDays(timestampDriver, currentDay, 1);
             }
         }
         int dayCount = tmp.size() - origSize;
@@ -3949,6 +3949,9 @@ public final class IntervalUtils {
                         StringSink dateVarSink = tlDateVarSink.get();
                         dateVarSink.clear();
                         if (DateVariableExpr.isDayLevel(DateVariableExpr.parseEncoded(seq, elementStart, exprEnd, errorPos))) {
+                            if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, resolvedTimestamp)) {
+                                throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+                            }
                             // $today, $yesterday, $tomorrow, optionally shifted by whole days - format as date only
                             appendDate(timestampDriver, resolvedTimestamp, dateVarSink);
                         } else {
@@ -4426,8 +4429,14 @@ public final class IntervalUtils {
         final boolean isEndDay = DateVariableExpr.isDayLevel(
                 DateVariableExpr.parseEncoded(seq, endExprLo, endExprHi, errorPos)
         );
-        long startDay = timestampDriver.startOfDay(startTimestamp, 0);
-        long endDay = timestampDriver.startOfDay(endTimestamp, 0);
+        long startDay = isStartDay ? DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0) : Numbers.LONG_NULL;
+        if (isStartDay && !DateExpressionEvaluator.isFullDayInRange(timestampDriver, startDay)) {
+            throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+        }
+        long endDay = isEndDay ? DateExpressionEvaluator.safeStartOfDay(timestampDriver, endTimestamp, 0) : Numbers.LONG_NULL;
+        if (isEndDay && !DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay)) {
+            throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+        }
 
         // Validate start <= end. A whole-day endpoint starts the range at the start of its day,
         // and ends it at the end of its day.
@@ -4465,7 +4474,9 @@ public final class IntervalUtils {
         if (rangeLo > rangeHi) {
             // without the range order check, such a range adds no interval, and still fails on a
             // timezone or day filter of its element that does not parse, as a day of it would
-            validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, isPointInTimeRange, startDay, errorPos, out, sink);
+            final long firstDay = isPointInTimeRange ? Numbers.LONG_NULL
+                    : (isStartDay ? startDay : DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0));
+            validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, isPointInTimeRange, firstDay, errorPos, out, sink);
             return 0;
         }
 
@@ -4533,6 +4544,18 @@ public final class IntervalUtils {
 
         // Day-based range: iterate from start to end by days. When one endpoint is a point in time,
         // clip the intervals of each day to it.
+        if (!isStartDay) {
+            startDay = DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0);
+            if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, startDay)) {
+                throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+            }
+        }
+        if (!isEndDay) {
+            endDay = DateExpressionEvaluator.safeStartOfDay(timestampDriver, endTimestamp, 0);
+            if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay)) {
+                throw SqlException.$(errorPos, DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+            }
+        }
         final boolean isClipped = !isStartDay || !isEndDay;
         final long clipLo = isStartDay ? Long.MIN_VALUE : startTimestamp;
         final long clipHi = isEndDay ? Long.MAX_VALUE : endTimestamp;

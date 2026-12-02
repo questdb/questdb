@@ -13351,9 +13351,317 @@ public class TickExprTest {
     }
 
     @Test
+    public void testBusinessDaysEquivalenceAndOverflow() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String expectedTsError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+
+        // Verify O(1) business-day addition matches step-by-step weekday stepping from every day of the week.
+        final long baseMonday = timestampDriver.parseFloorLiteral("2026-04-06T00:00:00.000000Z"); // Monday
+        final long dayDuration = timestampDriver.fromDays(1);
+        for (int startDow = 0; startDow < 7; startDow++) {
+            final long start = baseMonday + startDow * dayDuration;
+            for (int bd : new int[]{-30, -11, -10, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 10, 11, 30, 500, -500}) {
+                long expected = start;
+                final int dir = bd > 0 ? 1 : -1;
+                int rem = Math.abs(bd);
+                while (rem > 0) {
+                    expected += dir * dayDuration;
+                    final int dow = timestampDriver.getDayOfWeek(expected);
+                    if (dow != 6 && dow != 7) {
+                        rem--;
+                    }
+                }
+                final String expr = bd >= 0 ? "$today + " + bd + "bd" : "$today - " + (-bd) + "bd";
+                final long actual = DateExpressionEvaluator.evaluate(timestampDriver, expr, 0, expr.length(), start, 0);
+                Assert.assertEquals("startDow=" + startDow + ", expr=" + expr, expected, actual);
+                final long encoded = DateVariableExpr.parseEncoded(expr, 0, expr.length(), 0);
+                final DateVariableExpr dve = new DateVariableExpr(
+                        (byte) ((encoded >>> 58) & 0x3),
+                        (char) ((encoded >>> 40) & 0xFFFF),
+                        (int) encoded,
+                        (encoded & (1L << 57)) != 0
+                );
+                Assert.assertEquals("DateVariableExpr startDow=" + startDow + ", expr=" + expr, expected, dve.evaluate(timestampDriver, start));
+            }
+        }
+
+        // Huge business-day offsets must fail immediately in O(1) without spinning or wrapping.
+        for (String expr : new String[]{
+                "$today + 2147483647bd",
+                "$today - 2147483647bd",
+                "$today + 2147483647bd..$today + 2147483647bd",
+                "$now + 2147483647bd"
+        }) {
+            assertDateExprOverflowFails(expr, baseMonday, expectedTsError);
+        }
+    }
+
+    @Test
+    public void testDateRangeAndExprOverflowFailsActionably() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long dayDuration = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long minFullDayStart = -maxDayStart;
+
+        final String expectedTsError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        final String expectedDayError = isNano
+                ? "Date expression day is outside valid full-day TIMESTAMP_NS range [1677-09-22, 2262-04-10]"
+                : "Date expression day is outside valid full-day TIMESTAMP range [-290308-12-22, 294247-01-09]";
+
+        // Verify the documented max bounds match the driver's own formatting.
+        sink.clear();
+        timestampDriver.append(sink, Long.MAX_VALUE);
+        TestUtils.assertContains(expectedTsError, sink.toString());
+        sink.clear();
+        IntervalUtils.appendDate(timestampDriver, maxFullDayStart, sink);
+        TestUtils.assertContains(expectedDayError, sink.toString());
+
+        // 1. Exact A1 reproducer: mixed $today..$now range landing on the partial last day
+        //    (294247-01-10 on TIMESTAMP during 00:00..04:00:54.775807Z; 2262-04-11 on TIMESTAMP_NS).
+        final long nowEarlyUtc = timestampDriver.parseFloorLiteral("2026-06-28T01:00:00.000000Z");
+        final long todayEarlyUtc = timestampDriver.startOfDay(nowEarlyUtc, 0);
+        final long daysToPartialLastDay = (maxDayStart - todayEarlyUtc) / dayDuration;
+        final long daysToLastFullDay = daysToPartialLastDay - 1;
+        final String a1Range = "$today + " + daysToLastFullDay + "d..$now + " + daysToPartialLastDay + "d";
+        assertDateExprOverflowFails(a1Range, nowEarlyUtc, expectedDayError);
+        // Same range forced onto parse-on-evaluation (per-element timezone) must fail identically.
+        assertDateExprOverflowFails("[" + a1Range + "@UTC]", nowEarlyUtc, expectedDayError);
+        // Business-day range landing on the partial last day must also fail cleanly.
+        assertDateExprOverflowFails("$today + " + daysToLastFullDay + "d..$today + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        assertDateExprOverflowFails("$today + " + daysToPartialLastDay + "d..$today + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        assertDateExprOverflowFails("$today + " + daysToPartialLastDay + "d..$now + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        assertDateExprOverflowFails("$now + " + daysToPartialLastDay + "d..$today + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        // Single day-level variable landing on the partial last day.
+        assertDateExprOverflowFails("$today + " + daysToPartialLastDay + "d", nowEarlyUtc, expectedDayError);
+        assertDateExprOverflowFails("$tomorrow", maxFullDayStart, expectedDayError);
+        assertDateExprOverflowFails("$today", maxDayStart, expectedDayError);
+
+        // 2. Later in the same day, $now + daysToPartialLastDay overflows Long.MAX_VALUE directly.
+        final long nowLateUtc = isNano
+                ? timestampDriver.parseFloorLiteral("2026-06-28T23:55:00.000000Z")
+                : timestampDriver.parseFloorLiteral("2026-06-28T05:00:00.000000Z");
+        assertDateExprOverflowFails(a1Range, nowLateUtc, expectedTsError);
+        assertDateExprOverflowFails("[" + a1Range + "@UTC]", nowLateUtc, expectedTsError);
+
+        // 3. Lower-bound partial first day and underflow (1677-09-21 on NANO / -290308-12-21 on MICRO).
+        // nowLateForLower - (lowerDaysToFirstFull + 1)d is on the partial first day:
+        // on NANO 01:00 > 00:12:43.145224193 so $now itself fits, while its startOfDay underflows;
+        // on MICRO 21:00 > 19:59:05.224193 so $now itself fits, while its startOfDay underflows.
+        final long nowLateForLower = isNano
+                ? timestampDriver.parseFloorLiteral("2026-06-28T01:00:00.000000Z")
+                : timestampDriver.parseFloorLiteral("2026-06-28T21:00:00.000000Z");
+        final long todayLateForLower = timestampDriver.startOfDay(nowLateForLower, 0);
+        final long lowerDaysToFirstFull = (todayLateForLower / dayDuration) - (minFullDayStart / dayDuration);
+        assertDateExprOverflowFails(
+                "$now - " + (lowerDaysToFirstFull + 1) + "d..$today - " + lowerDaysToFirstFull + "d",
+                nowLateForLower,
+                expectedDayError
+        );
+        assertDateExprOverflowFails("$today", Long.MIN_VALUE + 1, expectedTsError);
+        assertDateExprOverflowFails("$yesterday", minFullDayStart, expectedTsError);
+        assertDateExprOverflowFails("$tomorrow", Long.MAX_VALUE, expectedTsError);
+
+        // 4. Multi-wrap and large offset arithmetic overflow across units (d, w, h, m, s, T, u, n, M, y).
+        final String[] overflowExprs = isNano
+                ? new String[]{
+                // 213504 * DAY_NANOS wraps past 2^64 back to +25 minutes if multiplication isn't checked!
+                "$today + 213504d",
+                "$today - 213504d",
+                "$today + 30501w",
+                "$today + 2147483647h",
+                "$today + 2147483647m",
+                "$today + 236y", // 2026-06-28 + 236y = 2262-06-28 > 2262-04-11
+                "$today - 349y", // 2026-06-28 - 349y = 1677-06-28 < 1677-09-21
+                "$today + 2832M",
+                "$today - 4188M",
+                "$today + 2147483647y",
+                "$today - 2147483647y",
+                "$today + 2147483647M",
+                "$today - 2147483647M"
+        }
+                : new String[]{
+                "$today + 2147483647d",
+                "$today - 2147483647d",
+                "$today + 100000000w",
+                "$today - 100000000w",
+                "$today + 292221y", // 2026-06-28 + 292221y = 294247-06-28 > 294247-01-10
+                "$today - 292334y", // 2026-06-28 - 292334y = -290308-06-28 < -290308-12-21
+                "$today + 2147483647y",
+                "$today - 2147483647y",
+                "$today + 2147483647M",
+                "$today - 2147483647M"
+        };
+        for (String expr : overflowExprs) {
+            assertDateExprOverflowFails(expr, nowEarlyUtc, expectedTsError);
+        }
+
+        // Exact 1-unit overflow at Long.MAX_VALUE and underflow onto Long.MIN_VALUE (LONG_NULL), plus 's' overflow.
+        final String minUnit = isNano ? "1n" : "1u";
+        assertDateExprOverflowFails("$now + " + minUnit, Long.MAX_VALUE, expectedTsError);
+        assertDateExprOverflowFails("$now - " + minUnit, Long.MIN_VALUE + 1, expectedTsError);
+        assertDateExprOverflowFails("$now + 1T", Long.MAX_VALUE, expectedTsError);
+        assertDateExprOverflowFails("$now - 1T", Long.MIN_VALUE + 1, expectedTsError);
+        assertDateExprOverflowFails("$now + 2147483647s", Long.MAX_VALUE - dayDuration, expectedTsError);
+        assertDateExprOverflowFails("$now - 2147483647s", Long.MIN_VALUE + 1 + dayDuration, expectedTsError);
+    }
+
+    @Test
+    public void testDateRangeBoundaryLastFullDayAndPointInTimeSucceed() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long dayDuration = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long nowEarlyUtc = timestampDriver.parseFloorLiteral("2026-06-28T01:00:00.000000Z");
+        final long todayEarlyUtc = timestampDriver.startOfDay(nowEarlyUtc, 0);
+        final long daysToPartialLastDay = (maxDayStart - todayEarlyUtc) / dayDuration;
+        final long daysToLastFullDay = daysToPartialLastDay - 1;
+
+        // 1. A day range ending on the last full day (2262-04-10 on NANO, 294247-01-09 on MICRO)
+        //    must succeed cleanly without wrapping or failing.
+        final String lastTwoFullDays = "$today + " + (daysToLastFullDay - 1) + "d..$today + " + daysToLastFullDay + "d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, lastTwoFullDays, 0, lastTwoFullDays.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            compiled.validate(nowEarlyUtc);
+            out.clear();
+            compiled.evaluate(out, nowEarlyUtc);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(maxFullDayStart - dayDuration, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(maxFullDayStart), out.getQuick(1));
+        }
+        if (isNano) {
+            // On NANO, 2262-04-09..2262-04-10 has 4-digit years, so parseTickExpr matches identically.
+            out.clear();
+            parseTickExprWithNow(timestampDriver, lastTwoFullDays, 0, lastTwoFullDays.length(), 0, out, nowEarlyUtc);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(maxFullDayStart - dayDuration, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(maxFullDayStart), out.getQuick(1));
+        }
+
+        // 2. A point-in-time range on the partial last day does not iterate days and must succeed.
+        final String pointRange = "$now + " + daysToPartialLastDay + "d..$now + " + daysToPartialLastDay + "d";
+        final long expectedPoint = nowEarlyUtc + daysToPartialLastDay * dayDuration;
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, pointRange, 0, pointRange.length(), 0)) {
+            compiled.validate(nowEarlyUtc);
+            out.clear();
+            compiled.evaluate(out, nowEarlyUtc);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(expectedPoint, out.getQuick(0));
+            Assert.assertEquals(expectedPoint, out.getQuick(1));
+        }
+        if (isNano) {
+            out.clear();
+            parseTickExprWithNow(timestampDriver, pointRange, 0, pointRange.length(), 0, out, nowEarlyUtc);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(expectedPoint, out.getQuick(0));
+            Assert.assertEquals(expectedPoint, out.getQuick(1));
+        }
+
+        // 3. Single $now at Long.MAX_VALUE and Long.MIN_VALUE + 1 succeeds in compiled form,
+        //    and calendar +1y from Long.MIN_VALUE + 1 lands in minYear + 1 cleanly.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now", 0, 4, 0)) {
+            for (long extremeNow : new long[]{Long.MIN_VALUE + 1, Long.MAX_VALUE}) {
+                out.clear();
+                compiled.evaluate(out, extremeNow);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(extremeNow, out.getQuick(0));
+                Assert.assertEquals(extremeNow, out.getQuick(1));
+            }
+        }
+        final long plusOneYear = DateExpressionEvaluator.evaluate(timestampDriver, "$now + 1y", 0, 9, Long.MIN_VALUE + 1, 0);
+        Assert.assertTrue("adding 1y from Long.MIN_VALUE + 1 must advance", plusOneYear > Long.MIN_VALUE + 1);
+
+        // 4. Cross-epoch shifts whose |delta| exceeds Long.MAX_VALUE but whose sum base + delta
+        //    fits inside (Long.MIN_VALUE, Long.MAX_VALUE] must succeed cleanly.
+        final long minFullDayStart = -maxDayStart;
+        final long lowerDaysToFirstFull = (todayEarlyUtc / dayDuration) - (minFullDayStart / dayDuration);
+        Assert.assertEquals(
+                minFullDayStart,
+                DateExpressionEvaluator.evaluate(timestampDriver, "$today - " + lowerDaysToFirstFull + "d", 0, ("$today - " + lowerDaysToFirstFull + "d").length(), nowEarlyUtc, 0)
+        );
+        final long maxFullSpanDays = 2 * (Long.MAX_VALUE / dayDuration) + (2 * (Long.MAX_VALUE % dayDuration)) / dayDuration;
+        final String spanExpr = "$now + " + maxFullSpanDays + "d";
+        final long acrossSpan = DateExpressionEvaluator.evaluate(timestampDriver, spanExpr, 0, spanExpr.length(), Long.MIN_VALUE + 1, 0);
+        Assert.assertTrue("full-span cross-epoch shift must stay <= Long.MAX_VALUE and positive", acrossSpan > maxFullDayStart);
+        // One more day past maxFullSpanDays from Long.MIN_VALUE + 1 overflows Long.MAX_VALUE.
+        final String overSpanExpr = "$now + " + (maxFullSpanDays + 1) + "d";
+        try {
+            DateExpressionEvaluator.evaluate(timestampDriver, overSpanExpr, 0, overSpanExpr.length(), Long.MIN_VALUE + 1, 0);
+            Assert.fail("expected overflow for " + overSpanExpr);
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date expression timestamp is outside valid");
+        }
+        if (isNano) {
+            // Cross-epoch business-day shift (90,000bd = 126,000d > Long.MAX_VALUE / DAY_NANOS) from 2026 lands in 1681.
+            final long crossEpochBd = DateExpressionEvaluator.evaluate(timestampDriver, "$today - 90000bd", 0, "$today - 90000bd".length(), nowEarlyUtc, 0);
+            Assert.assertEquals(1681, timestampDriver.getYear(crossEpochBd));
+        }
+    }
+
+    @Test
+    public void testStaticDayFilterNearMaxTimestampDoesNotWrap() throws SqlException {
+        // On TIMESTAMP_NS, 2262-W14 covers 2262-03-31..2262-04-06 (5 days before Long.MAX_VALUE).
+        // Filtering to #Sun advances currentDay by stride 7 past 2262-04-11; without overflow guarding
+        // in applyDayFilter(), addDays(2262-04-06, 7) wrapped negative and wrote past out.size().
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        out.clear();
+        parseTickExpr(timestampDriver, "2262-W14#Sun", 0, "2262-W14#Sun".length(), 0, out);
+        Assert.assertEquals(2, out.size());
+        final long expectedStart = timestampDriver.parseFloorLiteral("2262-04-06T00:00:00.000000Z");
+        Assert.assertEquals(expectedStart, out.getQuick(0));
+        Assert.assertEquals(timestampDriver.endOfDay(expectedStart), out.getQuick(1));
+    }
+
+    @Test
     public void testWhitespaceOnlyInput() {
         // All whitespace input (exercises line 426 - firstNonSpace reaches lim)
         assertBracketIntervalError("   ", "Invalid date");
+    }
+
+    private void assertDateExprOverflowFails(String expression, long now, String expectedError) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        // 1. Parser / bind-variable path
+        out.clear();
+        try {
+            parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 7, out, now);
+            Assert.fail("parse should fail: " + expression);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+            Assert.assertEquals(expression, 7, e.getPosition());
+        }
+        // 2. Compiled validate() and evaluate() paths (preserving prior intervals in out)
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expression);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+            out.clear();
+            out.add(1L, 2L);
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("evaluate should fail: " + expression);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+            Assert.assertEquals(expression, 2, out.size());
+            Assert.assertEquals(expression, 1L, out.getQuick(0));
+            Assert.assertEquals(expression, 2L, out.getQuick(1));
+        }
     }
 
     /**

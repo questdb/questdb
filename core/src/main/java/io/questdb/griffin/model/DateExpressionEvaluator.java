@@ -24,11 +24,15 @@
 
 package io.questdb.griffin.model;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.datetime.CommonUtils;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.nanotime.Nanos;
 
 /**
  * Evaluates date variable expressions like "$today + 3bd", "$yesterday", "$now - 5h".
@@ -59,6 +63,18 @@ import io.questdb.std.NumericException;
  * Examples: {@code $now - 1h}, {@code $today + 30m}, {@code $now - 500T}
  */
 public class DateExpressionEvaluator {
+    private static final String MICRO_FULL_DAY_RANGE_ERROR =
+            "Date expression day is outside valid full-day TIMESTAMP range [-290308-12-22, 294247-01-09]";
+    private static final int MICRO_MAX_YEAR = 294247;
+    private static final int MICRO_MIN_YEAR = -290308;
+    private static final String MICRO_TIMESTAMP_RANGE_ERROR =
+            "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+    private static final String NANO_FULL_DAY_RANGE_ERROR =
+            "Date expression day is outside valid full-day TIMESTAMP_NS range [1677-09-22, 2262-04-10]";
+    private static final int NANO_MAX_YEAR = 2262;
+    private static final int NANO_MIN_YEAR = 1677;
+    private static final String NANO_TIMESTAMP_RANGE_ERROR =
+            "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]";
     private static final int SATURDAY = 6;
     private static final int SUNDAY = 7;
 
@@ -166,7 +182,11 @@ public class DateExpressionEvaluator {
             if (unitStart + 2 != hi) {
                 throw SqlException.$(errorPos + unitStart + 2 - lo, "Unexpected characters after unit");
             }
-            return addBusinessDays(timestampDriver, baseTimestamp, offsetValue);
+            long result = safeAddBusinessDays(timestampDriver, baseTimestamp, offsetValue);
+            if (result == Numbers.LONG_NULL) {
+                throw SqlException.$(errorPos, timestampRangeErrorMessage(timestampDriver));
+            }
+            return result;
         }
 
         // Single-character units - check for trailing characters
@@ -179,31 +199,12 @@ public class DateExpressionEvaluator {
         //            m (minutes), s (seconds), T (millis), u (micros), n (nanos)
         // Note: 'd' is case-insensitive for backward compatibility
         char normalizedUnit = (unitChar == 'D') ? 'd' : unitChar;
-        long result = timestampDriver.add(baseTimestamp, normalizedUnit, offsetValue);
-        if (result == Numbers.LONG_NULL) {
+        if (timestampDriver.add(0, normalizedUnit, 1) == Numbers.LONG_NULL) {
             throw SqlException.$(errorPos + unitStart - lo, "Invalid time unit: ").put(unitChar);
         }
-        return result;
-    }
-
-    /**
-     * Adds business days (skipping Saturday=6 and Sunday=7).
-     */
-    private static long addBusinessDays(TimestampDriver timestampDriver, long timestamp, int businessDays) {
-        if (businessDays == 0) {
-            return timestamp;
-        }
-
-        int direction = businessDays > 0 ? 1 : -1;
-        int remaining = Math.abs(businessDays);
-        long result = timestamp;
-
-        while (remaining > 0) {
-            result = timestampDriver.addDays(result, direction);
-            int dow = timestampDriver.getDayOfWeek(result);
-            if (dow != SATURDAY && dow != SUNDAY) {
-                remaining--;
-            }
+        long result = safeAdd(timestampDriver, baseTimestamp, normalizedUnit, offsetValue);
+        if (result == Numbers.LONG_NULL) {
+            throw SqlException.$(errorPos, timestampRangeErrorMessage(timestampDriver));
         }
         return result;
     }
@@ -304,6 +305,36 @@ public class DateExpressionEvaluator {
         return false;
     }
 
+    static long evaluateVar(TimestampDriver driver, byte varType, long now) {
+        return switch (varType) {
+            case DateVariableExpr.VAR_NOW -> now;
+            case DateVariableExpr.VAR_TODAY -> safeStartOfDay(driver, now, 0);
+            case DateVariableExpr.VAR_TOMORROW -> safeStartOfDay(driver, now, 1);
+            case DateVariableExpr.VAR_YESTERDAY -> safeStartOfDay(driver, now, -1);
+            default -> throw new IllegalStateException("Unknown variable type: " + varType);
+        };
+    }
+
+    static String fullDayRangeErrorMessage(TimestampDriver driver) {
+        return ColumnType.isTimestampNano(driver.getTimestampType())
+                ? NANO_FULL_DAY_RANGE_ERROR
+                : MICRO_FULL_DAY_RANGE_ERROR;
+    }
+
+    /**
+     * Returns whether a day midnight {@code dayStart} represents a full day whose start,
+     * {@link TimestampDriver#endOfDay(long)}, and next-day midnight {@link TimestampDriver#addDays(long, int)}
+     * all stay within {@code (Long.MIN_VALUE, Long.MAX_VALUE]}.
+     */
+    static boolean isFullDayInRange(TimestampDriver driver, long dayStart) {
+        if (dayStart == Numbers.LONG_NULL) {
+            return false;
+        }
+        final long dayDuration = driver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+        return dayStart >= -maxDayStart && dayStart <= maxDayStart - dayDuration;
+    }
+
     /**
      * Returns whether the character at {@code index}, right after a 'T' that follows a date or a date
      * variable expression, starts the time part of the expression: a time of day, as in
@@ -325,6 +356,127 @@ public class DateExpressionEvaluator {
         return Chars.isAsciiDigit(c) || c == '[';
     }
 
+    /**
+     * Adds {@code offsetValue} of a known {@code normalizedUnit} to {@code base}, returning
+     * {@link Numbers#LONG_NULL} if the arithmetic overflows or underflows {@code (Long.MIN_VALUE, Long.MAX_VALUE]}.
+     */
+    static long safeAdd(TimestampDriver driver, long base, char normalizedUnit, int offsetValue) {
+        if (base == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        if (offsetValue == 0) {
+            return base;
+        }
+        return switch (normalizedUnit) {
+            case 'n' -> ColumnType.isTimestampNano(driver.getTimestampType())
+                    ? safeAddTicks(base, offsetValue)
+                    : safeAddTicks(base, offsetValue / 1000L);
+            case 'u', 'T', 's', 'm', 'h', 'd', 'w' -> safeAddScaled(base, offsetValue, driver.add(0, normalizedUnit, 1));
+            case 'M', 'y' -> safeAddCalendar(driver, base, normalizedUnit, offsetValue);
+            default -> Numbers.LONG_NULL;
+        };
+    }
+
+    /**
+     * Adds {@code businessDays} (skipping Saturday and Sunday) in O(1) time, returning
+     * {@link Numbers#LONG_NULL} if any step overflows or underflows {@code (Long.MIN_VALUE, Long.MAX_VALUE]}.
+     */
+    static long safeAddBusinessDays(TimestampDriver driver, long timestamp, int businessDays) {
+        if (timestamp == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        if (businessDays == 0) {
+            return timestamp;
+        }
+        final long dayDuration = driver.fromDays(1);
+        final int direction = businessDays > 0 ? 1 : -1;
+        long remaining = businessDays > 0 ? businessDays : -(long) businessDays;
+        long result = timestamp;
+
+        // Step one business day first so result is guaranteed to land on Mon..Fri.
+        while (true) {
+            result = safeAddDays(driver, result, direction);
+            if (result == Numbers.LONG_NULL) {
+                return Numbers.LONG_NULL;
+            }
+            final int dow = dayOfWeek(result, dayDuration);
+            if (dow != SATURDAY && dow != SUNDAY) {
+                remaining--;
+                break;
+            }
+        }
+
+        // Advance full 5-business-day weeks in O(1) (5 business days == 7 calendar days).
+        if (remaining >= 5) {
+            final long fullWeeks = remaining / 5;
+            result = safeAddDays(driver, result, direction * fullWeeks * 7L);
+            if (result == Numbers.LONG_NULL) {
+                return Numbers.LONG_NULL;
+            }
+            remaining %= 5;
+        }
+
+        while (remaining > 0) {
+            result = safeAddDays(driver, result, direction);
+            if (result == Numbers.LONG_NULL) {
+                return Numbers.LONG_NULL;
+            }
+            final int dow = dayOfWeek(result, dayDuration);
+            if (dow != SATURDAY && dow != SUNDAY) {
+                remaining--;
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Adds {@code days} calendar days to {@code timestamp}, returning {@link Numbers#LONG_NULL}
+     * if the result overflows or underflows {@code (Long.MIN_VALUE, Long.MAX_VALUE]}.
+     */
+    static long safeAddDays(TimestampDriver driver, long timestamp, long days) {
+        return safeAddScaled(timestamp, days, driver.fromDays(1));
+    }
+
+    /**
+     * Shifts {@code timestamp} by {@code shiftDays} ({@code -1}, {@code 0}, or {@code 1}) and floors
+     * it to UTC midnight, returning {@link Numbers#LONG_NULL} if the shift or floor overflows or
+     * underflows {@code (Long.MIN_VALUE, Long.MAX_VALUE]}.
+     */
+    static long safeStartOfDay(TimestampDriver driver, long timestamp, int shiftDays) {
+        if (timestamp == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        final long dayDuration = driver.fromDays(1);
+        final long minFullDayStart = -(Long.MAX_VALUE / dayDuration) * dayDuration;
+        if (shiftDays > 0) {
+            if (timestamp > Long.MAX_VALUE - dayDuration) {
+                return Numbers.LONG_NULL;
+            }
+            timestamp += dayDuration;
+        } else if (shiftDays < 0) {
+            if (timestamp < minFullDayStart + dayDuration) {
+                return Numbers.LONG_NULL;
+            }
+            timestamp -= dayDuration;
+        }
+        if (timestamp < minFullDayStart) {
+            return Numbers.LONG_NULL;
+        }
+        return driver.startOfDay(timestamp, 0);
+    }
+
+    static String timestampRangeErrorMessage(TimestampDriver driver) {
+        return ColumnType.isTimestampNano(driver.getTimestampType())
+                ? NANO_TIMESTAMP_RANGE_ERROR
+                : MICRO_TIMESTAMP_RANGE_ERROR;
+    }
+
+    private static int dayOfWeek(long timestamp, long dayDuration) {
+        // 1970-01-01 (day 0) is Thursday (4); floorDiv/floorMod avoid overflow near Long.MIN_VALUE.
+        final long days = Math.floorDiv(timestamp, dayDuration);
+        return (int) Math.floorMod(days + 3, 7) + 1;
+    }
+
     private static boolean isVarBoundary(CharSequence seq, int pos, int lim) {
         char c = seq.charAt(pos);
         if (Chars.isAsciiLetter(c)) {
@@ -344,12 +496,13 @@ public class DateExpressionEvaluator {
             int errorPos
     ) throws SqlException {
         int varStart = lo + 1; // skip '$'
+        byte varType = -1;
         switch (hi - varStart) {
             case 3:
                 if ((expression.charAt(varStart) | 32) == 'n'
                         && (expression.charAt(varStart + 1) | 32) == 'o'
                         && (expression.charAt(varStart + 2) | 32) == 'w') {
-                    return nowTimestamp;
+                    varType = DateVariableExpr.VAR_NOW;
                 }
                 break;
             case 5:
@@ -358,7 +511,7 @@ public class DateExpressionEvaluator {
                         && (expression.charAt(varStart + 2) | 32) == 'd'
                         && (expression.charAt(varStart + 3) | 32) == 'a'
                         && (expression.charAt(varStart + 4) | 32) == 'y') {
-                    return timestampDriver.startOfDay(nowTimestamp, 0);
+                    varType = DateVariableExpr.VAR_TODAY;
                 }
                 break;
             case 8:
@@ -370,7 +523,7 @@ public class DateExpressionEvaluator {
                         && (expression.charAt(varStart + 5) | 32) == 'r'
                         && (expression.charAt(varStart + 6) | 32) == 'o'
                         && (expression.charAt(varStart + 7) | 32) == 'w') {
-                    return timestampDriver.startOfDay(nowTimestamp, 1);
+                    varType = DateVariableExpr.VAR_TOMORROW;
                 }
                 break;
             case 9:
@@ -383,10 +536,153 @@ public class DateExpressionEvaluator {
                         && (expression.charAt(varStart + 6) | 32) == 'd'
                         && (expression.charAt(varStart + 7) | 32) == 'a'
                         && (expression.charAt(varStart + 8) | 32) == 'y') {
-                    return timestampDriver.startOfDay(nowTimestamp, -1);
+                    varType = DateVariableExpr.VAR_YESTERDAY;
                 }
                 break;
         }
-        throw SqlException.$(errorPos, "Unknown date variable: ").put(expression.subSequence(lo, hi));
+        if (varType < 0) {
+            throw SqlException.$(errorPos, "Unknown date variable: ").put(expression.subSequence(lo, hi));
+        }
+        final long result = evaluateVar(timestampDriver, varType, nowTimestamp);
+        if (result == Numbers.LONG_NULL) {
+            throw SqlException.$(errorPos, timestampRangeErrorMessage(timestampDriver));
+        }
+        return result;
+    }
+
+    private static long safeAddCalendar(TimestampDriver driver, long base, char unit, int offsetValue) {
+        final boolean isNano = ColumnType.isTimestampNano(driver.getTimestampType());
+        final int minYear = isNano ? NANO_MIN_YEAR : MICRO_MIN_YEAR;
+        final int maxYear = isNano ? NANO_MAX_YEAR : MICRO_MAX_YEAR;
+        final long dayDuration = driver.fromDays(1);
+        final long nextMinYearStart = isNano
+                ? Nanos.yearNanos(minYear + 1, false)
+                : Micros.yearMicros(minYear + 1, false);
+
+        final int baseYear;
+        final int baseMonth;
+        final int baseDay;
+        final long timeOfDay;
+        final boolean isBaseInMinYear = base < nextMinYearStart;
+        if (isBaseInMinYear) {
+            baseYear = minYear;
+            final boolean minLeap = CommonUtils.isLeapYear(minYear);
+            final long yearLen = (minLeap ? 366L : 365L) * dayDuration;
+            final long offsetInYear = yearLen - (nextMinYearStart - base);
+            long remDays = offsetInYear / dayDuration;
+            timeOfDay = offsetInYear % dayDuration;
+            int m = 1;
+            while (m < 12) {
+                final int md = CommonUtils.getDaysPerMonth(m, minLeap);
+                if (remDays < md) {
+                    break;
+                }
+                remDays -= md;
+                m++;
+            }
+            baseMonth = m;
+            baseDay = (int) remDays + 1;
+        } else {
+            baseYear = driver.getYear(base);
+            final boolean baseLeap = CommonUtils.isLeapYear(baseYear);
+            baseMonth = isNano
+                    ? Nanos.getMonthOfYear(base, baseYear, baseLeap)
+                    : Micros.getMonthOfYear(base, baseYear, baseLeap);
+            baseDay = isNano
+                    ? Nanos.getDayOfMonth(base, baseYear, baseMonth, baseLeap)
+                    : Micros.getDayOfMonth(base, baseYear, baseMonth, baseLeap);
+            timeOfDay = Math.floorMod(base, dayDuration);
+        }
+
+        final long targetYear;
+        final int targetMonth;
+        if (unit == 'y') {
+            targetYear = (long) baseYear + offsetValue;
+            targetMonth = baseMonth;
+        } else {
+            final long totalMonths = (long) baseYear * 12L + (baseMonth - 1) + offsetValue;
+            targetYear = Math.floorDiv(totalMonths, 12L);
+            targetMonth = (int) Math.floorMod(totalMonths, 12L) + 1;
+        }
+
+        if (targetYear < minYear || targetYear > maxYear) {
+            return Numbers.LONG_NULL;
+        }
+        if (!isBaseInMinYear && targetYear > minYear && targetYear < maxYear) {
+            return driver.add(base, unit, offsetValue);
+        }
+
+        final int ty = (int) targetYear;
+        final boolean targetLeap = CommonUtils.isLeapYear(ty);
+        final int maxDay = CommonUtils.getDaysPerMonth(targetMonth, targetLeap);
+        final int targetDay = Math.min(baseDay, maxDay);
+        final long monthTicks = isNano
+                ? Nanos.monthOfYearNanos(targetMonth, targetLeap)
+                : Micros.monthOfYearMicros(targetMonth, targetLeap);
+        final long offsetInYear = monthTicks + (targetDay - 1L) * dayDuration + timeOfDay;
+
+        if (ty == minYear) {
+            final long yearLen = (targetLeap ? 366L : 365L) * dayDuration;
+            final long diffBeforeNextYear = yearLen - offsetInYear;
+            return safeAddTicks(nextMinYearStart, -diffBeforeNextYear);
+        }
+        final long yearStart = isNano
+                ? Nanos.yearNanos(ty, targetLeap)
+                : Micros.yearMicros(ty, targetLeap);
+        return safeAddTicks(yearStart, offsetInYear);
+    }
+
+    /**
+     * Adds {@code count * unitTicks} to {@code base} without intermediate multiplication overflow,
+     * including cross-epoch shifts whose magnitude lies in {@code (Long.MAX_VALUE, 2 * Long.MAX_VALUE]}.
+     * Returns {@link Numbers#LONG_NULL} if the exact mathematical sum lies outside
+     * {@code (Long.MIN_VALUE, Long.MAX_VALUE]}.
+     */
+    private static long safeAddScaled(long base, long count, long unitTicks) {
+        if (base == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        if (count == 0) {
+            return base;
+        }
+        if (count == Long.MIN_VALUE) {
+            return Numbers.LONG_NULL;
+        }
+        final long maxSingle = Long.MAX_VALUE / unitTicks;
+        final long absCount = count < 0 ? -count : count;
+        if (absCount <= maxSingle) {
+            return safeAddTicks(base, count * unitTicks);
+        }
+        // Any valid result stays in [-Long.MAX_VALUE, +Long.MAX_VALUE], a span of 2 * Long.MAX_VALUE.
+        // Since (maxSingle + 1) * unitTicks > Long.MAX_VALUE, (2 * maxSingle + 2) * unitTicks > 2 * Long.MAX_VALUE.
+        // Note: unitTicks >= 2 whenever absCount > maxSingle, so 2 * maxSingle + 1 <= Long.MAX_VALUE.
+        if (absCount > 2 * maxSingle + 1) {
+            return Numbers.LONG_NULL;
+        }
+        final long stepTicks = maxSingle * unitTicks;
+        final long sign = count > 0 ? 1L : -1L;
+        long result = safeAddTicks(base, sign * stepTicks);
+        long remaining = absCount - maxSingle;
+        if (remaining > maxSingle) {
+            result = safeAddTicks(result, sign * stepTicks);
+            remaining -= maxSingle;
+        }
+        return safeAddTicks(result, sign * (remaining * unitTicks));
+    }
+
+    private static long safeAddTicks(long base, long delta) {
+        if (base == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        if (delta > 0) {
+            if (base > Long.MAX_VALUE - delta) {
+                return Numbers.LONG_NULL;
+            }
+        } else if (delta < 0) {
+            if (delta == Long.MIN_VALUE || base < Long.MIN_VALUE + 1 - delta) {
+                return Numbers.LONG_NULL;
+            }
+        }
+        return base + delta;
     }
 }

@@ -1078,6 +1078,88 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampOverflowInEngineJobAndCompileProbe() throws Exception {
+        // An expression that overflows timestamp bounds or reaches a partial boundary day fails in
+        // user queries and metadata probes, while engine jobs (WAL apply) and compile probes treat
+        // it leniently (no spin, no corrupted interval, no exception, preserving prior output).
+        assertMemoryLeak(() -> {
+            try (
+                    SqlExecutionContextImpl engineJob = newEngineJobContext();
+                    SqlExecutionContextImpl user = new SqlExecutionContextImpl(engine, 1)
+            ) {
+                user.with(securityContext, bindVariableService, null);
+                for (TimestampDriver driver : TIMESTAMP_DRIVERS) {
+                    final boolean isNano = ColumnType.isTimestampNano(driver.getTimestampType());
+                    final long dayDuration = driver.fromDays(1);
+                    final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+                    final long now = driver.parseFloorLiteral("2026-06-28T01:00:00.000000Z");
+                    final long today = driver.startOfDay(now, 0);
+                    final long daysToPartialLastDay = (maxDayStart - today) / dayDuration;
+                    final String a1Range = "$today + " + (daysToPartialLastDay - 1) + "d..$now + " + daysToPartialLastDay + "d";
+                    final String expectedDayError = isNano
+                            ? "Date expression day is outside valid full-day TIMESTAMP_NS range [1677-09-22, 2262-04-10]"
+                            : "Date expression day is outside valid full-day TIMESTAMP range [-290308-12-22, 294247-01-09]";
+                    final String expectedTsError = isNano
+                            ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                            : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+
+                    engineJob.setNowAndFixClock(now, driver.getTimestampType());
+                    user.setNowAndFixClock(now, driver.getTimestampType());
+
+                    for (String[] tc : new String[][]{
+                            {a1Range, expectedDayError},
+                            {"[$today, " + a1Range + "]", expectedDayError},
+                            {"[" + a1Range + "@UTC]", expectedDayError},
+                            {"$today + 2147483647bd", expectedTsError},
+                            {"[$today, $today + 2147483647y]", expectedTsError}
+                    }) {
+                        try (CompiledTickExpression compiled = compile(driver, tc[0])) {
+                            // Engine job (background job): lenient, preserves prior intervals
+                            compiled.init(null, engineJob);
+                            intervals.clear();
+                            intervals.add(1L, 2L);
+                            compiled.evaluate(intervals);
+                            Assert.assertEquals(tc[0], 2, intervals.size());
+                            Assert.assertEquals(1L, intervals.getQuick(0));
+                            Assert.assertEquals(2L, intervals.getQuick(1));
+
+                            // Compile probe: lenient, preserves prior intervals
+                            user.setCompileProbe(true);
+                            compiled.init(null, user);
+                            intervals.clear();
+                            intervals.add(3L, 4L);
+                            compiled.evaluate(intervals);
+                            Assert.assertEquals(tc[0], 2, intervals.size());
+                            Assert.assertEquals(3L, intervals.getQuick(0));
+                            Assert.assertEquals(4L, intervals.getQuick(1));
+                            user.setCompileProbe(false);
+
+                            // User query and metadata probe: fails with exact actionable error
+                            for (boolean isMetadataProbe : new boolean[]{true, false}) {
+                                user.setMetadataProbe(isMetadataProbe);
+                                compiled.init(null, user);
+                                intervals.clear();
+                                intervals.add(5L, 6L);
+                                try {
+                                    compiled.evaluate(intervals);
+                                    Assert.fail(tc[0] + " (metadataProbe=" + isMetadataProbe + ")");
+                                } catch (CairoException e) {
+                                    TestUtils.assertEquals(tc[0], tc[1], e.getFlyweightMessage());
+                                    Assert.assertEquals(0, e.getPosition());
+                                }
+                                Assert.assertEquals(tc[0], 2, intervals.size());
+                                Assert.assertEquals(5L, intervals.getQuick(0));
+                                Assert.assertEquals(6L, intervals.getQuick(1));
+                            }
+                            user.setMetadataProbe(false);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUnknownDurationUnitActsAsNull() throws Exception {
         // A WAL may hold a literal with a duration unit that the timestamp drivers do not add from
         // before SQL rejected it as it compiled. An engine job evaluates it as a null value, and a

@@ -394,7 +394,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             long tag = word & TAG_MASK;
             if (tag == TAG_SINGLE_VAR) {
                 final int elementStart = outIntervals.size();
-                emitSingleVar(word, outIntervals);
+                if (!emitSingleVar(word, outIntervals, outStart)) {
+                    return;
+                }
                 applyElementSteps(outIntervals, elementStart);
                 pos++;
             } else if (tag == TAG_STATIC) {
@@ -402,6 +404,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 pos += 3;
             } else {
                 mergedEnd = emitRange(word, ir.getQuick(pos + 1), outIntervals, outStart, mergedEnd);
+                if (mergedEnd < 0) {
+                    return;
+                }
                 pos += 2;
             }
         }
@@ -782,23 +787,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return true;
     }
 
-    private long addBusinessDays(long timestamp, int businessDays) {
-        if (businessDays == 0) {
-            return timestamp;
-        }
-        int direction = businessDays > 0 ? 1 : -1;
-        int remaining = Math.abs(businessDays);
-        long result = timestamp;
-        while (remaining > 0) {
-            result = timestampDriver.addDays(result, direction);
-            int dow = timestampDriver.getDayOfWeek(result);
-            if (dow != SATURDAY && dow != SUNDAY) {
-                remaining--;
-            }
-        }
-        return result;
-    }
-
     private long addFixedPeriodExact(long base, char unit, int value) {
         if (unit == 0 || value == 0) {
             return base;
@@ -810,7 +798,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 : Math.multiplyExact((long) value, unitSize);
         return Math.addExact(base, delta);
     }
-
     private long applyDuration(long timestamp) {
         long result = timestamp;
         for (int i = 0; i < durationPartCount; i++) {
@@ -1000,23 +987,43 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
     /**
      * Emits the intervals of a date variable range, and returns the end of the intervals that the
-     * last merge after one of its days left merged, or {@code mergedEnd}, that of an earlier range,
-     * when none of its days merged.
+     * last merge after one of its days left merged, {@code mergedEnd}, that of an earlier range,
+     * when none of its days merged, or {@code -1} when a lenient evaluation aborted on timestamp
+     * overflow (after rolling back {@code out} to {@code outStart}).
      */
     private int emitRange(long startEncoded, long endEncoded, LongList out, int outStart, int mergedEnd) {
         long start = evaluateExpr(startEncoded);
+        if (start == Numbers.LONG_NULL) {
+            failTimestampOverflow(out, outStart);
+            return -1;
+        }
         long end = evaluateExpr(endEncoded);
+        if (end == Numbers.LONG_NULL) {
+            failTimestampOverflow(out, outStart);
+            return -1;
+        }
         // The expression, not its value, decides whether an endpoint is a whole day or a point
         // in time, so a point in time that falls exactly on midnight stays a point in time.
         boolean isStartDay = DateVariableExpr.isDayLevel(startEncoded);
         boolean isEndDay = DateVariableExpr.isDayLevel(endEncoded);
+        long startDay = isStartDay ? DateExpressionEvaluator.safeStartOfDay(timestampDriver, start, 0) : Numbers.LONG_NULL;
+        if (isStartDay && !DateExpressionEvaluator.isFullDayInRange(timestampDriver, startDay)) {
+            failFullDayOverflow(out, outStart);
+            return -1;
+        }
+        long endDay = isEndDay ? DateExpressionEvaluator.safeStartOfDay(timestampDriver, end, 0) : Numbers.LONG_NULL;
+        if (isEndDay && !DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay)) {
+            failFullDayOverflow(out, outStart);
+            return -1;
+        }
         // As in the parser, a whole-day endpoint starts the range at the start of its day, and
         // ends it at the end of its day, and a range that starts after it ends fails, or adds no
         // interval without the range order check
-        final long rangeLo = isStartDay ? timestampDriver.startOfDay(start, 0) : start;
-        final long rangeHi = isEndDay ? timestampDriver.endOfDay(timestampDriver.startOfDay(end, 0)) : end;
+        final long rangeLo = isStartDay ? startDay : start;
+        final long rangeHi = isEndDay ? timestampDriver.endOfDay(endDay) : end;
         if (rangeLo > rangeHi) {
             if ((checks & IntervalUtils.TICK_CHECK_RANGE_ORDER) != 0) {
+                out.setPos(outStart);
                 throw CairoException.nonCritical().position(position).put("Invalid date range: start is after end");
             }
             return mergedEnd;
@@ -1027,6 +1034,21 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             out.add(start, end);
             applyElementSteps(out, rangeStart);
             return mergedEnd;
+        }
+
+        if (!isStartDay) {
+            startDay = DateExpressionEvaluator.safeStartOfDay(timestampDriver, start, 0);
+            if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, startDay)) {
+                failFullDayOverflow(out, outStart);
+                return -1;
+            }
+        }
+        if (!isEndDay) {
+            endDay = DateExpressionEvaluator.safeStartOfDay(timestampDriver, end, 0);
+            if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay)) {
+                failFullDayOverflow(out, outStart);
+                return -1;
+            }
         }
 
         // Iterate the days of the range, and clip their intervals to the endpoint that is a point
@@ -1049,8 +1071,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // below the threshold, the days only append their intervals
         final long mergeThresholdSize = outStart + 2L * mergeThreshold;
         long mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
-        long currentDay = timestampDriver.startOfDay(start, 0);
-        long endDay = timestampDriver.startOfDay(end, 0);
+        long currentDay = startDay;
         while (currentDay <= endDay) {
             currentDay = emitRangeUntilMerge(
                     currentDay,
@@ -1071,7 +1092,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             rangeMergeIntervalCount += unionAndCheckLimit(out, outStart, mergedEnd, "Date range expansion");
             mergedEnd = out.size();
             mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
-            currentDay = timestampDriver.addDays(currentDay, 1);
+            final long nextDay = timestampDriver.addDays(currentDay, 1);
+            assert nextDay > currentDay : "Date range iteration wrapped";
+            currentDay = nextDay;
         }
         return mergedEnd;
     }
@@ -1091,11 +1114,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             long mergeThresholdSize,
             long mergeSize
     ) {
+        assert DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay);
         while (currentDay <= endDay) {
             if (isBusinessDay) {
                 int dow = timestampDriver.getDayOfWeek(currentDay);
                 if (dow == SATURDAY || dow == SUNDAY) {
-                    currentDay = timestampDriver.addDays(currentDay, 1);
+                    final long nextDay = timestampDriver.addDays(currentDay, 1);
+                    assert nextDay > currentDay : "Date range iteration wrapped";
+                    currentDay = nextDay;
                     continue;
                 }
             }
@@ -1132,7 +1158,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     return currentDay;
                 }
             }
-            currentDay = timestampDriver.addDays(currentDay, 1);
+            final long nextDay = timestampDriver.addDays(currentDay, 1);
+            assert nextDay > currentDay : "Date range iteration wrapped";
+            currentDay = nextDay;
         }
         return currentDay;
     }
@@ -1153,10 +1181,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         }
     }
 
-    private void emitSingleVar(long encoded, LongList out) {
+    private boolean emitSingleVar(long encoded, LongList out, int outStart) {
         long timestamp = evaluateExpr(encoded);
+        if (timestamp == Numbers.LONG_NULL) {
+            return failTimestampOverflow(out, outStart);
+        }
 
         if (DateVariableExpr.isDayLevel(encoded)) {
+            if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, timestamp)) {
+                return failFullDayOverflow(out, outStart);
+            }
             emitDayInterval(timestamp, out);
         } else if (durationPartCount > 0 && !hasDurationWithExchange) {
             long endExclusive = applyDuration(timestamp);
@@ -1165,6 +1199,44 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         } else {
             out.add(timestamp, timestamp);
         }
+        return true;
+    }
+
+    private long evaluateExpr(long encoded) {
+        byte varType = (byte) ((encoded >>> IR_VAR_SHIFT) & 0x3);
+        long base = DateExpressionEvaluator.evaluateVar(timestampDriver, varType, now);
+        if (base == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        char offsetUnit = (char) ((encoded >>> IR_UNIT_SHIFT) & 0xFFFF);
+        boolean isBusinessDays = (encoded & IR_BD_BIT) != 0;
+        if (offsetUnit == 0 && !isBusinessDays) {
+            return base;
+        }
+        int offsetValue = (int) (encoded & IR_OFFSET_MASK);
+        if (isBusinessDays) {
+            return DateExpressionEvaluator.safeAddBusinessDays(timestampDriver, base, offsetValue);
+        }
+        char normalizedUnit = (offsetUnit == 'D') ? 'd' : offsetUnit;
+        return DateExpressionEvaluator.safeAdd(timestampDriver, base, normalizedUnit, offsetValue);
+    }
+
+    private boolean failFullDayOverflow(LongList out, int outStart) {
+        out.setPos(outStart);
+        if (isLenient) {
+            return false;
+        }
+        throw CairoException.nonCritical().position(position)
+                .put(DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
+    }
+
+    private boolean failTimestampOverflow(LongList out, int outStart) {
+        out.setPos(outStart);
+        if (isLenient) {
+            return false;
+        }
+        throw CairoException.nonCritical().position(position)
+                .put(DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
     }
 
     private boolean emitsAtMostOneReferenceInterval() {
@@ -1405,27 +1477,5 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     .put(expansion).put(" produces too many intervals (max ").put(maxIntervals).put(')');
         }
         return mergeCount;
-    }
-
-    private long evaluateExpr(long encoded) {
-        int varType = (int) ((encoded >>> IR_VAR_SHIFT) & 0x3);
-        long base = switch (varType) {
-            case DateVariableExpr.VAR_NOW -> now;
-            case DateVariableExpr.VAR_TODAY -> timestampDriver.startOfDay(now, 0);
-            case DateVariableExpr.VAR_TOMORROW -> timestampDriver.startOfDay(now, 1);
-            case DateVariableExpr.VAR_YESTERDAY -> timestampDriver.startOfDay(now, -1);
-            default -> throw new IllegalStateException("Unknown variable type: " + varType);
-        };
-        char offsetUnit = (char) ((encoded >>> IR_UNIT_SHIFT) & 0xFFFF);
-        boolean isBusinessDays = (encoded & IR_BD_BIT) != 0;
-        if (offsetUnit == 0 && !isBusinessDays) {
-            return base;
-        }
-        int offsetValue = (int) (encoded & IR_OFFSET_MASK);
-        if (isBusinessDays) {
-            return addBusinessDays(base, offsetValue);
-        }
-        char normalizedUnit = (offsetUnit == 'D') ? 'd' : offsetUnit;
-        return timestampDriver.add(base, normalizedUnit, offsetValue);
     }
 }

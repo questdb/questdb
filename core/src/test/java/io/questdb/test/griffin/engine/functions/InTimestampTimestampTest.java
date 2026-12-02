@@ -3759,6 +3759,110 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateRangeOverflowFailsActionablyOnMicroAndNano() throws Exception {
+        // Regression test for A1: date variable ranges reaching the partial boundary day
+        // (294247-01-10 on TIMESTAMP, 2262-04-11 on TIMESTAMP_NS) or overflowing timestamp bounds
+        // must fail cleanly with an actionable error across compile-time literals, bind variables,
+        // row filters (JIT on/off), NOT IN, and cached factories when the clock advances.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_micro (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_micro VALUES (1, '2026-06-28T01:00:00.000000Z', '2026-06-28T01:00:00.000000Z')");
+            execute("CREATE TABLE t_nano (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_nano VALUES (1, '2026-06-28T01:00:00.000000000Z', '2026-06-28T01:00:00.000000000Z')," +
+                    " (2, '2261-12-31T00:30:00.000000000Z', '2262-04-10T00:30:00.000000000Z')," +
+                    " (3, '2261-12-31T12:00:00.000000000Z', '2262-04-10T12:00:00.000000000Z')");
+
+            final long nowMicros = MicrosFormatUtils.parseTimestamp("2026-06-28T01:00:00.000000Z");
+            final long todayMicros = MicrosFormatUtils.parseTimestamp("2026-06-28T00:00:00.000000Z");
+            final long microDay = 86_400_000_000L;
+            final long microDaysToPartialLast = ((Long.MAX_VALUE / microDay) * microDay - todayMicros) / microDay;
+            final String microA1Expr = "$today + " + (microDaysToPartialLast - 1) + "d..$now + " + microDaysToPartialLast + "d";
+            final String microDayErr = "Date expression day is outside valid full-day TIMESTAMP range [-290308-12-22, 294247-01-09]";
+
+            final long nanoDay = 86_400_000_000_000L;
+            final long nanoDaysToPartialLast = ((Long.MAX_VALUE / nanoDay) * nanoDay - todayMicros * 1000L) / nanoDay;
+            final String nanoA1Expr = "$today + " + (nanoDaysToPartialLast - 1) + "d..$now + " + nanoDaysToPartialLast + "d";
+            final String nanoLastFullExpr = "$today + " + (nanoDaysToPartialLast - 2) + "d..$now + " + (nanoDaysToPartialLast - 1) + "d";
+            final String nanoDayErr = "Date expression day is outside valid full-day TIMESTAMP_NS range [1677-09-22, 2262-04-10]";
+
+            final int jitMode = sqlExecutionContext.getJitMode();
+            setCurrentMicros(nowMicros);
+            try {
+                for (String[] tc : new String[][]{
+                        {"t_micro", microA1Expr, microDayErr},
+                        {"t_nano", nanoA1Expr, nanoDayErr}
+                }) {
+                    final String table = tc[0];
+                    final String expr = tc[1];
+                    final String err = tc[2];
+
+                    // Compile-time literal rejection on interval scan, row filter (JIT on/off), non-designated column, NOT IN
+                    for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(mode);
+                        for (String sql : new String[]{
+                                "SELECT id, ts FROM " + table + " WHERE ts IN '" + expr + "'",
+                                "SELECT id, ts FROM " + table + " WHERE ts NOT IN '" + expr + "'",
+                                "SELECT id, ts FROM " + table + " WHERE ts2 IN '" + expr + "'",
+                                "SELECT id, ts FROM " + table + " WHERE ts IN '" + expr + "' OR id = -1"
+                        }) {
+                            assertExceptionNoLeakCheck(sql, sql.indexOf('\''), err);
+                        }
+                    }
+
+                    // Bind variable (STRING and VARCHAR) fails with the exact same error at $1
+                    for (boolean isVarchar : new boolean[]{false, true}) {
+                        setTickExprBindVariable(expr, isVarchar);
+                        for (String sql : new String[]{
+                                "SELECT id, ts FROM " + table + " WHERE ts IN $1",
+                                "SELECT id, ts FROM " + table + " WHERE ts2 IN $1"
+                        }) {
+                            assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), err);
+                        }
+                    }
+                    bindVariableService.clear();
+                }
+
+                // Cached factory: compiled while valid (ending on 2262-04-10), succeeds on that day
+                // (interval scan on ts returns 0 rows; row filter on ts2 matches row 2),
+                // then fails cleanly at execution time when the clock advances by 1 day onto 2262-04-11.
+                final String cachedScanSql = "SELECT id FROM t_nano WHERE ts IN '" + nanoLastFullExpr + "'";
+                try (RecordCursorFactory factory = select(cachedScanSql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                    setCurrentMicros(nowMicros + microDay);
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("expected execution overflow after clock advanced onto 2262-04-11");
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals(nanoDayErr, e.getFlyweightMessage());
+                        Assert.assertEquals(cachedScanSql.indexOf('\''), e.getPosition());
+                    }
+                }
+                setCurrentMicros(nowMicros);
+                final String cachedFilterSql = "SELECT id FROM t_nano WHERE ts2 IN '" + nanoLastFullExpr + "'";
+                try (RecordCursorFactory factory = select(cachedFilterSql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(2, cursor.getRecord().getInt(0));
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                    setCurrentMicros(nowMicros + microDay);
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("expected execution overflow in row filter after clock advanced onto 2262-04-11");
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals(nanoDayErr, e.getFlyweightMessage());
+                        Assert.assertEquals(cachedFilterSql.indexOf('\''), e.getPosition());
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(jitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testTickCalendarZeroDurationInsideDstFallBackReturnsNoRows() throws Exception {
         // An inner ;0h interval inside a DST fall-back repeat must not split into two inverted UTC
         // intervals or survive calendar intersection to be extended by an outer duration.

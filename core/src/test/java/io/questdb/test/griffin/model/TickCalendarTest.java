@@ -164,13 +164,19 @@ public class TickCalendarTest {
                 {"2025-01-20T12:00:00.000000Z", "$today#XNYS;1h", "[]"},
                 {"2024-01-24T12:00:00.000000Z", "$today#XNYS;1h", "[]"},
                 {FRIDAY_NOON, "$today - 20000d#XNYS;1h", "[]"},
-                {FRIDAY_NOON, "$today + 2000000d#XNYS;1h", "[]"}
+                {FRIDAY_NOON, "$today + 20000d#XNYS;1h", "[]"}
         };
         for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
             for (String[] c : cases) {
                 assertBareDateVariableMatchesDateList(driver, c[1], driver.parseFloorLiteral(c[0]), forTimestampType(c[2], timestampType));
             }
+            // +2_000_000d (~5,475 years) lands in year 7500 on TIMESTAMP (no session -> []),
+            // but overflows TIMESTAMP_NS (which ends in 2262) instead of wrapping silently.
+            final String farFutureExpected = ColumnType.isTimestampNano(timestampType)
+                    ? "error: Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                    : "[]";
+            assertBareDateVariableMatchesDateList(driver, "$today + 2000000d#XNYS;1h", driver.parseFloorLiteral(FRIDAY_NOON), farFutureExpected);
         }
     }
 

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.model;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
@@ -44,9 +45,6 @@ public class DateVariableExpr {
     public static final byte VAR_TODAY = 1;
     public static final byte VAR_TOMORROW = 2;
     public static final byte VAR_YESTERDAY = 3;
-
-    private static final int SATURDAY = 6;
-    private static final int SUNDAY = 7;
 
     private final boolean isBusinessDays;
     private final char offsetUnit; // 0 if no offset
@@ -69,21 +67,24 @@ public class DateVariableExpr {
      * @return resolved timestamp in the driver's units
      */
     public long evaluate(TimestampDriver driver, long now) {
-        long base = switch (varType) {
-            case VAR_NOW -> now;
-            case VAR_TODAY -> driver.startOfDay(now, 0);
-            case VAR_YESTERDAY -> driver.startOfDay(now, -1);
-            case VAR_TOMORROW -> driver.startOfDay(now, 1);
-            default -> throw new IllegalStateException("Unknown variable type: " + varType);
-        };
+        long base = DateExpressionEvaluator.evaluateVar(driver, varType, now);
+        if (base == Numbers.LONG_NULL) {
+            throw CairoException.nonCritical().put(DateExpressionEvaluator.timestampRangeErrorMessage(driver));
+        }
         if (offsetUnit == 0 && !isBusinessDays) {
             return base;
         }
+        long result;
         if (isBusinessDays) {
-            return addBusinessDays(driver, base, offsetValue);
+            result = DateExpressionEvaluator.safeAddBusinessDays(driver, base, offsetValue);
+        } else {
+            char normalizedUnit = (offsetUnit == 'D') ? 'd' : offsetUnit;
+            result = DateExpressionEvaluator.safeAdd(driver, base, normalizedUnit, offsetValue);
         }
-        char normalizedUnit = (offsetUnit == 'D') ? 'd' : offsetUnit;
-        return driver.add(base, normalizedUnit, offsetValue);
+        if (result == Numbers.LONG_NULL) {
+            throw CairoException.nonCritical().put(DateExpressionEvaluator.timestampRangeErrorMessage(driver));
+        }
+        return result;
     }
 
     public byte getVarType() {
@@ -233,25 +234,6 @@ public class DateVariableExpr {
                 | (isBusinessDays ? (1L << 57) : 0L)
                 | ((long) (offsetUnit & 0xFFFF) << 40)
                 | (offsetValue & 0xFFFFFFFFL);
-    }
-
-    private static long addBusinessDays(TimestampDriver driver, long timestamp, int businessDays) {
-        if (businessDays == 0) {
-            return timestamp;
-        }
-
-        int direction = businessDays > 0 ? 1 : -1;
-        int remaining = Math.abs(businessDays);
-        long result = timestamp;
-
-        while (remaining > 0) {
-            result = driver.addDays(result, direction);
-            int dow = driver.getDayOfWeek(result);
-            if (dow != SATURDAY && dow != SUNDAY) {
-                remaining--;
-            }
-        }
-        return result;
     }
 
     private static byte parseVarType(CharSequence seq, int lo, int hi, int errorPos) throws SqlException {
