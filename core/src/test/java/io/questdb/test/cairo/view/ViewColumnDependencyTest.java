@@ -24,7 +24,6 @@
 
 package io.questdb.test.cairo.view;
 
-import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
@@ -41,17 +40,10 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.Operation;
-import io.questdb.legacy.griffin.LegacyPlannerImpl;
-import io.questdb.legacy.griffin.SqlOptimiser;
-import io.questdb.legacy.griffin.SqlUtil;
-import io.questdb.legacy.griffin.model.IQueryModel;
-import io.questdb.legacy.griffin.model.QueryModel;
 import io.questdb.std.Chars;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -61,7 +53,6 @@ import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.lang.ref.WeakReference;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.IntFunction;
@@ -2315,137 +2306,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
-    public void testSubQueryKeptWholeByReadsOfChainedColumns() throws Exception {
-        // the legacy planner keeps the sub-query whole, which this test covers
-        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE w_chain (ts TIMESTAMP, c1 LONG, c2 LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            drainWalQueue();
-            // Each column of the sub-query reads the one before it, and a read that names one of the columns of the
-            // view needs every column before it. The second compile adds the outputs a column serves to the columns
-            // it reads once for the SELECT list, so its work grows with the columns, not with their square.
-            final long work100 = keptWholeWork(chainedColumns(100, "1"), "{w_chain=[c1]}");
-            final long work400 = keptWholeWork(chainedColumns(400, "1"), "{w_chain=[c1]}");
-            Assert.assertTrue(work400 + " outputs added with 400 columns, " + work100 + " with 100", work400 < 8 * work100);
-            assertReads(chainedColumns(5, "1"), "{w_chain=[c1]}", "SELECT one FROM v", "SELECT a3 FROM v");
-            // Each column also reads c1, so each one serves the outputs of every column after it, and the outputs the
-            // second compile records grow with the square of the columns. Past a bound it gives every column every
-            // output instead, and its work stops growing with the columns.
-            final long readingWork400 = keptWholeWork(chainedColumns(400, "c1"), "{w_chain=[c1]}");
-            final long readingWork1600 = keptWholeWork(chainedColumns(1600, "c1"), "{w_chain=[c1]}");
-            Assert.assertTrue(
-                    readingWork1600 + " outputs added with 1600 columns, " + readingWork400 + " with 400",
-                    readingWork1600 < 4 * readingWork400
-            );
-            assertReads(chainedColumns(5, "c1"), "{w_chain=[c1]}", "SELECT one FROM v", "SELECT a3 FROM v");
-        });
-    }
-
-    @Test
-    public void testSubQueryKeptWholeByReadsOfManyOutputs() throws Exception {
-        // the legacy planner keeps the sub-query whole, which this test covers
-        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
-        assertMemoryLeak(() -> {
-            for (int width : new int[]{100, 400}) {
-                final StringSink ddl = new StringSink();
-                ddl.put("CREATE TABLE w").put(width).put(" (ts TIMESTAMP");
-                for (int i = 1; i <= width; i++) {
-                    ddl.put(", c").put(i).put(" LONG");
-                }
-                ddl.put(") TIMESTAMP(ts) PARTITION BY DAY WAL");
-                execute(ddl);
-            }
-            drainWalQueue();
-            // A read that names one of the constant outputs alone keeps the sub-query whole, so the second compile gives
-            // every column of the sub-query, at each level of it, the outputs such reads name. The columns share those
-            // outputs, so its work grows with the columns plus the outputs, not with their product.
-            for (String subQuery : new String[]{"(SELECT * FROM %s)", "(SELECT * FROM (SELECT * FROM (SELECT * FROM %s)))"}) {
-                final StringSink viewSql = new StringSink();
-                for (int i = 1; i <= 200; i++) {
-                    viewSql.put(i == 1 ? "SELECT " : ", ").put(i).put(" o").put(i);
-                }
-                viewSql.put(", c1 FROM ").put(subQuery);
-                final long work100 = keptWholeWork(String.format(viewSql.toString(), "w100"), "{w100=[?*, c1]}");
-                final long work400 = keptWholeWork(String.format(viewSql.toString(), "w400"), "{w400=[?*, c1]}");
-                Assert.assertTrue(subQuery + ": " + work400 + " outputs added with 400 columns, " + work100 + " with 100", work400 < 3 * work100);
-            }
-            // Each output that reads the same column adds itself to the outputs of the column, so the work grows with
-            // the outputs, not with their square.
-            final long work100 = keptWholeWork(sameColumnOutputs(100), "{w100=[?*, c1]}");
-            final long work400 = keptWholeWork(sameColumnOutputs(400), "{w100=[?*, c1]}");
-            Assert.assertTrue(work400 + " outputs added with 400 outputs, " + work100 + " with 100", work400 < 8 * work100);
-        });
-    }
-
-    @Test
-    public void testSubQueryKeptWholePastWorkLimit() throws Exception {
-        // the legacy planner keeps the sub-query whole, which this test covers
-        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE w_chain (ts TIMESTAMP, c1 LONG, c2 LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO w_chain VALUES (0, 1, 2)");
-            drainWalQueue();
-            // A read that names one alone gives the sub-query of the second branch no column, so its plan computes
-            // c2 + 1 and scans c2. The columns of the first branch each read the one before them and c1, and with 1000
-            // of them the second compile runs out of work in the first branch, before it decides on the sub-query of
-            // the second one. It keeps that sub-query whole all the same.
-            final String subQuery = "SELECT c1 b1, c2 + 1 e FROM w_chain";
-            final long work1000 = keptWholeWork(chainedColumnsUnion(1000, "SELECT", "1", subQuery), "{w_chain=[?c2, c1]}");
-            final long work2000 = keptWholeWork(chainedColumnsUnion(2000, "SELECT", "1", subQuery), "{w_chain=[?c2, c1]}");
-            Assert.assertTrue(work2000 + " outputs added with 2000 columns, " + work1000 + " with 1000", work2000 < 2 * work1000);
-            for (int columnCount : new int[]{5, 1000}) {
-                final String viewSql = chainedColumnsUnion(columnCount, "DECLARE OVERRIDABLE @d := 1 SELECT", "@d", subQuery);
-                // the scans of the reads check the dependencies of the view below the limit only: they read each output
-                // of the view alone, which takes too long with 1000 of them
-                assertReads(
-                        columnCount < 1000,
-                        viewSql,
-                        "{w_chain=[?c2, c1]}",
-                        "SELECT one FROM v",
-                        "SELECT a3 FROM v",
-                        "SELECT one FROM v LIMIT 1",
-                        "SELECT sum(one) FROM v",
-                        "SELECT count() FROM v"
-                );
-                // a read that sets the variable of the second branch reads c2 as the reader
-                assertOverrideDenied(viewSql, "DECLARE @d := 2 SELECT one FROM v", "permission denied [table=w_chain, columns=c2]");
-            }
-        });
-    }
-
-    @Test
-    public void testSubQueryKeptWholePastWorkLimitByConstantSumOutputs() throws Exception {
-        // the legacy planner keeps the sub-query whole, which this test covers
-        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE w_constants (x LONG, b LONG)");
-            // Each of the 2048 outputs reads all 1024 constants through m, and a read that names one of them alone
-            // keeps the sub-query under the constants whole. The second compile runs out of work as it walks the
-            // outputs of the constants, and keeps whole every sub-query it decides on from then on, so the outputs of
-            // the columns of that sub-query no longer matter: the sets of the propagation hold entries in proportion to
-            // the constants and the outputs, not to their product.
-            final ObjList<IntHashSet> sets = new ObjList<>();
-            SqlOptimiser.setKeptWholePoolListenerForTesting(object -> {
-                if (object instanceof IntHashSet set) {
-                    sets.add(set);
-                }
-            });
-            try {
-                execute("CREATE VIEW v AS (" + constantSumOutputs(1024, 2048) + ")");
-            } finally {
-                SqlOptimiser.setKeptWholePoolListenerForTesting(null);
-            }
-            drainWalAndViewQueues();
-            Assert.assertEquals("{w_constants=[?x, b]}", dependenciesOf("v"));
-            long entryCount = 0;
-            for (int i = 0, n = sets.size(); i < n; i++) {
-                entryCount += sets.getQuick(i).size();
-            }
-            Assert.assertTrue(entryCount + " entries in the sets of the propagation", entryCount < 16 * (1024 + 2048));
-        });
-    }
-
-    @Test
     public void testSubQueryKeptWholePastWorkLimitByNoRead() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE w_chain (ts TIMESTAMP, c1 LONG, c2 LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2464,94 +2324,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                 assertViewStatementsDenied(viewSql5, context, "permission denied [table=w_chain, column=c2]");
                 assertViewStatementsDenied(viewSql1000, context, "permission denied [table=w_chain, column=c2]");
             }
-        });
-    }
-
-    @Test
-    public void testSubQueryKeptWholeReleasesItsMemory() throws Exception {
-        // the legacy planner keeps the sub-query whole, which this test covers
-        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
-        assertMemoryLeak(() -> {
-            createTables();
-            execute("CREATE TABLE w_chain (ts TIMESTAMP, c1 LONG, c2 LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            drainWalQueue();
-            // The pooled compilers, of which CREATE VIEW takes one for each compile, first optimise a join with a
-            // filter that reads both of its sides. The analysis of the filter takes sets from the pool the propagation
-            // in kept-whole mode takes its sets from too.
-            final ObjList<io.questdb.legacy.griffin.SqlCompiler> compilers = new ObjList<>();
-            try {
-                for (int i = 0; i < 30; i++) {
-                    final io.questdb.legacy.griffin.SqlCompiler compiler = LegacyPlannerImpl.getSqlCompiler(engine);
-                    compilers.add(compiler);
-                    compiler.generateExecutionModel("SELECT * FROM x JOIN y ON (k) WHERE x.a > y.c AND x.b < y.d", sqlExecutionContext);
-                }
-            } finally {
-                Misc.freeObjList(compilers);
-            }
-            // The second compile of the SELECT keeps the sub-query whole, and fills containers, maps and sets of
-            // outputs that grow with the columns. The compilers live on in the pool once the statement ends, and keep
-            // none of them: a later statement would otherwise clear containers sized for this one.
-            final ObjList<WeakReference<Object>> references = new ObjList<>();
-            SqlOptimiser.setKeptWholePoolListenerForTesting(object -> references.add(new WeakReference<>(object)));
-            try {
-                execute("CREATE VIEW v AS (" + chainedColumns(100, "c1") + ")");
-            } finally {
-                SqlOptimiser.setKeptWholePoolListenerForTesting(null);
-            }
-            Assert.assertEquals("{w_chain=[c1]}", dependenciesOf("v"));
-            // the containers, the two sets of outputs of the projections, and a map of the columns of each model the
-            // outputs reach
-            Assert.assertTrue(references.size() + " objects filled or taken from the pools", references.size() > 12);
-            assertCollected(references);
-        });
-    }
-
-    @Test
-    public void testSubQueryKeptWholeReleasesItsMemoryWhenItFails() throws Exception {
-        // the legacy planner keeps the sub-query whole, which this test covers
-        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
-        assertMemoryLeak(() -> {
-            createTables();
-            final String createViewSql = "CREATE VIEW v AS (SELECT count() n, sum(a) s FROM (SELECT * FROM x))";
-            final int[] objectCount = {0};
-            SqlOptimiser.setKeptWholePoolListenerForTesting(object -> objectCount[0]++);
-            try {
-                execute(createViewSql);
-            } finally {
-                SqlOptimiser.setKeptWholePoolListenerForTesting(null);
-            }
-            // the read SELECT n FROM v keeps the sub-query whole
-            Assert.assertEquals("{x=[?*, a]}", dependenciesOf("v"));
-            execute("DROP VIEW v");
-            drainWalAndViewQueues();
-            // The propagation in kept-whole mode fails at each object it fills or takes from the pools in turn, as it
-            // starts or later. The statement fails with the error, the compiler keeps nothing of the propagation, and
-            // the statement then records the view as before.
-            Assert.assertTrue(objectCount[0] + " objects filled or taken from the pools", objectCount[0] > 10);
-            final ObjList<WeakReference<Object>> references = new ObjList<>();
-            for (int failingObject = 0; failingObject < objectCount[0]; failingObject++) {
-                final int failAt = failingObject;
-                final int[] handedCount = {0};
-                SqlOptimiser.setKeptWholePoolListenerForTesting(object -> {
-                    if (handedCount[0]++ == failAt) {
-                        throw CairoException.nonCritical().put("kept-whole failure");
-                    }
-                    references.add(new WeakReference<>(object));
-                });
-                try {
-                    execute(createViewSql);
-                    Assert.fail("the statement did not fail at object " + failAt);
-                } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "kept-whole failure");
-                } finally {
-                    SqlOptimiser.setKeptWholePoolListenerForTesting(null);
-                }
-                execute(createViewSql);
-                Assert.assertEquals("failure at object " + failAt, "{x=[?*, a]}", dependenciesOf("v"));
-                execute("DROP VIEW v");
-                drainWalAndViewQueues();
-            }
-            assertCollected(references);
         });
     }
 
@@ -2941,33 +2713,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                                 1\t5
                                 3\t5
                                 """);
-            }
-        });
-    }
-
-    @Test
-    public void testUnreachableWildcardHolder() throws Exception {
-        // the legacy planner keeps the sub-query whole, which this test covers
-        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE x (a LONG, b LONG)");
-            try (
-                    io.questdb.legacy.griffin.SqlCompiler parsedCompiler = LegacyPlannerImpl.getSqlCompiler(engine);
-                    io.questdb.legacy.griffin.SqlCompiler optimisedCompiler = LegacyPlannerImpl.getSqlCompiler(engine)
-            ) {
-                final IQueryModel parsed = parsedCompiler.testParseExpression(
-                        "(SELECT count() FROM (SELECT * FROM x))",
-                        QueryModel.FACTORY.newInstance()
-                ).queryModel;
-                final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
-                final SqlUtil.ViewWildcardSources wildcardSources = new SqlUtil.ViewWildcardSources();
-                SqlUtil.collectTableAndColumnReferences(engine, parsed, dependencies, wildcardSources);
-                Assert.assertEquals("{x=[]}", dependenciesOf(dependencies));
-
-                // The recorded holder is outside this graph: it must not lend '*' just because it has no top-down columns.
-                final IQueryModel optimised = optimisedCompiler.generateExecutionModel("SELECT a FROM x", sqlExecutionContext).getQueryModel();
-                SqlUtil.collectTableColumnReads(engine, optimised, dependencies, wildcardSources, new SqlUtil.ViewCompileRecord(), true);
-                Assert.assertEquals("{x=[a]}", dependenciesOf(dependencies));
             }
         });
     }
@@ -3516,22 +3261,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         });
     }
 
-    // Asserts that no object the references hold outlives a few garbage collections: nothing, such as a pooled
-    // compiler, keeps it.
-    private static void assertCollected(ObjList<WeakReference<Object>> references) {
-        int retainedCount = references.size();
-        for (int attempt = 0; attempt < 10 && retainedCount > 0; attempt++) {
-            System.gc();
-            retainedCount = 0;
-            for (int i = 0, n = references.size(); i < n; i++) {
-                if (references.getQuick(i).get() != null) {
-                    retainedCount++;
-                }
-            }
-        }
-        Assert.assertEquals("objects of the propagation that outlive it", 0, retainedCount);
-    }
-
     // Asserts the dependencies CREATE VIEW records for the SELECT of a view with 8 and with 16 LATERAL joins,
     // and the ones ALTER VIEW and CREATE OR REPLACE VIEW record, and that the walks of the optimised SELECT
     // reach about twice as many models with twice as many joins. A walk of every path to the models reaches
@@ -3567,20 +3296,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         drainWalAndViewQueues();
     }
 
-    // the sum of the columns a(lo) to a(hi - 1), added in pairs
-    private static void balancedSum(StringSink sink, int lo, int hi) {
-        if (hi - lo == 1) {
-            sink.put('a').put(lo);
-            return;
-        }
-        final int mid = (lo + hi) >>> 1;
-        sink.put('(');
-        balancedSum(sink, lo, mid);
-        sink.put(" + ");
-        balancedSum(sink, mid, hi);
-        sink.put(')');
-    }
-
     // the SELECT of the columns a1 to a(n-1) of a sub-query whose column a(i+1) adds the term to ai, and a constant
     private static String chainedColumns(int columnCount, String term) {
         final StringSink viewSql = new StringSink();
@@ -3605,27 +3320,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             viewSql.put(", 0 z").put(i);
         }
         return viewSql.put(", ").put(one).put(" one FROM (").put(subQuery).put(')').toString();
-    }
-
-    // The SELECT of outputs that each add their number to m, the sum of the constants a1 to an of a SELECT that names
-    // them like the columns of the sub-query under it, each of which takes x of w_constants. The sum adds the constants
-    // in pairs: a chain of a thousand additions takes seconds to compile.
-    private static String constantSumOutputs(int constantCount, int outputCount) {
-        final StringSink viewSql = new StringSink();
-        for (int i = 1; i <= outputCount; i++) {
-            viewSql.put(i == 1 ? "SELECT " : ", ").put("m + ").put(i).put(" o").put(i);
-        }
-        viewSql.put(", b FROM (SELECT ");
-        balancedSum(viewSql, 1, constantCount + 1);
-        viewSql.put(" m, b FROM (SELECT ");
-        for (int i = 1; i <= constantCount; i++) {
-            viewSql.put("1 a").put(i).put(", ");
-        }
-        viewSql.put("b FROM (SELECT ");
-        for (int i = 1; i <= constantCount; i++) {
-            viewSql.put("x a").put(i).put(", ");
-        }
-        return viewSql.put("b FROM w_constants)))").toString();
     }
 
     private static void createTables() throws Exception {
@@ -3705,20 +3399,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                 + ") UNION ALL SELECT * FROM (" + independentWildcardHolders(mid, hi, isSameTable) + ")";
     }
 
-    // Records the SELECT as the definition of the view v, asserts its dependencies, and returns the outputs the second
-    // compile, which keeps the sub-query whole, adds to the sets of outputs of the columns, see
-    // SqlOptimiser.recordKeptWholeOrigins().
-    private static long keptWholeWork(String viewSql, String expectedDependencies) throws Exception {
-        final long addCount = SqlOptimiser.getKeptWholeOriginAddCountForTesting();
-        execute("CREATE VIEW v AS (" + viewSql + ")");
-        drainWalAndViewQueues();
-        final long work = SqlOptimiser.getKeptWholeOriginAddCountForTesting() - addCount;
-        Assert.assertEquals(expectedDependencies, dependenciesOf("v"));
-        execute("DROP VIEW v");
-        drainWalAndViewQueues();
-        return work;
-    }
-
     // The SELECT of count LATERAL joins, each in the left side of the next, the innermost over the SELECT
     // innermost. The number of paths to the models of a LATERAL join doubles with each one around it.
     private static String lateralJoins(String innermost, int count) {
@@ -3757,15 +3437,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         compiler.generateViewExecutionModel(viewSql, sqlExecutionContext, dependencies);
         Assert.assertEquals("ALTER VIEW: " + viewSql, expectedDependencies, dependenciesOf(dependencies));
         return compiler.getViewDependencyVisitCountForTesting() - visitCount;
-    }
-
-    // the SELECT of outputs that each read c1 of w100, and a constant
-    private static String sameColumnOutputs(int outputCount) {
-        final StringSink viewSql = new StringSink();
-        for (int i = 1; i <= outputCount; i++) {
-            viewSql.put(i == 1 ? "SELECT " : ", ").put("c1 + ").put(i).put(" o").put(i);
-        }
-        return viewSql.put(", 1 one FROM (SELECT * FROM w100)").toString();
     }
 
     // The columns the dependencies of the view lend, with the columns of a table a "*" lends listed in its place, and

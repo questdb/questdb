@@ -26,15 +26,21 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.file.BlockFileReader;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.LegacyPlanner;
@@ -48,7 +54,16 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.legacy.griffin.LegacyPlannerImpl;
+import io.questdb.legacy.griffin.SqlOptimiser;
+import io.questdb.legacy.griffin.SqlUtil;
+import io.questdb.legacy.griffin.model.IQueryModel;
+import io.questdb.legacy.griffin.model.QueryModel;
 import io.questdb.mp.SOCountDownLatch;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -56,11 +71,14 @@ import io.questdb.test.tools.FaultInjectedException;
 import io.questdb.test.tools.FaultInjectingConfiguration;
 import io.questdb.test.tools.FaultInjectingConfiguration.FaultMethod;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -70,6 +88,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -1153,6 +1173,225 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSubQueryKeptWholeByReadsOfChainedColumns() throws Exception {
+        // the legacy planner keeps the sub-query whole, which this test covers
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w_chain (ts TIMESTAMP, c1 LONG, c2 LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            // Each column of the sub-query reads the one before it, and a read that names one of the columns of the
+            // view needs every column before it. The second compile adds the outputs a column serves to the columns
+            // it reads once for the SELECT list, so its work grows with the columns, not with their square.
+            final long work100 = keptWholeWork(chainedColumns(100, "1"), "{w_chain=[c1]}");
+            final long work400 = keptWholeWork(chainedColumns(400, "1"), "{w_chain=[c1]}");
+            Assert.assertTrue(work400 + " outputs added with 400 columns, " + work100 + " with 100", work400 < 8 * work100);
+            assertReads(chainedColumns(5, "1"), "{w_chain=[c1]}", "SELECT one FROM v", "SELECT a3 FROM v");
+            // Each column also reads c1, so each one serves the outputs of every column after it, and the outputs the
+            // second compile records grow with the square of the columns. Past a bound it gives every column every
+            // output instead, and its work stops growing with the columns.
+            final long readingWork400 = keptWholeWork(chainedColumns(400, "c1"), "{w_chain=[c1]}");
+            final long readingWork1600 = keptWholeWork(chainedColumns(1600, "c1"), "{w_chain=[c1]}");
+            Assert.assertTrue(
+                    readingWork1600 + " outputs added with 1600 columns, " + readingWork400 + " with 400",
+                    readingWork1600 < 4 * readingWork400
+            );
+            assertReads(chainedColumns(5, "c1"), "{w_chain=[c1]}", "SELECT one FROM v", "SELECT a3 FROM v");
+        });
+    }
+
+    @Test
+    public void testSubQueryKeptWholeByReadsOfManyOutputs() throws Exception {
+        // the legacy planner keeps the sub-query whole, which this test covers
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            for (int width : new int[]{100, 400}) {
+                final StringSink ddl = new StringSink();
+                ddl.put("CREATE TABLE w").put(width).put(" (ts TIMESTAMP");
+                for (int i = 1; i <= width; i++) {
+                    ddl.put(", c").put(i).put(" LONG");
+                }
+                ddl.put(") TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute(ddl);
+            }
+            drainWalQueue();
+            // A read that names one of the constant outputs alone keeps the sub-query whole, so the second compile gives
+            // every column of the sub-query, at each level of it, the outputs such reads name. The columns share those
+            // outputs, so its work grows with the columns plus the outputs, not with their product.
+            for (String subQuery : new String[]{"(SELECT * FROM %s)", "(SELECT * FROM (SELECT * FROM (SELECT * FROM %s)))"}) {
+                final StringSink viewSql = new StringSink();
+                for (int i = 1; i <= 200; i++) {
+                    viewSql.put(i == 1 ? "SELECT " : ", ").put(i).put(" o").put(i);
+                }
+                viewSql.put(", c1 FROM ").put(subQuery);
+                final long work100 = keptWholeWork(String.format(viewSql.toString(), "w100"), "{w100=[?*, c1]}");
+                final long work400 = keptWholeWork(String.format(viewSql.toString(), "w400"), "{w400=[?*, c1]}");
+                Assert.assertTrue(subQuery + ": " + work400 + " outputs added with 400 columns, " + work100 + " with 100", work400 < 3 * work100);
+            }
+            // Each output that reads the same column adds itself to the outputs of the column, so the work grows with
+            // the outputs, not with their square.
+            final long work100 = keptWholeWork(sameColumnOutputs(100), "{w100=[?*, c1]}");
+            final long work400 = keptWholeWork(sameColumnOutputs(400), "{w100=[?*, c1]}");
+            Assert.assertTrue(work400 + " outputs added with 400 outputs, " + work100 + " with 100", work400 < 8 * work100);
+        });
+    }
+
+    @Test
+    public void testSubQueryKeptWholePastWorkLimit() throws Exception {
+        // the legacy planner keeps the sub-query whole, which this test covers
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w_chain (ts TIMESTAMP, c1 LONG, c2 LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO w_chain VALUES (0, 1, 2)");
+            drainWalQueue();
+            // A read that names one alone gives the sub-query of the second branch no column, so its plan computes
+            // c2 + 1 and scans c2. The columns of the first branch each read the one before them and c1, and with 1000
+            // of them the second compile runs out of work in the first branch, before it decides on the sub-query of
+            // the second one. It keeps that sub-query whole all the same.
+            final String subQuery = "SELECT c1 b1, c2 + 1 e FROM w_chain";
+            final long work1000 = keptWholeWork(chainedColumnsUnion(1000, "SELECT", "1", subQuery), "{w_chain=[?c2, c1]}");
+            final long work2000 = keptWholeWork(chainedColumnsUnion(2000, "SELECT", "1", subQuery), "{w_chain=[?c2, c1]}");
+            Assert.assertTrue(work2000 + " outputs added with 2000 columns, " + work1000 + " with 1000", work2000 < 2 * work1000);
+            for (int columnCount : new int[]{5, 1000}) {
+                final String viewSql = chainedColumnsUnion(columnCount, "DECLARE OVERRIDABLE @d := 1 SELECT", "@d", subQuery);
+                // the scans of the reads check the dependencies of the view below the limit only: they read each output
+                // of the view alone, which takes too long with 1000 of them
+                assertReads(
+                        columnCount < 1000,
+                        viewSql,
+                        "{w_chain=[?c2, c1]}",
+                        "SELECT one FROM v",
+                        "SELECT a3 FROM v",
+                        "SELECT one FROM v LIMIT 1",
+                        "SELECT sum(one) FROM v",
+                        "SELECT count() FROM v"
+                );
+                // a read that sets the variable of the second branch reads c2 as the reader
+                assertOverrideDenied(viewSql, "DECLARE @d := 2 SELECT one FROM v", "permission denied [table=w_chain, columns=c2]");
+            }
+        });
+    }
+
+    @Test
+    public void testSubQueryKeptWholePastWorkLimitByConstantSumOutputs() throws Exception {
+        // the legacy planner keeps the sub-query whole, which this test covers
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w_constants (x LONG, b LONG)");
+            // Each of the 2048 outputs reads all 1024 constants through m, and a read that names one of them alone
+            // keeps the sub-query under the constants whole. The second compile runs out of work as it walks the
+            // outputs of the constants, and keeps whole every sub-query it decides on from then on, so the outputs of
+            // the columns of that sub-query no longer matter: the sets of the propagation hold entries in proportion to
+            // the constants and the outputs, not to their product.
+            final ObjList<IntHashSet> sets = new ObjList<>();
+            SqlOptimiser.setKeptWholePoolListenerForTesting(object -> {
+                if (object instanceof IntHashSet set) {
+                    sets.add(set);
+                }
+            });
+            try {
+                execute("CREATE VIEW v AS (" + constantSumOutputs(1024, 2048) + ")");
+            } finally {
+                SqlOptimiser.setKeptWholePoolListenerForTesting(null);
+            }
+            drainWalAndViewQueues();
+            Assert.assertEquals("{w_constants=[?x, b]}", dependenciesOf("v"));
+            long entryCount = 0;
+            for (int i = 0, n = sets.size(); i < n; i++) {
+                entryCount += sets.getQuick(i).size();
+            }
+            Assert.assertTrue(entryCount + " entries in the sets of the propagation", entryCount < 16 * (1024 + 2048));
+        });
+    }
+
+    @Test
+    public void testSubQueryKeptWholeReleasesItsMemory() throws Exception {
+        // the legacy planner keeps the sub-query whole, which this test covers
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createViewTables();
+            execute("CREATE TABLE w_chain (ts TIMESTAMP, c1 LONG, c2 LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            // The pooled compilers, of which CREATE VIEW takes one for each compile, first optimise a join with a
+            // filter that reads both of its sides. The analysis of the filter takes sets from the pool the propagation
+            // in kept-whole mode takes its sets from too.
+            final ObjList<io.questdb.legacy.griffin.SqlCompiler> compilers = new ObjList<>();
+            try {
+                for (int i = 0; i < 30; i++) {
+                    final io.questdb.legacy.griffin.SqlCompiler compiler = LegacyPlannerImpl.getSqlCompiler(engine);
+                    compilers.add(compiler);
+                    compiler.generateExecutionModel("SELECT * FROM x JOIN y ON (k) WHERE x.a > y.c AND x.b < y.d", sqlExecutionContext);
+                }
+            } finally {
+                Misc.freeObjList(compilers);
+            }
+            // The second compile of the SELECT keeps the sub-query whole, and fills containers, maps and sets of
+            // outputs that grow with the columns. The compilers live on in the pool once the statement ends, and keep
+            // none of them: a later statement would otherwise clear containers sized for this one.
+            final ObjList<WeakReference<Object>> references = new ObjList<>();
+            SqlOptimiser.setKeptWholePoolListenerForTesting(object -> references.add(new WeakReference<>(object)));
+            try {
+                execute("CREATE VIEW v AS (" + chainedColumns(100, "c1") + ")");
+            } finally {
+                SqlOptimiser.setKeptWholePoolListenerForTesting(null);
+            }
+            Assert.assertEquals("{w_chain=[c1]}", dependenciesOf("v"));
+            // the containers, the two sets of outputs of the projections, and a map of the columns of each model the
+            // outputs reach
+            Assert.assertTrue(references.size() + " objects filled or taken from the pools", references.size() > 12);
+            assertCollected(references);
+        });
+    }
+
+    @Test
+    public void testSubQueryKeptWholeReleasesItsMemoryWhenItFails() throws Exception {
+        // the legacy planner keeps the sub-query whole, which this test covers
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createViewTables();
+            final String createViewSql = "CREATE VIEW v AS (SELECT count() n, sum(a) s FROM (SELECT * FROM x))";
+            final int[] objectCount = {0};
+            SqlOptimiser.setKeptWholePoolListenerForTesting(object -> objectCount[0]++);
+            try {
+                execute(createViewSql);
+            } finally {
+                SqlOptimiser.setKeptWholePoolListenerForTesting(null);
+            }
+            // the read SELECT n FROM v keeps the sub-query whole
+            Assert.assertEquals("{x=[?*, a]}", dependenciesOf("v"));
+            execute("DROP VIEW v");
+            drainWalAndViewQueues();
+            // The propagation in kept-whole mode fails at each object it fills or takes from the pools in turn, as it
+            // starts or later. The statement fails with the error, the compiler keeps nothing of the propagation, and
+            // the statement then records the view as before.
+            Assert.assertTrue(objectCount[0] + " objects filled or taken from the pools", objectCount[0] > 10);
+            final ObjList<WeakReference<Object>> references = new ObjList<>();
+            for (int failingObject = 0; failingObject < objectCount[0]; failingObject++) {
+                final int failAt = failingObject;
+                final int[] handedCount = {0};
+                SqlOptimiser.setKeptWholePoolListenerForTesting(object -> {
+                    if (handedCount[0]++ == failAt) {
+                        throw CairoException.nonCritical().put("kept-whole failure");
+                    }
+                    references.add(new WeakReference<>(object));
+                });
+                try {
+                    execute(createViewSql);
+                    Assert.fail("the statement did not fail at object " + failAt);
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "kept-whole failure");
+                } finally {
+                    SqlOptimiser.setKeptWholePoolListenerForTesting(null);
+                }
+                execute(createViewSql);
+                Assert.assertEquals("failure at object " + failAt, "{x=[?*, a]}", dependenciesOf("v"));
+                execute("DROP VIEW v");
+                drainWalAndViewQueues();
+            }
+            assertCollected(references);
+        });
+    }
+
+    @Test
     public void testSubQueryStabilityMatchesMaster() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE si (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1391,6 +1630,33 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                             3\ttrue
                             5\ttrue
                             """);
+        });
+    }
+
+    @Test
+    public void testUnreachableWildcardHolder() throws Exception {
+        // the legacy planner keeps the sub-query whole, which this test covers
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (a LONG, b LONG)");
+            try (
+                    io.questdb.legacy.griffin.SqlCompiler parsedCompiler = LegacyPlannerImpl.getSqlCompiler(engine);
+                    io.questdb.legacy.griffin.SqlCompiler optimisedCompiler = LegacyPlannerImpl.getSqlCompiler(engine)
+            ) {
+                final IQueryModel parsed = parsedCompiler.testParseExpression(
+                        "(SELECT count() FROM (SELECT * FROM x))",
+                        QueryModel.FACTORY.newInstance()
+                ).queryModel;
+                final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
+                final SqlUtil.ViewWildcardSources wildcardSources = new SqlUtil.ViewWildcardSources();
+                SqlUtil.collectTableAndColumnReferences(engine, parsed, dependencies, wildcardSources);
+                Assert.assertEquals("{x=[]}", dependenciesOf(dependencies));
+
+                // The recorded holder is outside this graph: it must not lend '*' just because it has no top-down columns.
+                final IQueryModel optimised = optimisedCompiler.generateExecutionModel("SELECT a FROM x", sqlExecutionContext).getQueryModel();
+                SqlUtil.collectTableColumnReads(engine, optimised, dependencies, wildcardSources, new SqlUtil.ViewCompileRecord(), true);
+                Assert.assertEquals("{x=[a]}", dependenciesOf(dependencies));
+            }
         });
     }
 
@@ -1798,6 +2064,244 @@ public class LegacyPlannerTest extends AbstractCairoTest {
         }
     }
 
+    // Asserts that no object the references hold outlives a few garbage collections: nothing, such as a pooled
+    // compiler, keeps it.
+    private static void assertCollected(ObjList<WeakReference<Object>> references) {
+        int retainedCount = references.size();
+        for (int attempt = 0; attempt < 10 && retainedCount > 0; attempt++) {
+            System.gc();
+            retainedCount = 0;
+            for (int i = 0, n = references.size(); i < n; i++) {
+                if (references.getQuick(i).get() != null) {
+                    retainedCount++;
+                }
+            }
+        }
+        Assert.assertEquals("objects of the propagation that outlive it", 0, retainedCount);
+    }
+
+    // the sum of the columns a(lo) to a(hi - 1), added in pairs
+    private static void balancedSum(StringSink sink, int lo, int hi) {
+        if (hi - lo == 1) {
+            sink.put('a').put(lo);
+            return;
+        }
+        final int mid = (lo + hi) >>> 1;
+        sink.put('(');
+        balancedSum(sink, lo, mid);
+        sink.put(" + ");
+        balancedSum(sink, mid, hi);
+        sink.put(')');
+    }
+
+    // the SELECT of the columns a1 to a(n-1) of a sub-query whose column a(i+1) adds the term to ai, and a constant
+    private static String chainedColumns(int columnCount, String term) {
+        final StringSink viewSql = new StringSink();
+        viewSql.put("SELECT ");
+        for (int i = 1; i < columnCount; i++) {
+            viewSql.put('a').put(i).put(", ");
+        }
+        viewSql.put("1 one FROM (SELECT c1 a1");
+        for (int i = 2; i <= columnCount; i++) {
+            viewSql.put(", a").put(i - 1).put(" + ").put(term).put(" a").put(i);
+        }
+        return viewSql.put(" FROM w_chain)").toString();
+    }
+
+    // The SELECT of chainedColumns() with a UNION ALL branch over the sub-query, which the branch's own SELECT, such as
+    // "SELECT DISTINCT", reads: its column b1 in place of a1, the constant 0 in place of each other column of the
+    // chain, and the expression one in place of the constant one.
+    private static String chainedColumnsUnion(int columnCount, String branchSelect, String one, String subQuery) {
+        final StringSink viewSql = new StringSink();
+        viewSql.put(chainedColumns(columnCount, "c1")).put(" UNION ALL ").put(branchSelect).put(" b1");
+        for (int i = 2; i < columnCount; i++) {
+            viewSql.put(", 0 z").put(i);
+        }
+        return viewSql.put(", ").put(one).put(" one FROM (").put(subQuery).put(')').toString();
+    }
+
+    // The SELECT of outputs that each add their number to m, the sum of the constants a1 to an of a SELECT that names
+    // them like the columns of the sub-query under it, each of which takes x of w_constants. The sum adds the constants
+    // in pairs: a chain of a thousand additions takes seconds to compile.
+    private static String constantSumOutputs(int constantCount, int outputCount) {
+        final StringSink viewSql = new StringSink();
+        for (int i = 1; i <= outputCount; i++) {
+            viewSql.put(i == 1 ? "SELECT " : ", ").put("m + ").put(i).put(" o").put(i);
+        }
+        viewSql.put(", b FROM (SELECT ");
+        balancedSum(viewSql, 1, constantCount + 1);
+        viewSql.put(" m, b FROM (SELECT ");
+        for (int i = 1; i <= constantCount; i++) {
+            viewSql.put("1 a").put(i).put(", ");
+        }
+        viewSql.put("b FROM (SELECT ");
+        for (int i = 1; i <= constantCount; i++) {
+            viewSql.put("x a").put(i).put(", ");
+        }
+        return viewSql.put("b FROM w_constants)))").toString();
+    }
+
+    private static void createViewTables() throws Exception {
+        execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a LONG, b LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE y (ts TIMESTAMP, k SYMBOL, c LONG, d LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO x VALUES (0, 'k1', 1, 2), (3_600_000_000, 'k1', 3, 4)");
+        execute("INSERT INTO y VALUES (0, 'k1', 5, 6), (3_600_000_000, 'k1', 7, 8)");
+        drainWalQueue();
+    }
+
+    // the dependencies of the view, the tables and the columns of each, sorted
+    private static String dependenciesOf(String viewName) {
+        final ViewDefinition viewDefinition = getViewDefinition(viewName);
+        Assert.assertNotNull(viewDefinition);
+        return dependenciesOf(viewDefinition.getDependencies());
+    }
+
+    // the tables of the dependencies, and the columns of each, sorted
+    private static String dependenciesOf(LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies) {
+        final TreeMap<String, TreeSet<String>> sorted = new TreeMap<>();
+        final ObjList<CharSequence> tableNames = dependencies.keys();
+        for (int i = 0, n = tableNames.size(); i < n; i++) {
+            final LowerCaseCharSequenceHashSet columnNames = dependencies.get(tableNames.getQuick(i));
+            final TreeSet<String> columns = new TreeSet<>();
+            for (int j = 0, m = columnNames.getKeyCount(); j < m; j++) {
+                final CharSequence columnName = columnNames.getKey(j);
+                if (columnName != null) {
+                    columns.add(columnName.toString());
+                }
+            }
+            sorted.put(tableNames.getQuick(i).toString(), columns);
+        }
+        return sorted.toString();
+    }
+
+    // A principal that reads a view, and a base table through it, only on the authority of the view: it is
+    // denied SELECT on the columns of every table, and the error lists the columns the read needs.
+    private static SqlExecutionContext denyBaseTableSelectContext() {
+        return new SqlExecutionContextImpl(engine, 1).with(
+                new DenyBaseTableSelectSecurityContext(),
+                bindVariableService,
+                null,
+                -1,
+                null
+        );
+    }
+
+    // Records the SELECT as the definition of the view v with CREATE VIEW, ALTER VIEW and CREATE OR REPLACE
+    // VIEW in turn, and runs the assertion after each.
+    private static void forEachViewStatement(String viewSql, ViewStatementAssertion assertion) throws Exception {
+        forEachViewStatement(viewSql, sqlExecutionContext, assertion);
+    }
+
+    // runs the statements in the context
+    private static void forEachViewStatement(String viewSql, SqlExecutionContext context, ViewStatementAssertion assertion) throws Exception {
+        execute("CREATE VIEW v AS (" + viewSql + ")", context);
+        drainWalAndViewQueues();
+        assertion.assertView("CREATE VIEW");
+
+        // a definition that reads no table first, so that the statement records every dependency itself
+        execute("ALTER VIEW v AS (SELECT x FROM long_sequence(1))", context);
+        drainWalAndViewQueues();
+        execute("ALTER VIEW v AS (" + viewSql + ")", context);
+        drainWalAndViewQueues();
+        assertion.assertView("ALTER VIEW");
+
+        execute("ALTER VIEW v AS (SELECT x FROM long_sequence(1))", context);
+        drainWalAndViewQueues();
+        execute("CREATE OR REPLACE VIEW v AS (" + viewSql + ")", context);
+        drainWalAndViewQueues();
+        assertion.assertView("CREATE OR REPLACE VIEW");
+
+        execute("DROP VIEW v", context);
+        drainWalAndViewQueues();
+    }
+
+    private static ViewDefinition getViewDefinition(String viewName) {
+        final TableToken viewToken = engine.getTableTokenIfExists(viewName);
+        if (viewToken == null) {
+            return null;
+        }
+        return engine.getViewGraph().getViewDefinition(viewToken);
+    }
+
+    // Records the SELECT as the definition of the view v, asserts its dependencies, and returns the outputs the second
+    // compile, which keeps the sub-query whole, adds to the sets of outputs of the columns, see
+    // SqlOptimiser.recordKeptWholeOrigins().
+    private static long keptWholeWork(String viewSql, String expectedDependencies) throws Exception {
+        final long addCount = SqlOptimiser.getKeptWholeOriginAddCountForTesting();
+        execute("CREATE VIEW v AS (" + viewSql + ")");
+        drainWalAndViewQueues();
+        final long work = SqlOptimiser.getKeptWholeOriginAddCountForTesting() - addCount;
+        Assert.assertEquals(expectedDependencies, dependenciesOf("v"));
+        execute("DROP VIEW v");
+        drainWalAndViewQueues();
+        return work;
+    }
+
+    private static String print(SqlExecutionContext context, String sql) throws Exception {
+        return TestUtils.printSqlToString(engine, context, sql, new StringSink());
+    }
+
+    // the SELECT of outputs that each read c1 of w100, and a constant
+    private static String sameColumnOutputs(int outputCount) {
+        final StringSink viewSql = new StringSink();
+        for (int i = 1; i <= outputCount; i++) {
+            viewSql.put(i == 1 ? "SELECT " : ", ").put("c1 + ").put(i).put(" o").put(i);
+        }
+        return viewSql.put(", 1 one FROM (SELECT * FROM w100)").toString();
+    }
+
+    // The columns the dependencies of the view lend, with the columns of a table a "*" lends listed in its place, and
+    // null for a view that reads another view: those the view lends to every read, and, with isOtherReadLent, those it
+    // lends only to the reads that set none of its variables, without their mark. A table the view lends no column of
+    // is left out: a read through a view that scans no column of a table authorizes nothing of it.
+    private static @Nullable String scannedDependenciesOf(String viewName, boolean isOtherReadLent) {
+        final ViewDefinition viewDefinition = getViewDefinition(viewName);
+        Assert.assertNotNull(viewDefinition);
+        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = viewDefinition.getDependencies();
+        final TreeMap<String, TreeSet<String>> sorted = new TreeMap<>();
+        final ObjList<CharSequence> tableNames = dependencies.keys();
+        for (int i = 0, n = tableNames.size(); i < n; i++) {
+            final String tableName = tableNames.getQuick(i).toString();
+            if (engine.verifyTableName(tableName).isView()) {
+                return null;
+            }
+            final LowerCaseCharSequenceHashSet columnNames = dependencies.get(tableName);
+            final TreeSet<String> columns = new TreeSet<>();
+            if (columnNames.contains("*") || (isOtherReadLent && columnNames.contains(ViewDefinition.OTHER_READ_WILDCARD))) {
+                try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName(tableName))) {
+                    for (int j = 0, m = metadata.getColumnCount(); j < m; j++) {
+                        columns.add(metadata.getColumnName(j));
+                    }
+                }
+            } else {
+                for (int j = 0, m = columnNames.getKeyCount(); j < m; j++) {
+                    final CharSequence columnName = columnNames.getKey(j);
+                    if (columnName != null) {
+                        if (columnName.charAt(0) != ViewDefinition.OTHER_READ_COLUMN_PREFIX) {
+                            columns.add(columnName.toString());
+                        } else if (isOtherReadLent) {
+                            columns.add(columnName.subSequence(1, columnName.length()).toString());
+                        }
+                    }
+                }
+            }
+            if (!columns.isEmpty()) {
+                sorted.put(tableName, columns);
+            }
+        }
+        return sorted.toString();
+    }
+
+    // the dependencies in the definition file of the view, which a restart reads back
+    private static String storedDependenciesOf(String viewName) {
+        try (BlockFileReader reader = new BlockFileReader(configuration); io.questdb.std.str.Path path = new io.questdb.std.str.Path()) {
+            path.of(configuration.getDbRoot());
+            final ViewDefinition viewDefinition = new ViewDefinition();
+            ViewDefinition.readFrom(viewDefinition, reader, path, path.size(), engine.verifyTableName(viewName));
+            return dependenciesOf(viewDefinition.getDependencies());
+        }
+    }
+
     private void assertViewState(String expected) throws Exception {
         // the view graph lives in memory, which assertQuery()'s leak check clears
         assertQuery("SELECT view_name, invalidation_reason, view_status FROM views() ORDER BY view_name")
@@ -1805,8 +2309,188 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                 .returns("view_name\tinvalidation_reason\tview_status\n" + expected);
     }
 
+    // Asserts that the dependencies CREATE VIEW records for the SELECT of a view list, for each table, the columns
+    // the reads of the view scan, with every column of a table a "*" lends: the read that counts the rows of the
+    // view, and each read that names one output of it alone, without a filter and with a filter on the output, which
+    // between them scan every column a read of the view scans, as a read that names several outputs scans what the
+    // reads of each of them scan, or less. A filter on an output the SELECT computes stays with the SELECT, which
+    // filters the computed output. Each of the reads runs on its own and on a side of a join after the first. The
+    // reads go through a view of the same SELECT that lends no column, so that each authorizes every column it scans
+    // as the reader. They do not select from the SELECT inline: the new planner authorizes an inline read of a table
+    // by the columns its text references too, see ScanPlan.markReferencedColumns(), such as every column of x for
+    // SELECT a FROM (SELECT * FROM x), while a read through the view authorizes only the columns it scans. A view
+    // that reads another one authorizes the columns of the tables that view reads through it, and passes.
+    // The columns the view lends to every read, a reader that sets a variable of the view included, are those the read
+    // of every output scans, as the plan of the view's own SELECT does.
+    private void assertDependenciesScanned(String viewSql) throws Exception {
+        execute("CREATE VIEW v_scanned AS (" + viewSql + ")");
+        drainWalAndViewQueues();
+        try {
+            final String expectedScans = scannedDependenciesOf("v_scanned", true);
+            final String expectedPlanScans = scannedDependenciesOf("v_scanned", false);
+            if (expectedScans == null) {
+                return;
+            }
+            // the view lends no column of the tables it reads
+            final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = getViewDefinition("v_scanned").getDependencies();
+            final ObjList<CharSequence> tableNames = dependencies.keys();
+            for (int i = 0, n = tableNames.size(); i < n; i++) {
+                dependencies.put(tableNames.getQuick(i), new LowerCaseCharSequenceHashSet());
+            }
+            final ScanRecordingSecurityContext planSecurityContext = new ScanRecordingSecurityContext();
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(planSecurityContext, bindVariableService, null, -1, null)) {
+                print(context, "SELECT * FROM v_scanned");
+            }
+            Assert.assertEquals(viewSql, expectedPlanScans, planSecurityContext.toString());
+            final ObjList<String> reads = new ObjList<>();
+            reads.add("SELECT count() FROM v_scanned");
+            reads.add("SELECT count() FROM long_sequence(1) CROSS JOIN v_scanned");
+            try (RecordCursorFactory factory = select(viewSql)) {
+                final RecordMetadata metadata = factory.getMetadata();
+                for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                    reads.add("SELECT \"" + metadata.getColumnName(i) + "\" FROM v_scanned");
+                    reads.add("SELECT v.\"" + metadata.getColumnName(i) + "\" FROM long_sequence(1) CROSS JOIN v_scanned v");
+                    // an array has no IS NOT NULL
+                    if (!ColumnType.isArray(metadata.getColumnType(i))) {
+                        reads.add("SELECT \"" + metadata.getColumnName(i) + "\" FROM v_scanned WHERE \"" + metadata.getColumnName(i) + "\" IS NOT NULL");
+                        reads.add("SELECT v.\"" + metadata.getColumnName(i) + "\" FROM long_sequence(1) CROSS JOIN v_scanned v WHERE v.\"" + metadata.getColumnName(i) + "\" IS NOT NULL");
+                    }
+                }
+            }
+            final ScanRecordingSecurityContext securityContext = new ScanRecordingSecurityContext();
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext, bindVariableService, null, -1, null)) {
+                for (int i = 0, n = reads.size(); i < n; i++) {
+                    print(context, reads.getQuick(i));
+                }
+            }
+            Assert.assertEquals(viewSql, expectedScans, securityContext.toString());
+        } finally {
+            execute("DROP VIEW v_scanned");
+            drainWalAndViewQueues();
+        }
+    }
+
+    // Asserts that a principal with no permission on the columns of the base tables cannot read through
+    // the view, by overriding a variable the view declares OVERRIDABLE, a column the view does not read.
+    private void assertOverrideDenied(String viewSql, String readSql, String expectedFailure) throws Exception {
+        assertReadDenied(viewSql, readSql, expectedFailure);
+    }
+
+    // Asserts that the read of the view fails for a principal with no permission on the columns of the base tables,
+    // whether CREATE VIEW, ALTER VIEW or CREATE OR REPLACE VIEW records the view.
+    private void assertReadDenied(String viewSql, String readSql, String expectedFailure) throws Exception {
+        forEachViewStatement(viewSql, statement -> {
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                assertQuery(readSql).withContext(context).noLeakCheck().failsWith(expectedFailure);
+            } catch (AssertionError e) {
+                throw new AssertionError(statement + ": " + viewSql, e);
+            }
+        });
+    }
+
+    private void assertReads(String viewSql, String expectedDependencies, String... reads) throws Exception {
+        assertReads(true, viewSql, expectedDependencies, reads);
+    }
+
+    // Asserts the dependency map CREATE VIEW, ALTER VIEW and CREATE OR REPLACE VIEW give the SELECT of a view, that,
+    // when isScanned holds, it lists the columns the reads of the view scan, see assertDependenciesScanned(), and that
+    // a principal with no permission on the columns of the base tables runs each of the reads of the view as a
+    // principal with every permission does.
+    private void assertReads(boolean isScanned, String viewSql, String expectedDependencies, String... reads) throws Exception {
+        if (isScanned) {
+            assertDependenciesScanned(viewSql);
+        }
+        forEachViewStatement(viewSql, statement -> {
+            assertViewDependencies(viewSql, expectedDependencies, null, statement);
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                for (String read : reads) {
+                    final String expected = print(sqlExecutionContext, read);
+                    assertQuery(read)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferTimestamp()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns(expected);
+                }
+            } catch (AssertionError e) {
+                throw new AssertionError(statement + ": " + viewSql, e);
+            }
+        });
+    }
+
+    private void assertViewDependencies(String viewSql, String expectedDependencies, @Nullable String expectedReadFailure, String statement) throws Exception {
+        Assert.assertEquals(statement + ": " + viewSql, expectedDependencies, dependenciesOf("v"));
+        Assert.assertEquals(statement + ": " + viewSql, expectedDependencies, storedDependenciesOf("v"));
+        try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+            if (expectedReadFailure == null) {
+                // The views differ in timestamp, size and random access, which the read infers. It returns the
+                // rows a principal with every permission reads.
+                final String expected = print(sqlExecutionContext, "SELECT * FROM v");
+                assertQuery("SELECT * FROM v")
+                        .withContext(context)
+                        .noLeakCheck()
+                        .inferTimestamp()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(expected);
+            } else {
+                assertQuery("SELECT * FROM v").withContext(context).noLeakCheck().failsWith(expectedReadFailure);
+            }
+        } catch (AssertionError e) {
+            throw new AssertionError(statement + ": " + viewSql, e);
+        }
+    }
+
     @FunctionalInterface
     private interface ConstructorFailures {
         void assertCloseOnce(FaultInjectingConfiguration config, CairoEngine faultEngine, SqlExecutionContext context, OwnershipFixture fixture) throws Exception;
+    }
+
+    @FunctionalInterface
+    private interface ViewStatementAssertion {
+        void assertView(String statement) throws Exception;
+    }
+
+    private static class DenyBaseTableSelectSecurityContext extends AllowAllSecurityContext {
+        @Override
+        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+            final CairoException e = CairoException.nonCritical()
+                    .put("permission denied [table=").put(tableToken.getTableName())
+                    .put(", columns=");
+            for (int i = 0, n = columnNames.size(); i < n; i++) {
+                if (i > 0) {
+                    e.put(',');
+                }
+                e.put(columnNames.getQuick(i));
+            }
+            throw e.put(']');
+        }
+    }
+
+    /**
+     * Grants everything, and records the columns of each table a read authorizes: a read that selects from a table
+     * itself authorizes every column its scan reads, see {@code AbstractPartitionFrameCursorFactory.authorizeSelect()}.
+     */
+    private static final class ScanRecordingSecurityContext extends AllowAllSecurityContext {
+        private final TreeMap<String, TreeSet<String>> scannedColumns = new TreeMap<>();
+
+        @Override
+        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+            final TreeSet<String> columns = scannedColumns.computeIfAbsent(tableToken.getTableName(), tableName -> new TreeSet<>());
+            for (int i = 0, n = columnNames.size(); i < n; i++) {
+                columns.add(columnNames.getQuick(i).toString());
+            }
+        }
+
+        @Override
+        public void authorizeSelectOnAnyColumn(TableToken tableToken) {
+            scannedColumns.computeIfAbsent(tableToken.getTableName(), tableName -> new TreeSet<>());
+        }
+
+        @Override
+        public String toString() {
+            return scannedColumns.toString();
+        }
     }
 }
