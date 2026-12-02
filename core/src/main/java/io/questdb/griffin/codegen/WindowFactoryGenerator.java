@@ -34,8 +34,10 @@ import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
 import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
+import io.questdb.cairo.lv.LiveViewWindowStatePlan;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -305,7 +307,7 @@ final class WindowFactoryGenerator {
     }
 
     /**
-     * Consumes the base, functions and optional checkpoint rows plan.
+     * Consumes the base, functions, optional checkpoint key projector and optional checkpoint rows plan.
      */
     RecordCursorFactory generateStreamingWindow(
             RecordCursorFactory base,
@@ -313,8 +315,10 @@ final class WindowFactoryGenerator {
             ObjList<Function> functions,
             ObjList<WindowMapSpec> specs,
             ObjList<WindowFunction> anchorableFunctions,
+            LiveViewCheckpointKeyProjector keyProjector,
             LiveViewCheckpointRangePlan rangePlan,
-            LiveViewCheckpointRowsPlan rowsPlan
+            LiveViewCheckpointRowsPlan rowsPlan,
+            LiveViewWindowStatePlan windowStatePlan
     ) {
         ObjList<WindowMapState> states = null;
         final ObjList<WindowAccumulatorPlan> plans;
@@ -326,9 +330,11 @@ final class WindowFactoryGenerator {
             Misc.freeObjList(states, th);
             Misc.freeObjList(functions, th);
             Misc.free(rowsPlan, th);
+            Misc.free(keyProjector, th);
             throw th;
         }
-        return new WindowRecordCursorFactory(base, metadata, functions, anchorableFunctions, rangePlan, rowsPlan, plans, states);
+        return new WindowRecordCursorFactory(base, metadata, functions, anchorableFunctions, keyProjector, rangePlan, rowsPlan,
+                windowStatePlan, plans, states);
     }
 
     RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan window, @Nullable ProjectPlan projection,
@@ -353,6 +359,7 @@ final class WindowFactoryGenerator {
         ObjList<WindowFunction> naturalFunctions = null;
         ObjList<Function> partitionFunctions = null;
         WindowFunction pendingWindow = null;
+        LiveViewCheckpointKeyProjector keyProjector = null;
         LiveViewCheckpointRowsPlan rowsPlan = null;
         boolean isTransferred = false;
         try {
@@ -600,7 +607,7 @@ final class WindowFactoryGenerator {
             if (isStreaming) {
                 if (!isLiveView) {
                     isTransferred = true;
-                    return generateStreamingWindow(base, metadata, functions, specs, null, null, null);
+                    return generateStreamingWindow(base, metadata, functions, specs, null, null, null, null, null);
                 }
                 final ObjList<LiveViewWindowDescription> descriptions = new ObjList<>(outputCount);
                 descriptions.setPos(outputCount);
@@ -626,14 +633,22 @@ final class WindowFactoryGenerator {
                     }
                 }
                 try {
-                    rowsPlan = LiveViewCheckpointFunctionCompiler.rowsPlan(functions, descriptions, inputMetadata, configuration, asm,
-                            frame.windowPartitionKeys.of(functionInstantiator, plan, sources, input, inputMetadata, executionContext));
+                    final WindowPartitionKeys keys = frame.windowPartitionKeys.of(functionInstantiator, plan, sources, input,
+                            inputMetadata, executionContext);
+                    // the partition key every checkpoint-capable function shares, compiled once for every plan that names a key
+                    keyProjector = LiveViewCheckpointFunctionCompiler.sharedKeyProjector(functions, descriptions, inputMetadata,
+                            configuration, asm, keys);
+                    rowsPlan = LiveViewCheckpointFunctionCompiler.rowsPlan(functions, descriptions, inputMetadata, keyProjector,
+                            configuration, asm, keys);
                 } finally {
                     frame.windowPartitionKeys.clear();
                 }
                 final LiveViewCheckpointRangePlan rangePlan = LiveViewCheckpointFunctionCompiler.rangePlan(functions, descriptions);
+                final LiveViewWindowStatePlan windowStatePlan = LiveViewCheckpointFunctionCompiler.windowStatePlan(functions,
+                        anchorable, inputMetadata);
                 isTransferred = true;
-                return generateStreamingWindow(base, metadata, functions, null, anchorable, rangePlan, rowsPlan);
+                return generateStreamingWindow(base, metadata, functions, null, anchorable, keyProjector, rangePlan, rowsPlan,
+                        windowStatePlan);
             }
             final ListColumnFilter sourceFilter = frame.listColumnFilterB;
             final ListColumnFilter copyFilter = frame.listColumnFilterA;
@@ -668,6 +683,7 @@ final class WindowFactoryGenerator {
                 groups.clear();
                 Misc.freeObjList(naturalFunctions, th);
                 Misc.free(rowsPlan, th);
+                Misc.free(keyProjector, th);
                 Misc.free(base, th);
             }
             throw th;

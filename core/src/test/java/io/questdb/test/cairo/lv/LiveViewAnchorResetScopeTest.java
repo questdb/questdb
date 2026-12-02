@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkSPI;
+import io.questdb.cairo.lv.LiveViewCheckpointRepairPlan;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewWindow;
@@ -49,17 +50,25 @@ import io.questdb.griffin.engine.functions.window.BasePartitionedBivariateWindow
 import io.questdb.griffin.engine.functions.window.BasePartitionedWindowFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
+import io.questdb.std.LongHashSet;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import static io.questdb.cairo.lv.LiveViewRefreshStats.SEGMENT_REPAIR_COUNT;
 
 /**
  * The live-view ANCHOR runtime dispatches {@code resetPartition} to the subset of window
@@ -83,8 +92,47 @@ import org.junit.Test;
  * frame end to {@code -1} only later, inside {@code WindowContextImpl.getRowsHi()}, so at
  * the point the subset is collected the model still reads as UNBOUNDED PRECEDING ...
  * CURRENT ROW.
+ * <p>
+ * The class also pins WHEN the reset fires, which is the same predicate read from the other
+ * side. {@code LiveViewWindow.processRow} resets on any CHANGE of the anchor value rather
+ * than on an increase, so a segment is one maximal run of rows sharing a value rather than
+ * one bucket per value. The two readings part company only where the anchor runs backwards,
+ * which a zoned anchor does through a DST fall-back;
+ * {@link #testANonMonotoneZoneAnchorResetsPerRunNotPerBucket()} is that case.
  */
 public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
+    // A zone-less DAILY anchor at a non-midnight wall time desugars to the three-argument
+    // timestamp_floor, which floors every row below 1970-01-01T02:30 to that origin. So those
+    // rows and the whole first aligned bucket, up to 1970-01-02T02:30, carry ONE anchor value
+    // and form one run per key.
+    private static final String EPOCH_DAY_ANCHOR = "ANCHOR DAILY '02:30'";
+    // The rows of EPOCH_DAY_SEED, then two head rows that move the frontier two buckets
+    // above the first one, so the first bucket is a closed segment.
+    private static final String EPOCH_DAY_CLOSED_SEED = """
+            ('1970-01-01T01:00:00.000000Z', 'a', 1.0),
+            ('1970-01-01T05:00:00.000000Z', 'a', 1.0),
+            ('1970-01-01T06:00:00.000000Z', 'b', 1.0),
+            ('1970-01-02T05:00:00.000000Z', 'b', 1.0),
+            ('1970-01-03T05:00:00.000000Z', 'a', 1.0)""";
+    private static final String EPOCH_DAY_CLOSED_SEED_COUNTS = """
+            ts\tsym\tc
+            1970-01-01T01:00:00.000000Z\ta\t1
+            1970-01-01T05:00:00.000000Z\ta\t2
+            1970-01-03T05:00:00.000000Z\ta\t1
+            1970-01-01T06:00:00.000000Z\tb\t1
+            1970-01-02T05:00:00.000000Z\tb\t1
+            """;
+    // Key 'a' has a row on each side of the origin, and the frontier stays in the first bucket.
+    private static final String EPOCH_DAY_SEED = """
+            ('1970-01-01T01:00:00.000000Z', 'a', 1.0),
+            ('1970-01-01T05:00:00.000000Z', 'a', 1.0),
+            ('1970-01-01T06:00:00.000000Z', 'b', 1.0)""";
+    private static final String EPOCH_DAY_SEED_COUNTS = """
+            ts\tsym\tc
+            1970-01-01T01:00:00.000000Z\ta\t1
+            1970-01-01T05:00:00.000000Z\ta\t2
+            1970-01-01T06:00:00.000000Z\tb\t1
+            """;
     // Reads the single partition key off a sweep stub's own partitionByRecord, which is a
     // VirtualRecord over one LongColumn and so carries the key at column 0.
     private static final RecordSink PARTITION_BY_SINK = new RecordSink() {
@@ -129,6 +177,616 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
         setCurrentMicros(0);
     }
 
+    @Test
+    public void testADayLineSkipRepairMatchesAFreshView() throws Exception {
+        // Pacific/Apia moved across the date line at 2011-12-30T10:00Z, from UTC-10 straight to
+        // UTC+14, so its civil 30 December never happened. The bucket of that missing day's 00:30
+        // line starts at the jump instant, the first instant whose wall clock reads past the line,
+        // and the next one at 2011-12-31 00:30 local, 2011-12-30T10:30Z: the rows at 10:05Z and
+        // 10:15Z are one run of 'a', the 11:00Z row opens the next. The late row at 10:15Z lands in
+        // the first run, and the repair must leave the run above it as it is.
+        assertLateRowRepairMatchesAFreshView(
+                "ANCHOR DAILY '00:30' 'Pacific/Apia'",
+                """
+                        ('2011-12-29T20:00:00.000000Z', 'b', 1.0),
+                        ('2011-12-30T10:05:00.000000Z', 'a', 1.0),
+                        ('2011-12-30T11:00:00.000000Z', 'a', 1.0),
+                        ('2011-12-30T12:00:00.000000Z', 'b', 1.0)""",
+                """
+                        ts\tsym\tc
+                        2011-12-30T10:05:00.000000Z\ta\t1
+                        2011-12-30T11:00:00.000000Z\ta\t1
+                        2011-12-29T20:00:00.000000Z\tb\t1
+                        2011-12-30T12:00:00.000000Z\tb\t1
+                        """,
+                "('2011-12-30T10:15:00.000000Z', 'a', 1.0)",
+                """
+                        ts\tsym\tc
+                        2011-12-30T10:05:00.000000Z\ta\t1
+                        2011-12-30T10:15:00.000000Z\ta\t2
+                        2011-12-30T11:00:00.000000Z\ta\t1
+                        2011-12-29T20:00:00.000000Z\tb\t1
+                        2011-12-30T12:00:00.000000Z\tb\t1
+                        """
+        );
+    }
+
+    @Test
+    public void testAFallBackRepairKeepsTheRepeatedHourInTheDaysRun() throws Exception {
+        // Under ANCHOR DAILY '02:30' 'Europe/Berlin' the rows of 2025-10-26 carry
+        // 2025-10-26T00:30Z from 00:30Z on. The rows from the 01:00Z fall-back instant to 01:59Z
+        // read 02:00..02:59 CET, but the floor reads the wall clock's highest reading, 02:59 CEST,
+        // so they stay in the day's bucket: 'b' opens the day's run at 01:00Z, and 'a''s run goes
+        // on across the repeated hour. The late row lands in 'a''s run at 00:45Z, whose segment
+        // starts at 00:30Z with every key's run.
+        assertLateRowRepairMatchesAFreshView(
+                "ANCHOR DAILY '02:30' 'Europe/Berlin'",
+                """
+                        ('2025-10-25T20:00:00.000000Z', 'b', 1.0),
+                        ('2025-10-26T00:30:00.000000Z', 'a', 1.0),
+                        ('2025-10-26T00:59:00.000000Z', 'a', 1.0),
+                        ('2025-10-26T01:00:00.000000Z', 'b', 1.0),
+                        ('2025-10-26T01:29:00.000000Z', 'b', 1.0),
+                        ('2025-10-26T02:00:00.000000Z', 'a', 1.0)""",
+                """
+                        ts\tsym\tc
+                        2025-10-26T00:30:00.000000Z\ta\t1
+                        2025-10-26T00:59:00.000000Z\ta\t2
+                        2025-10-26T02:00:00.000000Z\ta\t3
+                        2025-10-25T20:00:00.000000Z\tb\t1
+                        2025-10-26T01:00:00.000000Z\tb\t1
+                        2025-10-26T01:29:00.000000Z\tb\t2
+                        """,
+                "('2025-10-26T00:45:00.000000Z', 'a', 1.0)",
+                """
+                        ts\tsym\tc
+                        2025-10-26T00:30:00.000000Z\ta\t1
+                        2025-10-26T00:45:00.000000Z\ta\t2
+                        2025-10-26T00:59:00.000000Z\ta\t3
+                        2025-10-26T02:00:00.000000Z\ta\t4
+                        2025-10-25T20:00:00.000000Z\tb\t1
+                        2025-10-26T01:00:00.000000Z\tb\t1
+                        2025-10-26T01:29:00.000000Z\tb\t2
+                        """
+        );
+    }
+
+    @Test
+    public void testAFallBackZoneAnchorRepairMatchesAFreshView() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, y DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("""
+                    CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS
+                    SELECT ts, sym,
+                           count(y) OVER w AS c
+                    FROM base
+                    WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '02:30' 'Europe/Berlin')""");
+
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                // No row in [00:30Z, 01:00Z): the two rows above the fall-back instant read
+                // 02:00 CET, but the floor reads the wall clock's highest reading, 02:59 CEST,
+                // past the day's 02:30, so they open the day's run.
+                execute("""
+                        INSERT INTO base (ts, sym, y) VALUES
+                        ('2026-10-24T20:00:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T01:00:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T01:29:00.000000Z', 'a', 1.0)""");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                assertQuery("SELECT ts, sym, c FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tc
+                                2026-10-24T20:00:00.000000Z\ta\t1
+                                2026-10-25T01:00:00.000000Z\ta\t1
+                                2026-10-25T01:29:00.000000Z\ta\t2
+                                """);
+
+                // The late row lands in the previous day's run, below the bucket boundary the
+                // plan's segment end sits on.
+                execute("INSERT INTO base (ts, sym, y) VALUES ('2026-10-24T21:00:00.000000Z', 'a', 1.0)");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+
+                // The oracle: the same definition over the same base, built forward from
+                // scratch. It shares no state with lv and takes no repair.
+                execute("""
+                        CREATE LIVE VIEW lv2 FLUSH EVERY 100ms START FROM BEGINNING AS
+                        SELECT ts, sym,
+                               count(y) OVER w AS c
+                        FROM base
+                        WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '02:30' 'Europe/Berlin')""");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveSeedToCompletion(job, "lv2");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv2");
+
+                final String expected = """
+                        ts\tsym\tc
+                        2026-10-24T20:00:00.000000Z\ta\t1
+                        2026-10-24T21:00:00.000000Z\ta\t2
+                        2026-10-25T01:00:00.000000Z\ta\t1
+                        2026-10-25T01:29:00.000000Z\ta\t2
+                        """;
+                assertQuery("SELECT ts, sym, c FROM lv2 ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+                assertQuery("SELECT ts, sym, c FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testADecreasingAnchorResetsPerRunNotPerValue() throws Exception {
+        // The anchor goes 1, 2, back down to 1, then 3: four runs, and the third one restarts
+        // because the anchor changed there - even though it changed downwards, to a value the
+        // first run already carried.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, y DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("""
+                    CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS
+                    SELECT ts, sym,
+                           count(y) OVER w AS c,
+                           sum(y) OVER w AS s
+                    FROM base
+                    WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION
+                        CASE WHEN ts < '2026-10-25T00:30:00.000000Z'::timestamp THEN 1
+                             WHEN ts < '2026-10-25T01:00:00.000000Z'::timestamp THEN 2
+                             WHEN ts < '2026-10-25T01:30:00.000000Z'::timestamp THEN 1
+                             ELSE 3 END)""");
+
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("""
+                        INSERT INTO base (ts, sym, y) VALUES
+                        ('2026-10-24T20:00:00.000000Z', 'a', 1.0),
+                        ('2026-10-24T23:30:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T00:30:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T00:59:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T01:00:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T01:29:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T01:30:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T02:00:00.000000Z', 'a', 1.0)""");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                assertQuery("SELECT ts, sym, c, s FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tc\ts
+                                2026-10-24T20:00:00.000000Z\ta\t1\t1.0
+                                2026-10-24T23:30:00.000000Z\ta\t2\t2.0
+                                2026-10-25T00:30:00.000000Z\ta\t1\t1.0
+                                2026-10-25T00:59:00.000000Z\ta\t2\t2.0
+                                2026-10-25T01:00:00.000000Z\ta\t1\t1.0
+                                2026-10-25T01:29:00.000000Z\ta\t2\t2.0
+                                2026-10-25T01:30:00.000000Z\ta\t1\t1.0
+                                2026-10-25T02:00:00.000000Z\ta\t2\t2.0
+                                """);
+
+                // A correction inside the run of 2. Only that run may move.
+                execute("INSERT INTO base (ts, sym, y) VALUES ('2026-10-25T00:45:00.000000Z', 'a', 1.0)");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                assertQuery("SELECT ts, sym, c, s FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tc\ts
+                                2026-10-24T20:00:00.000000Z\ta\t1\t1.0
+                                2026-10-24T23:30:00.000000Z\ta\t2\t2.0
+                                2026-10-25T00:30:00.000000Z\ta\t1\t1.0
+                                2026-10-25T00:45:00.000000Z\ta\t2\t2.0
+                                2026-10-25T00:59:00.000000Z\ta\t3\t3.0
+                                2026-10-25T01:00:00.000000Z\ta\t1\t1.0
+                                2026-10-25T01:29:00.000000Z\ta\t2\t2.0
+                                2026-10-25T01:30:00.000000Z\ta\t1\t1.0
+                                2026-10-25T02:00:00.000000Z\ta\t2\t2.0
+                                """);
+
+                // And one inside the FIRST run of 1. The second run of 1 carries the same anchor
+                // value, so a repair that renumbered by anchor value would pull it in; the reset
+                // predicate leaves its 1 and 2 exactly where they are.
+                execute("INSERT INTO base (ts, sym, y) VALUES ('2026-10-24T21:00:00.000000Z', 'a', 1.0)");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                assertQuery("SELECT ts, sym, c, s FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tc\ts
+                                2026-10-24T20:00:00.000000Z\ta\t1\t1.0
+                                2026-10-24T21:00:00.000000Z\ta\t2\t2.0
+                                2026-10-24T23:30:00.000000Z\ta\t3\t3.0
+                                2026-10-25T00:30:00.000000Z\ta\t1\t1.0
+                                2026-10-25T00:45:00.000000Z\ta\t2\t2.0
+                                2026-10-25T00:59:00.000000Z\ta\t3\t3.0
+                                2026-10-25T01:00:00.000000Z\ta\t1\t1.0
+                                2026-10-25T01:29:00.000000Z\ta\t2\t2.0
+                                2026-10-25T01:30:00.000000Z\ta\t1\t1.0
+                                2026-10-25T02:00:00.000000Z\ta\t2\t2.0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testAFallBackZoneAnchorKeepsTheRepeatedHourInTheDaysBucket() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, y DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("""
+                    CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS
+                    SELECT ts, sym,
+                           count(y) OVER w AS c,
+                           sum(y) OVER w AS s
+                    FROM base
+                    WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '02:30' 'Europe/Berlin')""");
+
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("""
+                        INSERT INTO base (ts, sym, y) VALUES
+                        ('2026-10-24T20:00:00.000000Z', 'a', 1.0),
+                        ('2026-10-24T23:30:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T00:30:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T00:59:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T01:00:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T01:29:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T01:30:00.000000Z', 'a', 1.0),
+                        ('2026-10-25T02:00:00.000000Z', 'a', 1.0)""");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+
+                // The premise, read off the very function the ANCHOR desugars to rather than
+                // off a second copy of the zone arithmetic. The wall clock reads 02:00 CET again
+                // from the 01:00Z fall-back instant, but the floor reads its highest reading,
+                // 02:59 CEST, so the repeated hour, its second 02:30 included, stays in the
+                // bucket that opened at the first 02:30, 00:30Z.
+                assertQuery("""
+                        SELECT ts,
+                               timestamp_floor_utc('1d', ts, '1970-01-01T02:30:00.000000Z'::timestamp,
+                                                   '+00:00', 'Europe/Berlin') AS anchor
+                        FROM base WHERE sym = 'a' ORDER BY ts""")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tanchor
+                                2026-10-24T20:00:00.000000Z\t2026-10-24T00:30:00.000000Z
+                                2026-10-24T23:30:00.000000Z\t2026-10-24T00:30:00.000000Z
+                                2026-10-25T00:30:00.000000Z\t2026-10-25T00:30:00.000000Z
+                                2026-10-25T00:59:00.000000Z\t2026-10-25T00:30:00.000000Z
+                                2026-10-25T01:00:00.000000Z\t2026-10-25T00:30:00.000000Z
+                                2026-10-25T01:29:00.000000Z\t2026-10-25T00:30:00.000000Z
+                                2026-10-25T01:30:00.000000Z\t2026-10-25T00:30:00.000000Z
+                                2026-10-25T02:00:00.000000Z\t2026-10-25T00:30:00.000000Z
+                                """);
+
+                final String expected = """
+                        ts\tsym\tc
+                        2026-10-24T20:00:00.000000Z\ta\t1
+                        2026-10-24T23:30:00.000000Z\ta\t2
+                        2026-10-25T00:30:00.000000Z\ta\t1
+                        2026-10-25T00:59:00.000000Z\ta\t2
+                        2026-10-25T01:00:00.000000Z\ta\t3
+                        2026-10-25T01:29:00.000000Z\ta\t4
+                        2026-10-25T01:30:00.000000Z\ta\t5
+                        2026-10-25T02:00:00.000000Z\ta\t6
+                        """;
+                assertQuery("SELECT ts, sym, c FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+                // The anchor never decreases, so its runs are its values: bucketing by the
+                // value reads what the view reads.
+                assertQuery("""
+                        SELECT ts, sym,
+                               count(y) OVER (PARTITION BY sym, anchor ORDER BY ts
+                                              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS c
+                        FROM (SELECT ts, sym, y,
+                                     timestamp_floor_utc('1d', ts, '1970-01-01T02:30:00.000000Z'::timestamp,
+                                                         '+00:00', 'Europe/Berlin') AS anchor
+                              FROM base)
+                        ORDER BY sym, ts""")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+
+                // A correction inside the first hour of the day's bucket.
+                execute("INSERT INTO base (ts, sym, y) VALUES ('2026-10-25T00:45:00.000000Z', 'a', 1.0)");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                assertQuery("SELECT ts, sym, c, s FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tc\ts
+                                2026-10-24T20:00:00.000000Z\ta\t1\t1.0
+                                2026-10-24T23:30:00.000000Z\ta\t2\t2.0
+                                2026-10-25T00:30:00.000000Z\ta\t1\t1.0
+                                2026-10-25T00:45:00.000000Z\ta\t2\t2.0
+                                2026-10-25T00:59:00.000000Z\ta\t3\t3.0
+                                2026-10-25T01:00:00.000000Z\ta\t4\t4.0
+                                2026-10-25T01:29:00.000000Z\ta\t5\t5.0
+                                2026-10-25T01:30:00.000000Z\ta\t6\t6.0
+                                2026-10-25T02:00:00.000000Z\ta\t7\t7.0
+                                """);
+
+                // And one inside the previous day's bucket, whose segment ends where the fall-back
+                // day's starts.
+                execute("INSERT INTO base (ts, sym, y) VALUES ('2026-10-24T21:00:00.000000Z', 'a', 1.0)");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                Assert.assertNotNull("live view 'lv' must be registered", instance);
+                Assert.assertEquals(
+                        "the correction in the previous day must be repaired within its segment",
+                        "localized rebuild",
+                        LiveViewCheckpointRepairPlan.dispositionName(
+                                instance.getCheckpointRepairLastDisposition(),
+                                instance.getCheckpointRepairLastDenialReason()
+                        )
+                );
+                assertQuery("SELECT ts, sym, c, s FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tc\ts
+                                2026-10-24T20:00:00.000000Z\ta\t1\t1.0
+                                2026-10-24T21:00:00.000000Z\ta\t2\t2.0
+                                2026-10-24T23:30:00.000000Z\ta\t3\t3.0
+                                2026-10-25T00:30:00.000000Z\ta\t1\t1.0
+                                2026-10-25T00:45:00.000000Z\ta\t2\t2.0
+                                2026-10-25T00:59:00.000000Z\ta\t3\t3.0
+                                2026-10-25T01:00:00.000000Z\ta\t4\t4.0
+                                2026-10-25T01:29:00.000000Z\ta\t5\t5.0
+                                2026-10-25T01:30:00.000000Z\ta\t6\t6.0
+                                2026-10-25T02:00:00.000000Z\ta\t7\t7.0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testAnEpochDayLateCommitDrainedAfterAHeadCommitMatchesAFreshView() throws Exception {
+        // An in-order commit and a late one share a drain pass, so the late row reaches the
+        // union range rather than the per-segment route. The union range floored its replay at
+        // the start of the late row's segment, which the plan placed at the origin, and so
+        // restarted 'a' there without its 01:00 row.
+        assertLateCommitsRepairMatchAFreshView(
+                EPOCH_DAY_ANCHOR,
+                EPOCH_DAY_CLOSED_SEED,
+                EPOCH_DAY_CLOSED_SEED_COUNTS,
+                """
+                        ts\tsym\tc
+                        1970-01-01T01:00:00.000000Z\ta\t1
+                        1970-01-01T04:00:00.000000Z\ta\t2
+                        1970-01-01T05:00:00.000000Z\ta\t3
+                        1970-01-03T05:00:00.000000Z\ta\t1
+                        1970-01-01T06:00:00.000000Z\tb\t1
+                        1970-01-02T05:00:00.000000Z\tb\t1
+                        1970-01-03T06:00:00.000000Z\tb\t1
+                        """,
+                -1,
+                "('1970-01-03T06:00:00.000000Z', 'b', 1.0)",
+                "('1970-01-01T04:00:00.000000Z', 'a', 1.0)"
+        );
+    }
+
+    @Test
+    public void testAnEpochDayLateRowBatchedWithAHeadRowMatchesAFreshView() throws Exception {
+        // One commit carries a row into the closed first bucket and a new head row.
+        assertLateRowRepairMatchesAFreshView(
+                EPOCH_DAY_ANCHOR,
+                EPOCH_DAY_CLOSED_SEED,
+                EPOCH_DAY_CLOSED_SEED_COUNTS,
+                "('1970-01-01T04:00:00.000000Z', 'a', 1.0), ('1970-01-03T06:00:00.000000Z', 'b', 1.0)",
+                """
+                        ts\tsym\tc
+                        1970-01-01T01:00:00.000000Z\ta\t1
+                        1970-01-01T04:00:00.000000Z\ta\t2
+                        1970-01-01T05:00:00.000000Z\ta\t3
+                        1970-01-03T05:00:00.000000Z\ta\t1
+                        1970-01-01T06:00:00.000000Z\tb\t1
+                        1970-01-02T05:00:00.000000Z\tb\t1
+                        1970-01-03T06:00:00.000000Z\tb\t1
+                        """
+        );
+    }
+
+    @Test
+    public void testAnEpochDayRepairBelowTheOriginReachesTheWholeFirstBucket() throws Exception {
+        // The late row sits below the origin while the frontier is still in the first bucket.
+        // The plan ended the late row's segment at the origin, so the repair replaced output
+        // only up to 02:30 and left 'a''s 05:00 row counting without the late row.
+        assertLateRowRepairMatchesAFreshView(
+                EPOCH_DAY_ANCHOR,
+                EPOCH_DAY_SEED,
+                EPOCH_DAY_SEED_COUNTS,
+                "('1970-01-01T01:30:00.000000Z', 'a', 1.0)",
+                """
+                        ts\tsym\tc
+                        1970-01-01T01:00:00.000000Z\ta\t1
+                        1970-01-01T01:30:00.000000Z\ta\t2
+                        1970-01-01T05:00:00.000000Z\ta\t3
+                        1970-01-01T06:00:00.000000Z\tb\t1
+                        """
+        );
+    }
+
+    @Test
+    public void testAnEpochDayRepairInsideTheFirstBucketReachesTheRowsBelowTheOrigin() throws Exception {
+        // The late row lands above the origin while the frontier is still in the first bucket.
+        // The plan reported the origin as the segment's start, so the replay started 'a' from a
+        // reset at 02:30 and dropped its 01:00 row from the run.
+        assertLateRowRepairMatchesAFreshView(
+                EPOCH_DAY_ANCHOR,
+                EPOCH_DAY_SEED,
+                EPOCH_DAY_SEED_COUNTS,
+                "('1970-01-01T04:00:00.000000Z', 'a', 1.0)",
+                """
+                        ts\tsym\tc
+                        1970-01-01T01:00:00.000000Z\ta\t1
+                        1970-01-01T04:00:00.000000Z\ta\t2
+                        1970-01-01T05:00:00.000000Z\ta\t3
+                        1970-01-01T06:00:00.000000Z\tb\t1
+                        """
+        );
+    }
+
+    @Test
+    public void testAnEpochDayRepairOfAClosedFirstBucketReachesTheRowsBelowTheOrigin() throws Exception {
+        // The first bucket is closed, so the decomposition used to take it as a segment of its
+        // own, [02:30, 1970-01-02T02:30), and replay it from a reset at the origin. Its start is
+        // no wall, so the decomposition declines it and no per-segment repair runs.
+        assertLateRowRepairMatchesAFreshView(
+                EPOCH_DAY_ANCHOR,
+                EPOCH_DAY_CLOSED_SEED,
+                EPOCH_DAY_CLOSED_SEED_COUNTS,
+                "('1970-01-01T04:00:00.000000Z', 'a', 1.0)",
+                """
+                        ts\tsym\tc
+                        1970-01-01T01:00:00.000000Z\ta\t1
+                        1970-01-01T04:00:00.000000Z\ta\t2
+                        1970-01-01T05:00:00.000000Z\ta\t3
+                        1970-01-03T05:00:00.000000Z\ta\t1
+                        1970-01-01T06:00:00.000000Z\tb\t1
+                        1970-01-02T05:00:00.000000Z\tb\t1
+                        """,
+                0
+        );
+    }
+
+    @Test
+    public void testAnEpochDayRepairOfAClosedSegmentBelowTheOriginReachesTheWholeFirstBucket() throws Exception {
+        // The late row sits below the origin and the frontier two buckets above it. The union
+        // range stopped at the origin, where the plan ended the late row's segment.
+        assertLateRowRepairMatchesAFreshView(
+                EPOCH_DAY_ANCHOR,
+                EPOCH_DAY_CLOSED_SEED,
+                EPOCH_DAY_CLOSED_SEED_COUNTS,
+                "('1970-01-01T01:30:00.000000Z', 'a', 1.0)",
+                """
+                        ts\tsym\tc
+                        1970-01-01T01:00:00.000000Z\ta\t1
+                        1970-01-01T01:30:00.000000Z\ta\t2
+                        1970-01-01T05:00:00.000000Z\ta\t3
+                        1970-01-03T05:00:00.000000Z\ta\t1
+                        1970-01-01T06:00:00.000000Z\tb\t1
+                        1970-01-02T05:00:00.000000Z\tb\t1
+                        """
+        );
+    }
+
+    @Test
+    public void testAnEpochDayRepairOfTheSecondBucketKeepsThePerSegmentRoute() throws Exception {
+        // The second bucket opens on an ordinary wall, so a late row there is still repaired
+        // over its own closed segment.
+        assertLateRowRepairMatchesAFreshView(
+                EPOCH_DAY_ANCHOR,
+                EPOCH_DAY_CLOSED_SEED,
+                EPOCH_DAY_CLOSED_SEED_COUNTS,
+                "('1970-01-02T04:00:00.000000Z', 'b', 1.0)",
+                """
+                        ts\tsym\tc
+                        1970-01-01T01:00:00.000000Z\ta\t1
+                        1970-01-01T05:00:00.000000Z\ta\t2
+                        1970-01-03T05:00:00.000000Z\ta\t1
+                        1970-01-01T06:00:00.000000Z\tb\t1
+                        1970-01-02T04:00:00.000000Z\tb\t1
+                        1970-01-02T05:00:00.000000Z\tb\t2
+                        """,
+                1
+        );
+    }
+
+    @Test
+    public void testAnOffsetStyleZoneRepairMatchesAFreshView() throws Exception {
+        // The runtime anchor reads 'UTC+05:00' as the fixed offset it spells, so its civil day
+        // runs 19:00Z to 19:00Z. The zone table reads the same string as plain UTC, by matching
+        // the 'UTC' prefix, and a repair bounded on that grid replays [00:00Z, 00:00Z) from a
+        // reset: it cuts both keys' runs in two at midnight UTC.
+        assertPlusFiveHoursZoneLateRowRepairMatchesAFreshView("UTC+05:00");
+    }
+
+    @Test
+    public void testAnOffsetStyleZoneRepairMatchesAFreshViewForABareOffset() throws Exception {
+        // The zone table holds no name for a bare offset at all, so only the runtime's own
+        // reading gives this spelling a segment to repair on.
+        assertPlusFiveHoursZoneLateRowRepairMatchesAFreshView("+05:00");
+    }
+
+    @Test
+    public void testAnOffsetStyleZoneRepairMatchesAFreshViewForAGmtDisplayName() throws Exception {
+        // 'GMT+05:00' is also a zone display name the JDK carries, and on JDK 25 the zone that
+        // owns it stands at +04:00 in January. The runtime never looks it up: it parses the
+        // offset, so the segment has to be the +05:00 one here as well.
+        assertPlusFiveHoursZoneLateRowRepairMatchesAFreshView("GMT+05:00");
+    }
+
+    @Test
+    public void testAnOffsetStyleZoneRepairMatchesAFreshViewInsideTheOpenSegment() throws Exception {
+        // The same disagreement on the other repair route. The late row lands in the civil
+        // day the frontier is still in, so there is no closed segment to repair on its own and
+        // the replay is floored at the start of the frontier's segment instead. Read as plain
+        // UTC that start is 2026-01-11T00:00Z, in the middle of both keys' +05:00 runs.
+        assertLateRowRepairMatchesAFreshView(
+                "ANCHOR DAILY '00:00' 'UTC+05:00'",
+                """
+                        ('2026-01-10T19:30:00.000000Z', 'a', 1.0),
+                        ('2026-01-10T21:00:00.000000Z', 'b', 1.0),
+                        ('2026-01-11T02:00:00.000000Z', 'a', 1.0),
+                        ('2026-01-11T03:00:00.000000Z', 'b', 1.0)""",
+                """
+                        ts\tsym\tc
+                        2026-01-10T19:30:00.000000Z\ta\t1
+                        2026-01-11T02:00:00.000000Z\ta\t2
+                        2026-01-10T21:00:00.000000Z\tb\t1
+                        2026-01-11T03:00:00.000000Z\tb\t2
+                        """,
+                "('2026-01-11T01:30:00.000000Z', 'a', 1.0)",
+                """
+                        ts\tsym\tc
+                        2026-01-10T19:30:00.000000Z\ta\t1
+                        2026-01-11T01:30:00.000000Z\ta\t2
+                        2026-01-11T02:00:00.000000Z\ta\t3
+                        2026-01-10T21:00:00.000000Z\tb\t1
+                        2026-01-11T03:00:00.000000Z\tb\t2
+                        """
+        );
+    }
+
     /**
      * An anchored WINDOW beside an unanchored, non-stateless, bounded ROWS window.
      * {@code prev} is {@code last_value} over ROWS UNBOUNDED PRECEDING .. 1 PRECEDING,
@@ -140,6 +798,72 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
      * {@code prev}, its one-slot ring is refilled with NULL at 00:01:00 and 00:02:00 and
      * those two rows per key report NULL instead of the preceding row's value.
      */
+    @Test
+    public void testAnchorWithSearchedCaseAndGeoHashCastResetsOnItsValue() throws Exception {
+        // The view stores its anchor as the parser's rendering of the expression, and the CREATE and every
+        // refresh parse that text again: a searched CASE and a cast to GEOHASH render as text that parses
+        // back, so both views take their anchor and restart s where its value changes.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG, g VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS
+                    SELECT ts, sym, x, l, sum(x) OVER w AS s FROM base
+                    WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION CASE WHEN x > 0 THEN ts::long ELSE l END)""");
+            execute("""
+                    CREATE LIVE VIEW lv_g FLUSH EVERY 100ms START FROM NOW AS
+                    SELECT ts, sym, x, g, sum(x) OVER w AS s FROM base
+                    WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION CASE WHEN g::geohash(5c) = #u33d8 THEN 1 ELSE 2 END)""");
+
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("""
+                        INSERT INTO base (ts, sym, x, l, g) VALUES
+                        ('2026-01-01T00:00:00.000000Z', 'a', -1, 100, 'u33d8'),
+                        ('2026-01-01T00:00:00.000000Z', 'b', 5, 0, 'zzzzz'),
+                        ('2026-01-01T00:00:30.000000Z', 'a', -2, 100, 'u33d8'),
+                        ('2026-01-01T00:00:30.000000Z', 'b', -6, 1_767_225_600_000_000, 'zzzzz'),
+                        ('2026-01-01T00:01:00.000000Z', 'a', 3, 0, 'zzzzz'),
+                        ('2026-01-01T00:01:00.000000Z', 'b', -7, 1_767_225_700_000_000, 'zzzzz'),
+                        ('2026-01-01T00:01:30.000000Z', 'a', -4, 1_767_225_660_000_000, 'zzzzz')""");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+
+                assertNoRefreshFaults("lv");
+                assertNoRefreshFaults("lv_g");
+                // the CASE anchor of a is 100, 100, then the timestamp of 00:01:00 twice; of b the timestamp
+                // of 00:00:00 twice, then 1_767_225_700_000_000
+                assertQuery("SELECT ts, sym, x, s FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tx\ts
+                                2026-01-01T00:00:00.000000Z\ta\t-1\t-1.0
+                                2026-01-01T00:00:30.000000Z\ta\t-2\t-3.0
+                                2026-01-01T00:01:00.000000Z\ta\t3\t3.0
+                                2026-01-01T00:01:30.000000Z\ta\t-4\t-1.0
+                                2026-01-01T00:00:00.000000Z\tb\t5\t5.0
+                                2026-01-01T00:00:30.000000Z\tb\t-6\t-1.0
+                                2026-01-01T00:01:00.000000Z\tb\t-7\t-7.0
+                                """);
+                // the GEOHASH anchor of a is 1, 1, 2, 2; of b 2 throughout
+                assertQuery("SELECT ts, sym, x, s FROM lv_g ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tx\ts
+                                2026-01-01T00:00:00.000000Z\ta\t-1\t-1.0
+                                2026-01-01T00:00:30.000000Z\ta\t-2\t-3.0
+                                2026-01-01T00:01:00.000000Z\ta\t3\t3.0
+                                2026-01-01T00:01:30.000000Z\ta\t-4\t-1.0
+                                2026-01-01T00:00:00.000000Z\tb\t5\t5.0
+                                2026-01-01T00:00:30.000000Z\tb\t-6\t-1.0
+                                2026-01-01T00:01:00.000000Z\tb\t-7\t-8.0
+                                """);
+            }
+        });
+    }
+
     @Test
     public void testAnchorDoesNotResetUnanchoredExcludeCurrentRowWindow() throws Exception {
         assertMemoryLeak(() -> {
@@ -548,6 +1272,7 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
                 // Same reasoning as the row after the first sweep: read the re-homed ring at the
                 // home the SECOND compaction gave it.
                 commit("('2026-01-05T02:00:00.000000Z', 'a', 16.0)", job);
+                assertRingsKeepNoCheckpointDirtySet(anchorable);
 
                 assertNoRefreshFaults("lv");
                 // The anchor still resets the ring at every bucket crossing, so the first row of
@@ -650,6 +1375,7 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
                 assertRingArenasReclaimed(anchorable, fourPartitionArenaBytes);
 
                 commitDecimals(decimalRow("2026-01-03T03:00:00.000000Z", "a", "9.0"), job);
+                assertRingsKeepNoCheckpointDirtySet(anchorable);
 
                 assertNoRefreshFaults("lv");
                 // The anchor resets every ring at each bucket crossing, so the first row of each
@@ -752,6 +1478,7 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
                 assertRingArenasReclaimed(anchorable, fourPartitionArenaBytes);
 
                 commitPositionalValues(positionalValueRow("2026-01-03T03:00:00.000000Z", "a", "9"), job);
+                assertRingsKeepNoCheckpointDirtySet(anchorable);
 
                 assertNoRefreshFaults("lv");
                 // The anchor resets every ring at each bucket crossing, so the first row of each
@@ -856,6 +1583,7 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
                 assertRingArenasReclaimed(anchorable, fourPartitionArenaBytes);
 
                 commitPositionalValues(positionalValueRow("2026-01-03T03:00:00.000000Z", "a", "9"), job);
+                assertRingsKeepNoCheckpointDirtySet(anchorable);
 
                 assertNoRefreshFaults("lv");
                 // The anchor resets every ring at each bucket crossing, so the first row of each
@@ -959,6 +1687,7 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
                 // takes the locked early return over the same slab.
                 commitPositionalValues(positionalValueRow("2026-01-03T03:00:00.000000Z", "a", "9") + ", "
                         + positionalValueRow("2026-01-03T04:00:00.000000Z", "a", "7"), job);
+                assertRingsKeepNoCheckpointDirtySet(anchorable);
 
                 assertNoRefreshFaults("lv");
                 // The anchor resets every ring at each bucket crossing, and n is 2 over a frame
@@ -1023,6 +1752,117 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
     @Test
     public void testFrontierSweepScratchRebindBreachLeavesNoClosedScratch() throws Exception {
         assertMemoryLeak(() -> assertScratchRebindBreachLeavesNoClosedScratch(new PartitionedSweepStub()));
+    }
+
+    @Test
+    public void testSeededEpochDayLateRowsMatchAFreshView() throws Exception {
+        // A seeded walk over the epoch-day shapes the cases above pin one at a time: late rows
+        // on both sides of the origin, alone, batched with a head row in one commit, or drained
+        // after an in-order commit, while the frontier climbs out of the first bucket. After
+        // every turn the view must hold the anchor's own definition - a key's count restarts
+        // only where timestamp_floor('1d', ts, origin) changes value - and at the end a view
+        // built forward from scratch must hold the same.
+        assertMemoryLeak(() -> {
+            final long origin = ts("1970-01-01T02:30:00.000000Z");
+            final long firstBucketEnd = origin + Micros.DAY_MICROS;
+            final String select = "SELECT ts, sym, count(y) OVER w AS c FROM base"
+                    + " WINDOW w AS (PARTITION BY sym ORDER BY ts " + EPOCH_DAY_ANCHOR + ")";
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, y DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + select);
+
+            // One timestamp list per key, 'a' then 'b'; no timestamp repeats across them.
+            final ObjList<LongList> keyRows = new ObjList<>();
+            keyRows.add(new LongList());
+            keyRows.add(new LongList());
+            keyRows.getQuick(0).add(ts("1970-01-01T01:00:00.000000Z"));
+            keyRows.getQuick(0).add(ts("1970-01-01T05:00:00.000000Z"));
+            keyRows.getQuick(1).add(ts("1970-01-01T06:00:00.000000Z"));
+            final LongHashSet usedTimestamps = new LongHashSet();
+            usedTimestamps.add(keyRows.getQuick(0).getQuick(0));
+            usedTimestamps.add(keyRows.getQuick(0).getQuick(1));
+            usedTimestamps.add(keyRows.getQuick(1).getQuick(0));
+            long frontier = ts("1970-01-01T06:00:00.000000Z");
+
+            final Rnd rnd = new Rnd(1_970L, 230L);
+            final StringSink lateValues = new StringSink();
+            final StringSink headValues = new StringSink();
+            int lateRowsInTheFirstRun = 0;
+            int turnsAboveTheFirstBucket = 0;
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (ts, sym, y) VALUES " + EPOCH_DAY_SEED);
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                assertQuery("SELECT ts, sym, c FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(epochDayCounts(keyRows, origin));
+
+                for (int turn = 0; turn < 12; turn++) {
+                    if (frontier >= firstBucketEnd) {
+                        turnsAboveTheFirstBucket++;
+                    }
+                    lateValues.clear();
+                    for (int i = 0, n = 1 + rnd.nextInt(2); i < n; i++) {
+                        long lateTs;
+                        do {
+                            lateTs = rnd.nextInt((int) (frontier / Micros.MINUTE_MICROS)) * Micros.MINUTE_MICROS;
+                        } while (!usedTimestamps.add(lateTs));
+                        if (lateTs < firstBucketEnd) {
+                            lateRowsInTheFirstRun++;
+                        }
+                        appendEpochDayRow(lateValues, keyRows, rnd.nextInt(2), lateTs);
+                    }
+                    // 0: the late rows alone; 1: one commit with a head row beside them;
+                    // 2: an in-order commit ahead of them in the same drain pass.
+                    final int shape = rnd.nextInt(3);
+                    headValues.clear();
+                    if (shape > 0) {
+                        long headTs;
+                        do {
+                            headTs = frontier + (1 + rnd.nextInt(480)) * Micros.MINUTE_MICROS;
+                        } while (!usedTimestamps.add(headTs));
+                        frontier = headTs;
+                        appendEpochDayRow(headValues, keyRows, rnd.nextInt(2), headTs);
+                    }
+                    switch (shape) {
+                        case 0 -> execute("INSERT INTO base (ts, sym, y) VALUES " + lateValues);
+                        case 1 -> execute("INSERT INTO base (ts, sym, y) VALUES " + lateValues + ", " + headValues);
+                        default -> {
+                            execute("INSERT INTO base (ts, sym, y) VALUES " + headValues);
+                            execute("INSERT INTO base (ts, sym, y) VALUES " + lateValues);
+                        }
+                    }
+                    drainWalQueue();
+                    drainJob(job);
+                    drainWalQueue();
+                    driveRefreshToQuiescence(job);
+                    assertNoRefreshFaults("lv");
+                    assertQuery("SELECT ts, sym, c FROM lv ORDER BY sym, ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(epochDayCounts(keyRows, origin));
+                }
+                // The walk has to reach both shapes for the comparison to mean anything.
+                Assert.assertTrue("late rows must land in the first run", lateRowsInTheFirstRun > 0);
+                Assert.assertTrue("the frontier must leave the first bucket", turnsAboveTheFirstBucket > 0);
+
+                execute("CREATE LIVE VIEW lv2 FLUSH EVERY 100ms START FROM BEGINNING AS " + select);
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveSeedToCompletion(job, "lv2");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv2");
+                assertQuery("SELECT ts, sym, c FROM lv2 ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(epochDayCounts(keyRows, origin));
+            }
+        });
     }
 
     /**
@@ -1110,6 +1950,18 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
         throw new IllegalStateException("compiled factory does not contain a WindowRecordCursorFactory");
     }
 
+    /**
+     * Appends one row of key {@code keyIndex} ('a' or 'b') at {@code timestamp} to a VALUES
+     * list, and records it in that key's timestamp list for {@link #epochDayCounts}.
+     */
+    private static void appendEpochDayRow(StringSink values, ObjList<LongList> keyRows, int keyIndex, long timestamp) {
+        if (values.length() > 0) {
+            values.put(", ");
+        }
+        values.put("('").putISODate(timestamp).put("', '").put(keyIndex == 0 ? 'a' : 'b').put("', 1.0)");
+        keyRows.getQuick(keyIndex).add(timestamp);
+    }
+
     private static void assertRingArenasReclaimed(ObjList<WindowFunction> anchorable, long[] seededArenaBytes) {
         for (int i = 0, n = anchorable.size(); i < n; i++) {
             final WindowFunction f = anchorable.getQuick(i);
@@ -1154,6 +2006,28 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
                         + " after a sweep that dropped three of its four partitions",
                 ringBytes <= peakRingBytes
         );
+    }
+
+    /**
+     * Asserts no ring-shaped call of the anchorable subset keeps a checkpoint dirty set or claims
+     * one. A seal walks a ring's whole map whatever a dirty set names -
+     * {@code LiveViewCheckpointTimelineStoreWriter.freezeFunction} reads the set only for a
+     * function that is not ring-shaped - so a set would cost a key insert per touched key,
+     * charged to {@code cairo.live.view.refresh.memory.limit.bytes}, for nothing any seal reads.
+     */
+    private static void assertRingsKeepNoCheckpointDirtySet(ObjList<WindowFunction> anchorable) {
+        for (int i = 0, n = anchorable.size(); i < n; i++) {
+            final WindowFunction f = anchorable.getQuick(i);
+            Assert.assertTrue(f.getName() + "#" + i + " must be ring-shaped", f.supportsCheckpointRingState());
+            Assert.assertNull(
+                    f.getName() + "#" + i + " is a ring, which keeps no checkpoint dirty set",
+                    f.getCheckpointDirtyPartitionMap()
+            );
+            Assert.assertFalse(
+                    f.getName() + "#" + i + " is a ring, which claims no checkpoint dirty set",
+                    f.isCheckpointDirtyTracked()
+            );
+        }
     }
 
     /**
@@ -1271,6 +2145,32 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
     }
 
     /**
+     * What {@code count(y) OVER (PARTITION BY sym ORDER BY ts ANCHOR DAILY '02:30')} reads over
+     * the rows in {@code keyRows}, computed from the anchor's definition rather than by a view:
+     * the runtime resets a key's count wherever the desugared
+     * {@code timestamp_floor('1d', ts, origin)} changes value, and this applies the floor the
+     * runtime function calls. Sorts each key's list in place.
+     */
+    private static String epochDayCounts(ObjList<LongList> keyRows, long origin) {
+        final StringSink sink = new StringSink();
+        sink.put("ts\tsym\tc\n");
+        for (int keyIndex = 0, n = keyRows.size(); keyIndex < n; keyIndex++) {
+            final LongList timestamps = keyRows.getQuick(keyIndex);
+            timestamps.sort();
+            long runAnchor = Numbers.LONG_NULL;
+            int count = 0;
+            for (int i = 0, m = timestamps.size(); i < m; i++) {
+                final long timestamp = timestamps.getQuick(i);
+                final long anchor = Micros.floorDD(timestamp, 1, origin);
+                count = anchor == runAnchor ? count + 1 : 1;
+                runAnchor = anchor;
+                sink.putISODate(timestamp).put('\t').put(keyIndex == 0 ? 'a' : 'b').put('\t').put(count).put('\n');
+            }
+        }
+        return sink.toString();
+    }
+
+    /**
      * A partition-state map with the sweep stubs' layout: one LONG key, one BYTE value.
      * Open and charged to no tracker, which is what {@code newCompactionScratch()} hands
      * the sweep and what the rebind then re-homes.
@@ -1313,6 +2213,177 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
         final ObjList<Function> functions = new ObjList<>();
         functions.add(LongColumn.newInstance(0));
         return functions;
+    }
+
+    /**
+     * Builds a {@code count(y)} live view anchored by {@code anchorClause}, seeds it with
+     * {@code seedRows} in one commit, then commits each of {@code lateCommits} - at least one of
+     * them below the view's frontier - and drives the repair they trigger in one drain pass. The
+     * view must read {@code expectedBeforeLate} before the late commits and
+     * {@code expectedAfterLate} after them, and a second view over the same SELECT, built forward
+     * from scratch once the late commits are in the base, must read the same - that view shares
+     * no state with the repaired one and takes no repair.
+     *
+     * @param expectedSegmentRepairs how many per-segment repairs the late commits must trigger,
+     *                               or a negative value to assert nothing of the route the repair
+     *                               takes
+     */
+    private void assertLateCommitsRepairMatchAFreshView(
+            String anchorClause,
+            String seedRows,
+            String expectedBeforeLate,
+            String expectedAfterLate,
+            long expectedSegmentRepairs,
+            String... lateCommits
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            final String select = "SELECT ts, sym, count(y) OVER w AS c FROM base"
+                    + " WINDOW w AS (PARTITION BY sym ORDER BY ts " + anchorClause + ")";
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, y DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + select);
+
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (ts, sym, y) VALUES " + seedRows);
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                assertQuery("SELECT ts, sym, c FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expectedBeforeLate);
+                final long segmentRepairsBeforeLate = job.getStatsForTest().get(SEGMENT_REPAIR_COUNT);
+
+                for (String lateCommit : lateCommits) {
+                    execute("INSERT INTO base (ts, sym, y) VALUES " + lateCommit);
+                }
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                final long segmentRepairs = job.getStatsForTest().get(SEGMENT_REPAIR_COUNT) - segmentRepairsBeforeLate;
+
+                execute("CREATE LIVE VIEW lv2 FLUSH EVERY 100ms START FROM BEGINNING AS " + select);
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                driveSeedToCompletion(job, "lv2");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv2");
+
+                assertQuery("SELECT ts, sym, c FROM lv2 ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expectedAfterLate);
+                assertQuery("SELECT ts, sym, c FROM lv ORDER BY sym, ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expectedAfterLate);
+                if (expectedSegmentRepairs >= 0) {
+                    Assert.assertEquals(
+                            "per-segment repairs the late row must trigger",
+                            expectedSegmentRepairs,
+                            segmentRepairs
+                    );
+                }
+            }
+        });
+    }
+
+    /**
+     * Asserts what the six-argument overload asserts of the rows, and nothing of the route the
+     * repair takes.
+     */
+    private void assertLateRowRepairMatchesAFreshView(
+            String anchorClause,
+            String seedRows,
+            String expectedBeforeLate,
+            String lateRow,
+            String expectedAfterLate
+    ) throws Exception {
+        assertLateRowRepairMatchesAFreshView(anchorClause, seedRows, expectedBeforeLate, lateRow, expectedAfterLate, -1);
+    }
+
+    /**
+     * Asserts what {@link #assertLateCommitsRepairMatchAFreshView} asserts, for one late commit.
+     *
+     * @param expectedSegmentRepairs how many per-segment repairs the late row must trigger, or a
+     *                               negative value to assert nothing of the route the repair takes
+     */
+    private void assertLateRowRepairMatchesAFreshView(
+            String anchorClause,
+            String seedRows,
+            String expectedBeforeLate,
+            String lateRow,
+            String expectedAfterLate,
+            long expectedSegmentRepairs
+    ) throws Exception {
+        assertLateCommitsRepairMatchAFreshView(
+                anchorClause,
+                seedRows,
+                expectedBeforeLate,
+                expectedAfterLate,
+                expectedSegmentRepairs,
+                lateRow
+        );
+    }
+
+    /**
+     * Builds a {@code count(y)} live view anchored {@code DAILY '00:00'} in {@code zone}, which
+     * must spell a fixed +05:00 offset, and commits a late row into a segment the view's
+     * frontier has already left. The civil day at +05:00 runs 19:00Z to 19:00Z, so the late
+     * row at 01:30Z shares its run with the rows of the evening before it, and so does the
+     * other key's 03:00Z row. A repair bounded on any other grid restarts those runs from a
+     * reset part-way through and undercounts them.
+     * <p>
+     * The repaired view must read what a second view over the same SELECT reads - one built
+     * forward from scratch once the late row is in the base, which shares no state with the
+     * first and takes no repair - and it must have got there through the per-segment repair
+     * rather than a replay from the view's lower boundary.
+     */
+    private void assertPlusFiveHoursZoneLateRowRepairMatchesAFreshView(String zone) throws Exception {
+        assertLateRowRepairMatchesAFreshView(
+                "ANCHOR DAILY '00:00' '" + zone + "'",
+                // Two civil days at +05:00: the rows up to 03:00Z belong to the one that
+                // opened at 2026-01-10T19:00Z, the last two to the one that opened at
+                // 2026-01-11T19:00Z. The first row sits inside that day's first hour, so a
+                // grid that is a single hour off leaves it below the segment it replays. The
+                // last row lifts the frontier a whole day above the late row, whichever grid
+                // the day is read on.
+                """
+                        ('2026-01-10T19:30:00.000000Z', 'a', 1.0),
+                        ('2026-01-10T21:00:00.000000Z', 'b', 1.0),
+                        ('2026-01-11T02:00:00.000000Z', 'a', 1.0),
+                        ('2026-01-11T03:00:00.000000Z', 'b', 1.0),
+                        ('2026-01-11T20:00:00.000000Z', 'a', 1.0),
+                        ('2026-01-12T12:00:00.000000Z', 'b', 1.0)""",
+                """
+                        ts\tsym\tc
+                        2026-01-10T19:30:00.000000Z\ta\t1
+                        2026-01-11T02:00:00.000000Z\ta\t2
+                        2026-01-11T20:00:00.000000Z\ta\t1
+                        2026-01-10T21:00:00.000000Z\tb\t1
+                        2026-01-11T03:00:00.000000Z\tb\t2
+                        2026-01-12T12:00:00.000000Z\tb\t1
+                        """,
+                "('2026-01-11T01:30:00.000000Z', 'a', 1.0)",
+                """
+                        ts\tsym\tc
+                        2026-01-10T19:30:00.000000Z\ta\t1
+                        2026-01-11T01:30:00.000000Z\ta\t2
+                        2026-01-11T02:00:00.000000Z\ta\t3
+                        2026-01-11T20:00:00.000000Z\ta\t1
+                        2026-01-10T21:00:00.000000Z\tb\t1
+                        2026-01-11T03:00:00.000000Z\tb\t2
+                        2026-01-12T12:00:00.000000Z\tb\t1
+                        """,
+                // The late row sits in a closed +05:00 day, so one per-segment repair must carry
+                // it.
+                1
+        );
     }
 
     private void commit(String values, LiveViewRefreshJob job) throws Exception {

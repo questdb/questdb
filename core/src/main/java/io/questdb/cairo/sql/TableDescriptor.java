@@ -48,6 +48,20 @@ public final class TableDescriptor {
         this.hasConvertedColumns = hasConvertedColumns;
     }
 
+    /**
+     * The descriptor of the table whose reader metadata {@code tableMetadata} is, or a copy of it.
+     */
+    public static TableDescriptor of(RecordMetadata tableMetadata) {
+        final int columnCount = tableMetadata.getColumnCount();
+        final ObjList<String> columnNames = new ObjList<>(columnCount);
+        boolean hasConvertedColumns = false;
+        for (int i = 0; i < columnCount; i++) {
+            columnNames.add(tableMetadata.getColumnName(i));
+            hasConvertedColumns |= tableMetadata.getColumnMetadata(i).isTypeConverted();
+        }
+        return new TableDescriptor(columnNames, tableMetadata.getTimestampIndex(), tableMetadata.getTimestampType(), hasConvertedColumns);
+    }
+
     public String getColumnName(int columnIndex) {
         return columnNames.getQuick(columnIndex);
     }

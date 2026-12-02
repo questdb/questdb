@@ -128,20 +128,30 @@ public interface MultiArgFunction extends Function {
      */
     @Override
     default boolean isRuntimeConstant() {
+        // never both constant and runtime constant, see Function#isRuntimeConstant()
         final ObjList<Function> args = args();
+        boolean hasRuntimeConstant = false;
         for (int i = 0, n = args.size(); i < n; i++) {
             final Function arg = args.getQuick(i);
-            if (!RuntimeConstFunction.isComposite(arg) && !arg.isRuntimeConstant() && !arg.isConstant()) {
-                return false;
+            if (!RuntimeConstFunction.isComposite(arg)) {
+                if (arg.isRuntimeConstant()) {
+                    hasRuntimeConstant = true;
+                } else if (!arg.isConstant()) {
+                    return false;
+                }
             }
         }
         for (int i = 0, n = args.size(); i < n; i++) {
             final Function arg = args.getQuick(i);
-            if (RuntimeConstFunction.isComposite(arg) && !arg.isRuntimeConstant() && !arg.isConstant()) {
-                return false;
+            if (RuntimeConstFunction.isComposite(arg)) {
+                if (arg.isRuntimeConstant()) {
+                    hasRuntimeConstant = true;
+                } else if (!arg.isConstant()) {
+                    return false;
+                }
             }
         }
-        return true;
+        return hasRuntimeConstant;
     }
 
     @Override

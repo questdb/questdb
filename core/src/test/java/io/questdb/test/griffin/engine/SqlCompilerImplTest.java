@@ -4648,6 +4648,30 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCursorFunctionCannotBeUsedAsColumnBesideWindowFunction() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            final String[] windows = {
+                    "sum(x) OVER ()",
+                    "sum(x) OVER (PARTITION BY sym)",
+                    "sum(x) OVER (PARTITION BY sym ORDER BY ts ROWS 10 PRECEDING)",
+                    "row_number() OVER (ORDER BY ts)"
+            };
+            for (String window : windows) {
+                assertQuery("SELECT ts, long_sequence(1) c, " + window + " w FROM t")
+                        .noLeakCheck()
+                        .fails(11, "cursor function cannot be used as a column [column=c]");
+                assertQuery("SELECT ts, " + window + " w, pg_attrdef() AS c FROM t")
+                        .noLeakCheck()
+                        .fails(15 + window.length(), "cursor function cannot be used as a column [column=c]");
+            }
+            assertQuery("SELECT ts, c FROM (SELECT ts, long_sequence(1) c, sum(x) OVER () w FROM t)")
+                    .noLeakCheck()
+                    .fails(30, "cursor function cannot be used as a column [column=c]");
+        });
+    }
+
+    @Test
     public void testCursorFunctionCannotBeUsedAsColumnFreesParsedFunction() throws Exception {
         assertQuery("SELECT pg_attrdef() AS c FROM long_sequence(1)")
                 .fails(7, "cursor function cannot be used as a column [column=c]");

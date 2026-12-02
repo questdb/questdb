@@ -768,8 +768,9 @@ public final class SqlBinder implements Mutable {
                 // Horizon streams resolve timestamp identity independently of its spelling.
                 bindScope.nonTimestampReferenceIds.add(project.getOutput().getColumnId(last));
             }
-            if (index < 0 && ColumnType.isCursor(project.getExpressions().getQuick(last).getDataType())) {
-                throw SqlException.$(expression.position, "cursor function cannot be used as a column [column=").put(project.getOutput().getColumnName(last)).put(']');
+            // a window query computes the column below its windows and projects it here by reference
+            if (ColumnType.isCursor(project.getExpressions().getQuick(last).getDataType())) {
+                throw SqlException.$(column.getAst().position, "cursor function cannot be used as a column [column=").put(project.getOutput().getColumnName(last)).put(']');
             }
         }
 

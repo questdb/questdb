@@ -678,6 +678,28 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCastToGeoHashRendersParsableText() throws SqlException {
+        final String[][] cases = {
+                {"x::geohash(5c)", "x::geohash(5c)"},
+                {"x::GEOHASH(30b)", "x::GEOHASH(30b)"},
+                {"cast('u33d8' as geohash(1c))", "'u33d8'::geohash(1c)"},
+                {"(x + 1)::geohash(60b)", "(x + 1)::geohash(60b)"},
+                {"x::geohash(5c)::string", "x::geohash(5c)::string"}
+        };
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            for (String[] c : cases) {
+                sink.clear();
+                compiler.parseExpression(c[0]).toSink(sink);
+                TestUtils.assertEquals(c[0], c[1], sink);
+                final String rendered = sink.toString();
+                sink.clear();
+                compiler.parseExpression(rendered).toSink(sink);
+                TestUtils.assertEquals(c[0], c[1], sink);
+            }
+        }
+    }
+
+    @Test
     public void testCaseUnbalanced() {
         assertFail(
                 "case when x then y",

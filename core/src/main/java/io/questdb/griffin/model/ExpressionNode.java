@@ -614,7 +614,14 @@ public class ExpressionNode implements Mutable, Sinkable {
                     }
                     sink.put(':');
                     sink.put(':');
-                    sink.put(rhs);
+                    if (rhs.paramCount == 0 && rhs.token != null && rhs.token.length() > SqlKeywords.GEOHASH_KEYWORD_LENGTH
+                            && Chars.startsWithLowerCase(rhs.token, "geohash")) {
+                        // the parser folds the type geohash(5c) into the one token geohash5c, which no parse accepts
+                        sink.put(rhs.token, 0, SqlKeywords.GEOHASH_KEYWORD_LENGTH).put('(')
+                                .put(rhs.token, SqlKeywords.GEOHASH_KEYWORD_LENGTH, rhs.token.length()).put(')');
+                    } else {
+                        sink.put(rhs);
+                    }
                 } else {
                     sink.put(token);
                     sink.putAscii(openBracket);

@@ -35,4 +35,9 @@ each falsifier `timeoutMs: 3600000` and, in its task, a budget of about 30 minut
 probe that needs longer reports what it has and marks the rest `unknown`. Step 3c uses
 fresh-context `risk-assessor` agents (`.pi/agents/risk-assessor.md`), one per finding
 it rates, each with `timeoutMs: 3600000`. Launch all of them as foreground calls (`async: false`; a parallel fanout
-still runs them at once).
+still runs them at once). Leave `cwd` out of every call and task. pi looks an agent up
+in the nearest `.pi/agents/` at or above the task's `cwd`: launched from the review's
+temporary directory, an agent fails with `Unknown agent`; launched from a worktree, it
+runs the definitions of that worktree's revision, which the change under review may
+lack or alter. Without a `cwd`, every agent starts in this repository, and its task
+names the worktrees and files it works on by absolute path.
