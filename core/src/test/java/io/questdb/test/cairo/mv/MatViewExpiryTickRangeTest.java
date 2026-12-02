@@ -34,7 +34,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
-import io.questdb.jit.JitUtil;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Numbers;
@@ -247,9 +246,9 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
             }
             // the interval scan subtracts the value and the interval, and the window of the read
             // evaluates the value
-            assertPlanContains("SELECT v FROM cmv0", "Interval forward scan on: cmv0");
-            assertPlanContains("SELECT v FROM cmv2", "case([(ts in concat(");
-            assertPlanContains("SELECT v FROM cmv4", "Interval forward scan on: cmv4");
+            assertQuery("SELECT v FROM cmv0").noLeakCheck().assertsPlanContaining("Interval forward scan on: cmv0");
+            assertQuery("SELECT v FROM cmv2").noLeakCheck().assertsPlanContaining("case([(ts in concat(");
+            assertQuery("SELECT v FROM cmv4").noLeakCheck().assertsPlanContaining("Interval forward scan on: cmv4");
 
             for (String sql : new String[]{
                     "SELECT v FROM cmv0 WHERE ts IN " + value,
@@ -648,8 +647,8 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
 
             // the plans keep their shapes: an interval scan for the designated timestamp, and a filter
             // that the JIT compiles for another one
-            assertPlanContains("SELECT v FROM mv0", "Interval forward scan on: mv0");
-            assertPlanContains("SELECT v FROM mv5", JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter");
+            assertQuery("SELECT v FROM mv0").noLeakCheck().assertsPlanContaining("Interval forward scan on: mv0");
+            assertQuery("SELECT v FROM mv5").noLeakCheck().assertsPlanContaining("Async JIT Filter");
         });
     }
 
@@ -815,7 +814,7 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
                                     .inferRandomAccess()
                                     .sizeMayVary()
                                     .returns("count\n5\n");
-                            assertPlanContains("SELECT v FROM wsub_mv", "Interval forward scan on: wsub_mv");
+                            assertQuery("SELECT v FROM wsub_mv").noLeakCheck().assertsPlanContaining("Interval forward scan on: wsub_mv");
 
                             setCurrentMicros(NOW_1200);
                             assertQuery("SELECT v FROM wsub_mv ORDER BY v")
@@ -828,7 +827,7 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
                                     .inferRandomAccess()
                                     .sizeMayVary()
                                     .returns("count\n3\n");
-                            assertPlanContains("SELECT v FROM wsub_mv", "Interval forward scan on: wsub_mv");
+                            assertQuery("SELECT v FROM wsub_mv").noLeakCheck().assertsPlanContaining("Interval forward scan on: wsub_mv");
                         }
                     }
                 }
@@ -859,7 +858,7 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
                         .inferRandomAccess()
                         .sizeMayVary()
                         .returns(allRows);
-                assertPlanContains("SELECT v FROM wsub_mv", "Interval forward scan on: wsub_mv");
+                assertQuery("SELECT v FROM wsub_mv").noLeakCheck().assertsPlanContaining("Interval forward scan on: wsub_mv");
                 setCurrentMicros(NOW_1200);
                 assertQuery("SELECT v FROM wsub_mv ORDER BY v")
                         .noLeakCheck()
@@ -886,7 +885,7 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
                             .inferRandomAccess()
                             .sizeMayVary()
                             .returns("count\n5\n");
-                    assertPlanContains("SELECT v FROM wsub_mv", "Interval forward scan on: wsub_mv");
+                    assertQuery("SELECT v FROM wsub_mv").noLeakCheck().assertsPlanContaining("Interval forward scan on: wsub_mv");
                 }
 
                 // The reader's own computed TICK predicates over the same policied view still fail.
@@ -982,12 +981,6 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
             assertQuery("SELECT v FROM mv_ok_dup").noLeakCheck().returns("v\n1\n2\n4\n");
             assertQuery("SELECT v FROM mv_ok_bare_dur").noLeakCheck().returns("v\n1\n2\n4\n");
         });
-    }
-
-    private static void assertPlanContains(String sql, String expected) throws SqlException {
-        final StringSink plan = new StringSink();
-        TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + sql, plan);
-        TestUtils.assertContains(plan, expected);
     }
 
     private static void assertReadFails(String sql, String error, int position) throws Exception {
