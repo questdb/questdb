@@ -54,11 +54,14 @@ import org.jetbrains.annotations.TestOnly;
  * the view lends none of its columns.
  * <p>
  * A scan of a view the SELECT reads reads its table through that view, and lends each column to no more reads than that
- * view does, see {@link ViewGraph#collectReadColumns}: a column that view lends to every read is lent to every read, and
+ * view does, see {@link ViewGraph#collectLentColumns}: a column that view lends to every read is lent to every read, and
  * one it lends only to the reads that set none of its OVERRIDABLE variables is lent, marked with
  * {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}, only to such reads, as long as the SELECT sets none of them either.
- * A column no view lends to the SELECT, one of a table the SELECT reads itself included, is the principal's own read,
- * which {@link #authorizeOwnReads} checks.
+ * <p>
+ * The principal's own reads, which {@link #authorizeOwnReads} checks, are the columns the scan of a read of the SELECT
+ * itself authorizes, see {@link ScanPlan#getAuthorizedColumnIndexes()}, that no view lends to the SELECT, see
+ * {@link ViewGraph#removeLentColumns}: those the SELECT names of a table it reads itself, even the ones no scan reads,
+ * and those the scans read.
  */
 public final class ViewReads implements Mutable, PlanVisitor {
     // the tables a scan reads directly, through no view of the SELECT
@@ -73,8 +76,10 @@ public final class ViewReads implements Mutable, PlanVisitor {
     private final LowerCaseCharSequenceObjHashMap<TableToken> ownReadTables = new LowerCaseCharSequenceObjHashMap<>();
     // the views the scans read their tables through, by name
     private final LowerCaseCharSequenceObjHashMap<ViewDefinition> ownReadViews = new LowerCaseCharSequenceObjHashMap<>();
-    // per table, the columns the scans read that no view lends to the SELECT
+    // per table, the columns the scans authorize that no view lends to the SELECT
     private final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> ownReads = new LowerCaseCharSequenceObjHashMap<>();
+    // the names of the columns of one scan that no view lends to the SELECT
+    private final ObjList<CharSequence> readColumnNames = new ObjList<>();
     private LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap;
     private CairoEngine engine;
     private PlanTables planTables;
@@ -83,11 +88,11 @@ public final class ViewReads implements Mutable, PlanVisitor {
 
     /**
      * Checks that the principal may read what the scans {@link #collect} found read: the views the scans read their
-     * tables through, which lend the scans the columns they lend, and the columns no view lends to the SELECT, or any
-     * column of a table a scan reads directly without reading a column of it, as a scan that counts the rows does. The
-     * view lends all of them to its readers. Opening the plan would check the same, see
-     * {@code AbstractPartitionFrameCursorFactory.authorizeSelect()}, but the view statements open no cursor of their
-     * SELECT, whose open does work in proportion to the data.
+     * tables through, which lend the scans the columns they lend, and the columns the SELECT names or the scans read
+     * that no view lends to the SELECT, or any column of a table a scan reads directly without naming or reading a
+     * column of it, as a scan that counts the rows does. The view lends what its scans read to its readers. Opening
+     * the plan would check the same, see {@code AbstractPartitionFrameCursorFactory.authorizeSelect()}, but the view
+     * statements open no cursor of their SELECT, whose open does work in proportion to the data.
      */
     public void authorizeOwnReads(SecurityContext securityContext) {
         final ObjList<CharSequence> viewNames = ownReadViews.keys();
@@ -125,6 +130,7 @@ public final class ViewReads implements Mutable, PlanVisitor {
         ownReadTables.clear();
         ownReadViews.clear();
         ownReads.clear();
+        readColumnNames.clear();
         depMap = null;
         engine = null;
         planTables = null;
@@ -237,23 +243,19 @@ public final class ViewReads implements Mutable, PlanVisitor {
         return column.charAt(0) == ViewDefinition.OTHER_READ_COLUMN_PREFIX && columns.contains(column.subSequence(1, column.length()));
     }
 
-    private static boolean isLent(LowerCaseCharSequenceHashSet lent, CharSequence columnName) {
-        return lent.contains("*") || lent.contains(columnName);
-    }
-
     private void collectScan(ScanPlan scan, PlanTable table) {
         final TableToken tableToken = scan.getTableToken();
         final String tableName = tableToken.getTableName();
         final LowerCaseCharSequenceHashSet columns = addTable(depMap, tableName);
         final ViewDefinition view = scan.getViewDefinition();
+        final ViewGraph viewGraph = engine.getViewGraph();
         lentColumns.clear();
         otherReadLentColumns.clear();
         if (view != null) {
             ownReadViews.put(view.getViewToken().getTableName(), view);
-            final ViewGraph viewGraph = engine.getViewGraph();
-            viewGraph.collectReadColumns(engine, view, tableName, false, lentColumns);
+            viewGraph.collectLentColumns(engine, view, tableName, true, lentColumns);
             if (!scan.isViewReadOverridden()) {
-                viewGraph.collectReadColumns(engine, view, tableName, true, otherReadLentColumns);
+                viewGraph.collectLentColumns(engine, view, tableName, false, otherReadLentColumns);
             }
         } else {
             directReadTables.add(tableName);
@@ -262,14 +264,23 @@ public final class ViewReads implements Mutable, PlanVisitor {
         final IntList columnIndexes = scan.getSourceColumnIndexes();
         for (int i = 0, n = columnIndexes.size(); i < n; i++) {
             final String columnName = table.getColumnName(columnIndexes.getQuick(i));
-            if (isLent(lentColumns, columnName)) {
-                columns.add(columnName);
-            } else if (isLent(otherReadLentColumns, columnName)) {
+            if (!ViewGraph.isLent(lentColumns, columnName) && ViewGraph.isLent(otherReadLentColumns, columnName)) {
                 columns.add(ViewDefinition.OTHER_READ_COLUMN_PREFIX + columnName);
             } else {
                 columns.add(columnName);
-                addTable(ownReads, tableName).add(columnName);
             }
+        }
+        // the columns the scan of the read authorizes, see AbstractPartitionFrameCursorFactory.authorizeSelect()
+        final IntList authorizedColumnIndexes = scan.getAuthorizedColumnIndexes();
+        readColumnNames.clear();
+        for (int i = 0, n = authorizedColumnIndexes.size(); i < n; i++) {
+            readColumnNames.add(table.getColumnName(authorizedColumnIndexes.getQuick(i)));
+        }
+        if (view != null) {
+            viewGraph.removeLentColumns(engine, view, tableName, scan.isViewReadOverridden(), readColumnNames);
+        }
+        for (int i = 0, n = readColumnNames.size(); i < n; i++) {
+            addTable(ownReads, tableName).add(readColumnNames.getQuick(i));
         }
     }
 }

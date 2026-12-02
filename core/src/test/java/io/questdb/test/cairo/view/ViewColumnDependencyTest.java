@@ -217,17 +217,23 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertReads("SELECT a * 10 b, k FROM v_all", "{v_all=[], x=[a, k]}", "SELECT * FROM v WHERE b = 30");
             // a column the view reads anyway is lent to every read
             assertReads("SELECT k, max(a) a FROM (SELECT * FROM x) GROUP BY k", "{x=[a, k]}", "SELECT * FROM v WHERE a > 1");
-            // No read of these views scans b, so a principal that may not read b records them.
+            // No read of these views scans b. The SELECTs of the first and the last name no b of x either, so a
+            // principal that may not read b records them. The SELECT * of the sub-query of the other two names b,
+            // which a read of the SELECT itself needs the permission on, so that principal records neither of them.
             final String[][] viewSqls = {
-                    {"SELECT a * 10 b, k FROM x", "{x=[a, k]}", "SELECT * FROM v WHERE b = 30"},
-                    {"SELECT k, count() b FROM (SELECT * FROM x) GROUP BY k", "{x=[k]}", "SELECT * FROM v WHERE b = 2"},
-                    {"SELECT ts, sum(a) b FROM (SELECT * FROM x) SAMPLE BY 1h", "{x=[a, ts]}", "SELECT * FROM v WHERE b = 3"},
-                    {"SELECT ts, k, a * 1 b FROM x LATEST ON ts PARTITION BY k", "{x=[a, k, ts]}", "SELECT * FROM v WHERE b = 3"}
+                    {"SELECT a * 10 b, k FROM x", "{x=[a, k]}", "SELECT * FROM v WHERE b = 30", null},
+                    {"SELECT k, count() b FROM (SELECT * FROM x) GROUP BY k", "{x=[k]}", "SELECT * FROM v WHERE b = 2", "permission denied [table=x, column=b]"},
+                    {"SELECT ts, sum(a) b FROM (SELECT * FROM x) SAMPLE BY 1h", "{x=[a, ts]}", "SELECT * FROM v WHERE b = 3", "permission denied [table=x, column=b]"},
+                    {"SELECT ts, k, a * 1 b FROM x LATEST ON ts PARTITION BY k", "{x=[a, k, ts]}", "SELECT * FROM v WHERE b = 3", null}
             };
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(new ColumnDenyingSecurityContext("x", "b"), bindVariableService, null, -1, null)) {
                 for (String[] viewSql : viewSqls) {
                     assertReads(viewSql[0], viewSql[1], viewSql[2]);
-                    forEachViewStatement(viewSql[0], context, statement -> Assert.assertEquals(statement + ": " + viewSql[0], viewSql[1], dependenciesOf("v")));
+                    if (viewSql[3] == null) {
+                        forEachViewStatement(viewSql[0], context, statement -> Assert.assertEquals(statement + ": " + viewSql[0], viewSql[1], dependenciesOf("v")));
+                    } else {
+                        assertViewStatementsDenied(viewSql[0], context, viewSql[3]);
+                    }
                 }
             }
             // a read that sets a variable of the view reads a column the view does not lend as the reader
@@ -1525,8 +1531,9 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             createTables();
             // Every read of the view passes the keys of the SELECT that groups to the sub-query under it, also a read
             // that names only the constant output or the count, or counts the rows, which keeps every column of the
-            // SELECT that groups. No read scans a, so the view lends no form of it, and a principal that may not read a
-            // records the view.
+            // SELECT that groups. No read scans a, so the view lends no form of it. Each SELECT names a, though, which
+            // a read of the SELECT itself needs the permission on, so a principal that may not read a records none of
+            // the views.
             final String[] viewSqls = {
                     "SELECT k, 1 one, count() c FROM (SELECT k, a FROM x) GROUP BY k",
                     "SELECT k, 'z' one, count() c FROM (SELECT * FROM x)",
@@ -1535,18 +1542,13 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             };
             final String[] expectedDependencies = {"{x=[k]}", "{x=[k]}", "{x=[k, ts]}", "{x=[k]}"};
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(new ColumnDenyingSecurityContext("x", "a"), bindVariableService, null, -1, null)) {
-                for (int i = 0; i < viewSqls.length; i++) {
-                    final String expected = expectedDependencies[i];
-                    forEachViewStatement(viewSqls[i], context, statement -> Assert.assertEquals(statement, expected, dependenciesOf("v")));
+                for (String viewSql : viewSqls) {
+                    assertViewStatementsDenied(viewSql, context, "permission denied [table=x, column=a]");
                 }
                 // Without keys, a read that names only the constant or the count gives the sub-query no column, and
                 // the new planner counts its rows without scanning a column of x, as the plan of the SELECT itself
-                // does, so a principal that may not read a records the view too.
-                forEachViewStatement(
-                        "SELECT 1 one, count() c FROM (SELECT k, a FROM x)",
-                        context,
-                        statement -> Assert.assertEquals(statement, "{x=[]}", dependenciesOf("v"))
-                );
+                // does. The SELECT names a all the same.
+                assertViewStatementsDenied("SELECT 1 one, count() c FROM (SELECT k, a FROM x)", context, "permission denied [table=x, column=a]");
             }
             for (int i = 0; i < viewSqls.length; i++) {
                 assertReads(viewSqls[i], expectedDependencies[i], "SELECT one FROM v", "SELECT c FROM v", "SELECT count() FROM v");
@@ -2451,15 +2453,16 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             drainWalQueue();
             // Every read of the view needs every column of the SELECT DISTINCT of the second branch, so it gives the
             // sub-query b1, and no read scans c2, however many columns the first branch chains. The view lends no form
-            // of c2, and a principal that may not read c2 records the view.
+            // of c2. The sub-query names c2, though, which a read of the SELECT itself needs the permission on, so a
+            // principal that may not read c2 records neither view.
             final String subQuery = "SELECT c1 b1, c2 + 1 e FROM w_chain";
             final String viewSql5 = chainedColumnsUnion(5, "SELECT DISTINCT", "1", subQuery);
             final String viewSql1000 = chainedColumnsUnion(1000, "SELECT DISTINCT", "1", subQuery);
             assertReads(viewSql5, "{w_chain=[c1]}", "SELECT one FROM v", "SELECT count() FROM v");
             assertReads(false, viewSql1000, "{w_chain=[c1]}", "SELECT one FROM v", "SELECT count() FROM v");
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(new ColumnDenyingSecurityContext("w_chain", "c2"), bindVariableService, null, -1, null)) {
-                forEachViewStatement(viewSql5, context, statement -> Assert.assertEquals(statement, "{w_chain=[c1]}", dependenciesOf("v")));
-                forEachViewStatement(viewSql1000, context, statement -> Assert.assertEquals(statement, "{w_chain=[c1]}", dependenciesOf("v")));
+                assertViewStatementsDenied(viewSql5, context, "permission denied [table=w_chain, column=c2]");
+                assertViewStatementsDenied(viewSql1000, context, "permission denied [table=w_chain, column=c2]");
             }
         });
     }
@@ -3016,15 +3019,18 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         assertMemoryLeak(() -> {
             createTables();
             // No read of the view scans d: a read that names outputs of the view but none of the sub-query p gives p
-            // no column, and the new planner reads none for it. Nothing opens the plan of the view as it is recorded,
-            // so the statement checks the principal that records the view on what the plan reads, and a principal
-            // that may not read d records the view.
+            // no column, and the new planner reads none for it. The SELECT names d, though, and a read of the SELECT
+            // itself needs the permission on every column it names. Nothing opens the plan of the view as it is
+            // recorded, so the statement checks that the principal that records the view may read d.
             final String viewSql = "SELECT x.ts, x.a, p.mx FROM x CROSS JOIN (SELECT max(c) mx, min(d) mn FROM y) p";
+            final String accessDenied = "permission denied [table=y, column=d]";
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(new ColumnDenyingSecurityContext("y", "d"), bindVariableService, null, -1, null)) {
-                forEachViewStatement(viewSql, context, statement -> Assert.assertEquals(statement, "{x=[a, ts], y=[c]}", dependenciesOf("v")));
-                // the principal may not read c of y either
+                TestUtils.assertContains(denialOf("CREATE VIEW v AS (" + viewSql + ")", context), accessDenied);
+                Assert.assertNull(engine.getTableTokenIfExists("v"));
                 execute("CREATE VIEW v AS (SELECT c FROM y)", context);
                 drainWalAndViewQueues();
+                TestUtils.assertContains(denialOf("ALTER VIEW v AS (" + viewSql + ")", context), accessDenied);
+                TestUtils.assertContains(denialOf("CREATE OR REPLACE VIEW v AS (" + viewSql + ")", context), accessDenied);
                 Assert.assertEquals("{y=[c]}", dependenciesOf("v"));
                 execute("DROP VIEW v");
                 drainWalAndViewQueues();
@@ -3034,6 +3040,26 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                 Assert.assertNull(engine.getTableTokenIfExists("v"));
             }
             assertReads(viewSql, "{x=[a, ts], y=[c]}", "SELECT ts, a FROM v");
+        });
+    }
+
+    @Test
+    public void testViewCreatorNeedsColumnsItsSelectNames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, secret LONG)");
+            execute("INSERT INTO t VALUES ('k1', 7), ('k2', 8)");
+            // The count reads no column of the sub-query, so the plan of the SELECT scans no column of t, but the
+            // SELECT names secret. A read of the SELECT itself needs the permission on secret, and so does the
+            // principal that records it as a view.
+            final String viewSql = "SELECT count() n FROM (SELECT secret FROM t)";
+            final String accessDenied = "permission denied [table=t, column=secret]";
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(new ColumnDenyingSecurityContext("t", "secret"), bindVariableService, null, -1, null)) {
+                assertQuery(viewSql).withContext(context).noLeakCheck().failsWith(accessDenied);
+                assertViewStatementsDenied(viewSql, context, accessDenied);
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+            }
+            // A principal that may read secret records the view, which lends no column of t: no read of it scans one.
+            assertReads(viewSql, "{t=[]}", "SELECT * FROM v");
         });
     }
 
@@ -3212,7 +3238,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                 execute("CREATE OR REPLACE VIEW v AS (" + viewSql + ")", context);
                 drainWalAndViewQueues();
             }
-            Assert.assertEquals("{t=[V], y=[c, ts]}", securityContext.toString());
+            Assert.assertEquals("{t=[V, W], y=[c, ts]}", securityContext.toString());
         });
     }
 
@@ -3523,6 +3549,22 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     // Asserts the dependencies CREATE VIEW, ALTER VIEW and CREATE OR REPLACE VIEW record for the SELECT.
     private static void assertRecordedDependencies(String viewSql, String expectedDependencies) throws Exception {
         forEachViewStatement(viewSql, statement -> Assert.assertEquals(statement, expectedDependencies, dependenciesOf("v")));
+    }
+
+    // Asserts that CREATE VIEW, ALTER VIEW and CREATE OR REPLACE VIEW of the SELECT as the definition of the view v
+    // fail in the context with the denial, and that the view keeps the definition it had.
+    private static void assertViewStatementsDenied(String viewSql, SqlExecutionContext context, String accessDenied) throws Exception {
+        TestUtils.assertContains(denialOf("CREATE VIEW v AS (" + viewSql + ")", context), accessDenied);
+        Assert.assertNull(engine.getTableTokenIfExists("v"));
+        execute("CREATE VIEW v AS (SELECT x FROM long_sequence(1))", context);
+        drainWalAndViewQueues();
+        TestUtils.assertContains(denialOf("ALTER VIEW v AS (" + viewSql + ")", context), accessDenied);
+        TestUtils.assertContains(denialOf("CREATE OR REPLACE VIEW v AS (" + viewSql + ")", context), accessDenied);
+        drainWalAndViewQueues();
+        Assert.assertEquals("SELECT x FROM long_sequence(1)", getViewDefinition("v").getViewSql());
+        Assert.assertEquals("{}", dependenciesOf("v"));
+        execute("DROP VIEW v", context);
+        drainWalAndViewQueues();
     }
 
     // the sum of the columns a(lo) to a(hi - 1), added in pairs

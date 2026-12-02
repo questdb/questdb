@@ -53,9 +53,17 @@ public class ViewGraph implements Mutable {
     private static final BiConsumer<ObjList<TableToken>, TableToken> ADD = ObjList::add;
     private static final Function<CharSequence, ViewDependencyList> CREATE_DEPENDENCY_LIST = name -> new ViewDependencyList();
     private static final BiConsumer<ObjList<TableToken>, TableToken> REMOVE = ObjList::remove;
+    private static final FiberLocal<LowerCaseCharSequenceHashSet> tlLentColumns = new FiberLocal<>(LowerCaseCharSequenceHashSet::new);
     private static final FiberLocal<LowerCaseCharSequenceHashSet> tlVisitedViews = new FiberLocal<>(LowerCaseCharSequenceHashSet::new);
     private final ConcurrentHashMap<ViewDefinition> definitionsByTableDirName = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<ViewDependencyList> dependentViewsByTableName = new ConcurrentHashMap<>(false);
+
+    /**
+     * Whether the columns {@link #collectLentColumns} collected lend the column.
+     */
+    public static boolean isLent(LowerCaseCharSequenceHashSet lentColumns, CharSequence columnName) {
+        return lentColumns.contains("*") || lentColumns.contains(columnName);
+    }
 
     public synchronized boolean addView(ViewDefinition viewDefinition) {
         final TableToken viewToken = viewDefinition.getViewToken();
@@ -78,22 +86,22 @@ public class ViewGraph implements Mutable {
 
     /**
      * Adds to the sink the columns of the table that the view lends to a read of it. A read that sets an OVERRIDABLE
-     * variable of the view, isOtherReadLent false, can make the view read any column the variable sees, so the view
-     * lends it only the columns the plan of its own SELECT reads with every value of its variables, those its
-     * dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}. Any other read also takes the columns
-     * the view lends only to such reads, and those the views it reads lend such reads as they are defined now: a view
-     * records what it reads through another view as of its own CREATE VIEW or ALTER VIEW, which a later ALTER VIEW of
-     * the other view does not update. A {@code *} stands for every column: it lands in the sink as {@code *} and ends
-     * the walk.
+     * variable of the view or of a view it reads, isReadOverridden true, can make the view read any column the
+     * variable sees, so the view lends it only the columns the plan of its own SELECT reads with every value of its
+     * variables, those its dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}. Any other read
+     * also takes the columns the view lends only to such reads, and those the views it reads lend such reads as they
+     * are defined now: a view records what it reads through another view as of its own CREATE VIEW or ALTER VIEW,
+     * which a later ALTER VIEW of the other view does not update. A {@code *} stands for every column: it lands in the
+     * sink as {@code *} and ends the walk.
      */
-    public void collectReadColumns(
+    public void collectLentColumns(
             CairoEngine engine,
             ViewDefinition view,
             CharSequence tableName,
-            boolean isOtherReadLent,
+            boolean isReadOverridden,
             LowerCaseCharSequenceHashSet sink
     ) {
-        if (!isOtherReadLent) {
+        if (isReadOverridden) {
             final LowerCaseCharSequenceHashSet columns = view.getDependencies().get(tableName);
             if (columns != null) {
                 addReadColumns(columns, false, sink);
@@ -127,12 +135,40 @@ public class ViewGraph implements Mutable {
 
     /**
      * Whether the view reads the table, directly or through the views it reads as they are defined now, see
-     * {@link #collectReadColumns}.
+     * {@link #collectLentColumns}.
      */
     public boolean readsTable(CairoEngine engine, ViewDefinition view, CharSequence tableName) {
         final LowerCaseCharSequenceHashSet visitedViews = tlVisitedViews.get();
         visitedViews.clear();
         return walkReads(engine, view, tableName, null, visitedViews);
+    }
+
+    /**
+     * Removes from the names of the columns of the table a read takes through the view those the view lends to the
+     * read, see {@link #collectLentColumns}, and keeps the ones the read needs the principal's own permission on. The
+     * scan of the read and the view statements, which open no scan of their SELECT, check the principal on them.
+     */
+    public void removeLentColumns(
+            CairoEngine engine,
+            ViewDefinition view,
+            CharSequence tableName,
+            boolean isReadOverridden,
+            ObjList<CharSequence> columnNames
+    ) {
+        if (columnNames.size() == 0) {
+            return;
+        }
+        final LowerCaseCharSequenceHashSet lentColumns = tlLentColumns.get();
+        lentColumns.clear();
+        collectLentColumns(engine, view, tableName, isReadOverridden, lentColumns);
+        int keptCount = 0;
+        for (int i = 0, n = columnNames.size(); i < n; i++) {
+            final CharSequence columnName = columnNames.getQuick(i);
+            if (!isLent(lentColumns, columnName)) {
+                columnNames.setQuick(keptCount++, columnName);
+            }
+        }
+        columnNames.setPos(keptCount);
     }
 
     public synchronized void removeView(TableToken viewToken) {

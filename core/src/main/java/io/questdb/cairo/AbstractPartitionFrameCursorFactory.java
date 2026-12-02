@@ -35,7 +35,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.PushdownFilterExtractor;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
-import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
@@ -56,7 +55,6 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     private final boolean updateQuery;
     private final String viewName;
     private final int viewPosition;
-    private final LowerCaseCharSequenceHashSet viewReadColumns;
     private long maxRowCount = Long.MAX_VALUE;
     private long minRowCount;
     private @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
@@ -79,7 +77,6 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
         this.viewPosition = viewPosition;
         this.isViewReadOverridden = isViewReadOverridden;
         this.updateQuery = updateQuery;
-        this.viewReadColumns = viewName != null ? new LowerCaseCharSequenceHashSet() : null;
     }
 
     @Override
@@ -167,6 +164,10 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
                 columnIndexes.add(columnIndex);
             }
         }
+        columnNames.clear();
+        for (int i = 0, n = columnIndexes.size(); i < n; i++) {
+            columnNames.add(table.getColumnName(columnIndexes.getQuick(i)));
+        }
         if (viewName != null) {
             // reading table via view, check access to view
             final CairoEngine engine = executionContext.getCairoEngine();
@@ -179,33 +180,12 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
 
             // Columns the view does not lend require explicit permission. That includes every column of a table the
             // dependency maps do not record, which a dependency-collector gap or a rename of the table after the
-            // view was created can cause. A read that sets none of the OVERRIDABLE variables of the view reads what
-            // the view lends to every read, what it lends only to such reads, see
-            // ViewDefinition.OTHER_READ_COLUMN_PREFIX, and what the views it reads lend as they are defined now. A
-            // read that sets one can make the view read any column the variable sees, so it reads only the columns
-            // the plan of the view's own SELECT reads, see ViewGraph.collectReadColumns().
-            columnNames.clear();
-            if (columnIndexes.size() > 0) {
-                viewReadColumns.clear();
-                engine.getViewGraph().collectReadColumns(engine, viewDefinition, tableToken.getTableName(), !isViewReadOverridden, viewReadColumns);
-                if (viewReadColumns.excludes("*")) {
-                    for (int i = 0, n = columnIndexes.size(); i < n; i++) {
-                        final String columnName = table.getColumnName(columnIndexes.getQuick(i));
-                        if (viewReadColumns.excludes(columnName)) {
-                            columnNames.add(columnName);
-                        }
-                    }
-                }
-            }
+            // view was created can cause, see ViewGraph.removeLentColumns().
+            engine.getViewGraph().removeLentColumns(engine, viewDefinition, tableToken.getTableName(), isViewReadOverridden, columnNames);
             if (columnNames.size() > 0) {
                 securityContext.authorizeSelect(tableToken, columnNames);
             }
-        } else if (columnIndexes.size() > 0) {
-            columnNames.clear();
-            for (int i = 0, n = columnIndexes.size(); i < n; i++) {
-                final String columnName = table.getColumnName(columnIndexes.getQuick(i));
-                columnNames.add(columnName);
-            }
+        } else if (columnNames.size() > 0) {
             securityContext.authorizeSelect(tableToken, columnNames);
         } else {
             if (!updateQuery) {
