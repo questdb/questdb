@@ -259,27 +259,41 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
         // CHAR strict inequality with numeric widening throws ImplicitCastException on '\0' rather than
         // returning false, so it must not be treated as null-rejecting to promote an implied outer-join key.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE a (k INT, x INT, ch CHAR, s VARCHAR)");
-            execute("INSERT INTO a VALUES (NULL, 1, '1', '1')");
+            execute("CREATE TABLE a (k INT, x INT, ch CHAR, s VARCHAR, ts TIMESTAMP)");
+            execute("INSERT INTO a VALUES (NULL, 1, '1', '1', '2024-01-01T00:00:00.000000Z')");
             execute("CREATE TABLE b (k INT, x INT, id INT, ch CHAR)");
             execute("INSERT INTO b VALUES (2, 1, 1, '1')");
             execute("CREATE TABLE c (k INT)");
             execute("INSERT INTO c VALUES (NULL)");
 
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "10");
             for (String sql : new String[]{
                     "SELECT a.k, b.ch, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.ch < 9",
                     "SELECT a.k, b.ch, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE coalesce(b.ch, b.ch) < 9",
                     "SELECT a.k, b.ch, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.ch < a.x + 9",
                     "SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < a.ch",
                     "SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < coalesce(a.ch, a.ch)",
-                    "SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < a.s::char"
+                    "SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < a.s::char",
+                    "SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < concat(a.x, '0')",
+                    "SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < to_str(a.ts, 'yyyy')",
+                    "SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < (a.x + a.s)",
+                    "SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < $1"
             }) {
                 assertQuery(sql)
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("condition: b.x=a.x")
+                        .withPlanNotContaining("condition: b.k=a.k")
                         .returns("k\t" + (sql.contains("b.id") ? "id" : "ch") + "\tk1\n");
             }
+
+            // Safe non-throwing cross-table function (length(a.s) returns INT) still promotes b.k = a.k
+            assertQuery("SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < length(a.s)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("condition: b.k=a.k and b.x=a.x")
+                    .returns("k\tid\tk1\n");
         });
     }
 

@@ -7329,7 +7329,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             probeFilter = compileProbeFilter(unprunedProbeExpr, baseMetadata, executionContext);
             nullRecord = NullRecordFactory.getInstance(baseMetadata);
             if (probeFilter.isConstant()) {
-                final boolean passesNull = probeFilter.getBool(nullRecord);
+                boolean passesNull;
+                try {
+                    passesNull = probeFilter.getBool(nullRecord);
+                } catch (ImplicitCastException ignored) {
+                    passesNull = true;
+                }
                 probeFilter = Misc.free(probeFilter);
                 if (nullRecord instanceof Closeable closeable) {
                     Misc.free(closeable);
@@ -7586,7 +7591,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             probeFilter = compileProbeFilter(unprunedProbeExpr, probeMeta, executionContext);
             nullRecord = NullRecordFactory.getInstance(probeMeta);
             if (probeFilter.isConstant()) {
-                final boolean passesNull = probeFilter.getBool(nullRecord);
+                boolean passesNull;
+                try {
+                    passesNull = probeFilter.getBool(nullRecord);
+                } catch (ImplicitCastException ignored) {
+                    passesNull = true;
+                }
                 probeFilter = Misc.free(probeFilter);
                 if (nullRecord instanceof Closeable closeable) {
                     Misc.free(closeable);

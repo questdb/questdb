@@ -131,6 +131,7 @@ class LateralJoinRewriter implements Mutable {
     // outer-ref column -> the column that WHERE equates it with in a layer above the data source
     // layer, see tryEliminateOuterRefInBranch()
     private final LowerCaseCharSequenceObjHashMap<CharSequence> layerEqualities = new LowerCaseCharSequenceObjHashMap<>();
+    private final LayerAllColumnTypes layerAllColumnTypes = new LayerAllColumnTypes();
     private final LayerNullRowColumnTypes layerNullRowColumnTypes = new LayerNullRowColumnTypes();
     // the lateral joins whose criteria hold binding placeholders, see bindLiftedJoinCriteria()
     private final ObjList<IQueryModel> liftBindingJoinModels = new ObjList<>();
@@ -289,6 +290,8 @@ class LateralJoinRewriter implements Mutable {
         nullRejectionConjuncts.clear();
         layerColumnEqualities.clear();
         layerEqualities.clear();
+        layerAllColumnTypes.clear();
+        layerNullRowColumnTypes.clear();
         liftBindingJoinModels.clear();
         liftBindingScopes.clear();
         liftBindingSources.clear();
@@ -4251,14 +4254,10 @@ class LateralJoinRewriter implements Mutable {
             final int lhsType = getTableColumnType(layer, node.lhs, lo, hi);
             final int rhsType = getTableColumnType(layer, node.rhs, lo, hi);
             if ((lhsType >= 0 && !isTypeWithoutNull(lhsType)
-                    && isSafeInequalityOtherOperand(layer, node.rhs, lhsType, sqlExecutionContext))
+                    && isSafeBareInequalityOther(layer, node.rhs, lhsType, lo, hi, sqlExecutionContext))
                     || (rhsType >= 0 && !isTypeWithoutNull(rhsType)
-                    && isSafeInequalityOtherOperand(layer, node.lhs, rhsType, sqlExecutionContext))) {
+                    && isSafeBareInequalityOther(layer, node.lhs, rhsType, lo, hi, sqlExecutionContext))) {
                 return true;
-            }
-            if (isThrowingOtherOutside(layer, node.lhs, rhsType, lo, hi, sqlExecutionContext)
-                    || isThrowingOtherOutside(layer, node.rhs, lhsType, lo, hi, sqlExecutionContext)) {
-                return false;
             }
         } else if (node.type == ExpressionNode.SET_OPERATION && SqlKeywords.isBetweenKeyword(node.token)) {
             // the parser gives BETWEEN its value and both bounds
@@ -4267,7 +4266,12 @@ class LateralJoinRewriter implements Mutable {
                 return true;
             }
         }
-        return optimiser.isNullRejectingPredicate(node, layerNullRowColumnTypes.of(layer, lo, hi), sqlExecutionContext);
+        return optimiser.isNullRejectingPredicate(
+                node,
+                layerNullRowColumnTypes.of(layer, lo, hi),
+                layerAllColumnTypes.of(layer),
+                sqlExecutionContext
+        );
     }
 
     private int getOuterColumnType(ExpressionNode node) {
@@ -4280,112 +4284,40 @@ class LateralJoinRewriter implements Mutable {
         return getTableColumnTypeUncheckedDepth(outer, node, 0, outerHi);
     }
 
-    // True when node references any column outside [lo, hi] (another table of layer or a correlated
-    // outer column), which causes evaluateOnNullRow() to return NULL_ROW_UNKNOWN and fall back to
-    // hasNullOnNullRowOperand().
-    private boolean hasOutsideLiteral(IQueryModel layer, ExpressionNode node, int lo, int hi) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == ExpressionNode.LITERAL) {
-            return node.lateralDepth != 0 || getTableColumnType(layer, node, lo, hi) < 0;
-        }
-        if (node.paramCount == 2 && node.rhs != null
-                && node.type == ExpressionNode.FUNCTION && SqlKeywords.isCastKeyword(node.token)) {
-            return hasOutsideLiteral(layer, node.lhs, lo, hi);
-        }
-        if (node.paramCount < 3) {
-            return hasOutsideLiteral(layer, node.lhs, lo, hi) || hasOutsideLiteral(layer, node.rhs, lo, hi);
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (hasOutsideLiteral(layer, node.args.getQuick(i), lo, hi)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean hasThrowingOtherExpr(
-            IQueryModel layer,
-            ExpressionNode node,
-            int sideType,
-            SqlExecutionContext sqlExecutionContext
-    ) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == ExpressionNode.LITERAL) {
-            final int otherType = node.lateralDepth != 0
-                    ? getOuterColumnType(node)
-                    : getTableColumnType(layer, node, 0, layer.getJoinModels().size() - 1);
-            if (otherType >= 0) {
-                return sideType < 0
-                        ? ColumnType.isChar(otherType)
-                        : isThrowingCrossTableInequalityOtherType(sideType, otherType);
-            }
-            return false;
-        }
-        if (node.type == ExpressionNode.BIND_VARIABLE) {
-            return isCharBindVariable(node, sqlExecutionContext);
-        }
-        if (node.paramCount == 2 && node.rhs != null
-                && node.type == ExpressionNode.FUNCTION && SqlKeywords.isCastKeyword(node.token)) {
-            return isThrowingCastTarget(node, sideType)
-                    || hasThrowingOtherExpr(layer, node.lhs, sideType, sqlExecutionContext);
-        }
-        if (node.paramCount < 3) {
-            return hasThrowingOtherExpr(layer, node.lhs, sideType, sqlExecutionContext)
-                    || hasThrowingOtherExpr(layer, node.rhs, sideType, sqlExecutionContext);
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (hasThrowingOtherExpr(layer, node.args.getQuick(i), sideType, sqlExecutionContext)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // True when other (the opposite operand of < or > against a bare nullable column of colType) cannot
-    // widen through a throwing conversion on a NULL row of [lo, hi]; compound expressions delegate to
-    // optimiser.isNullRejectingPredicate().
-    private boolean isSafeInequalityOtherOperand(
+    // Zero-parse fast path for a bare opposite operand of < or > against a bare nullable column of
+    // colType in [lo, hi]; compound expressions delegate to optimiser.isNullRejectingPredicate().
+    private boolean isSafeBareInequalityOther(
             IQueryModel layer,
             ExpressionNode other,
             int colType,
+            int lo,
+            int hi,
             SqlExecutionContext sqlExecutionContext
     ) {
         if (other == null) {
             return false;
         }
+        if (other.type == ExpressionNode.QUERY) {
+            // Scalar sub-query comparisons validate and read the scalar in init() rather than casting per row.
+            return true;
+        }
         if (other.type == ExpressionNode.CONSTANT) {
-            return !(Chars.isQuoted(other.token) && isNumericWideningThrowTarget(colType));
+            return !(isStringConstantToken(other.token) && isNumericOrLong256ThrowTarget(colType));
         }
         if (other.type == ExpressionNode.BIND_VARIABLE) {
-            return !isCharBindVariable(other, sqlExecutionContext);
+            return !isThrowingInequalityBindVariable(other, colType, sqlExecutionContext);
         }
         if (other.type == ExpressionNode.LITERAL) {
+            final int sameType = getTableColumnType(layer, other, lo, hi);
+            if (sameType >= 0) {
+                return !ColumnType.isChar(sameType);
+            }
             final int otherType = other.lateralDepth != 0
                     ? getOuterColumnType(other)
                     : getTableColumnType(layer, other, 0, layer.getJoinModels().size() - 1);
-            return otherType >= 0 && !isThrowingCrossTableInequalityOtherType(colType, otherType);
+            return otherType >= 0 && !isThrowingInequalityOtherType(colType, otherType);
         }
         return false;
-    }
-
-    // True when other references a column outside [lo, hi] (so evaluateOnNullRow() will return
-    // NULL_ROW_UNKNOWN) and contains a column, cast target, or bind variable that can throw
-    // ImplicitCastException when widened in < or > against sideType, preventing
-    // hasNullOnNullRowOperand() from overturning it via the [lo, hi] side alone.
-    private boolean isThrowingOtherOutside(
-            IQueryModel layer,
-            ExpressionNode other,
-            int sideType,
-            int lo,
-            int hi,
-            SqlExecutionContext sqlExecutionContext
-    ) {
-        return hasOutsideLiteral(layer, other, lo, hi)
-                && hasThrowingOtherExpr(layer, other, sideType, sqlExecutionContext);
     }
 
     private boolean isOuterRefCopyWrapper(IQueryModel joinModel) {
@@ -7942,12 +7874,38 @@ class LateralJoinRewriter implements Mutable {
         liftBindingJoinModels.clear();
     }
 
+    // All columns visible inside a LATERAL layer (both its own join models and active enclosing
+    // lateral scopes), used by SqlOptimiser.isNullRejectingPredicate() to resolve opposite-side columns.
+    private class LayerAllColumnTypes implements SqlOptimiser.NullRowColumnTypes {
+        private IQueryModel layer;
+
+        void clear() {
+            layer = null;
+        }
+
+        @Override
+        public int getColumnType(ExpressionNode literal) {
+            return literal.lateralDepth != 0
+                    ? getOuterColumnType(literal)
+                    : getTableColumnType(layer, literal, 0, layer.getJoinModels().size() - 1);
+        }
+
+        SqlOptimiser.NullRowColumnTypes of(IQueryModel layer) {
+            this.layer = layer;
+            return this;
+        }
+    }
+
     // The columns of the NULL row of the tables of the layer from lo to hi, which a join NULL-extends
     // together, see isNullRejectingConjunct() and getTableColumnType()
     private static class LayerNullRowColumnTypes implements SqlOptimiser.NullRowColumnTypes {
         private int hi;
         private IQueryModel layer;
         private int lo;
+
+        void clear() {
+            layer = null;
+        }
 
         @Override
         public int getColumnType(ExpressionNode literal) {

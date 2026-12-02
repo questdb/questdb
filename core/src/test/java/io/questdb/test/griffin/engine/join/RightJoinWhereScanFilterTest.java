@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
@@ -105,7 +106,9 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     BindVarTuple.ok("DOUBLE -1e300", "count\n6\n", s -> s.setDouble(0, -1e300)),
                     BindVarTuple.ok("DOUBLE NaN", "count\n0\n", s -> s.setDouble(0, Double.NaN))
             );
-            assertBindCounts(sql, true,
+            // A STRING bind variable against an INT column can throw ImplicitCastException at runtime
+            // for an unparseable value, so Conditional Filter guards the scan copy at open time.
+            assertConditionalBindCounts(sql,
                     BindVarTuple.ok("STRING 0", "count\n6\n", s -> s.setStr(0, "0")),
                     BindVarTuple.ok("STRING NULL", "count\n0\n", s -> s.setStr(0, null))
             );
@@ -125,14 +128,20 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     BindVarTuple.ok("2", "count\n3\n", s -> s.setInt(0, 2)),
                     BindVarTuple.ok("NULL again", "count\n4\n", s -> s.setInt(0, Numbers.INT_NULL))
             );
-            // ts > $1 is false on a NULL ts whatever the value: r2 and r3 three times each
+            // ts > $1 with a typed TIMESTAMP bind is unconditionally null-rejecting; with a STRING bind
+            // an unparseable value can throw ImplicitCastException, so Conditional Filter guards the
+            // Interval forward scan at open time.
             assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts > $1", true,
+                    BindVarTuple.ok("01:30", "count\n6\n", s -> s.setTimestamp(0, 1_704_418_200_000_000L)),
+                    BindVarTuple.ok("NULL", "count\n0\n", s -> s.setTimestamp(0, Numbers.LONG_NULL))
+            );
+            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts > $1",
                     BindVarTuple.ok("01:30", "count\n6\n", s -> s.setStr(0, "2024-01-05T01:30:00.000000Z")),
                     BindVarTuple.ok("NULL", "count\n0\n", s -> s.setStr(0, null))
             );
-            // ts < $2 rejects the NULL row, so ts >= $1 is copied with it: r1, r2 and r3 twice each.
-            // With a NULL $1, ts >= $1 fails every real row and ts < $2 every NULL row.
-            assertBindCounts("SELECT count(*) " + X_JOINS + " WHERE t0.ts >= $1 AND t0.ts < $2", true,
+            // ts >= $1 AND ts < $2 with STRING binds: Conditional Filter guards the scan copy and still
+            // runs Interval forward scan when the bounds parse.
+            assertConditionalBindCounts("SELECT count(*) " + X_JOINS + " WHERE t0.ts >= $1 AND t0.ts < $2",
                     BindVarTuple.ok("day", "count\n6\n", s -> {
                         s.setStr(0, "2024-01-05");
                         s.setStr(1, "2024-01-06");
@@ -169,8 +178,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                         s.setStr(1, null);
                     })
             );
-            // ts < $1 rejects the NULL row and takes c != 1 along: r2 and r3 three times each
-            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.c != 1 AND t0.ts < $1", true,
+            // ts < $1 with a STRING bind takes c != 1 along under Conditional Filter: r2 and r3 three times each
+            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.c != 1 AND t0.ts < $1",
                     BindVarTuple.ok("2024-01-06", "count\n6\n", s -> s.setStr(0, "2024-01-06")),
                     BindVarTuple.ok("NULL", "count\n0\n", s -> s.setStr(0, null))
             );
@@ -1730,6 +1739,134 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testThrowingStringConversionInequalityNotSwallowed() throws Exception {
+        // Strict < / > predicates whose opposite operand can throw ImplicitCastException on
+        // NULL-extended rows (STRING/VARCHAR binds against numeric/temporal/IPv4 columns,
+        // string-returning runtime or constant functions like cast(now() as string)/concat/to_str/lower,
+        // nested throwing casts such as 1 + $1 or explicit cast($1 as decimal), E'...' escape literals,
+        // and out-of-range microsecond timestamps against TIMESTAMP_NS) must not downgrade RIGHT/FULL
+        // joins and silently return 0 rows.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a_empty (k INT, x INT, l LONG, f FLOAT, dbl DOUBLE, ts TIMESTAMP, ts_ns TIMESTAMP_NS, d DATE, ip IPv4, dec DECIMAL(10, 2), s VARCHAR)");
+            execute("CREATE TABLE a_unmatched (k INT, x INT, ts TIMESTAMP, s VARCHAR)");
+            execute("INSERT INTO a_unmatched VALUES (99, 10, '2024-01-01T00:00:00.000000Z', '10')");
+            execute("CREATE TABLE a_ts (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a_ts VALUES (99, 10, '2024-01-01T00:00:00.000000Z')");
+            execute("CREATE TABLE b (k INT)");
+            execute("INSERT INTO b VALUES (2)");
+            execute("CREATE TABLE b_empty (k INT)");
+
+            // STRING and VARCHAR bind variables on empty left table (RIGHT and FULL)
+            for (boolean useVarchar : new boolean[]{false, true}) {
+                bindVariableService.clear();
+                if (useVarchar) {
+                    bindVariableService.setVarchar(0, new Utf8String("not_a_number"));
+                } else {
+                    bindVariableService.setStr(0, "not_a_number");
+                }
+                for (String sql : new String[]{
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < $1",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x > $1",
+                        "SELECT a.k, b.k FROM a_empty a FULL JOIN b ON a.k = b.k WHERE a.x < $1",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE (a.x + 0) < $1",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < (1 + $1)",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.l < $1",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.f < $1",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.dbl < $1",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.ts < $1",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.d < $1",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.ip < $1",
+                        "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.dec < cast($1 as decimal(10, 2))",
+                        "SELECT a.k, b.k FROM a_ts a RIGHT JOIN b ON a.k = b.k WHERE a.x < $1 AND a.k != 99"
+                }) {
+                    assertThrowsImplicitCast(sql);
+                }
+            }
+
+            // Cached plan compiled with a valid STRING bind must still throw when rebound to an invalid string
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "100");
+            try (RecordCursorFactory factory = select("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < $1")) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "not_a_number");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // force evaluation
+                    }
+                    Assert.fail("Expected ImplicitCastException after rebind to unparseable STRING");
+                } catch (ImplicitCastException expected) {
+                    // expected
+                }
+            }
+
+            // Explicit throwing cast from CHAR bind variable and out-of-range TIMESTAMP against TIMESTAMP_NS
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'x');
+            assertThrowsImplicitCast("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < cast($1 as int)");
+
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, 253_402_214_400_000_000L); // 9999-12-31 microsecond timestamp
+            assertThrowsImplicitCast("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.ts_ns < $1");
+
+            // Runtime & constant string-returning functions (cast(now() as string), concat, to_str, lower)
+            // and Postgres E'...' escape string literals: must throw even with non-empty a_unmatched.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "not_a_number");
+            for (String sql : new String[]{
+                    "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < E'not_a_number'",
+                    "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < cast(now() as string)",
+                    "SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.x < cast(now() as string)",
+                    "SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.x < cast(now() as varchar)",
+                    "SELECT a.k, b.k FROM a_empty a FULL JOIN b ON a.k = b.k WHERE a.x < cast(now() as string)",
+                    "SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.x < concat('x', cast(now() as string))",
+                    "SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.x < concat('x', $1)",
+                    "SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.x < to_str(now(), 'yyyy-MM-dd')",
+                    "SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.x < lower(cast(now() as string))",
+                    "SELECT a.k, b.k FROM a_unmatched a RIGHT JOIN b ON a.k = b.k WHERE a.ts < concat('bad_', cast(now() as string))",
+                    "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < concat('a', 'b')",
+                    "SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < to_str(0::timestamp, 'yyyy-MM-dd')"
+            }) {
+                assertThrowsImplicitCast(sql);
+            }
+
+            // Empty right table with unparseable bind must still return 0 rows without throwing
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "not_a_number");
+            assertQuery("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b_empty b ON a.k = b.k WHERE a.x < $1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("k\tk1\n");
+
+            // Safe controls still downgrade to Hash Join Light unconditionally (no Conditional Filter)
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "not_a_number");
+            assertQuery("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.s < $1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .withPlanNotContaining("Conditional Filter")
+                    .returns("k\tk1\n");
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 100);
+            assertQuery("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < $1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .withPlanNotContaining("Conditional Filter")
+                    .returns("k\tk1\n");
+            assertQuery("SELECT a.k, b.k FROM a_empty a RIGHT JOIN b ON a.k = b.k WHERE a.x < a.s")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .withPlanNotContaining("Conditional Filter")
+                    .returns("k\tk1\n");
+        });
+    }
+
+    @Test
     public void testUnstableConjunctNotCopiedNextToNullRejecting() throws Exception {
         // c = 1 rejects the NULL row and filters the t0 scan; rnd_int() changes per call, so its
         // conjunct stays above the join only
@@ -1843,16 +1980,26 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 new TypeCase("x > $1", true, false, ScanFilterMode.CONDITIONAL, s -> s.setChar(0, '0'))
         );
         for (String timestampType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+            final boolean isNano = "TIMESTAMP_NS".equals(timestampType);
             assertTypeCases(column, timestampType, "'2024-01-05T01:00:00.000000Z'",
                     typeCase("x = '2024-01-05T01:00:00.000000Z'", true, false),
                     typeCase("x IN '2024-01-05'", true, false),
                     typeCase("x BETWEEN '2024-01-05' AND '2024-01-06'", true, false),
-                    typeCase("x > $1", true, false, s -> s.setStr(0, "2024-01-01"))
+                    // Typed same-precision timestamp bind stays unconditional; STRING bind is runtime-guarded
+                    typeCase("x > $1", true, false, s -> {
+                        if (isNano) {
+                            s.setTimestampNano(0, 1_704_067_200_000_000_000L);
+                        } else {
+                            s.setTimestamp(0, 1_704_067_200_000_000L);
+                        }
+                    }),
+                    new TypeCase("x > $1", true, false, ScanFilterMode.CONDITIONAL, s -> s.setStr(0, "2024-01-01"))
             );
         }
         assertTypeCases(column, "DATE", "'2024-01-05T01:00:00.000Z'",
                 typeCase("x = '2024-01-05T01:00:00.000Z'", true, false),
-                typeCase("x > $1", true, false, s -> s.setStr(0, "2024-01-01"))
+                typeCase("x > $1", true, false, s -> s.setDate(0, 1_704_067_200_000L)),
+                new TypeCase("x > $1", true, false, ScanFilterMode.CONDITIONAL, s -> s.setStr(0, "2024-01-01"))
         );
         for (String decimalType : new String[]{"DECIMAL(18, 2)", "DECIMAL(38, 10)"}) {
             assertTypeCases(column, decimalType, "1.25m",
@@ -1877,7 +2024,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         assertTypeCases(column, "IPv4", "'1.2.3.4'",
                 typeCase("x = '1.2.3.4'", true, false),
                 typeCase("x <<= '1.2.3.0/24'", true, false),
-                typeCase("x > $1", true, false, s -> s.setStr(0, "0.0.0.1"))
+                new TypeCase("x > $1", true, false, ScanFilterMode.CONDITIONAL, s -> s.setStr(0, "0.0.0.1"))
         );
         assertTypeCases(column, "LONG256", "'0x01'",
                 typeCase("x = '0x01'", true, false),
@@ -2021,6 +2168,17 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 Assert.assertFalse(sql + '\n' + belowJoin, belowJoin.contains("Conditional Filter"));
             }
             case CONDITIONAL -> Assert.assertTrue(sql + '\n' + belowJoin, belowJoin.contains("Conditional Filter"));
+        }
+    }
+
+    private void assertThrowsImplicitCast(String sql) throws SqlException {
+        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            while (cursor.hasNext()) {
+                // force evaluation
+            }
+            Assert.fail("Expected ImplicitCastException for: " + sql);
+        } catch (ImplicitCastException expected) {
+            // expected
         }
     }
 

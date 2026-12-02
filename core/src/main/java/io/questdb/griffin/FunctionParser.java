@@ -175,6 +175,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     private SqlExecutionRequirements deferredViewMetadataRequirements;
     private int executionRequirementPosition = -1;
     private boolean hasRuntimeConst;
+    private boolean hasThrowingConversion;
     private String lastFunctionFactorySignature;
     private RecordMetadata metadata;
     private SqlCodeGenerator sqlCodeGenerator;
@@ -297,6 +298,17 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
      */
     public String getLastFunctionFactorySignature() {
         return lastFunctionFactorySignature;
+    }
+
+    /**
+     * Reports whether the most recent {@link #parseFunction} call bound any node through an
+     * implicit conversion or explicit cast that can throw {@code ImplicitCastException} at runtime
+     * (for example widening {@code CHAR}/{@code STRING}/{@code VARCHAR}/{@code SYMBOL} to a
+     * numeric, temporal, {@code IPv4}, or {@code LONG256} operand, widening {@code TIMESTAMP} to
+     * {@code TIMESTAMP_NS}, or casting into/out of {@code DECIMAL}).
+     */
+    boolean hasThrowingConversion() {
+        return hasThrowingConversion;
     }
 
     public Function createBindVariable(SqlExecutionContext sqlExecutionContext, int position, CharSequence name, int expressionType) throws SqlException {
@@ -423,7 +435,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         final int functionDepth = functionStack.size();
         final int positionDepth = positionStack.size();
         final boolean prevHasRuntimeConst = this.hasRuntimeConst;
+        final boolean prevHasThrowingConversion = this.hasThrowingConversion;
         this.hasRuntimeConst = false;
+        this.hasThrowingConversion = false;
 
         if (this.metadata != null) {
             metadataStack.push(this.metadata);
@@ -458,6 +472,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             return function;
         } finally {
             this.hasRuntimeConst = prevHasRuntimeConst;
+            if (functionDepth > 0) {
+                this.hasThrowingConversion |= prevHasThrowingConversion;
+            }
             if (metadataStack.isEmpty()) {
                 this.metadata = null;
             } else {
@@ -1586,11 +1603,25 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             }
         }
 
+        final boolean isCast = SqlKeywords.isCastKeyword(node.token);
+        if (isCast && argCount == 2) {
+            final Function castArg = args.getQuick(0);
+            if (!castArg.isConstant() && isThrowingExplicitCast(castArg.getType(), args.getQuick(1).getType())) {
+                hasThrowingConversion = true;
+            }
+        }
         for (int k = 0; k < candidateSigArgCount; k++) {
             final Function arg = args.getQuick(k);
             final int sigArgType = candidateDescriptor.getArgTypeWithFlags(k);
             final short sigArgTypeTag = FunctionFactoryDescriptor.toTypeTag(sigArgType);
             final short argTypeTag = ColumnType.tagOf(arg.getType());
+
+            if (!isCast
+                    && argTypeTag != sigArgTypeTag
+                    && argTypeTag != ColumnType.NULL
+                    && isThrowingImplicitArgConversion(arg.getType(), sigArgTypeTag, arg.isConstant())) {
+                hasThrowingConversion = true;
+            }
 
             if (isUntypedEmptyArrayLiteral(arg) && FunctionFactoryDescriptor.isArray(sigArgType)) {
                 // type the ARRAY[] literal the same way ARRAY[]::DOUBLE[] does
@@ -1652,7 +1683,78 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             Misc.freeObjList(args, ex);
             throw ex;
         }
-        return checkAndCreateFunction(candidate, args, argPositions, node, configuration);
+        if (argCount == 2 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
+            final Function a0 = args.getQuick(0);
+            final Function a1 = args.getQuick(1);
+            final int t0 = a0.getType();
+            final int t1 = a1.getType();
+            if ((t0 == ColumnType.IPv4 && ColumnType.isSymbolOrStringOrVarchar(t1) && !a1.isConstant())
+                    || (t1 == ColumnType.IPv4 && ColumnType.isSymbolOrStringOrVarchar(t0) && !a0.isConstant())
+                    || (ColumnType.isTimestampNano(t0) && ColumnType.isTimestampMicro(t1))
+                    || (ColumnType.isTimestampNano(t1) && ColumnType.isTimestampMicro(t0))) {
+                hasThrowingConversion = true;
+            }
+        }
+        boolean varArgHasChar = false;
+        boolean varArgHasStringy = false;
+        boolean varArgHasTimestampMicro = false;
+        if (candidateSigVarArg && candidateSigArgCount < argCount) {
+            for (int k = candidateSigArgCount; k < argCount; k++) {
+                final int argType = args.getQuick(k).getType();
+                if (ColumnType.isChar(argType)) {
+                    varArgHasChar = true;
+                } else if (ColumnType.isSymbolOrStringOrVarchar(argType)) {
+                    varArgHasStringy = true;
+                } else if (ColumnType.isTimestampMicro(argType)) {
+                    varArgHasTimestampMicro = true;
+                }
+            }
+        }
+        final Function result = checkAndCreateFunction(candidate, args, argPositions, node, configuration);
+        if (result != null && !result.isConstant() && (varArgHasChar || varArgHasStringy || varArgHasTimestampMicro)) {
+            final int resultType = result.getType();
+            if ((varArgHasChar && SqlOptimiser.isThrowingInequalityOtherType(resultType, ColumnType.CHAR))
+                    || (varArgHasStringy && SqlOptimiser.isThrowingInequalityOtherType(resultType, ColumnType.STRING))
+                    || (varArgHasTimestampMicro && ColumnType.isTimestampNano(resultType))) {
+                hasThrowingConversion = true;
+            }
+        }
+        return result;
+    }
+
+    private static boolean isThrowingExplicitCast(int fromType, int toType) {
+        if (fromType == toType || fromType == ColumnType.NULL) {
+            return false;
+        }
+        if (ColumnType.isChar(fromType)) {
+            return !ColumnType.isChar(toType) && !ColumnType.isSymbolOrStringOrVarchar(toType);
+        }
+        if (ColumnType.isDecimal(fromType) || ColumnType.isDecimal(toType)) {
+            return true;
+        }
+        return ColumnType.isTimestampMicro(fromType) && ColumnType.isTimestampNano(toType);
+    }
+
+    private static boolean isThrowingImplicitArgConversion(int argType, short sigArgTypeTag, boolean isConstant) {
+        final short argTypeTag = ColumnType.tagOf(argType);
+        if (argTypeTag == ColumnType.CHAR) {
+            return sigArgTypeTag != ColumnType.STRING
+                    && sigArgTypeTag != ColumnType.VARCHAR
+                    && sigArgTypeTag != ColumnType.SYMBOL
+                    && sigArgTypeTag != ColumnType.CHAR;
+        }
+        if (ColumnType.isSymbolOrStringOrVarchar(argType)) {
+            return switch (sigArgTypeTag) {
+                case ColumnType.TIMESTAMP, ColumnType.DATE -> !isConstant;
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG,
+                        ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DECIMAL,
+                        ColumnType.IPv4, ColumnType.LONG256, ColumnType.UUID,
+                        ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                        ColumnType.GEOLONG, ColumnType.GEOHASH, ColumnType.CHAR -> true;
+                default -> false;
+            };
+        }
+        return false;
     }
 
     @Nullable

@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
@@ -894,6 +895,127 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery(sql)
                     .noLeakCheck()
                     .assertsPlanContaining("Hash Right Outer Join");
+        });
+    }
+
+    @Test
+    public void testThrowingStringConversionAndCompoundLhsDoNotReduce() throws Exception {
+        // Compound LHS expressions (e.g. (a.x + 0) < b.s or o.s), STRING/VARCHAR binds,
+        // string-returning functions (cast(now() as string), concat, to_str), nested throwing
+        // conversions (b.k + b.s), and E'...' escape literals must not reduce LATERAL RIGHT/FULL
+        // joins to INNER joins and silently return 0 or partial rows instead of throwing.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT, s VARCHAR)");
+            execute("INSERT INTO o VALUES (1, 'not_a_number')");
+            execute("CREATE TABLE a_empty (k INT, x INT)");
+            execute("CREATE TABLE a_unmatched (k INT, x INT)");
+            execute("INSERT INTO a_unmatched VALUES (99, 10)");
+            execute("CREATE TABLE a_matched (k INT, x INT)");
+            execute("INSERT INTO a_matched VALUES (1, 5)");
+            execute("CREATE TABLE b (k INT, x INT, y INT, s VARCHAR, ts TIMESTAMP)");
+            execute("INSERT INTO b VALUES (1, 1, 10, '10', '2024-01-01T00:00:00.000000Z'), (2, 2, 20, 'not_a_number', '2024-01-02T00:00:00.000000Z')");
+            execute("CREATE TABLE b_single (k INT, x INT, y INT, s VARCHAR, ts TIMESTAMP)");
+            execute("INSERT INTO b_single VALUES (2, 2, 20, 'not_a_number', '2024-01-02T00:00:00.000000Z')");
+
+            final String[] throwingQueries = {
+                    // Matched row (1, 5) satisfies (5 + 0) < '10', while unmatched b row (2, 'not_a_number')
+                    // must throw rather than silently returning partial row (1, 1, 1)
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_matched a RIGHT JOIN b ON a.k = b.k AND a.k = o.k WHERE (a.x + 0) < b.s"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_empty a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE (a.x + 0) < b.s"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_unmatched a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE (a.x + 0) < b.s"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_unmatched a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE (a.x + 0) < o.s"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_empty a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE a.x < cast(now() as string)"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_unmatched a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE a.x < concat(b.k, 'x')"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_unmatched a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE a.x < to_str(b.ts, 'yyyy-MM-dd')"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_unmatched a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE a.x < (b.k + b.s)"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_empty a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE a.x < E'not_a_number'"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_unmatched a FULL JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE (a.x + 0) < b.s AND (b.x + 0) < o.s"
+                            + ") j"
+            };
+            for (String sql : throwingQueries) {
+                try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // force evaluation
+                    }
+                    Assert.fail("Expected ImplicitCastException for: " + sql);
+                } catch (ImplicitCastException expected) {
+                    // expected on NULL-extended row
+                }
+            }
+
+            // STRING and VARCHAR bind variables inside LATERAL RIGHT JOIN
+            for (boolean useVarchar : new boolean[]{false, true}) {
+                bindVariableService.clear();
+                if (useVarchar) {
+                    bindVariableService.setVarchar(0, new Utf8String("not_a_number"));
+                } else {
+                    bindVariableService.setStr(0, "not_a_number");
+                }
+                for (String sql : new String[]{
+                        "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                                + "SELECT a.k ak, b.k bk FROM a_empty a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE a.x < $1"
+                                + ") j",
+                        "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                                + "SELECT a.k ak, b.k bk FROM a_empty a RIGHT JOIN b_single b ON a.k = b.k AND a.k = o.k WHERE (a.x + 0) < $1"
+                                + ") j"
+                }) {
+                    try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // force evaluation
+                        }
+                        Assert.fail("Expected ImplicitCastException for bind query: " + sql);
+                    } catch (ImplicitCastException expected) {
+                        // expected
+                    }
+                }
+            }
+
+            // Safe compound LHS / RHS expressions still reduce LATERAL RIGHT JOIN to INNER JOIN
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 100);
+            for (String sql : new String[]{
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_matched a RIGHT JOIN b ON a.k = b.k AND a.k = o.k WHERE (a.x + 0) < b.y"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_matched a RIGHT JOIN b ON a.k = b.k AND a.k = o.k WHERE (a.x + 0) < (b.y - 1)"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_matched a RIGHT JOIN b ON a.k = b.k AND a.k = o.k WHERE a.x < length(b.s) + 10"
+                            + ") j",
+                    "SELECT o.k, j.ak, j.bk FROM o CROSS JOIN LATERAL ("
+                            + "SELECT a.k ak, b.k bk FROM a_matched a RIGHT JOIN b ON a.k = b.k AND a.k = o.k WHERE (a.x + 0) < $1"
+                            + ") j"
+            }) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanNotContaining(OUTER_JOINS)
+                        .returns("""
+                                k\tak\tbk
+                                1\t1\t1
+                                """);
+            }
         });
     }
 

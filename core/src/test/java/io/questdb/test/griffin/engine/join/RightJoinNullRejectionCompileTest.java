@@ -771,6 +771,36 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testThrowingInequalityParseBudgetAndScratchCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                // Bare column vs runtime-constant function reuses the single parse from
+                // checkStableColumnFreeExpression() with zero extra null-probe parses.
+                for (String sql : new String[]{
+                        "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ts > dateadd('d', -1, now())",
+                        "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x < cast(now() as string)",
+                        "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x < to_str(now(), 'yyyy-MM-dd')"
+                }) {
+                    final long parsesBefore = compiler.getNullProbeFunctionParsesForTesting();
+                    Misc.free(compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.assertEquals(sql, 1, compiler.getNullProbeFunctionParsesForTesting() - parsesBefore);
+                    compiler.clear();
+                    Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+                }
+
+                // Multi-table cross-column inequality also leaves zero scratch references after clear().
+                Misc.free(compiler.compile(
+                        "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id > 0 INNER JOIN b c ON c.id = a.id AND c.id = b.id WHERE a.x < concat(b.k, 'x')",
+                        sqlExecutionContext
+                ).getRecordCursorFactory());
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+            }
+        });
+    }
+
     private static String buildLeftOrQuery(int depth, boolean nonRejecting) {
         final StringBuilder sb = new StringBuilder(
                 "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE "
