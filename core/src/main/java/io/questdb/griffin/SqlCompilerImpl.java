@@ -2871,86 +2871,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     .put(viewToken.getTableName())
                     .put(']');
         }
-        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
-        // True while replaceViewDefinition() runs. A failure there is a storage failure, not a compile error,
-        // so it reaches the caller unchanged: a failed flush keeps its data-sync classification and carries
-        // no position in the view SQL.
-        boolean isWritingDefinition = false;
-        final boolean wasViewCompile = executionContext.isViewCompile();
-        executionContext.setViewCompile(true);
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            // a negative limit allows no retry
-            int remainingRetries = Math.max(0, maxRecompileAttempts);
-            for (; ; ) {
-                final long expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
-                try {
-                    // A retry must replace both the plan and the permissions collected for it.
-                    final QueryModel queryModel = compiler.generateViewExecutionModel(viewSql, executionContext, dependencies).getQueryModel();
-                    engine.getViewGraph().validateNoCycle(viewToken, queryModel);
-
-                    final Runnable barrier = viewFactoryGenerationBarrier;
-                    if (barrier != null) {
-                        barrier.run();
-                    }
-                    // A table out of date makes the loop compile the SELECT again, the dependencies included.
-                    try (RecordCursorFactory factory = compiler.generateSelectWithoutRetries(queryModel, executionContext, false)) {
-                        final RecordMetadata metadata = factory.getMetadata();
-                        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-                            final CharSequence columnName = metadata.getColumnName(i);
-                            if (!TableUtils.isValidColumnName(columnName, configuration.getMaxFileNameLength())) {
-                                throw SqlException.position(0)
-                                        .put("invalid column name [name=")
-                                        .put(columnName)
-                                        .put(", position=")
-                                        .put(i)
-                                        .put(']');
-                            }
-                        }
-                        verifyViews(queryModel.getReferencedViews());
-                    }
-
-                    if (expiryPolicyVersion == engine.getMetadataCache().getExpiryPolicyVersion()) {
-                        executionContext.getSecurityContext().authorizeAlterView(viewToken);
-                        if (!executionContext.isValidationOnly()) {
-                            isWritingDefinition = true;
-                            engine.replaceViewDefinition(viewToken, viewSql, dependencies, blockFileWriter, path);
-                            isWritingDefinition = false;
-                        }
-                        if (expiryPolicyVersion == engine.getMetadataCache().getExpiryPolicyVersion()) {
-                            compiledQuery.ofAlterView();
-                            return;
-                        }
-                    }
-                } catch (TableReferenceOutOfDateException e) {
-                    if (remainingRetries == 0) {
-                        throw SqlException.$(0, e.getFlyweightMessage());
-                    }
-                }
-
-                if (--remainingRetries < 0) {
-                    throw SqlException.position(0).put("too many row-expiry policy changes during view compilation");
-                }
-                LOG.info().$("retrying view after metadata or row-expiry policy change [view=")
-                        .$(viewToken).$(", fd=").$(executionContext.getRequestFd()).I$();
-            }
-        } catch (SqlException e) {
-            // position is reported from the view SQL, we have to adjust it
-            e.setPosition(viewSqlPosition + e.getPosition());
-            throw e;
-        } catch (CairoException e) {
-            // An authorization failure (e.g. no ALTER VIEW permission) must keep its identity so the
-            // caller reports it as forbidden, and a failure while writing the definition must keep its
-            // storage classification. Rewrapping either as a SqlException would downgrade it to a
-            // generic SQL error, so re-throw it unchanged. Only genuine compile errors get the view SQL
-            // position adjustment.
-            if (e.isAuthorizationError() || isWritingDefinition) {
-                throw e;
-            }
-            // position is reported from the view SQL, we have to adjust it
-            throw SqlException.$(viewSqlPosition + e.getPosition(), e.getFlyweightMessage());
-        } finally {
-            executionContext.setViewCompile(wasViewCompile);
-        }
+        replaceViewDefinition(executionContext, viewToken, viewSql, viewSqlPosition, true);
+        compiledQuery.ofAlterView();
     }
 
     // Writes the columns a passthrough view's top-level wildcard expands to now, which are the view's columns,
@@ -4531,14 +4453,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 } else {
                     // A table out of date reaches executeCreateView(), which compiles the SELECT again, its dependency
                     // map included.
-                    final RecordCursorFactory factory = generateSelectWithoutRetries(queryModel, executionContext, false);
-                    try {
-                        verifyViews(queryModel.getReferencedViews());
-                    } catch (Throwable th) {
-                        Misc.free(factory, th);
-                        throw th;
-                    }
-                    compiledQuery.ofSelect(factory, cacheable);
+                    compiledQuery.ofSelect(generateViewSelect(this, queryModel, executionContext), cacheable);
                 }
             } catch (SqlException e) {
                 e.setPosition(e.getPosition() + selectTextPosition);
@@ -6777,11 +6692,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     );
                     viewToken = viewDefinition.getViewToken();
                     if (expiryPolicyVersion != engine.getMetadataCache().getExpiryPolicyVersion()) {
-                        refreshViewDefinitionAfterExpiryPolicyChange(
+                        // the definition the view keeps is the one the policy in force compiles
+                        replaceViewDefinition(
+                                executionContext,
+                                viewToken,
                                 createTableOp.getSelectText(),
                                 createTableOp.getSelectTextPosition(),
-                                executionContext,
-                                viewToken
+                                false
                         );
                     }
 
@@ -7157,19 +7074,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return factory;
     }
 
-    // Finds out of date a view the SELECT of a view statement expanded that has changed since, as the plan of the SELECT
-    // finds it as it opens, see StaleViewCheckFactory, so the statement compiles the SELECT again, the dependencies of
-    // the view included. The view statements open no cursor of the plan, whose open would do work in proportion to the
-    // data, such as running the sub-query of an IN filter. The compile of the SELECT has checked the principal's reads of
-    // what each scan of the plan reads, see authorizeViewDefinitionReads(). A source that checks the reader as its cursor
-    // opens, such as an admin-only function, checks every reader of the view.
-    private void verifyViews(ObjList<ViewDefinition> views) {
-        for (int i = 0, n = views.size(); i < n; i++) {
-            final ViewDefinition view = views.getQuick(i);
-            engine.verifyViewToken(view.getViewToken(), view.getSeqTxn());
-        }
-    }
-
     private RecordCursorFactory generateUpdateFactory(
             TableToken tableToken,
             @Transient QueryModel updateQueryModel,
@@ -7189,6 +7093,28 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             updateToDataCursorFactory.close();
             throw th;
         }
+    }
+
+    // Generates with the compiler the plan of the SELECT of a view statement, which the compiler has compiled, and finds
+    // out of date a view the SELECT expanded that has changed since, as the plan of the SELECT finds it as it opens, see
+    // StaleViewCheckFactory.verifyViews(), so the statement compiles the SELECT again, the dependencies of the view
+    // included. The view statements open no cursor of the plan, whose open would do work in proportion to the data, such
+    // as running the sub-query of an IN filter. The compile of the SELECT has checked the principal's reads of what the
+    // plan scans, see authorizeViewDefinitionReads(). A source that checks the reader as its cursor opens, such as an
+    // admin-only function, checks every reader of the view. The caller closes the factory.
+    private RecordCursorFactory generateViewSelect(
+            SqlCompiler compiler,
+            QueryModel queryModel,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final RecordCursorFactory factory = compiler.generateSelectWithoutRetries(queryModel, executionContext, false);
+        try {
+            StaleViewCheckFactory.verifyViews(engine, queryModel.getReferencedViews());
+        } catch (Throwable th) {
+            Misc.free(factory, th);
+            throw th;
+        }
+        return factory;
     }
 
     private int getNextValidTokenPosition() throws SqlException {
@@ -7571,44 +7497,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         alterTableSuspend(tableNamePosition, tableToken, errorTag, errorMessage, executionContext);
     }
 
-    private void refreshViewDefinitionAfterExpiryPolicyChange(
-            String viewSql,
-            int viewSqlPosition,
-            SqlExecutionContext executionContext,
-            TableToken viewToken
-    ) throws SqlException {
-        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            // a negative limit allows no retry
-            int remainingRetries = Math.max(0, maxRecompileAttempts);
-            for (; ; ) {
-                final long expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
-                try {
-                    // the same dependencies CREATE VIEW records, which the definition it replaces holds
-                    final QueryModel queryModel = compiler.generateViewExecutionModel(viewSql, executionContext, dependencies).getQueryModel();
-                    engine.getViewGraph().validateNoCycle(viewToken, queryModel);
-                    // A table out of date makes the loop compile the SELECT again, the dependencies included.
-                    try (RecordCursorFactory ignored = compiler.generateSelectWithoutRetries(queryModel, executionContext, false)) {
-                        verifyViews(queryModel.getReferencedViews());
-                    }
-                    if (expiryPolicyVersion == engine.getMetadataCache().getExpiryPolicyVersion()) {
-                        engine.replaceViewDefinition(viewToken, viewSql, dependencies, blockFileWriter, path);
-                        if (expiryPolicyVersion == engine.getMetadataCache().getExpiryPolicyVersion()) {
-                            return;
-                        }
-                    }
-                } catch (TableReferenceOutOfDateException e) {
-                    if (remainingRetries == 0) {
-                        throw SqlException.$(viewSqlPosition, e.getFlyweightMessage());
-                    }
-                }
-                if (--remainingRetries < 0) {
-                    throw SqlException.position(viewSqlPosition).put("too many row-expiry policy changes during view compilation");
-                }
-            }
-        }
-    }
-
     /**
      * Rejects, before WAL submission, CONVERT PARTITION or DETACH PARTITION of a delta-active
      * partition, DETACH PARTITION of a read-only one, soft links included, and CONVERT PARTITION
@@ -7669,6 +7557,100 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // A table the principal may not see fails exactly like a missing one, before the statement reads
     // any of its metadata, e.g. validates the column names of an INSERT against it. ALTER TABLE uses
     // tableExistsOrFailForWal(), which also lets WAL recovery name such a table.
+    /**
+     * Compiles the SELECT of the definition of the existing view {@code viewToken} with a compiler of its own, and
+     * replaces the view's definition with it and the dependencies the compile collects, see
+     * {@link SqlCompiler#generateViewExecutionModel}. Compiles it again while a table the plan reads changes under the
+     * compile, or the row-expiry policy epoch moves, so the definition is the one the policy in force compiles. ALTER
+     * VIEW, with {@code isAlterView}, checks that the principal may alter the view; CREATE VIEW, without, replaces the
+     * definition it recorded as the epoch moved. Reports a compile error at its position in the statement, which is the
+     * position of the SELECT, {@code viewSqlPosition}, plus that in the SELECT.
+     */
+    private void replaceViewDefinition(
+            SqlExecutionContext executionContext,
+            TableToken viewToken,
+            String viewSql,
+            int viewSqlPosition,
+            boolean isAlterView
+    ) throws SqlException {
+        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
+        // True while replaceViewDefinition() of the engine runs. A failure there is a storage failure, not a compile
+        // error, so it reaches the caller unchanged: a failed flush keeps its data-sync classification and carries no
+        // position in the view SQL.
+        boolean isWritingDefinition = false;
+        final boolean wasViewCompile = executionContext.isViewCompile();
+        executionContext.setViewCompile(true);
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            // a negative limit allows no retry
+            int remainingRetries = Math.max(0, maxRecompileAttempts);
+            for (; ; ) {
+                final long expiryPolicyVersion = engine.getMetadataCache().getExpiryPolicyVersion();
+                try {
+                    // A retry must replace both the plan and the dependencies collected for it.
+                    final QueryModel queryModel = compiler.generateViewExecutionModel(viewSql, executionContext, dependencies).getQueryModel();
+                    engine.getViewGraph().validateNoCycle(viewToken, queryModel);
+                    runViewFactoryGenerationBarrier();
+                    // A table out of date makes the loop compile the SELECT again, the dependencies included.
+                    try (RecordCursorFactory factory = generateViewSelect(compiler, queryModel, executionContext)) {
+                        final RecordMetadata metadata = factory.getMetadata();
+                        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                            final CharSequence columnName = metadata.getColumnName(i);
+                            if (!TableUtils.isValidColumnName(columnName, configuration.getMaxFileNameLength())) {
+                                throw SqlException.position(0)
+                                        .put("invalid column name [name=")
+                                        .put(columnName)
+                                        .put(", position=")
+                                        .put(i)
+                                        .put(']');
+                            }
+                        }
+                    }
+
+                    if (expiryPolicyVersion == engine.getMetadataCache().getExpiryPolicyVersion()) {
+                        if (isAlterView) {
+                            executionContext.getSecurityContext().authorizeAlterView(viewToken);
+                        }
+                        if (!executionContext.isValidationOnly()) {
+                            isWritingDefinition = true;
+                            engine.replaceViewDefinition(viewToken, viewSql, dependencies, blockFileWriter, path);
+                            isWritingDefinition = false;
+                        }
+                        if (expiryPolicyVersion == engine.getMetadataCache().getExpiryPolicyVersion()) {
+                            return;
+                        }
+                    }
+                } catch (TableReferenceOutOfDateException e) {
+                    if (remainingRetries == 0) {
+                        throw SqlException.$(0, e.getFlyweightMessage());
+                    }
+                }
+
+                if (--remainingRetries < 0) {
+                    throw SqlException.position(0).put("too many row-expiry policy changes during view compilation");
+                }
+                LOG.info().$("retrying view after metadata or row-expiry policy change [view=")
+                        .$(viewToken).$(", fd=").$(executionContext.getRequestFd()).I$();
+            }
+        } catch (SqlException e) {
+            // position is reported from the view SQL, we have to adjust it
+            e.setPosition(viewSqlPosition + e.getPosition());
+            throw e;
+        } catch (CairoException e) {
+            // An authorization failure (e.g. no ALTER VIEW permission) must keep its identity so the
+            // caller reports it as forbidden, and a failure while writing the definition must keep its
+            // storage classification. Rewrapping either as a SqlException would downgrade it to a
+            // generic SQL error, so re-throw it unchanged. Only genuine compile errors get the view SQL
+            // position adjustment.
+            if (e.isAuthorizationError() || isWritingDefinition) {
+                throw e;
+            }
+            // position is reported from the view SQL, we have to adjust it
+            throw SqlException.$(viewSqlPosition + e.getPosition(), e.getFlyweightMessage());
+        } finally {
+            executionContext.setViewCompile(wasViewCompile);
+        }
+    }
+
     private TableToken tableExistsOrFail(int position, CharSequence tableName, SqlExecutionContext executionContext) throws SqlException {
         if (executionContext.getTableStatus(path, tableName) != TableUtils.TABLE_EXISTS) {
             throw SqlException.tableDoesNotExist(position, tableName);

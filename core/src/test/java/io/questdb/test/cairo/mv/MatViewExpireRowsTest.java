@@ -4448,6 +4448,22 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             assertEquals("the compile must spend the whole budget and then finish", maxAttempts + 1, attempts.get());
             assertNotNull(engine.getTableTokenIfExists("v1"));
             assertQuery("SELECT k, v FROM v1 ORDER BY k").noLeakCheck().returns("k\tv\nB\t9.0\n");
+
+            // ALTER VIEW compiles its SELECT in the same loop
+            attempts.set(0);
+            SqlCompilerImpl.setViewFactoryGenerationBarrier(() -> {
+                if (attempts.getAndIncrement() < maxAttempts) {
+                    engine.getMetadataCache().publishExpiryPolicyUpdate();
+                }
+            });
+            try {
+                execute("ALTER VIEW v1 AS SELECT v, k FROM mv");
+            } finally {
+                SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
+            }
+            assertEquals("ALTER VIEW must spend the whole budget and then finish", maxAttempts + 1, attempts.get());
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM v1").noLeakCheck().returns("v\tk\n9.0\tB\n");
         });
     }
 
@@ -4474,6 +4490,70 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             }
             assertEquals("the loop must stop after the budget, not spin", maxAttempts + 1, attempts.get());
             assertNull(engine.getTableTokenIfExists("v1"));
+
+            // nor does ALTER VIEW, which keeps the definition the view has
+            execute("CREATE VIEW v1 AS SELECT k, v FROM mv");
+            attempts.set(0);
+            SqlCompilerImpl.setViewFactoryGenerationBarrier(() -> {
+                attempts.getAndIncrement();
+                engine.getMetadataCache().publishExpiryPolicyUpdate();
+            });
+            try {
+                execute("ALTER VIEW v1 AS SELECT v, k FROM mv");
+                Assert.fail("expected the retry budget of ALTER VIEW to run out");
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "too many row-expiry policy changes during view compilation");
+            } finally {
+                SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
+            }
+            assertEquals("ALTER VIEW must stop after the budget, not spin", maxAttempts + 1, attempts.get());
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM v1").noLeakCheck().returns("k\tv\nB\t9.0\n");
+        });
+    }
+
+    @Test
+    public void testViewDefinitionCompiledAgainReportsErrorsAtTheirPositionInTheStatement() throws Exception {
+        // The compile of the SELECT that CREATE VIEW runs again, when the policy epoch moves as it records the view,
+        // checks the views the SELECT expanded and reports an error at its position in the statement, as the first
+        // compile and ALTER VIEW do. The barrier alters iv as that compile generates its plan, which finds iv out of
+        // date, so the compile runs again and finds no column v in iv.
+        assertMemoryLeak(() -> {
+            createPolicedViewBase();
+            execute("CREATE VIEW iv AS (SELECT k, v FROM mv)");
+            drainWalAndMatViewQueues();
+            final AtomicInteger generationCount = new AtomicInteger();
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            final AllowAllSecurityContext securityContext = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeViewCreate() {
+                    if (isPublished.compareAndSet(false, true)) {
+                        engine.getMetadataCache().publishExpiryPolicyUpdate();
+                    }
+                }
+            };
+            SqlCompilerImpl.setViewFactoryGenerationBarrier(() -> {
+                if (generationCount.incrementAndGet() == 2) {
+                    try {
+                        execute("ALTER VIEW iv AS (SELECT k FROM mv)");
+                    } catch (SqlException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            });
+            final String ddl = "CREATE VIEW v1 AS SELECT k, v FROM iv";
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext)) {
+                execute(ddl, context);
+                Assert.fail("expected the compile after the epoch moved to find no column v in iv");
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: v");
+                assertEquals(ddl.indexOf(", v") + 2, e.getPosition());
+            } finally {
+                SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
+            }
+            Assert.assertTrue(isPublished.get());
+            // the two compiles of CREATE VIEW, and that of ALTER VIEW
+            assertEquals(3, generationCount.get());
         });
     }
 
