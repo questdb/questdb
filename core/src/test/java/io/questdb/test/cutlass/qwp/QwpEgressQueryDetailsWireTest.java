@@ -49,6 +49,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.test.TestServerMain;
@@ -117,8 +118,7 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 int capabilities = rd.i32();
                 Assert.assertEquals(QwpEgressMsgKind.CAP_QUERY_DETAILS, capabilities & QwpEgressMsgKind.CAP_QUERY_DETAILS);
                 Assert.assertEquals(QwpEgressMsgKind.CAP_QUERY_FLAGS, capabilities & QwpEgressMsgKind.CAP_QUERY_FLAGS);
-                // released clients would send this server their per-query timeouts
-                Assert.assertEquals(0, capabilities & QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
+                Assert.assertEquals(QwpEgressMsgKind.CAP_QUERY_TIMEOUT, capabilities & QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
             }
         });
     }
@@ -568,6 +568,50 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
     }
 
     @Test
+    public void testRejectedSecondRequestLeavesStreamingQueryTimeout() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startFragmented();
+                 WireConnection conn = new WireConnection(maxBatchRows(7))) {
+                // the first query, with a 500ms timeout, streams one batch, then
+                // waits for credit
+                conn.send(withTimeoutMs(QwpWireTestFixtures.buildQueryRequest(1, "SELECT x FROM long_sequence(10_000_000)", 1,
+                        QwpEgressMsgKind.QUERY_FLAG_TIMEOUT, 0, 0), 500));
+                Response r = new Response();
+                conn.readBatch(r, 1);
+                assertSequence(r.longs, 1, 7);
+
+                // a second request, without a timeout, while it waits: rejected
+                // before its flags are read
+                conn.send(QwpWireTestFixtures.buildQueryRequest(2, "SELECT x FROM long_sequence(3)", 0, 0, 0, 0));
+                QueryError rejected = conn.readResponse(2).queryError();
+                Assert.assertEquals(QwpConstants.STATUS_PARSE_ERROR, rejected.status);
+                Assert.assertEquals("Phase 1 egress supports a single in-flight query per connection", rejected.message);
+                rejected.assertEnd();
+
+                // once the 500ms have passed, the CREDIT resumes the first query
+                // into its timeout, reported as the timeout of a query that
+                // carried one
+                Os.sleep(1_000);
+                conn.send(QwpWireTestFixtures.buildCreditFrame(1, 1 << 20));
+                conn.readResponse(1, r);
+                Assert.assertEquals("no batch goes out after the timeout", 1, r.batches);
+                QueryError timedOut = r.queryError();
+                Assert.assertEquals(QwpConstants.STATUS_QUERY_TIMEOUT, timedOut.status);
+                TestUtils.assertContains(timedOut.message, "timeout, query aborted");
+                TestUtils.assertContains(timedOut.message, "timeout=500ms]");
+                timedOut.assertEnd();
+
+                // the connection stays usable
+                Response next = conn.query(3, "SELECT x FROM long_sequence(3)", 0, 0, 0);
+                assertSequence(next.longs, 1, 3);
+                ResultEnd end = next.resultEnd();
+                Assert.assertEquals(3, end.totalRows);
+                end.assertEnd();
+            }
+        });
+    }
+
+    @Test
     public void testRequestThatFailsToDecodeGetsBaselineError() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain ignored = startFragmented();
@@ -588,37 +632,6 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 QueryError next = conn.query(8, "SELECT x FROM qd_missing", QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION, 0, 0).queryError();
                 Assert.assertEquals(14, next.readPosition());
                 next.assertEnd();
-            }
-        });
-    }
-
-    /**
-     * A released c-questdb-client or Python client with a per-query timeout sets
-     * {@code QUERY_FLAG_TIMEOUT} and appends {@code timeout_ms}, but only for a
-     * server that advertises {@code CAP_QUERY_TIMEOUT}. This server does not, so
-     * those clients refuse such a query instead. Sent anyway, the reserved bit
-     * selects none of the query details: the error and the end of a result come
-     * back as the baseline frames those clients decode, with no trailer.
-     */
-    @Test
-    public void testReservedTimeoutFlagGetsBaselineFrames() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            try (TestServerMain serverMain = startFragmented();
-                 WireConnection conn = new WireConnection("")) {
-                createWindowTable(serverMain, 3);
-                final long flags = QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT;
-                conn.send(withTimeoutMs(QwpWireTestFixtures.buildQueryRequest(1, "SELECT x FROM qd_missing", 0, flags, 0, 0), 5_000));
-                QueryError error = conn.readResponse(1).queryError();
-                Assert.assertEquals(QwpConstants.STATUS_PARSE_ERROR, error.status);
-                Assert.assertEquals("[14] table does not exist [table=qd_missing]", error.message);
-                error.assertEnd();
-
-                conn.send(withTimeoutMs(QwpWireTestFixtures.buildQueryRequest(2, "SELECT x FROM qd_window", 0, flags, 0, 0), 5_000));
-                Response r = conn.readResponse(2);
-                assertSequence(r.longs, 0, 3);
-                ResultEnd end = r.resultEnd();
-                Assert.assertEquals(3, end.totalRows);
-                end.assertEnd();
             }
         });
     }
@@ -814,6 +827,36 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 Stats second = conn.query(2, "SELECT x FROM qd_window", QwpEgressMsgKind.QUERY_FLAG_STATS, 0, 0).resultEnd().readStats();
                 Assert.assertEquals(second.toString(), 0, second.compileNanos);
                 Assert.assertTrue(second.toString(), second.executeNanos > 0);
+            }
+        });
+    }
+
+    /**
+     * A released c-questdb-client or Python client with a per-query timeout sets
+     * {@code QUERY_FLAG_TIMEOUT} and appends {@code timeout_ms}, and decodes only
+     * the baseline frames. The timeout bit selects none of the query details:
+     * the error and the end of a result come back as the baseline frames, with
+     * no trailer.
+     */
+    @Test
+    public void testTimeoutFlagGetsBaselineFrames() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 WireConnection conn = new WireConnection("")) {
+                createWindowTable(serverMain, 3);
+                final long flags = QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT;
+                conn.send(withTimeoutMs(QwpWireTestFixtures.buildQueryRequest(1, "SELECT x FROM qd_missing", 0, flags, 0, 0), 5_000));
+                QueryError error = conn.readResponse(1).queryError();
+                Assert.assertEquals(QwpConstants.STATUS_PARSE_ERROR, error.status);
+                Assert.assertEquals("[14] table does not exist [table=qd_missing]", error.message);
+                error.assertEnd();
+
+                conn.send(withTimeoutMs(QwpWireTestFixtures.buildQueryRequest(2, "SELECT x FROM qd_window", 0, flags, 0, 0), 5_000));
+                Response r = conn.readResponse(2);
+                assertSequence(r.longs, 0, 3);
+                ResultEnd end = r.resultEnd();
+                Assert.assertEquals(3, end.totalRows);
+                end.assertEnd();
             }
         });
     }
