@@ -112,6 +112,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private long intervalPlanGeneration;
     private long intervalPlanGenerationCounter;
     private boolean isMetadataProbe;
+    private boolean isParallelHashJoinEnabled;
     private boolean isViewCompile;
     private boolean isViewMetadataSubquery;
     private int jitMode;
@@ -125,7 +126,6 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private int pageFrameMinRows;
     private boolean parallelFilterEnabled;
     private boolean parallelGroupByEnabled;
-    private boolean parallelHashJoinEnabled;
     private boolean parallelHashJoinGroupByEnabled;
     private boolean parallelReadParquetEnabled;
     private boolean parquetRowGroupPruningEnabled;
@@ -160,7 +160,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         jitMode = cairoConfiguration.getSqlJitMode();
         parallelFilterEnabled = cairoConfiguration.isSqlParallelFilterEnabled() && sharedQueryWorkerCount > 0;
         parallelGroupByEnabled = cairoConfiguration.isSqlParallelGroupByEnabled() && sharedQueryWorkerCount > 0;
-        parallelHashJoinEnabled = cairoConfiguration.isSqlParallelHashJoinEnabled() && sharedQueryWorkerCount > 0;
+        isParallelHashJoinEnabled = cairoConfiguration.isSqlParallelHashJoinEnabled() && sharedQueryWorkerCount > 0;
         parallelHashJoinGroupByEnabled = cairoConfiguration.isSqlParallelHashJoinGroupByEnabled();
         parallelTopKEnabled = cairoConfiguration.isSqlParallelTopKEnabled() && sharedQueryWorkerCount > 0;
         parallelHorizonJoinEnabled = cairoConfiguration.isSqlParallelHorizonJoinEnabled() && sharedQueryWorkerCount > 0;
@@ -557,7 +557,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public boolean isParallelHashJoinEnabled() {
-        return parallelHashJoinEnabled;
+        return isParallelHashJoinEnabled;
     }
 
     @Override
@@ -842,7 +842,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public void setParallelHashJoinEnabled(boolean isEnabled) {
-        this.parallelHashJoinEnabled = isEnabled;
+        this.isParallelHashJoinEnabled = isEnabled;
     }
 
     @Override

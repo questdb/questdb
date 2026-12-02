@@ -346,6 +346,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean isBrowserTlsTerminationEnabled;
     private final boolean isQueryTracingEnabled;
     private final boolean isReadOnlyInstance;
+    private final boolean isSqlParallelHashJoinEnabled;
     private final int jsonCacheLimit;
     private final int jsonCacheSize;
     private final int jsonUnnestMaxValueSize;
@@ -645,7 +646,6 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean sqlParallelFilterEnabled;
     private final double sqlParallelFilterPreTouchThreshold;
     private final boolean sqlParallelGroupByEnabled;
-    private final boolean sqlParallelHashJoinEnabled;
     private final long sqlParallelHashJoinGroupByBuildParallelMinRows;
     private final long sqlParallelHashJoinGroupByBuildRowsPerPartition;
     private final boolean sqlParallelHashJoinGroupByEnabled;
@@ -2723,7 +2723,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             if (sqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio < 0 || !Double.isFinite(sqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio)) {
                 throw new ServerConfigurationException("Configuration value for " + PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO.getPropertyPath() + " has to be a non-negative real number.");
             }
-            this.sqlParallelHashJoinEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, defaultParallelSqlEnabled);
+            this.isSqlParallelHashJoinEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, defaultParallelSqlEnabled);
             this.sqlParallelHashJoinPageFrameMaxRows = getInt(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_PAGE_FRAME_MAX_ROWS, 100_000);
             validatePageFrameRows(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_PAGE_FRAME_MAX_ROWS, sqlParallelHashJoinPageFrameMaxRows);
             // The maximum number of rows in a native probe frame of a parallel hash join.
@@ -2748,7 +2748,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.sqlParallelReadParquetEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED, defaultParallelSqlEnabled);
             if (!sqlParallelFilterEnabled && !sqlParallelGroupByEnabled && !sqlParallelHorizonJoinEnabled
                     && !sqlParallelReadParquetEnabled && !sqlParallelTopKEnabled && !sqlParallelWindowJoinEnabled
-                    && !sqlParallelHashJoinEnabled) {
+                    && !isSqlParallelHashJoinEnabled) {
                 // All type of parallel queries are disabled. Don't start the query thread pool
                 sharedWorkerPoolQueryConfiguration.sharedWorkerCount = 0;
             }
@@ -6758,7 +6758,7 @@ public class PropServerConfiguration implements ServerConfiguration {
 
         @Override
         public boolean isSqlParallelHashJoinEnabled() {
-            return sqlParallelHashJoinEnabled;
+            return isSqlParallelHashJoinEnabled;
         }
 
         @Override

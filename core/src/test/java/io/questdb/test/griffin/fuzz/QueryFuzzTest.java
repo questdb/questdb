@@ -544,7 +544,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // reduction again on toTop(), and must reproduce the first pass exactly, FLOAT and DOUBLE values
     // included. test_latched_counter() holds for its first evaluations alone, so each CASE below
     // returns one value on the first pass and another on the pass after toTop(): the check fails
-    // every difference, last-digit drift in a FLOAT or DOUBLE column included.
+    // every difference, last-digit drift in a FLOAT or DOUBLE column included. The CASEs whose
+    // branches yield the same values, or the same rows in another order, must pass the check.
     @Test
     public void testToTopReiterationRejectsFpDrift() throws Exception {
         assertMemoryLeak(() -> {
@@ -597,6 +598,27 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         "SELECT 0.3 d FROM long_sequence(2) WHERE test_latched_counter()",
                         1,
                         true
+                );
+                // A DOUBLE that both passes reproduce bit for bit, from different branches.
+                assertToTopReiteration(
+                        runner,
+                        "SELECT CASE WHEN test_latched_counter() THEN 0.1 + 0.2 ELSE 0.30000000000000004 END d FROM long_sequence(1)",
+                        1,
+                        false
+                );
+                // A FLOAT that both passes reproduce.
+                assertToTopReiteration(
+                        runner,
+                        "SELECT CASE WHEN test_latched_counter() THEN 0.3::FLOAT ELSE 0.3::FLOAT END f FROM long_sequence(1)",
+                        1,
+                        false
+                );
+                // The same rows in the reverse order: the check compares the passes' row sets.
+                assertToTopReiteration(
+                        runner,
+                        "SELECT CASE WHEN test_latched_counter() THEN x ELSE 4 - x END l FROM long_sequence(3)",
+                        3,
+                        false
                 );
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);

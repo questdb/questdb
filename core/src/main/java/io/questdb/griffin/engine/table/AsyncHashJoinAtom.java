@@ -895,8 +895,11 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
      * many pairs as the key has rows, while the stages that hand their chains to the consumer write
      * one entry per probe row, so their builds do not count.
      * Returns {@code Long.MAX_VALUE} when no such build has more rows than keys. The owner calls it
-     * once the builds are done, before the probe scan cuts its frames, so that a frame of duplicate
-     * matches leaves no rest to a serial continuation.
+     * once the builds are done, before the probe scan cuts its frames, so that a frame whose rows
+     * meet the matches the builds lead one to expect fits its task's cap. A frame still leaves the
+     * rest of its tuples to the consumer's continuation, see {@link #continueFrame}, when its rows
+     * meet more matches than that, or when the floor of 1,000 rows holds it above the rows that fit
+     * the cap, see {@code FAN_OUT_FRAME_MIN_ROWS}.
      */
     long getProbeFrameRowCap() {
         double fanOut = 1;

@@ -148,10 +148,10 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     private final long[] chainHeads;
     // The stages of those chains, ascending.
     private final int[] chainStages;
-    // Each stage's output probe, which walks its chains, and the payload reader it positions.
     // The rows that the first frame's task of an execution without a LIMIT joins, if the frame has
     // more, AsyncHashJoinRecordCursorFactory.FIRST_TASK_ROWS but for tests; see firstWindow().
     private final long firstTaskRows;
+    // Each stage's output probe, which walks its chains, and the payload reader it positions.
     private final ObjList<FrozenHashJoinBuild.Probe> outputProbes = new ObjList<>();
     private final ObjList<HashJoinPayloadSource.Reader> outputReaders = new ObjList<>();
     private final PageFrameMemoryRecord probeRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
