@@ -55,6 +55,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -67,6 +68,8 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
     // that without masking real bugs.
     private static final long CLOSE_FLUSH_TIMEOUT_MS = 300_000L;
     private static final Log LOG = LogFactory.getLog(AbstractQwpWebSocketTest.class);
+    // Factory provider of the HTTP server runInContext() starts, e.g. for the security contexts of its connections.
+    protected FactoryProvider factoryProvider = DefaultFactoryProvider.INSTANCE;
     protected int recvChunk;
     protected int sendChunk;
     protected WorkerPoolMode workerPoolMode;
@@ -202,6 +205,18 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
         }
     }
 
+    // Asserts that the first error the sender's handler saw is the retriable refusal of a block for a table that was
+    // renamed under the connection, which the client replays on a new connection.
+    protected static void assertRenameRefusal(List<SenderError> errors, String tableName) throws Exception {
+        TestUtils.assertEventually(() -> {
+            Assert.assertFalse("the server must refuse the block for the renamed table", errors.isEmpty());
+            final SenderError error = errors.get(0);
+            Assert.assertSame(SenderError.Category.WRITE_ERROR, error.getCategory());
+            Assert.assertSame(SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+            Assert.assertEquals("table is being renamed, cannot ingest [table=" + tableName + ']', error.getServerMessage());
+        });
+    }
+
     /**
      * Plain WS sender combining the legacy auto-flush tunables of
      * {@link #connectWs(int, int, int, long)} with a registered async
@@ -321,7 +336,7 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
     }
 
     private void runInContext(QwpTestContext r, int recvBufferSize, int forceRecvFragmentationChunkSize, int forceSendFragmentationChunkSize, boolean autoCreateNewColumns, SecurityContext securityContext, int sendBufferSize) throws Exception {
-        final FactoryProvider factoryProvider = securityContext == null ? null : new DefaultFactoryProvider() {
+        final FactoryProvider effectiveFactoryProvider = securityContext == null ? this.factoryProvider : new DefaultFactoryProvider() {
             @Override
             public @NotNull SecurityContextFactory getSecurityContextFactory() {
                 return (principalContext, interfaceId) -> securityContext;
@@ -342,13 +357,13 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
                 }
         ) {
             @Override
-            public FactoryProvider getFactoryProvider() {
-                return factoryProvider == null ? super.getFactoryProvider() : factoryProvider;
+            public int getBindPort() {
+                return 0;
             }
 
             @Override
-            public int getBindPort() {
-                return 0;
+            public FactoryProvider getFactoryProvider() {
+                return effectiveFactoryProvider;
             }
 
             @Override
