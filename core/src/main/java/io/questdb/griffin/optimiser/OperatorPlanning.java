@@ -83,6 +83,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import java.util.Objects;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -105,22 +106,23 @@ import org.jetbrains.annotations.Nullable;
 final class OperatorPlanning implements Mutable {
     // The parallel GROUP BY over grouping sets needs one map per set for the owner and for each worker.
     private static final int PARALLEL_GROUPING_SETS_MAP_BUDGET = 256;
-    private static final PlanVisitor SHARED_CONSUMERS = plan -> {
-        if (plan instanceof SourceReadPlan read) {
-            final AggregatePlan target = LogicalPlans.sharedReadTarget(read.getSource().getInput());
-            if (target != null) {
-                target.setSharedConsumerCount(target.getSharedConsumerCount() + 1);
-            }
-        }
-        return TreeWalk.CONTINUE;
-    };
     private static final PlanVisitor SHARED_CONSUMER_COUNTS = plan -> {
         if (plan instanceof AggregatePlan aggregate) {
             aggregate.setSharedConsumerCount(0);
+            aggregate.setSourceReadCount(0);
         }
         return TreeWalk.CONTINUE;
     };
     private final IntHashSet columnIds;
+    private final PlanVisitor sourceReads = plan -> {
+        if (plan instanceof SourceReadPlan read) {
+            final AggregatePlan target = sourceReadTarget(read);
+            if (target != null) {
+                target.setSourceReadCount(target.getSourceReadCount() + 1);
+            }
+        }
+        return TreeWalk.CONTINUE;
+    };
     private final CairoConfiguration configuration;
     private final OptimiserContext context;
     private final ObjList<JoinInput> generatedInputs = new ObjList<>();
@@ -1483,23 +1485,30 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Decides how the generator reads the rows of the source of the read, the master input that defines the outer
-     * columns of a decorrelation domain: through a shared cursor of the factory it builds for the source when that
-     * factory serves them and the generator builds it before the read in the same frame, see {@link #isGenerated};
-     * else from a factory it builds for the source's plan again when every evaluation of the plan yields the same rows
-     * and the plan holds nothing the generator builds once, see {@link LogicalPlans#isRereadable}; else through a
-     * shared cursor of a copy of the source's rows, which the join then reads too, see {@link RowCopy#SHARED}. Rejects
-     * a source the generator neither builds before the read nor builds again, and one whose rows no copy holds.
+     * columns of a decorrelation domain, which the generator builds before the read in the same frame, see
+     * {@link #isGenerated}: through a shared cursor of the factory it builds for the source when that factory serves
+     * them; else from a factory it builds for the source's plan again when every evaluation of the plan yields the same
+     * rows and the plan holds nothing the generator builds once, see {@link LogicalPlans#isRereadable}, which reads the
+     * head of the source's set operations through a shared cursor where the head serves them, see
+     * {@link SourceReadPlan#getSharedHead()}; else through a shared cursor of a copy of the source's rows, which the
+     * join then reads too, see {@link RowCopy#SHARED}. Counts each shared cursor of a GROUP BY it plans, see
+     * {@link AggregatePlan#getSharedConsumerCount()}. Rejects a source whose rows no copy holds.
      */
     private void planSourceRead(SourceReadPlan read) throws SqlException {
         final JoinInput source = read.getSource();
         final LogicalPlan input = source.getInput();
-        final boolean isGenerated = isGenerated(source);
-        if (isGenerated && PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES) {
+        assert isGenerated(source) : "source read precedes its source";
+        if (PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES) {
             read.setAlgorithm(ReadPlan.Algorithm.SHARED);
+            countSharedConsumer(LogicalPlans.sharedCursorAggregate(input));
         } else if (LogicalPlans.isRereadable(input, context.getExecutionContext().isParallelGroupByEnabled())) {
             read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
-        } else if (!isGenerated) {
-            throw new IllegalStateException("source read precedes its source");
+            final LogicalPlan head = PhysicalProperties.sharedHead(input);
+            if (head != null) {
+                read.setSharedHead(head);
+                Objects.requireNonNull(LogicalPlans.leadingOperation(input)).setHeadShared(true);
+                countSharedConsumer(LogicalPlans.sharedCursorAggregate(head));
+            }
         } else {
             final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(input);
             if (rejectedIndex >= 0) {
@@ -2226,19 +2235,41 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Records on every aggregate of the query level how many source reads of the level read it, under column
-     * projections, as their source or as the head of their source's set operations, see
-     * {@link PhysicalProperties#sharedHead}, before access path planning plans it: whether other consumers read a serial GROUP BY decides
-     * whether it serves shared cursors, see {@link PhysicalProperties#supportsSharedCursors}, which the reads then use,
-     * see {@link #planSourceRead}. {@link #planDomainRead} adds the domain reads that read it through a shared cursor.
-     * The generator builds the consumers of each one and the aggregate shares its rows with them. A statement without
-     * such a read leaves every count at zero.
+     * Records on every aggregate of the query level how many source reads of the level will read it through a shared
+     * cursor, see {@link #sourceReadTarget}, before access path planning plans it: whether other consumers read a
+     * serial GROUP BY decides whether it serves shared cursors, see {@link PhysicalProperties#supportsSharedCursors},
+     * which the reads then use, see {@link #planSourceRead}, and keeps it from streaming or fusing into a hash join.
+     * {@link #planSourceRead} and {@link #planDomainRead} count the shared cursors the generator then hands out, see
+     * {@link AggregatePlan#getSharedConsumerCount()}. A statement without such a read leaves every count at zero.
      */
     void countSharedConsumers(LogicalPlan root) {
         if (context.hasSharedSources()) {
             root.walkTopDown(SHARED_CONSUMER_COUNTS);
-            root.walkTopDown(SHARED_CONSUMERS);
+            root.walkTopDown(sourceReads);
         }
+    }
+
+    private static void countSharedConsumer(@Nullable AggregatePlan aggregate) {
+        if (aggregate != null) {
+            aggregate.setSharedConsumerCount(aggregate.getSharedConsumerCount() + 1);
+        }
+    }
+
+    /**
+     * The aggregate whose rows the source read will read through a shared cursor once {@link #planSourceRead} plans
+     * it, as far as the shape of the plan decides it: the read's source under column projections, when its factory may
+     * serve shared cursors, see {@link PlanToFactoryRules#mayServeSharedCursors}, or the head of the source's set
+     * operations, when the generator may also build the source again for the read, see {@link LogicalPlans#isRereadable},
+     * and read the head through a shared cursor. Null otherwise, as for a read of a copy of the source's rows.
+     */
+    private @Nullable AggregatePlan sourceReadTarget(SourceReadPlan read) {
+        final LogicalPlan input = read.getTarget();
+        final AggregatePlan target = LogicalPlans.sharedReadTarget(input);
+        if (target == null || !PlanToFactoryRules.mayServeSharedCursors(target)) {
+            return null;
+        }
+        return LogicalPlans.leadingBranch(input) == input
+                || LogicalPlans.isRereadable(input, context.getExecutionContext().isParallelGroupByEnabled()) ? target : null;
     }
 
     /**

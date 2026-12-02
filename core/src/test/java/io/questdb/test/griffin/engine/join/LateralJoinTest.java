@@ -8460,6 +8460,41 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralDomainReadKeepsHashJoinAggregation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (i INT, d DOUBLE)");
+            execute("CREATE TABLE b (i INT, d DOUBLE)");
+            execute("INSERT INTO a VALUES (1, 1.5), (2, 2.5)");
+            execute("INSERT INTO b VALUES (1, 10.0), (2, 20.0), (3, 30.0)");
+            // the second branch holds a LATERAL join, so the domain of l reads a copy of the rows of s, and the GROUP BY
+            // at the head of s, which no read shares, still fuses into its hash join; the head returns the largest i of
+            // a that b matches, 2, the second branch each i of a, and every d of b exceeds them all
+            assertQuery("SELECT s.n, l.c FROM (SELECT max(a.i) n, 0.0 m FROM a JOIN b ON a.i = b.i"
+                    + " UNION ALL SELECT a.i, l0.m FROM a CROSS JOIN LATERAL (SELECT max(b.d) m FROM b WHERE b.i = a.i) l0) s"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM b WHERE b.d > s.n) l ORDER BY 1")
+                    .withPlanContaining("Async Hash Join Group By")
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            n\tc
+                            1\t3
+                            2\t3
+                            2\t3
+                            """);
+            // a count of the joined rows serves no shared cursor, so no read counts it and it fuses into the hash
+            // join, whose rows the domain reads from a copy; two rows of b match a, and two values of d exceed 10
+            assertQuery("SELECT s.n, l.c FROM (SELECT count() n FROM a JOIN b ON a.i = b.i) s"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM b WHERE b.d > s.n * 5) l")
+                    .noRandomAccess()
+                    .withPlanContaining("Materialize")
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            n\tc
+                            2\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testLateralDomainCopiesInputOrderedAfterIt() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (k INT, a INT)");

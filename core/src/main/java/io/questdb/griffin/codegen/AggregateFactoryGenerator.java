@@ -869,24 +869,15 @@ public final class AggregateFactoryGenerator {
      * Reads the rows of the read's source through the columns the read pairs: through a shared cursor of the factory
      * the frame holds for the source, which the generator built before the read, or from a factory it builds for the
      * source's plan again, see {@link ReadPlan.Algorithm}. That build reads the head of the source's set
-     * operations through a shared cursor of the factory the frame holds for the head, see
-     * {@link PhysicalProperties#sharedHead}.
+     * operations through a shared cursor of the factory the frame holds for the head where operator planning records
+     * one, see {@link SourceReadPlan#getSharedHead()}.
      */
     RecordCursorFactory generateSourceRead(GenerationFrame frame, SourceReadPlan read, SqlExecutionContext executionContext) throws SqlException {
         final LogicalPlan source = read.getSource().getInput();
         final RecordCursorFactory base;
         if (read.getAlgorithm() == ReadPlan.Algorithm.REGENERATED) {
-            final LogicalPlan head = PhysicalProperties.sharedHead(source);
-            final int headEntry = head != null ? frame.sharedEntry(head) : -1;
-            if (headEntry >= 0) {
-                frame.sharedHeadTarget = head;
-                frame.sharedHeadEntry = headEntry;
-            }
-            try {
-                base = codeGenerator.generate(frame, source, executionContext);
-            } finally {
-                frame.sharedHeadTarget = null;
-            }
+            assert read.getSharedHead() == null || frame.sharedEntry(read.getSharedHead()) >= 0 : "source read builds its source again before its head";
+            base = codeGenerator.generate(frame, source, executionContext);
         } else {
             final int entry = frame.sharedEntry(source);
             if (entry < 0) {

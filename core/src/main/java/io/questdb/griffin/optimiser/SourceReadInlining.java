@@ -25,6 +25,8 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -142,12 +144,13 @@ final class SourceReadInlining implements OptimiserPass {
     }
 
     /**
-     * Whether no GROUP BY of the read's source serves the read a shared cursor, see
-     * {@link LogicalPlans#sharedReadTarget}, and the generator would build the source again for the read, see
-     * {@link LogicalPlans#isRereadable}.
+     * Whether no GROUP BY of the read's source may serve the read a shared cursor, see
+     * {@link LogicalPlans#sharedReadTarget} and {@link PlanToFactoryRules#mayServeSharedCursors}, and the generator
+     * would build the source again for the read, see {@link LogicalPlans#isRereadable}.
      */
     private boolean isInlinable(SourceReadPlan read) {
-        final LogicalPlan source = read.getSource().getInput();
-        return LogicalPlans.sharedReadTarget(source) == null && LogicalPlans.isRereadable(source, isParallelGroupByEnabled);
+        final LogicalPlan source = read.getTarget();
+        final AggregatePlan target = LogicalPlans.sharedReadTarget(source);
+        return (target == null || !PlanToFactoryRules.mayServeSharedCursors(target)) && LogicalPlans.isRereadable(source, isParallelGroupByEnabled);
     }
 }

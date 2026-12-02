@@ -53,8 +53,7 @@ public final class LogicalPlans {
     private static final PlanVisitor EXTERNAL_SOURCES = plan -> plan instanceof FunctionSourcePlan source && source.hasExternalDataSource()
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final PlanVisitor ONCE_BUILT = plan -> plan instanceof DomainReadPlan
-            || plan instanceof SourceReadPlan read && (read.getAlgorithm() != ReadPlan.Algorithm.REGENERATED
-            || PhysicalProperties.sharedHead(read.getSource().getInput()) != null)
+            || plan instanceof SourceReadPlan read && (read.getAlgorithm() != ReadPlan.Algorithm.REGENERATED || read.getSharedHead() != null)
             || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final int ORDER_STABLE = 2;
     private static final ExpressionVisitor OUTER_COLUMN_READS = expression -> expression instanceof OuterColumnExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
@@ -831,7 +830,7 @@ public final class LogicalPlans {
      * Whether the plan holds a node the generator builds once: a decorrelation domain that domain reads read, a domain
      * read, or a source read that takes a shared cursor of its source's factory, see
      * {@link ReadPlan.Algorithm#SHARED}, or of the head of its source's set operations, see
-     * {@link PhysicalProperties#sharedHead}, or that operator planning has not planned yet.
+     * {@link SourceReadPlan#getSharedHead()}, or that operator planning has not planned yet.
      */
     public static boolean holdsOnceBuiltNode(LogicalPlan plan) {
         return !plan.walkTopDown(ONCE_BUILT);
@@ -1034,6 +1033,19 @@ public final class LogicalPlans {
      * The leading branch of the set operations under the column projections of the plan, or the plan itself; the
      * generator builds the head of a set operation from it.
      */
+    /**
+     * The set operation whose left input is the head of the plan's set operations, see {@link #leadingBranch}; null
+     * when the plan is no set operation under column projections.
+     */
+    public static @Nullable SetOperationPlan leadingOperation(LogicalPlan plan) {
+        SetOperationPlan leading = null;
+        while (unwrapColumnProjections(plan) instanceof SetOperationPlan operation) {
+            leading = operation;
+            plan = operation.getLeft();
+        }
+        return leading;
+    }
+
     public static LogicalPlan leadingBranch(LogicalPlan plan) {
         while (unwrapColumnProjections(plan) instanceof SetOperationPlan operation) {
             plan = operation.getLeft();
@@ -1305,6 +1317,24 @@ public final class LogicalPlans {
      * under column projections, or the head of its set operations, see {@link #leadingBranch}, unless it groups by
      * grouping sets; null for any other plan.
      */
+    /**
+     * The GROUP BY whose factory hands out the shared cursors of the factory the generator builds for the plan: the
+     * plan's own under column projections, when none of them, the GROUP BY included, is read through a copy of its
+     * rows, see {@link LogicalPlan#getOutputCopy()}; null for any other plan.
+     */
+    public static @Nullable AggregatePlan sharedCursorAggregate(LogicalPlan plan) {
+        while (plan.getOutputCopy() == null) {
+            if (plan instanceof AggregatePlan aggregate) {
+                return aggregate;
+            }
+            if (!(plan instanceof ProjectPlan project) || !isColumnOnlyProjection(project)) {
+                return null;
+            }
+            plan = project.getChild();
+        }
+        return null;
+    }
+
     public static @Nullable AggregatePlan sharedReadTarget(LogicalPlan plan) {
         return unwrapColumnProjections(leadingBranch(plan)) instanceof AggregatePlan aggregate && !aggregate.hasGroupingSets()
                 ? aggregate : null;

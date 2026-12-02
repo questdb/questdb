@@ -61,6 +61,7 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import java.util.Objects;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -860,9 +861,11 @@ final class PhysicalChoiceVerifier {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
         final LogicalPlan input = read.getSource().getInput();
+        final LogicalPlan head = read.getSharedHead();
         final boolean isValid = switch (algorithm) {
-            case SHARED -> PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES;
-            case REGENERATED -> LogicalPlans.isRebuildableForSourceRead(input);
+            case SHARED -> PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES && head == null;
+            case REGENERATED -> LogicalPlans.isRebuildableForSourceRead(input) && (head == null
+                    || head == PhysicalProperties.sharedHead(input) && Objects.requireNonNull(LogicalPlans.leadingOperation(input)).isHeadShared());
         };
         return isValid ? null : PlanVerifier.SOURCE_READ_ALGORITHM;
     }

@@ -85,6 +85,17 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether the factory of the aggregate, which groups by no grouping sets, may serve shared cursors as far as its
+     * shape decides it before operator planning, see {@link #aggregateFactory}: a GROUP BY that is no count, horizon or
+     * timestamp endpoint aggregate. Access path planning may still read it through a posting-index distinct, which
+     * serves none.
+     */
+    public static boolean mayServeSharedCursors(AggregatePlan aggregate) {
+        assert !aggregate.hasGroupingSets();
+        return horizonRead(aggregate) == null && !LogicalPlans.isCount(aggregate) && !isSingleRowTimestamp(aggregate);
+    }
+
+    /**
      * The index of the first column of the plan's output a copy of its rows cannot carry, see {@link #isCopyCarried};
      * -1 when a copy carries every column. A factory that keeps copies of the rows of an input, see
      * {@link #isInputRowCopied}, reads only an input whose columns a copy carries.

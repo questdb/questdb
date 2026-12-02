@@ -39,12 +39,24 @@ import io.questdb.std.ObjectFactory;
  */
 public final class SourceReadPlan extends ReadPlan {
     public static final ObjectFactory<SourceReadPlan> FACTORY = SourceReadPlan::new;
+    private LogicalPlan sharedHead;
     private JoinInput source;
 
     @Override
     public void clear() {
         super.clear();
+        sharedHead = null;
         source = null;
+    }
+
+    /**
+     * The head of the set operations of the source, see {@link LogicalPlans#leadingBranch}, that a build of the source
+     * again for the read, see {@link ReadPlan.Algorithm#REGENERATED}, reads through a shared cursor of the factory the
+     * generator built for the head before the read, as operator planning records it; null when the build reads none.
+     */
+    public LogicalPlan getSharedHead() {
+        checkPhysicalRead("SourceReadPlan.sharedHead");
+        return sharedHead;
     }
 
     public JoinInput getSource() {
@@ -65,6 +77,10 @@ public final class SourceReadPlan extends ReadPlan {
         return this;
     }
 
+    public void setSharedHead(LogicalPlan sharedHead) {
+        this.sharedHead = sharedHead;
+    }
+
     /**
      * Reads the copy of the source when the plan copier copies the join that holds both.
      */
@@ -76,6 +92,7 @@ public final class SourceReadPlan extends ReadPlan {
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
+        visitor.reference("sharedHead", sharedHead);
         visitor.reference("source", source);
     }
 }

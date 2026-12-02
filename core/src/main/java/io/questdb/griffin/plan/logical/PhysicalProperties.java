@@ -725,9 +725,10 @@ public final class PhysicalProperties {
 
     /**
      * The head of the set operations under the column projections of a source read's source, see
-     * {@link LogicalPlans#leadingBranch}, when its factory serves shared cursors: the generator builds the head once and
-     * a build of the set operations again for the read, see {@link ReadPlan.Algorithm#REGENERATED}, reads it
-     * through a shared cursor. Null when the source is no set operation or its head serves no shared cursor.
+     * {@link LogicalPlans#leadingBranch}, when its factory serves shared cursors: a build of the set operations again
+     * for the read, see {@link ReadPlan.Algorithm#REGENERATED}, may read it through a shared cursor of the factory the
+     * generator built for it once, which operator planning records, see {@link SourceReadPlan#getSharedHead()}. Null
+     * when the source is no set operation or its head serves no shared cursor.
      */
     public static @Nullable LogicalPlan sharedHead(LogicalPlan source) {
         final LogicalPlan head = LogicalPlans.leadingBranch(source);

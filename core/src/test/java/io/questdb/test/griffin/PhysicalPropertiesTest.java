@@ -841,8 +841,9 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             assertSourceRead(null, null, groupingSets);
             final String counts = " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
             final String countUnion = "SELECT o.x, r.c FROM (SELECT count() x FROM t UNION ALL SELECT count() x FROM u) o" + counts;
-            assertSourceRead(ReadPlan.Algorithm.REGENERATED, null, "SELECT o.x, r.c FROM (SELECT count() x FROM t) o" + counts);
-            assertSourceRead(ReadPlan.Algorithm.REGENERATED, null, countUnion);
+            // a count serves no shared cursor, so the domain copies a source it heads
+            assertSourceRead(null, null, "SELECT o.x, r.c FROM (SELECT count() x FROM t) o" + counts);
+            assertSourceRead(null, null, countUnion);
             assertSourceRead(ReadPlan.Algorithm.SHARED, RowCopy.SHARED, "SELECT o.x, o.n, r.y FROM (SELECT x, rnd_int() n FROM t)" + lateral);
             assertSourceRead(ReadPlan.Algorithm.SHARED, RowCopy.SHARED,
                     "SELECT o.x, r.y FROM (SELECT t.x, l.c FROM t CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > t.x) l)" + lateral);

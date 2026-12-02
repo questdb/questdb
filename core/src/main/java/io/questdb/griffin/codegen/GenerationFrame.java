@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.codegen;
 
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.IntervalExtractor;
 import io.questdb.griffin.ParquetPushdownExtractor;
 import io.questdb.cairo.AbstractRecordCursorFactory;
@@ -136,7 +137,7 @@ final class GenerationFrame implements Closeable, Mutable {
     /**
      * The plans whose factories the frame built and other consumers may share, one entry each: the input of each join
      * input, which source reads share, the head of each set operation that a build of a source read's source again
-     * reads, see {@link io.questdb.griffin.plan.logical.PhysicalProperties#sharedHead}, and each decorrelation domain
+     * reads, see {@link io.questdb.griffin.plan.logical.SetOperationPlan#isHeadShared()}, and each decorrelation domain
      * with readers.
      */
     private final ObjList<LogicalPlan> sharedPlans = new ObjList<>();
@@ -154,17 +155,6 @@ final class GenerationFrame implements Closeable, Mutable {
      * The master scan of the join a MASTER_SUFFIX LIMIT is generated over, matched by its output schema.
      */
     ScanPlan masterSuffixScan;
-    /**
-     * The entry of the factory of the set operation head whose shared cursor the generator builds in place of
-     * {@link #sharedHeadTarget}.
-     */
-    int sharedHeadEntry;
-    /**
-     * The head of the set operations of a source read's source, which a build of the source again for the read reads
-     * through a shared cursor of the factory the generator built for the head, see
-     * {@link io.questdb.griffin.plan.logical.PhysicalProperties#sharedHead}; null outside that build.
-     */
-    LogicalPlan sharedHeadTarget;
     private int preparedFilterCount;
 
     GenerationFrame(
@@ -215,8 +205,6 @@ final class GenerationFrame implements Closeable, Mutable {
         windowPartitionKeys.clear();
         windowSpecFunctions.clear();
         windowSpecs.clear();
-        sharedHeadEntry = 0;
-        sharedHeadTarget = null;
         for (int i = 0; i < preparedFilterCount; i++) {
             failure = Misc.freeBestEffort(failure, preparedFilters.getQuick(i));
         }
@@ -270,7 +258,8 @@ final class GenerationFrame implements Closeable, Mutable {
     /**
      * Fails a generation that left the factory of a decorrelation domain to no place in the factory tree, freeing it
      * with {@code factory}, the tree, and one that freed a factory a shared cursor the tree keeps reads: a subtree the
-     * generator replaced with an empty factory held it.
+     * generator replaced with an empty factory held it. It asserts that the factory of each GROUP BY handed out as
+     * many shared cursors as operator planning counted, see {@link #isSharedCursorCounted}.
      */
     RecordCursorFactory claimedTree(RecordCursorFactory factory) {
         if (pendingProducers.size() > 0) {
@@ -286,7 +275,22 @@ final class GenerationFrame implements Closeable, Mutable {
                 throw failure;
             }
         }
+        assert isSharedCursorCounted() : "GROUP BY hands out other shared cursors than operator planning counted";
         return factory;
+    }
+
+    /**
+     * Whether the factory of each GROUP BY the frame shares, unless the generator freed it, handed out as many shared
+     * cursors as operator planning counted, see {@link AggregatePlan#getSharedConsumerCount()}.
+     */
+    private boolean isSharedCursorCounted() {
+        for (int i = 0, n = sharedPlans.size(); i < n; i++) {
+            final AggregatePlan aggregate = LogicalPlans.sharedCursorAggregate(sharedPlans.getQuick(i));
+            if (aggregate != null && !isFreed(sharedFactories.getQuick(i)) && sharedConsumerCounts.getQuick(i) - 1 != aggregate.getSharedConsumerCount()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

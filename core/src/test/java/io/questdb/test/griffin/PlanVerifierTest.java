@@ -1857,6 +1857,36 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
                 read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                final LogicalPlan head = read.getSharedHead();
+                final SetOperationPlan operation = (SetOperationPlan) LogicalPlans.unwrapColumnProjections(read.getTarget());
+                Assert.assertSame(operation.getLeft(), head);
+                Assert.assertTrue(operation.isHeadShared());
+                read.setSharedHead(operation.getRight());
+                assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
+                read.setSharedHead(head);
+                operation.setHeadShared(false);
+                assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
+                operation.setHeadShared(true);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(
+                            "SELECT t.k, l.v FROM (SELECT k, count() n FROM x GROUP BY k) t CROSS JOIN LATERAL (SELECT c + t.k v FROM y LIMIT 1) l",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SourceReadPlan read = find(plan, SourceReadPlan.class);
+                Assert.assertNotNull(read);
+                Assert.assertEquals(ReadPlan.Algorithm.SHARED, read.getAlgorithm());
+                Assert.assertNull(read.getSharedHead());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                read.setSharedHead(read.getTarget());
+                assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
+                read.setSharedHead(null);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }
             assertAlgorithmUnplanned(LATERAL_OVER_UNION, SourceReadPlan.class, read -> read.setAlgorithm(null));
             try (
