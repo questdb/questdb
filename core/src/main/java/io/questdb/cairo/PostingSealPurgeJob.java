@@ -32,16 +32,19 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
-import io.questdb.mp.ConcurrentQueue;
+import io.questdb.mp.RingQueue;
+import io.questdb.mp.SCSequence;
 import io.questdb.mp.SynchronizedJob;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakMutableObjectPool;
 import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
 import io.questdb.tasks.PostingSealPurgeTask;
 import org.jetbrains.annotations.TestOnly;
@@ -61,6 +64,10 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private static final long ERROR_BACKOFF_MICROS = 60L * 1_000_000L;
     private static final int FROM_TABLE_TXN_COLUMN = 9;
     private static final Log LOG = LogFactory.getLog(PostingSealPurgeJob.class);
+    // The reopen of the log after a log failure waits a delay that starts at 0, then 1 s, and doubles up to 60 s, as
+    // MetricsPersistenceJob waits to reopen its writer
+    private static final long LOG_RETRY_DELAY_MAX_MICROS = Micros.MINUTE_MICROS;
+    private static final long LOG_RETRY_DELAY_START_MICROS = Micros.SECOND_MICROS;
     private static final int MAX_ERRORS = 11;
     private static final int PARTITION_BY_COLUMN = 8;
     private static final int PARTITION_NAME_TXN_COLUMN = 7;
@@ -73,10 +80,10 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private static final int TO_TABLE_TXN_COLUMN = 10;
     private final MicrosecondClock clock;
     private final Path completedPath;
-    private final int completedWriterIndex;
     private final CairoEngine engine;
     private final FilesFacade ff;
-    private final ConcurrentQueue<PostingSealPurgeTask> inQueue;
+    private final RingQueue<PostingSealPurgeTask> inQueue;
+    private final SCSequence inSubSequence;
     private final int pathRootLen;
     private final long retryDelay;
     private final long retryDelayLimit;
@@ -85,10 +92,15 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private final TableToken tableToken;
     private long completedFd = -1;
     private long completedFdPartitionTimestamp = Long.MIN_VALUE;
+    private int completedWriterIndex;
     private int errorCount;
-    // Counts successful log commits. A row appended under the current value is not
-    // durable yet: the writer pool rolls it back if the job loses the writer.
-    private long logCommitSeq;
+    // the clock at the reopen of the log writer the job holds
+    private long logReopenTimestamp;
+    // The delay of the reopen after the next log failure. A commit that saves rows through a writer held since its
+    // reopen for at least this delay resets it to 0.
+    private long logRetryDelay;
+    // the clock from which the job reopens the log, after a log failure
+    private long logRetryTimestamp;
     private long longBuf;
     private long nextErrorRetryAtMicros;
     private PostingSealPurgeOperator operator;
@@ -97,8 +109,8 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private TableWriter writer;
 
     public PostingSealPurgeJob(CairoEngine engine) throws SqlException {
-        this.engine = engine;
         try {
+            this.engine = engine;
             CairoConfiguration configuration = engine.getConfiguration();
             this.clock = configuration.getMicrosecondClock();
             this.ff = configuration.getFilesFacade();
@@ -107,6 +119,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             this.pathRootLen = completedPath.size();
             this.longBuf = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_SQL_COMPILER);
             this.inQueue = engine.getMessageBus().getPostingSealPurgeQueue();
+            this.inSubSequence = engine.getMessageBus().getPostingSealPurgeSubSeq();
             this.taskPool = new WeakMutableObjectPool<>(RetryEntry::new, configuration.getColumnPurgeTaskPoolCapacity());
             this.retryQueue = new PriorityQueue<>(configuration.getColumnPurgeQueueCapacity(), PostingSealPurgeJob::compareRetry);
             this.retryDelay = configuration.getColumnPurgeRetryDelay();
@@ -125,6 +138,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             this.completedWriterIndex = writer.getMetadata().getColumnIndex("completed");
             this.operator = new PostingSealPurgeOperator(engine);
             recoverOpenTasks(engine);
+            reopenLogWriterIfDue();
         } catch (Throwable th) {
             close();
             throw th;
@@ -164,7 +178,6 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
 
     @Override
     public void close() {
-        logUnloggedTasksOnClose();
         closeCompletedFd();
         Misc.free(completedPath);
         if (longBuf != 0L) {
@@ -194,14 +207,10 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
 
     @TestOnly
     public boolean isJobAliveForTesting() {
-        // Returns true until close(). Neither error overflow (which only
-        // throttles via a backoff window) nor the loss of the purge-log
-        // writer stops the job from consuming and purging tasks.
-        return operator != null;
-    }
-
-    @TestOnly
-    public boolean isLogWriterOpenForTesting() {
+        // Whether the job holds its log writer. Error overflow only throttles
+        // the job via a backoff window, and never closes it. The job also
+        // drains and purges without the log writer, which it reopens on a
+        // retry schedule after a log failure, see reopenLogWriterIfDue().
         return writer != null;
     }
 
@@ -334,12 +343,14 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private void commit() {
         if (writer != null) {
             try {
+                final boolean isSavingRows = writer.getUncommittedRowCount() > 0;
                 writer.commit();
-                logCommitSeq++;
+                // the log took rows through a writer that the job has held for the retry delay since its reopen
+                if (isSavingRows && logRetryDelay > 0 && clock.getTicks() - logReopenTimestamp >= logRetryDelay) {
+                    logRetryDelay = 0;
+                }
             } catch (Throwable th) {
-                LOG.error().$("posting seal purge: log commit failed, purging continues without the log [err=").$(th).I$();
-                errorCount++;
-                releaseLogWriter();
+                releaseLogWriter("could not commit", th);
             }
         }
     }
@@ -382,52 +393,6 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
         }
     }
 
-    /**
-     * Once the job loses its log writer, the tasks it dequeues exist only in memory.
-     * Before the job drops them, it records the ones still waiting, for example on a
-     * reader or on a file the OS refuses to delete, so that the next startup recovery
-     * purges them. Healthy jobs log every task when they dequeue it, so this finds
-     * nothing to do for them.
-     */
-    private void logUnloggedTasksOnClose() {
-        if (operator == null || retryQueue == null || tableToken == null) {
-            // already closed, or the constructor failed
-            return;
-        }
-        int unloggedCount = 0;
-        for (RetryEntry entry : retryQueue) {
-            if (entry.logRowId < 0) {
-                unloggedCount++;
-            }
-        }
-        if (unloggedCount == 0) {
-            return;
-        }
-        TableWriter logWriter = writer;
-        try {
-            if (logWriter == null) {
-                logWriter = engine.getWriter(tableToken, TableUtils.SYSTEM_WRITER_LOCK_REASON);
-            }
-            final long now = clock.getTicks();
-            for (RetryEntry entry : retryQueue) {
-                if (entry.logRowId < 0) {
-                    appendTask(logWriter, entry, now);
-                }
-            }
-            logWriter.commit();
-            LOG.info().$("posting seal purge: logged pending tasks on close [count=").$(unloggedCount).I$();
-        } catch (Throwable th) {
-            LOG.error().$("posting seal purge: could not log pending tasks on close, a restart will not purge them [count=")
-                    .$(unloggedCount)
-                    .$(", err=").$(th)
-                    .I$();
-        } finally {
-            if (logWriter != writer) {
-                Misc.free(logWriter);
-            }
-        }
-    }
-
     private void markCompleted(long rowId, long completionTime) {
         if (rowId < 0 || writer == null || completedWriterIndex < 0) {
             return;
@@ -456,36 +421,39 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
         }
     }
 
+    // Without the log writer the entry keeps its row id, -1 for an entry the job drains then, and markCompleted() uses
+    // none until the reopen writes the entry back.
     private void persistTask(RetryEntry entry) {
         if (writer == null) {
             return;
         }
         try {
-            entry.logRowId = appendTask(writer, entry, entry.scheduledAt);
-            entry.logCommitSeq = logCommitSeq;
+            // At or after the last row of the log, where rows of one timestamp keep the order of their appends: an
+            // out-of-order append would move the rows whose ids the queued entries keep.
+            entry.logRowId = appendTask(writer, entry, Math.max(entry.scheduledAt, writer.getMaxTimestamp()));
         } catch (Throwable th) {
-            LOG.error().$("posting seal purge: failed to persist task, purging continues without the log [err=").$(th).I$();
-            errorCount++;
-            releaseLogWriter();
+            releaseLogWriter("could not save purge task", th);
         }
     }
 
     private boolean processInQueue() {
         boolean useful = false;
         long now = clock.getTicks();
-        // The log only lets tasks survive a restart. Losing it must not stop cleanup,
-        // so keep consuming without it, as ColumnPurgeJob does.
         while (true) {
-            RetryEntry entry = taskPool.pop();
-            if (!inQueue.tryDequeue(entry)) {
-                taskPool.push(entry);
+            long cursor = inSubSequence.next();
+            if (cursor < -1) {
+                Os.pause();
+                continue;
+            }
+            if (cursor < 0) {
                 break;
             }
+            PostingSealPurgeTask src = inQueue.get(cursor);
+            RetryEntry entry = taskPool.pop();
             // First attempt immediate; retryDelay seeded with config base so
             // the first-failure backoff multiplies from a non-zero value.
-            entry.scheduledAt = now;
-            entry.retryDelay = retryDelay;
-            entry.nextRunTime = now;
+            entry.copyFrom(src, now, retryDelay, now);
+            inSubSequence.done(cursor);
             persistTask(entry);
             retryQueue.add(entry);
             useful = true;
@@ -493,13 +461,16 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
         if (useful) {
             commit();
         }
+        reopenLogWriterIfDue();
         return useful;
     }
 
     private boolean processRetryQueue() {
         boolean useful = false;
         long now = clock.getTicks();
-        while (!retryQueue.isEmpty()) {
+        // A purge attempt can outlast another task's backoff. Bound this pass to the initial queue size,
+        // otherwise pinned tasks can rotate through the queue forever and monopolize the worker.
+        for (int remaining = retryQueue.size(); remaining > 0 && !retryQueue.isEmpty(); remaining--) {
             RetryEntry head = retryQueue.peek();
             if (head.nextRunTime > now) {
                 return useful;
@@ -508,7 +479,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             useful = true;
             boolean done;
             try {
-                done = operator.purge(head);
+                done = operator.purge(head, false);
             } catch (Throwable th) {
                 LOG.error().$("posting seal purge: operator threw, re-queuing [err=").$(th).I$();
                 done = false;
@@ -572,7 +543,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
                     );
                     boolean done;
                     try {
-                        done = operator.purge(entry);
+                        done = operator.purge(entry, true);
                     } catch (Throwable th) {
                         LOG.error().$("posting seal purge: recovery purge failed [err=").$(th).I$();
                         done = false;
@@ -601,30 +572,62 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             try {
                 writer.truncate();
             } catch (Throwable th) {
-                LOG.error().$("posting seal purge: failed to truncate log table [err=").$(th).I$();
+                releaseLogWriter("could not truncate", th);
             }
         }
     }
 
-    private void releaseLogWriter() {
-        // The writer pool rolls back the rows of the uncommitted batch when the
-        // writer returns to it. Forget their row ids, so that close() logs these
-        // tasks again if they are still pending.
-        for (RetryEntry entry : retryQueue) {
-            if (entry.logRowId > -1 && entry.logCommitSeq == logCommitSeq) {
-                entry.logRowId = -1;
-            }
-        }
+    // Gives the log writer up after a log failure, and sets the reopen a retry delay ahead. The failure left the writer
+    // in an unknown state, so the job marks it distressed and the pool closes it: the pool keeps a writer whose failed
+    // row was the first since its last commit, see TableWriter.rollback(). The job drains and purges without the log
+    // meanwhile, and marks nothing. Log failures do not count as errors: the retry schedule paces them.
+    private void releaseLogWriter(CharSequence reason, Throwable cause) {
+        final TableWriter releasedWriter = writer;
+        writer = null;
         closeCompletedFd();
-        writer = Misc.free(writer);
+        logRetryTimestamp = clock.getTicks() + logRetryDelay;
+        logRetryDelay = logRetryDelay == 0 ? LOG_RETRY_DELAY_START_MICROS : Math.min(LOG_RETRY_DELAY_MAX_MICROS, 2 * logRetryDelay);
+        if (releasedWriter != null) {
+            releasedWriter.markDistressed();
+            Misc.free(releasedWriter, cause);
+        }
+        LOG.error().$("posting seal purge: log failed, purging without it until it reopens [table=").$(tableToken)
+                .$(", reason=").$(reason)
+                .$(", retryAt=").$ts(logRetryTimestamp)
+                .$(", error=").$(cause)
+                .I$();
+    }
+
+    // Reopens the log once the retry delay after a log failure has passed, and writes every queued entry back to it at
+    // fresh timestamps: the rows that the job wrote before may be gone or moved, so their ids name no entry any more.
+    private void reopenLogWriterIfDue() {
+        if (writer != null) {
+            return;
+        }
+        final long now = clock.getTicks();
+        if (now < logRetryTimestamp) {
+            return;
+        }
+        try {
+            writer = engine.getWriter(tableToken, TableUtils.SYSTEM_WRITER_LOCK_REASON);
+            logReopenTimestamp = now;
+            completedWriterIndex = writer.getMetadata().getColumnIndex("completed");
+            for (RetryEntry entry : retryQueue) {
+                entry.scheduledAt = now;
+                persistTask(entry);
+                if (writer == null) {
+                    // persistTask() gave the writer up
+                    return;
+                }
+            }
+            commit();
+        } catch (Throwable th) {
+            releaseLogWriter("could not reopen", th);
+        }
     }
 
     @Override
     protected boolean runSerially() {
-        if (operator == null) {
-            // closed: the job can no longer purge what it would dequeue
-            return false;
-        }
         // Throttle iterations after consecutive-error overflow: skip until
         // the backoff window elapses, then allow ONE attempt. If that
         // attempt is clean, the trailing reset below brings errorCount back
@@ -663,7 +666,6 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     }
 
     static final class RetryEntry extends PostingSealPurgeTask {
-        long logCommitSeq;
         long logRowId = -1;
         long nextRunTime;
         long retryDelay;
@@ -672,12 +674,28 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
         @Override
         public void clear() {
             super.clear();
-            logCommitSeq = 0L;
             logRowId = -1;
             nextRunTime = 0L;
             retryDelay = 0L;
             scheduledAt = 0L;
         }
 
+        void copyFrom(PostingSealPurgeTask src, long scheduledAt, long retryDelay, long nextRunTime) {
+            this.scheduledAt = scheduledAt;
+            this.retryDelay = retryDelay;
+            this.nextRunTime = nextRunTime;
+            of(
+                    src.getTableToken(),
+                    src.getIndexColumnName(),
+                    src.getPostingColumnNameTxn(),
+                    src.getSealTxn(),
+                    src.getPartitionTimestamp(),
+                    src.getPartitionNameTxn(),
+                    src.getPartitionBy(),
+                    src.getTimestampType(),
+                    src.getFromTableTxn(),
+                    src.getToTableTxn()
+            );
+        }
     }
 }

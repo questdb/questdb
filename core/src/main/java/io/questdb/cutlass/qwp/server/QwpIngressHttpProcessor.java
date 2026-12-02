@@ -25,6 +25,7 @@
 package io.questdb.cutlass.qwp.server;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cutlass.http.BrowserAllowedOrigins;
 import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpConstants;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
@@ -35,9 +36,12 @@ import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.TestOnly;
 
 import java.nio.charset.StandardCharsets;
 import java.security.DigestException;
@@ -53,21 +57,29 @@ import java.util.Base64;
  */
 public class QwpIngressHttpProcessor implements HttpRequestHandler {
 
+    // Names the rule rather than the header: an operator who hits it is almost
+    // always behind a proxy that rewrote or dropped the port from Host, or one
+    // that terminates TLS without browser.tls.termination.enabled. The
+    // handshake answers 400 with this text. HttpConnectionContext also logs it as
+    // the reason when it answers a cross-origin upgrade with 401 before the
+    // handshake runs, because the upgrade did not authenticate with the
+    // credential subprotocol.
+    public static final String ERROR_CROSS_ORIGIN_NOT_ALLOWED = "Origin is not same-origin with Host on QWP WebSocket";
     public static final Utf8String HEADER_CONNECTION = new Utf8String("Connection");
-    public static final Utf8String HEADER_HOST = new Utf8String("Host");
-    public static final Utf8String HEADER_ORIGIN = new Utf8String("Origin");
     public static final Utf8String HEADER_SEC_WEBSOCKET_KEY = new Utf8String("Sec-WebSocket-Key");
     public static final Utf8String HEADER_SEC_WEBSOCKET_PROTOCOL = new Utf8String("Sec-WebSocket-Protocol");
     public static final Utf8String HEADER_SEC_WEBSOCKET_VERSION = new Utf8String("Sec-WebSocket-Version");
     // Header names (case-insensitive)
     public static final Utf8String HEADER_UPGRADE = new Utf8String("Upgrade");
-    // Expected value for HEADER_X_QWP_REQUEST_DURABLE_ACK to enable durable-ack; compared case-insensitively.
-    public static final Utf8String HEADER_VALUE_DURABLE_ACK_ENABLED = new Utf8String("true");
     // QWP version negotiation headers
     public static final Utf8String HEADER_X_QWP_ACCEPT_ENCODING = new Utf8String("X-QWP-Accept-Encoding");
     public static final Utf8String HEADER_X_QWP_CLIENT_ID = new Utf8String("X-QWP-Client-Id");
     public static final Utf8String HEADER_X_QWP_MAX_BATCH_ROWS = new Utf8String("X-QWP-Max-Batch-Rows");
     public static final Utf8String HEADER_X_QWP_MAX_VERSION = new Utf8String("X-QWP-Max-Version");
+    // Names the owner of the tables and columns the connection auto-creates, as percent-encoded UTF-8, see
+    // SecurityContext.setAutoCreateOwner(). The 101 response echoes the accepted owner in the same header,
+    // in the canonical encoding of encodeOwnedBy(), so a client can tell apart a server that ignored it.
+    public static final Utf8String HEADER_X_QWP_OWNED_BY = new Utf8String("X-QWP-Owned-By");
     // Client opt-in for STATUS_DURABLE_ACK frames. Value "true" (case-insensitive) enables.
     // Any other value, or header absent, leaves the feature disabled for this connection.
     public static final Utf8String HEADER_X_QWP_REQUEST_DURABLE_ACK = new Utf8String("X-QWP-Request-Durable-Ack");
@@ -79,6 +91,9 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     public static final Utf8String URL_PARAM_QWP_ACCEPT_ENCODING = new Utf8String("qwp_accept_encoding");
     public static final Utf8String URL_PARAM_QWP_BROWSER_HANDSHAKE = new Utf8String("qwp_browser_handshake");
     public static final Utf8String URL_PARAM_QWP_MAX_BATCH_ROWS = new Utf8String("qwp_max_batch_rows");
+    // Browser carrier of HEADER_X_QWP_OWNED_BY, consulted only when the header is absent. Percent-encoded
+    // like any URL parameter, which the HTTP parser decodes.
+    public static final Utf8String URL_PARAM_QWP_OWNED_BY = new Utf8String("qwp_owned_by");
     // Header values
     public static final Utf8String VALUE_WEBSOCKET = new Utf8String("websocket");
     /**
@@ -88,6 +103,7 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     // Browser-safe durable-ack opt-in and confirmation. Browser JavaScript can
     // offer and inspect WebSocket subprotocols but cannot set/read X-QWP-* headers.
     public static final Utf8String WEBSOCKET_PROTOCOL_QWP_DURABLE_ACK = new Utf8String("questdb.qwp.durable-ack.v1");
+    public static final Utf8String WEBSOCKET_PROTOCOL_QWP_V1 = new Utf8String("questdb.qwp.v1");
     /**
      * The required WebSocket version (RFC 6455).
      */
@@ -97,12 +113,7 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     // the reject path the per-call reason.getBytes / Integer.toString /
     // contentLength.getBytes allocations.
     static final String ERROR_CONNECTION_MUST_CONTAIN_UPGRADE = "Connection header must contain 'upgrade'";
-    // Names the rule rather than the header: an Origin IS allowed, as long as
-    // it is same-origin with Host. An operator who hits this is almost always
-    // behind a proxy that rewrote or dropped the port from Host, and a message
-    // reading "Origin header not allowed" sends them looking for a way to turn
-    // browser support on instead.
-    static final String ERROR_CROSS_ORIGIN_NOT_ALLOWED = "Origin is not same-origin with Host on QWP WebSocket";
+    static final String ERROR_INVALID_OWNED_BY = "Invalid X-QWP-Owned-By (must be a non-empty, percent-encoded UTF-8 name)";
     static final String ERROR_INVALID_SEC_WEBSOCKET_KEY = "Invalid Sec-WebSocket-Key (must be 24-character base64 key)";
     static final String ERROR_INVALID_UPGRADE_HEADER_VALUE = "Invalid Upgrade header value";
     static final String ERROR_MISSING_CONNECTION_HEADER = "Missing Connection header";
@@ -126,21 +137,31 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     // Lower-case, as Utf8s.startsWithLowerCaseAscii requires of its pattern.
     private static final Utf8String ORIGIN_PREFIX_HTTP = new Utf8String("http://");
     private static final Utf8String ORIGIN_PREFIX_HTTPS = new Utf8String("https://");
+    // Upper-case, as RFC 3986 section 2.1 recommends for percent-encoding.
+    private static final byte[] PERCENT_ENCODING_HEX_DIGITS = "0123456789ABCDEF".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] RESPONSE_AFTER_ACCEPT = "\r\nX-QWP-Version: ".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] RESPONSE_CONTENT_ENCODING_PREFIX =
             "\r\nX-QWP-Content-Encoding: ".getBytes(StandardCharsets.US_ASCII);
-    // Echoed back to clients that opted in via X-QWP-Request-Durable-Ack and
-    // landed on a server where the durable-ack registry is enabled. Absence
-    // tells an opted-in client that this server will never emit STATUS_DURABLE_ACK
-    // frames, so the client must fail at handshake rather than wait forever.
-    private static final byte[] RESPONSE_DURABLE_ACK_ENABLED =
-            "\r\nX-QWP-Durable-Ack: enabled".getBytes(StandardCharsets.US_ASCII);
+    // Header prefix for the optional X-QWP-Durable-Ack confirmation. Echoed
+    // back to clients that opted in via X-QWP-Request-Durable-Ack and landed
+    // on a server that granted a durability tier. Absence tells an opted-in
+    // client that this server will never emit STATUS_DURABLE_ACK frames, so
+    // the client must fail at handshake rather than wait forever. Written
+    // verbatim before the confirm token by the responseSize/writeResponse
+    // overloads below.
+    private static final byte[] RESPONSE_DURABLE_ACK_PREFIX =
+            "\r\nX-QWP-Durable-Ack: ".getBytes(StandardCharsets.US_ASCII);
+    // Confirm token of the `boolean durableAckEnabled` overloads, which send
+    // "X-QWP-Durable-Ack: enabled".
+    static final Utf8String RESPONSE_DURABLE_ACK_TOKEN_ENABLED = new Utf8String("enabled");
     // Advertises the server's hard cap on QWP message payload bytes so the
     // ingest client can size its batches without trial-and-error. Without this
     // hint a wide-row sender would have to discover the cap by sending an
     // oversized batch and reacting to STATUS_PARSE_ERROR.
     private static final byte[] RESPONSE_MAX_BATCH_SIZE_PREFIX =
             "\r\nX-QWP-Max-Batch-Size: ".getBytes(StandardCharsets.US_ASCII);
+    // Header prefix of the X-QWP-Owned-By echo, see HEADER_X_QWP_OWNED_BY.
+    private static final byte[] RESPONSE_OWNED_BY_PREFIX = "\r\nX-QWP-Owned-By: ".getBytes(StandardCharsets.US_ASCII);
     // Response template
     private static final byte[] RESPONSE_PREFIX =
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ".getBytes(StandardCharsets.US_ASCII);
@@ -156,6 +177,8 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     // QwpIngressUpgradeProcessor.onHeadersReady.
     private static final byte[] RESPONSE_WEBSOCKET_PROTOCOL_DURABLE_ACK =
             "\r\nSec-WebSocket-Protocol: questdb.qwp.durable-ack.v1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESPONSE_WEBSOCKET_PROTOCOL_QWP_V1 =
+            "\r\nSec-WebSocket-Protocol: questdb.qwp.v1".getBytes(StandardCharsets.US_ASCII);
     private static final int SHA1_BASE64_SIZE = 28;
     private static final FiberLocal<byte[]> BASE64_SCRATCH = new FiberLocal<>(() -> new byte[SHA1_BASE64_SIZE]);
     // Thread-local SHA-1 digest for computing Sec-WebSocket-Accept
@@ -245,21 +268,11 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
         if (protocols == null || expected == null || expected.size() == 0) {
             return false;
         }
-        int start = 0;
-        final int size = protocols.size();
-        while (start < size) {
-            while (start < size && (protocols.byteAt(start) == ' ' || protocols.byteAt(start) == '\t')) {
-                start++;
-            }
-            int end = start;
-            while (end < size && protocols.byteAt(end) != ',') {
-                end++;
-            }
-            int tokenEnd = end;
-            while (tokenEnd > start && (protocols.byteAt(tokenEnd - 1) == ' ' || protocols.byteAt(tokenEnd - 1) == '\t')) {
-                tokenEnd--;
-            }
-            if (tokenEnd - start == expected.size()) {
+        for (long token = nextWebSocketProtocolToken(protocols, 0);
+             token != -1;
+             token = nextWebSocketProtocolToken(protocols, Numbers.decodeHighInt(token))) {
+            final int start = Numbers.decodeLowInt(token);
+            if (Numbers.decodeHighInt(token) - start == expected.size()) {
                 boolean equal = true;
                 for (int i = 0; i < expected.size(); i++) {
                     if (protocols.byteAt(start + i) != expected.byteAt(i)) {
@@ -271,9 +284,57 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
                     return true;
                 }
             }
-            start = end + 1;
         }
         return false;
+    }
+
+    /**
+     * Decodes the owner of the tables and columns the connection auto-creates, which the upgrade request
+     * names in the {@code X-QWP-Owned-By} header, or else in the {@code qwp_owned_by} URL parameter. The
+     * header carries the name as percent-encoded UTF-8, so a name outside ASCII survives proxies intact; the
+     * HTTP parser has already decoded the URL parameter. Leaves both sinks empty when the request names no
+     * owner.
+     *
+     * @param header   the upgrade request header
+     * @param utf8Sink receives the owner as UTF-8
+     * @param sink     receives the owner
+     * @return false when the name is malformed: empty, a bad percent escape, or not UTF-8
+     */
+    public static boolean decodeOwnedBy(HttpRequestHeader header, Utf8StringSink utf8Sink, StringSink sink) {
+        utf8Sink.clear();
+        sink.clear();
+        final Utf8Sequence headerValue = header.getHeader(HEADER_X_QWP_OWNED_BY);
+        if (headerValue != null) {
+            if (!percentDecode(headerValue, utf8Sink)) {
+                return false;
+            }
+        } else {
+            final Utf8Sequence paramValue = header.getUrlParam(URL_PARAM_QWP_OWNED_BY);
+            if (paramValue == null) {
+                return true;
+            }
+            utf8Sink.put(paramValue);
+        }
+        return utf8Sink.size() > 0 && Utf8s.utf8ToUtf16(utf8Sink, sink);
+    }
+
+    /**
+     * Writes the canonical {@code X-QWP-Owned-By} encoding of the UTF-8 owner name into {@code sink}: the
+     * RFC 3986 unreserved characters as they are, every other byte as {@code %XX} with upper-case hex
+     * digits. A client that encodes the name the same way can compare the 101 echo to what it sent.
+     */
+    public static void encodeOwnedBy(Utf8Sequence owner, Utf8StringSink sink) {
+        sink.clear();
+        for (int i = 0, n = owner.size(); i < n; i++) {
+            final byte b = owner.byteAt(i);
+            if (isUnreservedByte(b)) {
+                sink.putAny(b);
+            } else {
+                sink.putAny((byte) '%');
+                sink.putAny(PERCENT_ENCODING_HEX_DIGITS[(b >> 4) & 0xF]);
+                sink.putAny(PERCENT_ENCODING_HEX_DIGITS[b & 0xF]);
+            }
+        }
     }
 
     /**
@@ -319,12 +380,23 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     }
 
     /**
+     * Returns {@code true} when the request carries an Origin that is not the
+     * origin of the Host it was sent to, as decided by {@link #isSameOrigin}.
+     * A request without Origin, which is how non-browser clients connect, is
+     * not cross-origin.
+     */
+    public static boolean isCrossOrigin(HttpRequestHeader header, boolean secureConnection) {
+        final Utf8Sequence origin = header.getHeader(HttpConstants.HEADER_ORIGIN);
+        return origin != null && !isSameOrigin(origin, header.getHeader(HttpConstants.HEADER_HOST), secureConnection);
+    }
+
+    /**
      * Returns {@code true} when a browser WebSocket Origin belongs to the HTTP
      * Host receiving the upgrade and its scheme matches the connection security.
      * RFC 6455 browsers always send Origin and do not let JavaScript remove it,
      * while non-browser QWP clients normally omit it. Restricting browser upgrades
-     * to same-origin keeps the CSWSH protection without making QWP inaccessible to
-     * web applications served from QuestDB's own HTTP(S) endpoint.
+     * to same-origin by default keeps the CSWSH protection without making QWP
+     * inaccessible to web applications served from QuestDB's own endpoint.
      */
     public static boolean isSameOrigin(Utf8Sequence origin, Utf8Sequence host, boolean secureConnection) {
         if (origin == null || host == null) {
@@ -419,6 +491,33 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     }
 
     /**
+     * Finds the next non-blank token of a comma-separated WebSocket subprotocol
+     * offer at or after {@code lo} and returns its bounds, without the spaces
+     * and tabs around it, packed by {@link Numbers#encodeLowHighInts}, or -1
+     * when no token remains. Start at 0 and continue from the previous token's
+     * high bound. Blank tokens never name a subprotocol or a credential, so
+     * skipping them does not change what callers find.
+     */
+    public static long nextWebSocketProtocolToken(Utf8Sequence protocols, int lo) {
+        final int size = protocols.size();
+        int start = lo;
+        while (start < size && (protocols.byteAt(start) == ',' || isSpaceOrTab(protocols.byteAt(start)))) {
+            start++;
+        }
+        if (start == size) {
+            return -1;
+        }
+        int end = start;
+        while (end < size && protocols.byteAt(end) != ',') {
+            end++;
+        }
+        while (end > start && isSpaceOrTab(protocols.byteAt(end - 1))) {
+            end--;
+        }
+        return Numbers.encodeLowHighInts(start, end);
+    }
+
+    /**
      * Returns the size of the handshake response for the given accept key and QWP version.
      *
      * @param acceptKey  the computed accept key bytes
@@ -430,34 +529,113 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     }
 
     /**
-     * Same as {@link #responseSize(byte[], int)} but accounts for an optional
-     * {@code X-QWP-Content-Encoding} header echoing the negotiated compression
-     * codec, an optional {@code X-QWP-Durable-Ack: enabled} confirmation
-     * header, an optional {@code X-QuestDB-Role} header advertising the
-     * server role, an optional {@code X-QWP-Max-Batch-Size} header advertising
-     * the server's ingest payload cap in bytes, and an optional formatted
-     * {@code qdb_session} cookie value for session creation or rotation (which
-     * must include cookie attributes but not the cookie name). Pass
-     * {@code null} / {@code false} to skip any of them. All byte[] arguments
-     * are written verbatim, so callers are expected to cache them on the hot
-     * path rather than allocating per handshake.
+     * Same as {@link #responseSize(byte[], int, byte[], Utf8Sequence, byte[])}
+     * with the durable-ack confirmation as a flag: {@code true} sends the {@code "enabled"}
+     * confirm token, {@code false} sends none.
+     */
+    @TestOnly
+    public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes) {
+        return responseSize(acceptKey, qwpVersion, contentEncodingBytes, durableAckEnabled, roleBytes, null);
+    }
+
+    /**
+     * Same as {@link #responseSize(byte[], int, byte[], Utf8Sequence, byte[], byte[])}
+     * with the durable-ack confirmation as a flag: {@code true} sends the {@code "enabled"}
+     * confirm token, {@code false} sends none.
+     */
+    @TestOnly
+    public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes, byte[] maxBatchSizeBytes) {
+        return responseSize(acceptKey, qwpVersion, contentEncodingBytes,
+                durableAckEnabled ? RESPONSE_DURABLE_ACK_TOKEN_ENABLED : null,
+                roleBytes, maxBatchSizeBytes);
+    }
+
+    /**
+     * Same as {@link #responseSize(byte[], int, byte[], Utf8Sequence, byte[], byte[], byte[])}
+     * with the durable-ack confirmation as a flag: {@code true} sends the {@code "enabled"}
+     * confirm token, {@code false} sends none.
      */
     public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes) {
         return responseSize(acceptKey, qwpVersion, contentEncodingBytes, durableAckEnabled, roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, false);
     }
 
+    /**
+     * Same as {@link #responseSize(byte[], int, byte[], Utf8Sequence, byte[], byte[], byte[], boolean)}
+     * with the durable-ack confirmation as a flag: {@code true} sends the {@code "enabled"}
+     * confirm token, {@code false} sends none.
+     */
     public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol) {
+        return responseSize(acceptKey, qwpVersion, contentEncodingBytes,
+                durableAckEnabled ? RESPONSE_DURABLE_ACK_TOKEN_ENABLED : null,
+                roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, durableAckWebSocketProtocol);
+    }
+
+    @TestOnly
+    public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes) {
+        return responseSize(acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, null);
+    }
+
+    @TestOnly
+    public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes) {
+        return responseSize(acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, maxBatchSizeBytes, null);
+    }
+
+    @TestOnly
+    public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes) {
+        return responseSize(acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, false);
+    }
+
+    /**
+     * Same as {@link #responseSize(byte[], int)} but accounts for an optional
+     * {@code X-QWP-Content-Encoding} header echoing the negotiated compression
+     * codec, an optional {@code X-QWP-Durable-Ack: <token>} confirmation
+     * header naming the granted durability tier, an optional
+     * {@code Sec-WebSocket-Protocol} echo of the browser-safe durable-ack
+     * subprotocol, an optional {@code X-QuestDB-Role} header advertising the
+     * server role, an optional {@code X-QWP-Max-Batch-Size} header advertising
+     * the server's ingest payload cap in bytes, and an optional formatted
+     * {@code qdb_session} cookie value for session creation or rotation (which
+     * must include cookie attributes but not the cookie name). Pass
+     * {@code null} / {@code false} to skip any of them -- a null
+     * {@code durableAckConfirmToken} means durable-ack is disabled for this
+     * connection. All byte[] arguments are written verbatim, so callers are
+     * expected to cache them on the hot path rather than allocating per
+     * handshake.
+     */
+    public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol) {
+        return responseSize(acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, durableAckWebSocketProtocol, false);
+    }
+
+    public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol, boolean isQwpV1WebSocketProtocol) {
+        return responseSize(acceptKey, qwpVersion, contentEncodingBytes,
+                durableAckEnabled ? RESPONSE_DURABLE_ACK_TOKEN_ENABLED : null,
+                roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, durableAckWebSocketProtocol, isQwpV1WebSocketProtocol);
+    }
+
+    public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol, boolean isQwpV1WebSocketProtocol) {
+        return responseSize(acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, durableAckWebSocketProtocol, isQwpV1WebSocketProtocol, null);
+    }
+
+    /**
+     * Same as {@link #responseSize(byte[], int, byte[], Utf8Sequence, byte[], byte[], byte[], boolean, boolean)}
+     * but also accounts for an optional {@code X-QWP-Owned-By} echo of the owner the connection's
+     * auto-created tables and columns get, in the encoding of {@link #encodeOwnedBy}. Pass {@code null} to
+     * skip it.
+     */
+    public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol, boolean isQwpV1WebSocketProtocol, Utf8Sequence ownedBy) {
         int size = RESPONSE_PREFIX.length + acceptKey.length
                 + RESPONSE_AFTER_ACCEPT.length + VERSION_BYTES[qwpVersion].length
                 + RESPONSE_SUFFIX.length;
         if (contentEncodingBytes != null) {
             size += RESPONSE_CONTENT_ENCODING_PREFIX.length + contentEncodingBytes.length;
         }
-        if (durableAckEnabled) {
-            size += RESPONSE_DURABLE_ACK_ENABLED.length;
+        if (durableAckConfirmToken != null) {
+            size += RESPONSE_DURABLE_ACK_PREFIX.length + durableAckConfirmToken.size();
         }
         if (durableAckWebSocketProtocol) {
             size += RESPONSE_WEBSOCKET_PROTOCOL_DURABLE_ACK.length;
+        } else if (isQwpV1WebSocketProtocol) {
+            size += RESPONSE_WEBSOCKET_PROTOCOL_QWP_V1.length;
         }
         if (roleBytes != null) {
             size += RESPONSE_ROLE_PREFIX.length + roleBytes.length;
@@ -468,22 +646,31 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
         if (sessionCookieValueBytes != null) {
             size += RESPONSE_SESSION_COOKIE_PREFIX.length + sessionCookieValueBytes.length;
         }
+        if (ownedBy != null) {
+            size += RESPONSE_OWNED_BY_PREFIX.length + ownedBy.size();
+        }
         return size;
     }
 
     /**
-     * Validates WebSocket handshake headers and returns an error message if invalid.
+     * Validates WebSocket handshake headers against the current, immutable browser
+     * origin allowlist and returns an error message if invalid.
      *
      * @param header           the HTTP request header
      * @param secureConnection whether the request was received over TLS
+     * @param allowedOrigins   cross-origin browser origins allowed to upgrade
      * @return null if valid, error message otherwise
      */
-    public static String validateHandshake(HttpRequestHeader header, boolean secureConnection) {
-        // Browsers always send Origin. Permit a same-origin browser application,
-        // but retain the Cross-Site WebSocket Hijacking (CSWSH) guard for every
-        // cross-origin or malformed request. Machine clients normally omit it.
-        Utf8Sequence origin = header.getHeader(HEADER_ORIGIN);
-        if (origin != null && !isSameOrigin(origin, header.getHeader(HEADER_HOST), secureConnection)) {
+    public static String validateHandshake(HttpRequestHeader header, boolean secureConnection, BrowserAllowedOrigins allowedOrigins) {
+        // Browsers always send Origin. Permit same-origin and explicitly listed
+        // browser applications, but retain the CSWSH guard for all others.
+        // Machine clients normally omit Origin. The upgrade processors'
+        // isCrossOriginBrowserUpgrade() applies the same isCrossOrigin()
+        // predicate before this runs, so HttpConnectionContext authenticates a
+        // cross-origin upgrade only with the credential subprotocol (or not at
+        // all when authentication is disabled), never with a cookie, a session
+        // or an Authorization header.
+        if (isCrossOrigin(header, secureConnection) && !allowedOrigins.isAllowed(header.getHeader(HttpConstants.HEADER_ORIGIN))) {
             return ERROR_CROSS_ORIGIN_NOT_ALLOWED;
         }
 
@@ -570,25 +757,100 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     }
 
     /**
-     * Same as {@link #writeResponse(long, byte[], int)} but appends an optional
-     * {@code X-QWP-Content-Encoding} header echoing the negotiated compression
-     * codec (e.g. {@code zstd;level=1}), an optional
-     * {@code X-QWP-Durable-Ack: enabled} confirmation that this connection
-     * will receive {@code STATUS_DURABLE_ACK} frames, an optional
-     * {@code X-QuestDB-Role} header advertising the server role, an optional
-     * {@code X-QWP-Max-Batch-Size} header advertising the server's ingest
-     * payload cap in bytes, and an optional formatted {@code qdb_session}
-     * cookie value for session creation or rotation (which must include cookie
-     * attributes but not the cookie name). Pass {@code null} / {@code false} to
-     * skip any of them. All byte[] arguments are written verbatim, so callers
-     * are expected to cache them on the hot path rather than allocating per
-     * handshake.
+     * Same as {@link #writeResponse(long, byte[], int, byte[], Utf8Sequence, byte[])}
+     * with the durable-ack confirmation as a flag: {@code true} sends the {@code "enabled"}
+     * confirm token, {@code false} sends none.
+     */
+    @TestOnly
+    public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes) {
+        return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes, durableAckEnabled, roleBytes, null);
+    }
+
+    /**
+     * Same as {@link #writeResponse(long, byte[], int, byte[], Utf8Sequence, byte[], byte[])}
+     * with the durable-ack confirmation as a flag: {@code true} sends the {@code "enabled"}
+     * confirm token, {@code false} sends none.
+     */
+    @TestOnly
+    public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes, byte[] maxBatchSizeBytes) {
+        return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes,
+                durableAckEnabled ? RESPONSE_DURABLE_ACK_TOKEN_ENABLED : null,
+                roleBytes, maxBatchSizeBytes);
+    }
+
+    /**
+     * Same as {@link #writeResponse(long, byte[], int, byte[], Utf8Sequence, byte[], byte[], byte[])}
+     * with the durable-ack confirmation as a flag: {@code true} sends the {@code "enabled"}
+     * confirm token, {@code false} sends none.
      */
     public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes) {
         return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes, durableAckEnabled, roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, false);
     }
 
+    /**
+     * Same as {@link #writeResponse(long, byte[], int, byte[], Utf8Sequence, byte[], byte[], byte[], boolean)}
+     * with the durable-ack confirmation as a flag: {@code true} sends the {@code "enabled"}
+     * confirm token, {@code false} sends none.
+     */
     public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol) {
+        return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes,
+                durableAckEnabled ? RESPONSE_DURABLE_ACK_TOKEN_ENABLED : null,
+                roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, durableAckWebSocketProtocol);
+    }
+
+    @TestOnly
+    public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes) {
+        return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, null);
+    }
+
+    @TestOnly
+    public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes) {
+        return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, maxBatchSizeBytes, null);
+    }
+
+    @TestOnly
+    public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes) {
+        return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, false);
+    }
+
+    /**
+     * Same as {@link #writeResponse(long, byte[], int)} but appends an optional
+     * {@code X-QWP-Content-Encoding} header echoing the negotiated compression
+     * codec (e.g. {@code zstd;level=1}), an optional
+     * {@code X-QWP-Durable-Ack: <token>} confirmation that this connection
+     * will receive {@code STATUS_DURABLE_ACK} frames for the granted
+     * durability tier, an optional {@code Sec-WebSocket-Protocol} echo of the
+     * browser-safe durable-ack subprotocol, an optional {@code X-QuestDB-Role}
+     * header advertising the server role, an optional
+     * {@code X-QWP-Max-Batch-Size} header advertising the server's ingest
+     * payload cap in bytes, and an optional formatted {@code qdb_session}
+     * cookie value for session creation or rotation (which must include cookie
+     * attributes but not the cookie name). Pass {@code null} / {@code false} to
+     * skip any of them -- a null {@code durableAckConfirmToken} means
+     * durable-ack is disabled for this connection. All byte[] arguments are
+     * written verbatim, so callers are expected to cache them on the hot path
+     * rather than allocating per handshake.
+     */
+    public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol) {
+        return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, durableAckWebSocketProtocol, false);
+    }
+
+    public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, boolean durableAckEnabled, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol, boolean isQwpV1WebSocketProtocol) {
+        return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes,
+                durableAckEnabled ? RESPONSE_DURABLE_ACK_TOKEN_ENABLED : null,
+                roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, durableAckWebSocketProtocol, isQwpV1WebSocketProtocol);
+    }
+
+    public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol, boolean isQwpV1WebSocketProtocol) {
+        return writeResponse(buf, acceptKey, qwpVersion, contentEncodingBytes, durableAckConfirmToken, roleBytes, maxBatchSizeBytes, sessionCookieValueBytes, durableAckWebSocketProtocol, isQwpV1WebSocketProtocol, null);
+    }
+
+    /**
+     * Same as {@link #writeResponse(long, byte[], int, byte[], Utf8Sequence, byte[], byte[], byte[], boolean, boolean)}
+     * but also writes an optional {@code X-QWP-Owned-By} echo of the owner the connection's auto-created
+     * tables and columns get, in the encoding of {@link #encodeOwnedBy}. Pass {@code null} to skip it.
+     */
+    public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol, boolean isQwpV1WebSocketProtocol, Utf8Sequence ownedBy) {
         int offset = 0;
 
         for (byte b : RESPONSE_PREFIX) {
@@ -616,18 +878,26 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
         }
 
         // Optional X-QWP-Durable-Ack confirmation. Emitted only when the
-        // client opted in AND this server has the durable-ack registry
-        // enabled. Absence tells an opted-in client that this connection
-        // will never receive durable acks, so its store-and-forward path
-        // must not be allowed to start.
-        if (durableAckEnabled) {
-            for (byte b : RESPONSE_DURABLE_ACK_ENABLED) {
+        // caller supplies a non-null confirm token, that is, the client opted
+        // in and this server granted a durability tier for the connection.
+        // Absence tells an opted-in client that this connection will never
+        // receive durable acks, so its store-and-forward path must not be
+        // allowed to start.
+        if (durableAckConfirmToken != null) {
+            for (byte b : RESPONSE_DURABLE_ACK_PREFIX) {
                 Unsafe.putByte(buf + offset++, b);
             }
+            int tokenSize = durableAckConfirmToken.size();
+            Utf8s.strCpy(durableAckConfirmToken, tokenSize, buf + offset);
+            offset += tokenSize;
         }
 
         if (durableAckWebSocketProtocol) {
             for (byte b : RESPONSE_WEBSOCKET_PROTOCOL_DURABLE_ACK) {
+                Unsafe.putByte(buf + offset++, b);
+            }
+        } else if (isQwpV1WebSocketProtocol) {
+            for (byte b : RESPONSE_WEBSOCKET_PROTOCOL_QWP_V1) {
                 Unsafe.putByte(buf + offset++, b);
             }
         }
@@ -657,6 +927,15 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
             for (byte b : sessionCookieValueBytes) {
                 Unsafe.putByte(buf + offset++, b);
             }
+        }
+
+        if (ownedBy != null) {
+            for (byte b : RESPONSE_OWNED_BY_PREFIX) {
+                Unsafe.putByte(buf + offset++, b);
+            }
+            final int ownedBySize = ownedBy.size();
+            Utf8s.strCpy(ownedBy, ownedBySize, buf + offset);
+            offset += ownedBySize;
         }
 
         for (byte b : RESPONSE_SUFFIX) {
@@ -700,6 +979,51 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
             }
         }
         return false;
+    }
+
+    private static int hexDigitValue(byte b) {
+        if (b >= '0' && b <= '9') {
+            return b - '0';
+        }
+        if (b >= 'A' && b <= 'F') {
+            return b - 'A' + 10;
+        }
+        if (b >= 'a' && b <= 'f') {
+            return b - 'a' + 10;
+        }
+        return -1;
+    }
+
+    private static boolean isSpaceOrTab(byte b) {
+        return b == ' ' || b == '\t';
+    }
+
+    // RFC 3986 section 2.3
+    private static boolean isUnreservedByte(byte b) {
+        return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+                || b == '-' || b == '.' || b == '_' || b == '~';
+    }
+
+    // Decodes RFC 3986 percent-encoding; any byte other than '%' stands for itself, '+' included.
+    private static boolean percentDecode(Utf8Sequence value, Utf8StringSink sink) {
+        for (int i = 0, n = value.size(); i < n; i++) {
+            final byte b = value.byteAt(i);
+            if (b != '%') {
+                sink.putAny(b);
+                continue;
+            }
+            if (i + 2 >= n) {
+                return false;
+            }
+            final int hi = hexDigitValue(value.byteAt(i + 1));
+            final int lo = hexDigitValue(value.byteAt(i + 2));
+            if (hi < 0 || lo < 0) {
+                return false;
+            }
+            sink.putAny((byte) ((hi << 4) | lo));
+            i += 2;
+        }
+        return true;
     }
 
     private static byte toLowerAscii(byte value) {

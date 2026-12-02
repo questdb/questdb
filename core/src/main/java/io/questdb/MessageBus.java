@@ -162,7 +162,11 @@ public interface MessageBus extends Closeable {
 
     MCSequence getPageFrameReduceSubSeq(int shard);
 
-    ConcurrentQueue<PostingSealPurgeTask> getPostingSealPurgeQueue();
+    MPSequence getPostingSealPurgePubSeq();
+
+    RingQueue<PostingSealPurgeTask> getPostingSealPurgeQueue();
+
+    SCSequence getPostingSealPurgeSubSeq();
 
     MPSequence getQueryCacheEventPubSeq();
 

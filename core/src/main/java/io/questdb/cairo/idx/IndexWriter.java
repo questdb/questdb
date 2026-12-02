@@ -38,6 +38,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.tasks.PostingSealPurgeTask;
 
 import java.io.Closeable;
+import java.util.function.BooleanSupplier;
 
 /**
  * Interface for column index writers.
@@ -46,6 +47,15 @@ import java.io.Closeable;
  * implementations that all conform to this interface.
  */
 public interface IndexWriter extends Closeable, Mutable {
+
+    /**
+     * Releases this writer's resources because the files it has open were rewritten, out from under it, by a different
+     * writer instance - this writer's own view of them (cached sizes, pending generations, anything still unsealed) is
+     * entirely superseded and must not be persisted in any form: no truncate, and - unlike {@link #closeNoTruncate()}.
+     */
+    default void abandon() {
+        closeNoTruncate();
+    }
 
     /**
      * Adds a key-value pair to the index.
@@ -65,12 +75,24 @@ public interface IndexWriter extends Closeable, Mutable {
     void closeNoTruncate();
 
     /**
-     * Commits the index to disk based on the configuration's commit mode.
+     * Publishes buffered index writes and flushes them according to the owning writer's commit mode
+     * (see {@link #setCommitMode(int)}).
      */
     void commit();
 
     default void commitDense() {
         commit();
+    }
+
+    /**
+     * Passes the owning writer's commit mode to this indexer, so {@link #commit()} flushes at the grade that
+     * writer commits under: a table not yet enrolled in adaptive runs at SYNC while the instance runs
+     * ADAPTIVE. Under {@link io.questdb.cairo.CommitMode#ADAPTIVE}, {@link #commit()} publishes buffered
+     * writes but does not flush, same as {@code CommitMode.appliesColumnSync} for columns.
+     *
+     * @param commitMode the mode the owning writer commits under
+     */
+    default void setCommitMode(int commitMode) {
     }
 
     default void configureCovering(
@@ -211,6 +233,18 @@ public interface IndexWriter extends Closeable, Mutable {
     }
 
     /**
+     * Same as {@link #of(Path, CharSequence, long, long, long)}, but for a caller that has already established the
+     * column had no data before the writer session now reopening it began - so any file really sitting under this path
+     * is that same session's own earlier, already-committed-to-disk write, not something an older commit left behind.
+     *
+     * @param allowFreshIfMissing true to skip the key-file existence probe in favor of a weaker validity check when
+     *                            reopening; false preserves {@link #of(Path, CharSequence, long, long, long)}
+     */
+    default void of(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn, boolean allowFreshIfMissing) {
+        of(path, name, columnNameTxn, partitionTimestamp, partitionNameTxn);
+    }
+
+    /**
      * Opens the index writer for the given column using file paths, optionally creating a new index.
      * <p>
      * The semantics of the last parameter varies by implementation:
@@ -347,6 +381,17 @@ public interface IndexWriter extends Closeable, Mutable {
      * setter is called again.
      */
     default void setNextTxnAtSeal(long txnAtSeal) {
+    }
+
+    /**
+     * As {@link #setNextTxnAtSeal(long)}, for a seal of the owner's commit in progress. Before such a seal waits
+     * for a value or cover file it wrote, it asks {@code isCoveredBySavePoint}. True means that the owner's next
+     * save point makes the file durable, and that a power loss before that save point makes recovery drop the
+     * seal's chain entry and delete its files, so the seal leaves the file to the save point. The key file is
+     * flushed either way. The writer asks until the next call of either overload, or until it is closed.
+     */
+    default void setNextTxnAtSeal(long txnAtSeal, BooleanSupplier isCoveredBySavePoint) {
+        setNextTxnAtSeal(txnAtSeal);
     }
 
     /**

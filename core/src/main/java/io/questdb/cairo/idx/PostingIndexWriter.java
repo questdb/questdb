@@ -45,7 +45,8 @@ import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
-import io.questdb.mp.ConcurrentQueue;
+import io.questdb.mp.RingQueue;
+import io.questdb.mp.Sequence;
 import io.questdb.std.Decimals;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -67,6 +68,7 @@ import io.questdb.tasks.PostingSealPurgeTask;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
+import java.util.function.BooleanSupplier;
 
 import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
 import static io.questdb.cairo.idx.PostingIndexUtils.*;
@@ -164,6 +166,7 @@ public class PostingIndexWriter implements IndexWriter {
     public static final java.util.concurrent.atomic.AtomicLong COVERING_COW_MIGRATE_COUNT = new java.util.concurrent.atomic.AtomicLong();
     private static final int MAX_GEN_COUNT = PostingIndexUtils.MAX_GEN_COUNT;
     private static final int PENDING_SLOT_CAPACITY = 8;
+    private static final BooleanSupplier SEAL_NOT_COVERED = () -> false;
     private final double alignedBitWidthThreshold;
     // v2 chain helper: owns the in-memory mirror of the chain header,
     // exposes append/extend/recovery primitives. Single instance per writer
@@ -213,13 +216,11 @@ public class PostingIndexWriter implements IndexWriter {
     private final Utf8StringSink partitionPath = new Utf8StringSink();
     private final ObjList<PendingSealPurge> pendingPurgePool = new ObjList<>();
     private final ObjList<PendingSealPurge> pendingPurges = new ObjList<>();
-    private final PostingSealPurgeTask purgeTask = new PostingSealPurgeTask();
     // Reusable scratch list for sealTxns that recoveryDropAbandoned dropped
     // out of the chain on writer-open. Populated by of(...) when
-    // currentTableTxn was supplied via setCurrentTableTxn; the orphan
-    // sealTxns are then forwarded to the seal-purge outbox so the
-    // background job removes the .pv.{N} / .pc{i}.{N} files. Cleared on
-    // every of() call to avoid leaking entries across reopens.
+    // currentTableTxn was supplied via setCurrentTableTxn; the walk then
+    // unlinks the .pv.{N} / .pc{i}.{N} files of the orphan sealTxns. Cleared
+    // on every of() call to avoid leaking entries across reopens.
     private final LongList recoveryOrphanScratch = new LongList();
     private final byte rowIdEncoding;
     private final MemoryMARW sealValueMem = Vm.getCMARWInstance();
@@ -273,14 +274,20 @@ public class PostingIndexWriter implements IndexWriter {
     private int[] genMetaStrideCounts;
     private boolean hasPendingData;
     private boolean hasSpillData;
+    private boolean isCoverStreaming;
     private boolean isLastRollbackStreaming;
     private boolean isLastSealIncremental;
     private boolean isLastSealSnapshotDeferred;
     private boolean isLastSealStreaming;
     private boolean isLastSidecarInfoHeaderWritten;
     private boolean isPoisoned;
+    // Asked before a seal waits for a value or cover file; see setNextTxnAtSeal(long, BooleanSupplier).
+    private BooleanSupplier isSealCoveredBySavePoint = SEAL_NOT_COVERED;
     private int keyCapacity;
     private int keyCount;
+    // The commit mode this indexer flushes under. Seeded from the instance-global cairo.commit.mode and
+    // overridden via setCommitMode() while the owning table is not yet enrolled in adaptive.
+    private int indexCommitMode;
     // In-memory mirror of the head entry's MAX_VALUE field. setMaxValue
     // updates it directly; flush/seal callsites read it back without going
     // to mmap. Persisted to the head entry on every chain publish (or via
@@ -310,6 +317,7 @@ public class PostingIndexWriter implements IndexWriter {
     private long postingColumnNameTxn; // host column-instance txn
     private long[] savedSidecarBufs;
     private long[] savedSidecarSizes;
+    private PostingSidecarSource sealCoverSource;
     private MemoryMARW sealTarget; // points to sealValueMem during seal, valueMem during flush
     // sealTxn is the suffix of the .pv file the writer is currently mapped
     // to. Updated on truncate, on switchToSealedValueFile, and at writer
@@ -341,6 +349,7 @@ public class PostingIndexWriter implements IndexWriter {
     public PostingIndexWriter(CairoConfiguration configuration, byte rowIdEncoding) {
         this.alignedBitWidthThreshold = configuration.getPostingIndexAlignedBitWidthThreshold();
         this.configuration = configuration;
+        this.indexCommitMode = configuration.getCommitMode();
         this.ff = configuration.getFilesFacade();
         this.indexerSpillBytesMax = configuration.getPostingIndexerSpillBytesMax();
         this.rowIdEncoding = rowIdEncoding;
@@ -368,6 +377,78 @@ public class PostingIndexWriter implements IndexWriter {
         // historical .pv.0 filename for a freshly-initialised, never-sealed
         // index.
         initKeyMemory(keyMem, 0L);
+    }
+
+    /**
+     * Writes the header pages of an empty chain whose first entry takes {@code startSealTxn}. The writer maps
+     * {@code .pv.{startSealTxn}} for the data of that entry.
+     */
+    public static void initKeyMemory(MemoryMA keyMem, long startSealTxn) {
+        // v2 layout: two 4 KB header pages followed by an empty entry region.
+        // Page A is published with sequence=2 (even, non-zero) and an empty
+        // chain. Page B is zeroed and stays inactive until the first
+        // publish flips the seqlock to it.
+        // GEN_COUNTER = startSealTxn - 1 so the very first appendNewEntry
+        // accepts exactly startSealTxn — that lines the first chain entry
+        // up with the .pv.{startSealTxn} file the writer is mapping.
+        keyMem.jumpTo(0);
+        keyMem.truncate();
+
+        // ----- Page A header (active, empty chain) -----
+        keyMem.putLong(2L);                                                  // SEQUENCE_START
+        keyMem.putLong(PostingIndexUtils.V2_FORMAT_VERSION);                 // FORMAT_VERSION
+        keyMem.putLong(PostingIndexUtils.V2_NO_HEAD);                        // HEAD_ENTRY_OFFSET
+        keyMem.putLong(0L);                                                  // ENTRY_COUNT
+        keyMem.putLong(PostingIndexUtils.V2_ENTRY_REGION_BASE);              // REGION_BASE
+        keyMem.putLong(PostingIndexUtils.V2_ENTRY_REGION_BASE);              // REGION_LIMIT
+        keyMem.putLong(startSealTxn - 1L);                                   // GEN_COUNTER
+        // Reserved bytes between GEN_COUNTER (offset 48) and SEQUENCE_END
+        // (offset 4088). Pad with zeros.
+        long pageAReservedBytes = PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_END
+                - (PostingIndexUtils.V2_HEADER_OFFSET_GEN_COUNTER + Long.BYTES);
+        for (long i = 0; i < pageAReservedBytes; i += Long.BYTES) {
+            keyMem.putLong(0L);
+        }
+        Unsafe.storeFence();
+        keyMem.putLong(2L);                                                  // SEQUENCE_END
+
+        // ----- Page B header (inactive, all zeros) -----
+        for (int i = 0; i < PostingIndexUtils.PAGE_SIZE / Long.BYTES; i++) {
+            keyMem.putLong(0L);
+        }
+        // Entry region is empty; the file is exactly KEY_FILE_RESERVED bytes.
+    }
+
+    @Override
+    public void abandon() {
+        // Unlike closeNoTruncate(), no seal here: the caller's files were already rewritten by a different writer
+        // instance, so this writer's own pending/sealed state - however consistent it looks locally - describes bytes
+        try {
+            if (keyMem.isOpen()) {
+                keyMem.close(false);
+            }
+        } finally {
+            try {
+                Misc.free(sealValueMem);
+                Misc.free(stagingValueMem);
+                if (valueMem.isOpen()) {
+                    valueMem.close(false);
+                }
+            } finally {
+                closeSidecarMems();
+                freeNativeBuffers();
+                keyCount = 0;
+                valueMemSize = 0;
+                genCount = 0;
+                maxValue = 0;
+                hasPendingData = false;
+                activeKeyCount = 0;
+                coverCount = 0;
+                pendingTxnAtSeal = -1;
+                releasePendingPurges();
+                chain.resetState();
+            }
+        }
     }
 
     @Override
@@ -595,6 +676,7 @@ public class PostingIndexWriter implements IndexWriter {
                 maxValue = 0;
                 hasPendingData = false;
                 isPoisoned = false;
+                isCoverStreaming = false;
                 isLastSealStreaming = false;
                 isLastSealIncremental = false;
                 isLastSealSnapshotDeferred = false;
@@ -611,6 +693,7 @@ public class PostingIndexWriter implements IndexWriter {
                 releasePendingPurges();
                 pendingDiscardOldSealTxn = -1L;
                 pendingTxnAtSeal = -1;
+                isSealCoveredBySavePoint = SEAL_NOT_COVERED;
                 o3CtxUpcomingTxn = -1L;
                 // o3CtxName / o3CtxPartitionPath / o3CtxColumnNameTxn are
                 // intentionally NOT cleared here. of(path, name, txn, isInit)
@@ -649,7 +732,7 @@ public class PostingIndexWriter implements IndexWriter {
             // Skip the seal when the writer is poisoned: seal() would throw
             // via checkNotPoisoned() out of this best-effort cleanup. The
             // finally below still frees every resource either way.
-            this.pendingTxnAtSeal = 0L;
+            setNextTxnAtSeal(0L);
             if (!isPoisoned) {
                 seal();
             }
@@ -691,10 +774,20 @@ public class PostingIndexWriter implements IndexWriter {
     @Override
     public void commit() {
         checkNotPoisoned();
+        // flushAllPending() runs in every mode: it publishes buffered native-memory postings into the mapped
+        // .pk/.pv files, and without it readers see keyCount=0 until the writer closes. Only the flush below
+        // depends on the mode.
         flushAllPending();
-        if (configuration.getCommitMode() != CommitMode.NOSYNC) {
-            sync(configuration.getCommitMode() == CommitMode.ASYNC);
+        // SYNC and ASYNC only; see IndexWriter.setCommitMode.
+        final int commitMode = indexCommitMode;
+        if (CommitMode.appliesColumnSync(commitMode)) {
+            sync(commitMode == CommitMode.ASYNC);
         }
+    }
+
+    @Override
+    public void setCommitMode(int commitMode) {
+        this.indexCommitMode = commitMode;
     }
 
     // Sync order is .pv and covering sidecars before .pk: a torn write must
@@ -734,8 +827,9 @@ public class PostingIndexWriter implements IndexWriter {
         } else {
             flushAllPendingDense();
         }
-        int commitMode = configuration.getCommitMode();
-        if (commitMode != CommitMode.NOSYNC) {
+        // Same gate as commit(); see IndexWriter.setCommitMode.
+        final int commitMode = indexCommitMode;
+        if (CommitMode.appliesColumnSync(commitMode)) {
             boolean async = commitMode == CommitMode.ASYNC;
             if (valueMem.isOpen()) {
                 valueMem.sync(async);
@@ -942,6 +1036,7 @@ public class PostingIndexWriter implements IndexWriter {
             valueMem.close(false, (byte) 0);
             Path p = Path.getThreadLocal(partitionPath);
             LPSZ fileName = PostingIndexUtils.valueFileName(p, indexName, postingColumnNameTxn, newSealTxn);
+            TableUtils.removeExistingOrFail(ff, fileName);
             valueMem.of(ff, fileName,
                     configuration.getDataIndexValueAppendPageSize(), 0L,
                     MemoryTag.MMAP_INDEX_WRITER, configuration.getWriterFileOpenOpts(), -1);
@@ -1002,6 +1097,19 @@ public class PostingIndexWriter implements IndexWriter {
         for (int i = pendingPurges.size() - 1; i >= writePos; i--) {
             pendingPurges.remove(i);
         }
+    }
+
+    /**
+     * Selects sidecar-based sealing for a new unpublished build. Each input batch must configure its
+     * borrowed covers, add rows, and call commit() before releasing those buffers.
+     * Covers use generated column-name txn -1; existing table indexes keep the normal seal path.
+     */
+    public void enableCoverStreaming() {
+        checkNotPoisoned();
+        if (genCount != 0 || hasPendingData || keyCount != 0) {
+            throw CairoException.critical(0).put("cover streaming requires a new index");
+        }
+        isCoverStreaming = true;
     }
 
     @TestOnly
@@ -1313,7 +1421,18 @@ public class PostingIndexWriter implements IndexWriter {
         of(path, name, columnNameTxn, false);
     }
 
+    @Override
+    public void of(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn, boolean allowFreshIfMissing) {
+        this.partitionTimestamp = partitionTimestamp;
+        this.partitionNameTxn = partitionNameTxn;
+        of(path, name, columnNameTxn, false, allowFreshIfMissing);
+    }
+
     public void of(Path path, CharSequence name, long columnNameTxn, boolean isInit) {
+        of(path, name, columnNameTxn, isInit, false);
+    }
+
+    private void of(Path path, CharSequence name, long columnNameTxn, boolean isInit, boolean allowFreshIfMissing) {
         // close() releases resources but does NOT flush pending add() calls,
         // so the caller must have already committed or sealed. On the
         // TableWriter path this is guaranteed by commit() in switchPartition
@@ -1332,11 +1451,15 @@ public class PostingIndexWriter implements IndexWriter {
             LPSZ keyFile = PostingIndexUtils.keyFileName(path, name, columnNameTxn);
 
             if (isInit) {
+                // A new index: never truncate a file an older partition version may share through a hard link
+                TableUtils.removeExistingOrFail(ff, keyFile);
                 keyMem.of(ff, keyFile, configuration.getDataIndexKeyAppendPageSize(), 0L, MemoryTag.MMAP_INDEX_WRITER);
                 this.blockCapacity = BLOCK_CAPACITY;
                 initKeyMemory(keyMem);
             } else {
-                if (!ff.exists(keyFile)) {
+                // allowFreshIfMissing skips this exists() pre-check rather than falling back to a fresh, empty index:
+                // the caller has independently established this column had no data before the writer session now.
+                if (!allowFreshIfMissing && !ff.exists(keyFile)) {
                     throw CairoException.critical(0).put("index does not exist [path=").put(path).put(']');
                 }
 
@@ -1373,7 +1496,7 @@ public class PostingIndexWriter implements IndexWriter {
                 this.valueMemSize = 0;
             } else {
                 chain.openExisting(keyMem);
-                runRecoveryWalkIfRequested();
+                runRecoveryWalkIfRequested(path, plen);
                 if (chain.hasHead()) {
                     PostingIndexChainEntry.Snapshot head = new PostingIndexChainEntry.Snapshot();
                     chain.loadHeadEntry(keyMem, head);
@@ -1392,9 +1515,22 @@ public class PostingIndexWriter implements IndexWriter {
                 }
             }
 
+            if (!isInit && valueMemSize > 0) {
+                LPSZ pvName = PostingIndexUtils.valueFileName(path.trimTo(plen), name, postingColumnNameTxn, this.sealTxn);
+                long pvActual = ff.length(pvName);
+                if (valueMemSize > pvActual) {
+                    throw CairoException.critical(CairoException.FILE_TOO_SMALL)
+                            .put("posting index value file too short [expected=").put(valueMemSize)
+                            .put(", actual=").put(pvActual).put(", path=").put(pvName).put(']');
+                }
+            }
+            final LPSZ valueFile = PostingIndexUtils.valueFileName(path.trimTo(plen), name, postingColumnNameTxn, this.sealTxn);
+            if (isInit) {
+                TableUtils.removeExistingOrFail(ff, valueFile);
+            }
             valueMem.of(
                     ff,
-                    PostingIndexUtils.valueFileName(path.trimTo(plen), name, postingColumnNameTxn, this.sealTxn),
+                    valueFile,
                     configuration.getDataIndexValueAppendPageSize(),
                     isInit ? 0 : valueMemSize,
                     MemoryTag.MMAP_INDEX_WRITER
@@ -1475,8 +1611,8 @@ public class PostingIndexWriter implements IndexWriter {
      * work and lets the persistent {@code sys.posting_seal_purge_log} survive
      * a writer-process crash.
      * <p>
-     * Entries whose superseding transaction has not committed stay in the
-     * outbox until that transaction becomes durable.
+     * Entries that cannot be published (queue full) stay in the outbox and
+     * retry on the next commit.
      */
     public void publishPendingPurges(
             MessageBus messageBus,
@@ -1488,7 +1624,8 @@ public class PostingIndexWriter implements IndexWriter {
         if (pendingPurges.size() == 0 || partitionPath.size() == 0 || tableToken == null || messageBus == null) {
             return;
         }
-        ConcurrentQueue<PostingSealPurgeTask> queue = messageBus.getPostingSealPurgeQueue();
+        Sequence pubSeq = messageBus.getPostingSealPurgePubSeq();
+        RingQueue<PostingSealPurgeTask> queue = messageBus.getPostingSealPurgeQueue();
         int writePos = 0;
         for (int readPos = 0, n = pendingPurges.size(); readPos < n; readPos++) {
             PendingSealPurge entry = pendingPurges.getQuick(readPos);
@@ -1508,7 +1645,7 @@ public class PostingIndexWriter implements IndexWriter {
                 // and the chain inconsistent; drop the entry rather than delete the
                 // live head (the C1 endgame this backstops).
                 LOG.critical().$("posting seal-purge skipped: sealTxn is the live chain head [")
-                        .$("indexName=").$(indexName)
+                        .$("indexName=").$safe(indexName)
                         .$(", postingColumnNameTxn=").$(entry.postingColumnNameTxn)
                         .$(", sealTxn=").$(entry.sealTxn)
                         .$(']').$();
@@ -1541,8 +1678,15 @@ public class PostingIndexWriter implements IndexWriter {
             } else {
                 toTableTxn = entry.toTableTxn;
             }
+            long cursor = pubSeq.next();
+            if (cursor < 0) {
+                // Queue full or contended — keep entry for retry on next commit.
+                pendingPurges.setQuick(writePos++, entry);
+                continue;
+            }
             try {
-                purgeTask.of(
+                PostingSealPurgeTask task = queue.get(cursor);
+                task.of(
                         tableToken,
                         indexName,
                         entry.postingColumnNameTxn,
@@ -1554,9 +1698,8 @@ public class PostingIndexWriter implements IndexWriter {
                         entry.fromTableTxn,
                         toTableTxn
                 );
-                queue.enqueue(purgeTask);
             } finally {
-                purgeTask.clear();
+                pubSeq.done(cursor);
             }
             entry.of(0L, 0L, 0L, 0L, Long.MIN_VALUE, -1L);
             pendingPurgePool.add(entry);
@@ -1630,6 +1773,25 @@ public class PostingIndexWriter implements IndexWriter {
         this.coveredColumnAddrSizes.clear();
         this.coveredColumnAuxAddrs.clear();
         this.coveredColumnAuxAddrSizes.clear();
+    }
+
+    /**
+     * Drops this writer's mappings of its covered sidecar files, before ANOTHER writer instance appends to those same
+     * files - the O3 composite executor and the seal sweep both open their own {@link PostingIndexWriter} on a
+     * partition the TableWriter's live indexer may hold as well.
+     */
+    public void releaseSidecarWriteMappings() {
+        closeSidecarMems();
+    }
+
+    /**
+     * True when {@link #rollbackConditionally(long)} at {@code row} would evict entries, i.e.
+     */
+    public boolean hasIndexedRowsAtOrAbove(long row) {
+        if (row < 0 || (genCount == 0 && !hasPendingData)) {
+            return false;
+        }
+        return row == 0 || getMaxValue() >= row;
     }
 
     @Override
@@ -1735,7 +1897,7 @@ public class PostingIndexWriter implements IndexWriter {
 
         // Incremental seal: gen 0 dense covering every current key, all later
         // gens sparse. sealIncremental writes a fresh .pv via sealValueMem.
-        boolean isIncrementalCandidate = gen0KeyCount >= 0
+        boolean isIncrementalCandidate = !isCoverStreaming && gen0KeyCount >= 0
                 && gen0KeyCount == keyCount
                 && partitionPath.size() > 0;
         if (isIncrementalCandidate) {
@@ -1767,6 +1929,10 @@ public class PostingIndexWriter implements IndexWriter {
 
         boolean isSealed = false;
         try {
+            if (isCoverStreaming && coverCount > 0) {
+                sealCoverSource = new PostingSidecarSource(configuration, Path.getThreadLocal(partitionPath),
+                        indexName, postingColumnNameTxn, coveredColumnIndices, coveredColumnTypes);
+            }
             // Sidecar snapshot lives inside this try so a malloc OOM mid-loop
             // gets cleaned up by the finally instead of leaking partial bufs.
             //
@@ -1828,7 +1994,7 @@ public class PostingIndexWriter implements IndexWriter {
                                                 // snapshots already taken earlier in this loop.
                                                 final long snapshotHeadroom = rssHeadroom();
                                                 if (sealedLen > snapshotHeadroom) {
-                                                    LOG.info().$("posting index incremental seal sidecar snapshot would exceed RSS headroom, sealing full [indexName=").$(indexName)
+                                                    LOG.info().$("posting index incremental seal sidecar snapshot would exceed RSS headroom, sealing full [indexName=").$safe(indexName)
                                                             .$(", postingColumnNameTxn=").$(postingColumnNameTxn)
                                                             .$(", sealTxn=").$(sealTxn)
                                                             .$(", cover=").$(c)
@@ -1863,7 +2029,7 @@ public class PostingIndexWriter implements IndexWriter {
                         break;
                     }
                     if (!isTrusted) {
-                        LOG.info().$("posting index sidecar snapshot not trusted, sealing full [indexName=").$(indexName)
+                        LOG.info().$("posting index sidecar snapshot not trusted, sealing full [indexName=").$safe(indexName)
                                 .$(", postingColumnNameTxn=").$(postingColumnNameTxn)
                                 .$(", sealTxn=").$(sealTxn)
                                 .$(", cover=").$(c)
@@ -1912,7 +2078,7 @@ public class PostingIndexWriter implements IndexWriter {
                 // publishing a live chain entry at newSealTxn.
                 isPoisoned = true;
                 LOG.error().$("posting index seal post-switch failure, poisoning writer and scheduling orphan purge [")
-                        .$("indexName=").$(indexName)
+                        .$("indexName=").$safe(indexName)
                         .$(", newSealTxn=").$(newSealTxn)
                         .$(']').$();
                 scheduleOrphanPurge(newSealTxn);
@@ -1934,6 +2100,7 @@ public class PostingIndexWriter implements IndexWriter {
             }
             throw th;
         } finally {
+            sealCoverSource = Misc.free(sealCoverSource);
             if (haveSavedSidecars) {
                 for (int c = 0; c < coverCount; c++) {
                     if (savedSidecarBufs[c] != 0) {
@@ -1957,7 +2124,7 @@ public class PostingIndexWriter implements IndexWriter {
         // syncing .pk while .pv is still in mmap dirty pages would let a
         // power-loss reader see chain entries that reference unflushed data.
         if (partitionPath.size() > 0 && keyMem.isOpen()) {
-            keyMem.sync(false);
+            syncSealFile(keyMem);
         }
     }
 
@@ -2028,7 +2195,13 @@ public class PostingIndexWriter implements IndexWriter {
 
     @Override
     public void setNextTxnAtSeal(long txnAtSeal) {
+        setNextTxnAtSeal(txnAtSeal, SEAL_NOT_COVERED);
+    }
+
+    @Override
+    public void setNextTxnAtSeal(long txnAtSeal, BooleanSupplier isCoveredBySavePoint) {
         this.pendingTxnAtSeal = txnAtSeal;
+        this.isSealCoveredBySavePoint = isCoveredBySavePoint;
     }
 
     @Override
@@ -2121,6 +2294,7 @@ public class PostingIndexWriter implements IndexWriter {
             valueMem.close(false, (byte) 0);
             Path p = Path.getThreadLocal(partitionPath);
             LPSZ fileName = PostingIndexUtils.valueFileName(p, indexName, postingColumnNameTxn, newTxn);
+            TableUtils.removeExistingOrFail(ff, fileName);
             valueMem.of(ff, fileName,
                     configuration.getDataIndexValueAppendPageSize(), 0L,
                     MemoryTag.MMAP_INDEX_WRITER, configuration.getWriterFileOpenOpts(), -1);
@@ -2132,8 +2306,8 @@ public class PostingIndexWriter implements IndexWriter {
             // power loss after the unlink journals but before the .pk page
             // writes back recovers the old chain head pointing at a deleted
             // .pv -- readers fail hard until REINDEX. Pairs with seal()'s
-            // unconditional .pk sync.
-            keyMem.sync(false);
+            // .pk sync, and like it follows the commit mode.
+            syncSealFile(keyMem);
             recordPostingSealPurge(oldSealTxn);
         }
         // initKeyMemory just rewrote the .pk header pages; resync the chain
@@ -2225,42 +2399,6 @@ public class PostingIndexWriter implements IndexWriter {
      */
     private static long encodeCtxPeakBytes(int maxKeyCount) {
         return (long) maxKeyCount * 26L + 2048L;
-    }
-
-    private static void initKeyMemory(MemoryMA keyMem, long startSealTxn) {
-        // v2 layout: two 4 KB header pages followed by an empty entry region.
-        // Page A is published with sequence=2 (even, non-zero) and an empty
-        // chain. Page B is zeroed and stays inactive until the first
-        // publish flips the seqlock to it.
-        // GEN_COUNTER = startSealTxn - 1 so the very first appendNewEntry
-        // accepts exactly startSealTxn — that lines the first chain entry
-        // up with the .pv.{startSealTxn} file the writer is mapping.
-        keyMem.jumpTo(0);
-        keyMem.truncate();
-
-        // ----- Page A header (active, empty chain) -----
-        keyMem.putLong(2L);                                                  // SEQUENCE_START
-        keyMem.putLong(PostingIndexUtils.V2_FORMAT_VERSION);                 // FORMAT_VERSION
-        keyMem.putLong(PostingIndexUtils.V2_NO_HEAD);                        // HEAD_ENTRY_OFFSET
-        keyMem.putLong(0L);                                                  // ENTRY_COUNT
-        keyMem.putLong(PostingIndexUtils.V2_ENTRY_REGION_BASE);              // REGION_BASE
-        keyMem.putLong(PostingIndexUtils.V2_ENTRY_REGION_BASE);              // REGION_LIMIT
-        keyMem.putLong(startSealTxn - 1L);                                   // GEN_COUNTER
-        // Reserved bytes between GEN_COUNTER (offset 48) and SEQUENCE_END
-        // (offset 4088). Pad with zeros.
-        long pageAReservedBytes = PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_END
-                - (PostingIndexUtils.V2_HEADER_OFFSET_GEN_COUNTER + Long.BYTES);
-        for (long i = 0; i < pageAReservedBytes; i += Long.BYTES) {
-            keyMem.putLong(0L);
-        }
-        Unsafe.storeFence();
-        keyMem.putLong(2L);                                                  // SEQUENCE_END
-
-        // ----- Page B header (inactive, all zeros) -----
-        for (int i = 0; i < PostingIndexUtils.PAGE_SIZE / Long.BYTES; i++) {
-            keyMem.putLong(0L);
-        }
-        // Entry region is empty; the file is exactly KEY_FILE_RESERVED bytes.
     }
 
     private static void putFixedValue(MemoryMARW mem, long addr, int valueSize) {
@@ -4168,22 +4306,37 @@ public class PostingIndexWriter implements IndexWriter {
                 ? TableUtils.iFile(p, colName, colNameTxn)
                 : TableUtils.dFile(p, colName, colNameTxn);
         long fd = ff.openRO(fileName);
-        if (fd >= 0) {
-            try {
-                long fileSize = ff.length(fd);
-                if (fileSize > 0) {
-                    long mapped = ff.mmap(fd, fileSize, 0, Files.MAP_RO, MemoryTag.MMAP_INDEX_WRITER);
-                    if (mapped == FilesFacade.MAP_FAILED) {
-                        throw CairoException.critical(ff.errno())
-                                .put("could not mmap covered column [file=").put(fileName)
-                                .put(", size=").put(fileSize).put(']');
-                    }
-                    addrs[idx] = mapped;
-                    sizes[idx] = fileSize;
-                }
-            } finally {
-                ff.close(fd); // mmap keeps data accessible after FD close
+        if (fd < 0) {
+            final int errno = ff.errno();
+            // A covered column whose top spans the whole partition has no file here, and every row reads
+            // as NULL from the top. Any other open failure must fail the write: leaving the mapping at 0
+            // would publish NULL covered values for rows the column holds.
+            if (!ff.exists(fileName)) {
+                return;
             }
+            // Reset the lazy read maps, or ensureCoveredColumnReadMaps() would early-return on arrays
+            // with this slot at 0 and the next covered read on this writer would resolve to NULL.
+            unmapCoveredColumnReads();
+            throw CairoException.critical(errno).put("could not open covered column [file=").put(fileName).put(']');
+        }
+        try {
+            long fileSize = ff.length(fd);
+            if (fileSize > 0) {
+                long mapped = ff.mmap(fd, fileSize, 0, Files.MAP_RO, MemoryTag.MMAP_INDEX_WRITER);
+                if (mapped == FilesFacade.MAP_FAILED) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not mmap covered column [file=").put(fileName)
+                            .put(", size=").put(fileSize).put(']');
+                }
+                addrs[idx] = mapped;
+                sizes[idx] = fileSize;
+            }
+        } catch (Throwable th) {
+            // same reset as for the failed open above
+            unmapCoveredColumnReads();
+            throw th;
+        } finally {
+            ff.close(fd); // mmap keeps data accessible after FD close
         }
     }
 
@@ -4294,6 +4447,8 @@ public class PostingIndexWriter implements IndexWriter {
     private void openSealValueFile(long newTxn) {
         Path p = Path.getThreadLocal(partitionPath);
         LPSZ fileName = PostingIndexUtils.valueFileName(p, indexName, postingColumnNameTxn, newTxn);
+        // A new seal generation: never write into a file an older partition version may share through a hard link
+        TableUtils.removeExistingOrFail(ff, fileName);
         sealValueMem.of(ff, fileName,
                 configuration.getDataIndexValueAppendPageSize(),
                 MemoryTag.MMAP_INDEX_WRITER,
@@ -4322,10 +4477,12 @@ public class PostingIndexWriter implements IndexWriter {
                     continue;
                 }
                 long covT = getCoveredColumnNameTxn(c);
+                final LPSZ pcFile = PostingIndexUtils.coverDataFileName(path.trimTo(plen), name, c, postingColumnNameTxn, covT, sealTxn);
+                TableUtils.removeExistingOrFail(ff, pcFile);
                 MemoryMARW mem = Vm.getCMARWInstance();
                 mem.of(
                         ff,
-                        PostingIndexUtils.coverDataFileName(path.trimTo(plen), name, c, postingColumnNameTxn, covT, sealTxn),
+                        pcFile,
                         configuration.getDataIndexValueAppendPageSize(),
                         0L,
                         MemoryTag.MMAP_INDEX_WRITER
@@ -4940,18 +5097,8 @@ public class PostingIndexWriter implements IndexWriter {
 
             // .pv before .pk: copyData's bytes must be durable before publishing
             // a chain head that references them. Mirrors sealIncremental.
-            if (valueMem.isOpen()) {
-                valueMem.sync(false);
-            }
-            for (int c = 0, n = sidecarMems.size(); c < n; c++) {
-                MemoryMARW mem = sidecarMems.getQuick(c);
-                if (mem != null && mem.isOpen()) {
-                    mem.sync(false);
-                }
-            }
-            if (sidecarInfoMem != null && sidecarInfoMem.isOpen()) {
-                sidecarInfoMem.sync(false);
-            }
+            syncSealFile(valueMem);
+            syncSealCoverFiles();
 
             Unsafe.storeFence();
             this.genCount = 1;
@@ -4969,9 +5116,7 @@ public class PostingIndexWriter implements IndexWriter {
             // failure past this point (the .pk sync below) must leave the live
             // files alone -- mirrors the rollback path's isReencodePublished.
             isPublished = true;
-            if (keyMem.isOpen()) {
-                keyMem.sync(false);
-            }
+            syncSealFile(keyMem);
         } catch (Throwable th) {
             // A failure AFTER publishToChain leaves newSealTxn live and the writer
             // fully consistent; the only loss is the unsynced .pk, which the next
@@ -4988,14 +5133,15 @@ public class PostingIndexWriter implements IndexWriter {
                     // purge delete the live file. The orphan .pv.{newSealTxn} only
                     // becomes reachable later if a freed+reopened writer REUSES
                     // newSealTxn and publishes it live; PostingSealPurgeOperator
-                    // re-reads the .pk head at delete time and abandons the purge
-                    // when the file is live again, so the deferral is safe past reuse.
+                    // re-reads the .pk chain at delete time and abandons the purge
+                    // when a reader above the purge's reader window can see an entry
+                    // that names newSealTxn, so the deferral is safe past reuse.
                     // Poison FIRST, before the LOG record and scheduleOrphanPurge (both
                     // allocate and can throw under heap pressure): a secondary failure
                     // must still leave the half-switched writer poisoned.
                     isPoisoned = true;
                     LOG.error().$("posting index rebuildSidecarsByCopy post-switch failure, poisoning writer and scheduling orphan purge [")
-                            .$("indexName=").$(indexName)
+                            .$("indexName=").$safe(indexName)
                             .$(", newSealTxn=").$(newSealTxn)
                             .$(']').$();
                     scheduleOrphanPurge(newSealTxn);
@@ -5063,17 +5209,19 @@ public class PostingIndexWriter implements IndexWriter {
         // turns the never-set case (-1) into slot.TXN_AT_SEAL=0, leaving
         // the entry undroppable by recovery -- a deliberate trade-off for
         // test/legacy paths that never wire the setter.
-        // Cap the local outbox when callers seal repeatedly without publishing
-        // ready tasks. The global queue is unbounded, but entries still need a
-        // committed transaction and partition context before publication. At the
-        // cap, drop the oldest entry; recovery cannot rediscover every such file,
-        // so callers must publish regularly to avoid leaking superseded .pv/.pc.
+        // Cap the in-memory outbox to prevent unbounded growth when the
+        // global PostingSealPurge job is disabled, the queue is permanently
+        // saturated, or publishPendingPurges() is never called. When at the
+        // cap, drop the oldest entry. There is no writer-open scan that
+        // reclaims its file -- dropping leaks the superseded .pv/.pc on disk
+        // (bounded by outboxMax), so keep the global PostingSealPurge job
+        // running to drain the outbox and keep this path cold.
         int outboxMax = configuration.getPostingSealPurgeOutboxMax();
         if (outboxMax > 0 && pendingPurges.size() >= outboxMax) {
             PendingSealPurge oldest = pendingPurges.getQuick(0);
             LOG.critical()
                     .$("posting seal-purge outbox saturated, dropping oldest entry [")
-                    .$("indexName=").$(indexName)
+                    .$("indexName=").$safe(indexName)
                     .$(", postingColumnNameTxn=").$(oldest.postingColumnNameTxn)
                     .$(", sealTxn=").$(oldest.sealTxn)
                     .$(", outboxMax=").$(outboxMax)
@@ -5352,10 +5500,8 @@ public class PostingIndexWriter implements IndexWriter {
                         // rollbackToMaxValue queues the old files for purge, a
                         // power loss cannot recover a committed chain head pointing
                         // at a deleted file. The seal path defers this to seal()'s
-                        // unconditional .pk sync; the rollback path has none.
-                        if (keyMem.isOpen()) {
-                            keyMem.sync(false);
-                        }
+                        // .pk sync; the rollback path has none.
+                        syncSealFile(keyMem);
                     }
                 } catch (Throwable th) {
                     // A throw BEFORE publishToChain (the last step of
@@ -5385,14 +5531,15 @@ public class PostingIndexWriter implements IndexWriter {
                             // the now-live .pv.{newSealTxn}. The remaining route --
                             // a freed+reopened writer REUSING newSealTxn and
                             // publishing it live -- is closed at delete time:
-                            // PostingSealPurgeOperator re-reads the .pk head and
-                            // abandons the purge when the file is live again.
+                            // PostingSealPurgeOperator re-reads the .pk chain and
+                            // abandons the purge when a reader above the purge's reader
+                            // window can see an entry that names newSealTxn.
                             // Poison FIRST, before the LOG record and scheduleOrphanPurge
                             // (both allocate and can throw under heap pressure): a secondary
                             // failure must still leave the half-switched writer poisoned.
                             isPoisoned = true;
                             LOG.error().$("posting index rollback post-switch failure, poisoning writer and scheduling orphan purge [")
-                                    .$("indexName=").$(indexName)
+                                    .$("indexName=").$safe(indexName)
                                     .$(", newSealTxn=").$(newSealTxn)
                                     .$(']').$();
                             scheduleOrphanPurge(newSealTxn);
@@ -5690,21 +5837,13 @@ public class PostingIndexWriter implements IndexWriter {
         }
 
         valueMemSize = sealTarget.getAppendOffset();
-        sealValueMem.sync(false);
+        syncSealFile(sealValueMem);
         switchToSealedValueFile(newSealTxn);
         sealTarget = null;
 
         if (coverCount > 0 && sidecarMems.size() > 0) {
             writeSidecarsPerColumnStreaming(totalCountsAddr, keyBuffer, maxKeyCount);
-            for (int c = 0, n = sidecarMems.size(); c < n; c++) {
-                MemoryMARW mem = sidecarMems.getQuick(c);
-                if (mem != null && mem.isOpen()) {
-                    mem.sync(false);
-                }
-            }
-            if (sidecarInfoMem != null && sidecarInfoMem.isOpen()) {
-                sidecarInfoMem.sync(false);
-            }
+            syncSealCoverFiles();
         }
 
         Unsafe.storeFence();
@@ -5832,7 +5971,7 @@ public class PostingIndexWriter implements IndexWriter {
         }
 
         valueMemSize = sealTarget.getAppendOffset();
-        sealValueMem.sync(false);
+        syncSealFile(sealValueMem);
         switchToSealedValueFile(newSealTxn);
         sealTarget = null;
 
@@ -5841,15 +5980,7 @@ public class PostingIndexWriter implements IndexWriter {
             // Sync covering sidecars before publishing the new sealTxn in
             // .pk so readers do not see a torn sidecar tail after a power
             // loss.
-            for (int c = 0, n = sidecarMems.size(); c < n; c++) {
-                MemoryMARW mem = sidecarMems.getQuick(c);
-                if (mem != null && mem.isOpen()) {
-                    mem.sync(false);
-                }
-            }
-            if (sidecarInfoMem != null && sidecarInfoMem.isOpen()) {
-                sidecarInfoMem.sync(false);
-            }
+            syncSealCoverFiles();
         }
 
         Unsafe.storeFence();
@@ -5951,8 +6082,8 @@ public class PostingIndexWriter implements IndexWriter {
      * Run the v2 chain recovery walk if {@link #setCurrentTableTxn} was
      * called with a non-negative value before this {@code of(...)}. Drops
      * chain entries with {@code txnAtSeal > currentTableTxn} (abandoned by
-     * a previous distressed writer) and queues their {@code sealTxn} files
-     * for purge.
+     * a previous distressed writer, or by a crash recovery that rewound the
+     * table) and unlinks their {@code sealTxn} files.
      * <p>
      * The setter's value is consumed: {@code currentTableTxn} is reset to
      * {@code -1} so a stale value can't accidentally drive a future open's
@@ -5960,7 +6091,7 @@ public class PostingIndexWriter implements IndexWriter {
      * scratch list is cleared on entry so a previous open's residue is
      * never reused.
      */
-    private void runRecoveryWalkIfRequested() {
+    private void runRecoveryWalkIfRequested(Path path, int plen) {
         if (currentTableTxn < 0) {
             return;
         }
@@ -5978,22 +6109,28 @@ public class PostingIndexWriter implements IndexWriter {
         if (dropped <= 0 && !isHeadTrimmed) {
             return;
         }
+        // An entry above the committed txn is named by no reader: a reader
+        // pins a committed txn and picks the newest entry at or below it. No
+        // save point names it either, a save point is never above the
+        // committed txn, and its sealTxn is never reused, the generation
+        // counter does not go back. So its files go now; nothing else would
+        // ever remove them. A dropped entry at or below the committed txn
+        // (every generation in flight) can have a reader, and a file that
+        // fails to unlink stays: both go to the purge job, under its
+        // scoreboard check, with the widest window.
+        if (chain.isVisibleEntryDroppedOnLastRecovery()) {
+            final int last = recoveryOrphanScratch.size() - 1;
+            scheduleOrphanPurge(recoveryOrphanScratch.getQuick(last));
+            recoveryOrphanScratch.removeIndex(last);
+        }
+        final int unlinked = unlinkAbandonedSealFiles(path, plen);
         LOG.info().$("posting index recovery [")
-                .$("indexName=").$(indexName)
+                .$("indexName=").$safe(indexName)
                 .$(", postingColumnNameTxn=").$(postingColumnNameTxn)
                 .$(", dropped=").$(dropped)
                 .$(", isHeadTrimmed=").$(isHeadTrimmed)
+                .$(", unlinked=").$(unlinked)
                 .$(']').$();
-        // Conservatively schedule each orphan .pv.{N} (and .pc{i}.{N}) for
-        // purge with the widest possible reader window. Orphans were
-        // published by a distressed attempt that never committed, so no
-        // reader could ever have pinned at their txnAtSeal — but the
-        // scoreboard check inside the purge job is the safety net we rely
-        // on, not the [fromTxn, toTxn) interval. Using [0, MAX) is safe.
-        for (int i = 0, n = recoveryOrphanScratch.size(); i < n; i++) {
-            long orphanSealTxn = recoveryOrphanScratch.getQuick(i);
-            scheduleOrphanPurge(orphanSealTxn);
-        }
         recoveryOrphanScratch.clear();
     }
 
@@ -6005,9 +6142,10 @@ public class PostingIndexWriter implements IndexWriter {
      * reader; the seal-purge job's scoreboard check is the safety net.
      * <p>
      * The outbox saturation policy mirrors {@link #recordPostingSealPurge}:
-     * if the local outbox is at capacity, it drops the oldest entry. Recovery
-     * cannot rediscover a never-published orphan, so callers must publish ready
-     * entries regularly. The global queue itself has no capacity limit.
+     * if the queue is at capacity the oldest entry is dropped. Its files are
+     * then left on disk -- the writer-open recovery walk is chain-driven and
+     * cannot re-discover a never-published orphan -- so the (bounded) leak
+     * relies on the global purge job draining the outbox before saturation.
      */
     private void scheduleOrphanPurge(long orphanSealTxn) {
         int outboxMax = configuration.getPostingSealPurgeOutboxMax();
@@ -6015,7 +6153,7 @@ public class PostingIndexWriter implements IndexWriter {
             PendingSealPurge oldest = pendingPurges.getQuick(0);
             LOG.critical()
                     .$("posting seal-purge outbox saturated, dropping oldest entry [")
-                    .$("indexName=").$(indexName)
+                    .$("indexName=").$safe(indexName)
                     .$(", postingColumnNameTxn=").$(oldest.postingColumnNameTxn)
                     .$(", sealTxn=").$(oldest.sealTxn)
                     .$(", outboxMax=").$(outboxMax)
@@ -6523,21 +6661,13 @@ public class PostingIndexWriter implements IndexWriter {
             // Sync sealed file, switch writer to it, then publish metadata.
             // sealTxn must be set BEFORE the chain publish so the new
             // entry's SEAL_TXN field references the .pv just allocated.
-            sealValueMem.sync(false);
+            syncSealFile(sealValueMem);
             // Sync covering sidecars before publishing the new sealTxn in
             // .pk. Without this, power loss can leave .pk pointing at
             // sealTxn=N+1 while .pc<N>/.pci tail pages are still dirty in
             // page cache; readers built around the new sealTxn would map a
             // torn sidecar and decode garbage.
-            for (int c = 0, n = sidecarMems.size(); c < n; c++) {
-                MemoryMARW mem = sidecarMems.getQuick(c);
-                if (mem != null && mem.isOpen()) {
-                    mem.sync(false);
-                }
-            }
-            if (sidecarInfoMem != null && sidecarInfoMem.isOpen()) {
-                sidecarInfoMem.sync(false);
-            }
+            syncSealCoverFiles();
             switchToSealedValueFile(newSealTxn);
             Unsafe.storeFence();
             // genCount must publish after the chain entry is appended so a
@@ -6684,6 +6814,26 @@ public class PostingIndexWriter implements IndexWriter {
         ((MemoryCMARWImpl) valueMem).swapState((MemoryCMARWImpl) stagingValueMem);
         Misc.free(stagingValueMem);
         sealTxn = newTxn;
+    }
+
+    private void syncSealCoverFiles() {
+        for (int c = 0, n = sidecarMems.size(); c < n; c++) {
+            syncSealFile(sidecarMems.getQuick(c));
+        }
+        syncSealFile(sidecarInfoMem);
+    }
+
+    // Flushes a file that a seal, a rollback re-encode or truncate() wrote, but only under a commit mode that
+    // promises to survive a power loss. NOSYNC and ASYNC flush no commit and make no such promise, so a seal leaves
+    // its files to the OS as their commits do. ADAPTIVE flushes although its commits do not: its recovery reads each
+    // chain from the .pk to cut it back to the save point, and keeps the entries a seal stamps with the committed
+    // txn, so the files must reach the disk before the .pk that names them. A seal that the owner's save point
+    // covers flushes the .pk alone: recovery drops its chain entry, so it never reads the other files.
+    private void syncSealFile(MemoryMARW mem) {
+        if (mem != null && mem.isOpen() && CommitMode.isPowerLossDurable(indexCommitMode)
+                && (mem == keyMem || !isSealCoveredBySavePoint.getAsBoolean())) {
+            mem.sync(false);
+        }
     }
 
     /**
@@ -6885,6 +7035,50 @@ public class PostingIndexWriter implements IndexWriter {
             }
             Unsafe.free(sampleLensAddr, sampleLensSize, MemoryTag.NATIVE_INDEX_READER);
         }
+    }
+
+    /**
+     * Unlinks the {@code .pv} and every {@code .pc} file of each sealTxn in
+     * {@link #recoveryOrphanScratch}; a sealTxn with a file left on disk goes
+     * to the purge job instead. Returns the number of sealTxns fully removed.
+     */
+    private int unlinkAbandonedSealFiles(Path path, int plen) {
+        final LongList sealTxns = recoveryOrphanScratch;
+        if (sealTxns.size() == 0) {
+            return 0;
+        }
+        for (int i = 0, n = sealTxns.size(); i < n; i++) {
+            final long sealTxn = sealTxns.getQuick(i);
+            if (!ff.removeQuiet(PostingIndexUtils.valueFileName(path.trimTo(plen), indexName, postingColumnNameTxn, sealTxn))) {
+                scheduleOrphanPurge(sealTxn);
+                sealTxns.setQuick(i, -1L);
+            }
+        }
+        PostingIndexUtils.scanSealedFiles(ff, path, plen, indexName, postingColumnNameTxn, new PostingIndexUtils.SealedFileVisitor() {
+            @Override
+            public void onCoverDataFile(int includeIdx, long coveredColumnNameTxn, long sealTxn) {
+                final int i = sealTxns.indexOf(sealTxn);
+                if (i < 0) {
+                    return;
+                }
+                if (!ff.removeQuiet(PostingIndexUtils.coverDataFileName(path.trimTo(plen), indexName, includeIdx, postingColumnNameTxn, coveredColumnNameTxn, sealTxn))) {
+                    scheduleOrphanPurge(sealTxn);
+                    sealTxns.setQuick(i, -1L);
+                }
+            }
+
+            @Override
+            public void onValueFile(long sealTxn) {
+            }
+        });
+        path.trimTo(plen);
+        int unlinked = 0;
+        for (int i = 0, n = sealTxns.size(); i < n; i++) {
+            if (sealTxns.getQuick(i) > -1) {
+                unlinked++;
+            }
+        }
+        return unlinked;
     }
 
     /**
@@ -7153,11 +7347,17 @@ public class PostingIndexWriter implements IndexWriter {
                         .put(", decoded=").put(decoded).put(']');
             }
 
+            if (sealCoverSource != null) {
+                sealCoverSource.ofKey(j, c);
+            }
+
             // Materialise this key's covered values into sidecarBuf, then compress.
             long rawOffset = 0;
             for (int i = 0; i < count; i++) {
                 long rowId = Unsafe.getLong(keyBuffer + (long) i * Long.BYTES);
-                if (rowId < colTop) {
+                if (sealCoverSource != null) {
+                    sealCoverSource.copyFixed(rowId, sidecarBuf + rawOffset, colType);
+                } else if (rowId < colTop) {
                     writeNullSentinel(sidecarBuf + rawOffset, valueSize, colType);
                 } else {
                     long srcOffset = (rowId - colTop) << shift;
@@ -7226,13 +7426,19 @@ public class PostingIndexWriter implements IndexWriter {
                     continue;
                 }
 
+                if (sealCoverSource != null) {
+                    sealCoverSource.ofKey(j, c);
+                }
+
                 // Assemble this key's raw values into sidecarBuf.
                 long keyOff = keyOffsets[j];
                 long rawOffset = 0;
                 for (int i = 0; i < count; i++) {
                     long rowId = Unsafe.getLong(
                             mergedValuesAddr + (keyOff + i) * Long.BYTES);
-                    if (rowId < colTop) {
+                    if (sealCoverSource != null) {
+                        sealCoverSource.copyFixed(rowId, sidecarBuf + rawOffset, colType);
+                    } else if (rowId < colTop) {
                         writeNullSentinel(sidecarBuf + rawOffset, valueSize, colType);
                     } else {
                         long srcOffset = (rowId - colTop) << shift;
@@ -7294,6 +7500,9 @@ public class PostingIndexWriter implements IndexWriter {
             for (int s = 0; s < sc; s++) {
                 int ks = PostingIndexUtils.keysInStride(keyCount, s);
                 int strideStart = s * PostingIndexUtils.DENSE_STRIDE;
+                if (sealCoverSource != null) {
+                    sealCoverSource.ofStride(strideStart);
+                }
 
                 // Compute per-key counts and base offsets within stride buffer
                 int strideValCount = 0;
@@ -7402,6 +7611,9 @@ public class PostingIndexWriter implements IndexWriter {
             for (int s = 0; s < sc; s++) {
                 int ks = PostingIndexUtils.keysInStride(keyCount, s);
                 int strideStart = s * PostingIndexUtils.DENSE_STRIDE;
+                if (sealCoverSource != null) {
+                    sealCoverSource.ofStride(strideStart);
+                }
 
                 // hasAnyValues rather than a summed count, see streaming
                 // reencode path for rationale.
@@ -7776,7 +7988,14 @@ public class PostingIndexWriter implements IndexWriter {
                     Unsafe.getInt(totalCountsAddr + (long) key * Integer.BYTES));
         }
 
-        if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
+        if (sealCoverSource != null) {
+            for (int c = 0; c < coverCount; c++) {
+                if (coveredColumnIndices.getQuick(c) < 0) {
+                    continue;
+                }
+                writeSidecarForColumn(c, sc, siSize, totalCountsAddr, strideValsAddr, globalMaxKeyCount);
+            }
+        } else if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
             Path p = Path.getThreadLocal(coveredPartitionPath);
             try {
                 for (int c = 0; c < coverCount; c++) {
@@ -7831,7 +8050,14 @@ public class PostingIndexWriter implements IndexWriter {
         int siSize = PostingIndexUtils.strideIndexSize(keyCount);
         int[] keyCounts = strideKeyCounts;
 
-        if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
+        if (sealCoverSource != null) {
+            for (int c = 0; c < coverCount; c++) {
+                if (coveredColumnIndices.getQuick(c) < 0) {
+                    continue;
+                }
+                writeSidecarForColumnStreaming(c, sc, siSize, totalCountsAddr, keyBuffer, maxKeyCount, keyCounts);
+            }
+        } else if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
             Path p = Path.getThreadLocal(coveredPartitionPath);
             try {
                 for (int c = 0; c < coverCount; c++) {
@@ -7925,6 +8151,9 @@ public class PostingIndexWriter implements IndexWriter {
                         .put(", expected=").put(count)
                         .put(", decoded=").put(decoded).put(']');
             }
+            if (sealCoverSource != null && count > 0) {
+                sealCoverSource.ofKey(j, c);
+            }
             for (int i = 0; i < count; i++) {
                 long rowId = Unsafe.getLong(keyBuffer + (long) i * Long.BYTES);
                 long off = mem.getAppendOffset() - dataStart;
@@ -7965,6 +8194,9 @@ public class PostingIndexWriter implements IndexWriter {
         for (int j = 0; j < ks; j++) {
             int count = keyCounts[j];
             long keyOff = keyOffsets[j];
+            if (sealCoverSource != null && count > 0) {
+                sealCoverSource.ofKey(j, covIdx);
+            }
             for (int i = 0; i < count; i++) {
                 long rowId = Unsafe.getLong(mergedValuesAddr + (keyOff + i) * Long.BYTES);
                 long off = mem.getAppendOffset() - dataStart;
@@ -7981,6 +8213,10 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     private void writeVarValue(MemoryMARW mem, int covIdx, long colTop, long rowId, int colType) {
+        if (sealCoverSource != null) {
+            sealCoverSource.appendVar(rowId, mem);
+            return;
+        }
         if (rowId < colTop) {
             return; // NULL — zero-length (offset[i] == offset[i+1])
         }

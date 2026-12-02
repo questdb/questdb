@@ -1,8 +1,10 @@
-use crate::parquet::error::{fmt_err, ParquetError, ParquetErrorExt, ParquetResult};
+use super::{compression_from_i64, version_from_i32};
+use crate::parquet::error::{fmt_err, ParquetErrorExt, ParquetResult};
 use crate::parquet_metadata::types::SeqTxn;
 use crate::parquet_write::file::{
     ChunkedWriter, ParquetWriter, DEFAULT_BLOOM_FILTER_FPP, DEFAULT_ROW_GROUP_SIZE,
 };
+use crate::parquet_write::frames::{FrameAccumulator, PartitionFrameWriter};
 use crate::parquet_write::schema::{Column, Partition};
 use crate::parquet_write::update::ParquetUpdater;
 use qdb_core::col_type::ColumnType;
@@ -17,9 +19,7 @@ use crate::parquet::io::FromRawFdI32Ext;
 use jni::objects::JClass;
 use jni::sys::{jboolean, jdouble, jint, jlong};
 use jni::JNIEnv;
-use parquet2::compression::{BrotliLevel, CompressionOptions, GzipLevel, ZstdLevel};
 use parquet2::metadata::{KeyValue, SortingColumn};
-use parquet2::write::Version;
 
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpdater_copyRowGroup(
@@ -43,6 +43,28 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
             err.add_context("error in PartitionUpdater.copyRowGroup");
             err.into_cairo_exception().throw(env)
         }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpdater_removeRowGroup(
+    mut env: JNIEnv,
+    _class: JClass,
+    updater: *mut ParquetUpdater,
+    rg_index: jint,
+) {
+    let env = &mut env;
+    if updater.is_null() {
+        let mut err = fmt_err!(InvalidType, "ParquetUpdater pointer is null");
+        err.add_context("error in PartitionUpdater.removeRowGroup");
+        return err.into_cairo_exception().throw(env);
+    }
+
+    let parquet_updater = unsafe { &mut *updater };
+    if let Err(mut err) = parquet_updater.remove_row_group(rg_index) {
+        err.add_context(format!("could not remove row group {rg_index}"));
+        err.add_context("error in PartitionUpdater.removeRowGroup");
+        err.into_cairo_exception().throw(env)
     }
 }
 
@@ -312,6 +334,26 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpdater_dropIndexRowMap(
+    mut env: JNIEnv,
+    _class: JClass,
+    updater: *mut ParquetUpdater,
+) {
+    let env = &mut env;
+    if updater.is_null() {
+        let mut err = fmt_err!(InvalidType, "ParquetUpdater pointer is null");
+        err.add_context("error in PartitionUpdater.dropIndexRowMap");
+        err.into_cairo_exception().throw::<()>(env);
+        return;
+    }
+
+    // SAFETY: Pointer was created by `Box::into_raw` in the create function.
+    // Single-threaded JNI access guarantees no aliasing.
+    let parquet_updater = unsafe { &mut *updater };
+    parquet_updater.drop_index_row_map();
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpdater_updateFileMetadata(
     mut env: JNIEnv,
     _class: JClass,
@@ -394,6 +436,119 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpdater_setSourceParquetMeta(
+    mut env: JNIEnv,
+    _class: JClass,
+    updater: *mut ParquetUpdater,
+    parquet_meta_ptr: *const u8,
+    parquet_meta_file_size: jlong,
+) {
+    let env = &mut env;
+    let set_source_parquet_meta = || -> ParquetResult<()> {
+        if updater.is_null() {
+            return Err(fmt_err!(InvalidType, "ParquetUpdater pointer is null"));
+        }
+        if parquet_meta_ptr.is_null() || parquet_meta_file_size <= 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "invalid source _pm [addr={:?}, size={}]",
+                parquet_meta_ptr,
+                parquet_meta_file_size
+            ));
+        }
+        // SAFETY: Java passes the address of its read-only map of the source _pm and the size of
+        // the snapshot it resolved in it, which the map covers, and keeps the map for the call.
+        let parquet_meta =
+            unsafe { slice::from_raw_parts(parquet_meta_ptr, parquet_meta_file_size as usize) };
+        // SAFETY: Pointer was created by `Box::into_raw` in the create function.
+        // Single-threaded JNI access guarantees no aliasing.
+        unsafe { &mut *updater }
+            .set_source_parquet_meta(parquet_meta, parquet_meta_file_size as u64)
+    };
+    if let Err(mut err) = set_source_parquet_meta() {
+        err.add_context("error in PartitionUpdater.setSourceParquetMeta");
+        err.into_cairo_exception().throw::<()>(env);
+    }
+}
+
+fn row_offset_from(row_offset: jlong) -> ParquetResult<usize> {
+    usize::try_from(row_offset)
+        .map_err(|_| fmt_err!(InvalidLayout, "negative row_offset: {}", row_offset))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpdater_isRowGroupRewriteUnchanged(
+    mut env: JNIEnv,
+    _class: JClass,
+    updater: *const ParquetUpdater,
+    row_group_lo: jint,
+    row_group_hi: jint,
+    row_offset: jlong,
+) -> jboolean {
+    let env = &mut env;
+    if updater.is_null() {
+        let mut err = fmt_err!(InvalidType, "ParquetUpdater pointer is null");
+        err.add_context("error in PartitionUpdater.isRowGroupRewriteUnchanged");
+        return err.into_cairo_exception().throw(env);
+    }
+    // SAFETY: Pointer was created by `Box::into_raw` in the create function.
+    // Single-threaded JNI access guarantees no aliasing.
+    let parquet_updater = unsafe { &*updater };
+    let is_unchanged = usize::try_from(row_group_lo)
+        .ok()
+        .zip(usize::try_from(row_group_hi).ok())
+        .ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "negative row group index: [{},{}]",
+                row_group_lo,
+                row_group_hi
+            )
+        })
+        .and_then(|(rg_lo, rg_hi)| {
+            parquet_updater.is_row_group_rewrite_unchanged(
+                rg_lo,
+                rg_hi,
+                row_offset_from(row_offset)?,
+            )
+        });
+    match is_unchanged {
+        Ok(is_unchanged) => is_unchanged as jboolean,
+        Err(mut err) => {
+            err.add_context("error in PartitionUpdater.isRowGroupRewriteUnchanged");
+            err.into_cairo_exception().throw(env)
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpdater_setColumnTopRowLimit(
+    mut env: JNIEnv,
+    _class: JClass,
+    updater: *mut ParquetUpdater,
+    limit: jlong,
+) {
+    let env = &mut env;
+    if updater.is_null() {
+        let mut err = fmt_err!(InvalidType, "ParquetUpdater pointer is null");
+        err.add_context("error in PartitionUpdater.setColumnTopRowLimit");
+        return err.into_cairo_exception().throw(env);
+    }
+    match usize::try_from(limit) {
+        Ok(limit) => {
+            // SAFETY: Pointer was created by `Box::into_raw` in the create function.
+            // Single-threaded JNI access guarantees no aliasing.
+            unsafe { &mut *updater }.set_column_top_row_limit(limit);
+        }
+        Err(_) => {
+            let mut err = fmt_err!(InvalidLayout, "negative column top row limit: {}", limit);
+            err.add_context("error in PartitionUpdater.setColumnTopRowLimit");
+            err.into_cairo_exception().throw(env)
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpdater_updateRowGroup(
     mut env: JNIEnv,
     _class: JClass,
@@ -401,6 +556,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
     table_name_len: u32,
     table_name_ptr: *const u8,
     row_group_id: jint,
+    row_offset: jlong,
     col_count: jint,
     col_names_ptr: *const u8,
     col_names_len: jint,
@@ -432,7 +588,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
             row_count,
             timestamp_index,
         )?;
-        parquet_updater.replace_row_group(&partition, row_group_id)
+        parquet_updater.replace_row_group(&partition, row_group_id, row_offset_from(row_offset)?)
     };
 
     match update() {
@@ -461,6 +617,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
     table_name_len: u32,
     table_name_ptr: *const u8,
     position: jint,
+    row_offset: jlong,
     col_count: jint,
     col_names_ptr: *const u8,
     col_names_len: jint,
@@ -489,7 +646,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
             row_count,
             timestamp_index,
         )?;
-        parquet_updater.insert_row_group(&partition, position)
+        parquet_updater.insert_row_group(&partition, position, row_offset_from(row_offset)?)
     };
 
     match insert() {
@@ -622,6 +779,9 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
         let encodings = crate::parquet_write::schema::to_encodings(&partition);
         let compressions = crate::parquet_write::schema::to_compressions(&partition);
         let mut chunked = writer.chunked_with_compressions(schema, encodings, compressions)?;
+        if parquet_meta_fd >= 0 {
+            chunked.track_chunk_ascii();
+        }
         chunked.write_chunk(&partition)?;
         let parquet_file_size = chunked
             .finish(additional_meta)
@@ -664,7 +824,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             .unwrap_or(-1);
 
         let (parquet_meta_bytes, _parquet_meta_footer_offset) =
-            crate::parquet_metadata::generate_parquet_metadata(
+            crate::parquet_metadata::generate_parquet_metadata_with_chunk_ascii(
                 &col_infos,
                 chunked.row_groups(),
                 designated_ts,
@@ -672,9 +832,11 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
                 footer_offset,
                 footer_length,
                 chunked.bloom_bitsets(),
-                0, // unused_bytes: new file, no dead space
+                None, // written from scratch: write order is final order
+                0,    // unused_bytes: new file, no dead space
                 squash_tracker,
                 seq_txn,
+                chunked.chunk_ascii(),
             )
             .context("generate_parquet_metadata failed")?;
 
@@ -753,7 +915,7 @@ fn take_partition_updater_fds(
     }
 }
 
-fn build_column_infos_from_partition<'a>(
+pub(crate) fn build_column_infos_from_partition<'a>(
     partition: &'a crate::parquet_write::schema::Partition,
     schema_columns: &[parquet2::metadata::ColumnDescriptor],
     sorting_columns: Option<&[parquet2::metadata::SortingColumn]>,
@@ -972,43 +1134,6 @@ fn build_bloom_filter_set(
     Ok(out)
 }
 
-fn version_from_i32(value: i32) -> Result<Version, ParquetError> {
-    match value {
-        1 => Ok(Version::V1),
-        2 => Ok(Version::V2),
-        _ => Err(fmt_err!(Unsupported, "unsupported parquet version {value}")),
-    }
-}
-
-/// The `i64` value is expected to encode two `i32` values:
-/// - The higher 32 bits represent the `level_id`.
-/// - The lower 32 bits represent the optional `codec_id`.
-///   `let value: i64 = (3 << 32) | 2;` Gzip with level 3.
-fn compression_from_i64(value: i64) -> Result<CompressionOptions, ParquetError> {
-    let codec_id = value as i32;
-    let level_id = (value >> 32) as i32;
-    match codec_id {
-        0 => Ok(CompressionOptions::Uncompressed),
-        1 => Ok(CompressionOptions::Snappy),
-        2 => Ok(CompressionOptions::Gzip(Some(GzipLevel::try_new(
-            level_id as u8,
-        )?))),
-        3 => Ok(CompressionOptions::Lzo),
-        4 => Ok(CompressionOptions::Brotli(Some(BrotliLevel::try_new(
-            level_id as u32,
-        )?))),
-        5 => Ok(CompressionOptions::Lz4),
-        6 => Ok(CompressionOptions::Zstd(Some(ZstdLevel::try_new(
-            level_id,
-        )?))),
-        7 => Ok(CompressionOptions::Lz4Raw),
-        _ => Err(fmt_err!(
-            Unsupported,
-            "unsupported compression codec id: {codec_id}"
-        )),
-    }
-}
-
 struct BufferWriter {
     buffer: *mut Vec<u8, QdbAllocator>,
     offset: usize,
@@ -1062,18 +1187,8 @@ pub struct StreamingParquetWriter {
     chunked_writer: ChunkedWriter<BufferWriter>,
     additional_data: Vec<KeyValue>,
 
-    // Fields for accumulating partitions across multiple writeChunk calls
-    row_group_size: usize,
-    pending_partitions: Vec<Partition>,
-    first_partition_start: usize,
-    accumulated_rows: usize,
-    // Cumulative count of rows that have been fully written to row groups.
-    // Used by Java to determine when partition memory can be safely released.
-    rows_written_to_row_groups: usize,
-    // Keep RowGroupBuffers alive while partitions reference their data.
-    // Used by writeStreamingParquetChunkFromRowGroup to hold decoded parquet data.
-    // Index corresponds to pending_partitions: Some(_) for FromRowGroup, None for writeChunk.
-    pending_row_group_buffers: Vec<Option<crate::parquet_read::RowGroupBuffers>>,
+    // Decoded frames carry the RowGroupBuffers their columns point into.
+    frames: FrameAccumulator<Option<crate::parquet_read::RowGroupBuffers>>,
 }
 
 #[no_mangle]
@@ -1097,10 +1212,11 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     bloom_filter_column_count: jint,
     bloom_filter_fpp: jdouble,
     min_compression_ratio: jdouble,
+    dense_symbol_dictionary: jboolean,
 ) -> *mut StreamingParquetWriter {
     let env = &mut env;
     let create = || -> ParquetResult<StreamingParquetWriter> {
-        let partition_template = create_partition_template(
+        let mut partition_template = create_partition_template(
             col_count,
             col_names_ptr,
             col_names_len,
@@ -1108,6 +1224,15 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             timestamp_index,
             timestamp_descending,
         )?;
+        if dense_symbol_dictionary != 0 {
+            // The frames clone the template's columns, so every row group of a Symbol
+            // column gets a dictionary of only the symbols it uses.
+            for column in partition_template.columns.iter_mut() {
+                if column.data_type.tag() == qdb_core::col_type::ColumnTypeTag::Symbol {
+                    column.dense_symbol_dictionary = true;
+                }
+            }
+        }
         let compression_options =
             compression_from_i64(compression_codec).context("CompressionCodec")?;
         let row_group_size_opt = if row_group_size > 0 {
@@ -1188,12 +1313,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             current_buffer,
             chunked_writer,
             additional_data,
-            row_group_size: effective_row_group_size,
-            pending_partitions: Vec::new(),
-            first_partition_start: 0,
-            accumulated_rows: 0,
-            rows_written_to_row_groups: 0,
-            pending_row_group_buffers: Vec::new(),
+            frames: FrameAccumulator::new(effective_row_group_size),
         })
     };
 
@@ -1233,9 +1353,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
                 columns: encoder.partition.columns.clone(),
             };
             update_partition_data(&mut new_partition, col_data_ptr, row_count)?;
-            encoder.pending_partitions.push(new_partition);
-            encoder.pending_row_group_buffers.push(None);
-            encoder.accumulated_rows += row_count;
+            encoder.frames.push(new_partition, None);
         }
         flush_pending_partitions(encoder)
     };
@@ -1251,12 +1369,14 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
 }
 
 fn flush_pending_partitions(encoder: &mut StreamingParquetWriter) -> ParquetResult<*const u8> {
-    if encoder.accumulated_rows >= encoder.row_group_size {
+    if encoder.frames.has_full_row_group() {
         // SAFETY: Truncating to zero is always valid.
         unsafe {
             encoder.current_buffer.set_len(0);
         }
-        write_pending_row_group(encoder)?;
+        encoder
+            .frames
+            .write_row_group(&mut encoder.chunked_writer)?;
         // Buffer layout: [8 bytes data_len][8 bytes rows_written_to_row_groups][data...]
         debug_assert!(
             encoder.current_buffer.len() >= 16,
@@ -1265,86 +1385,11 @@ fn flush_pending_partitions(encoder: &mut StreamingParquetWriter) -> ParquetResu
         let data_len = encoder.current_buffer.len().saturating_sub(16) as u64;
         encoder.current_buffer[0..8].copy_from_slice(&data_len.to_le_bytes());
         encoder.current_buffer[8..16]
-            .copy_from_slice(&(encoder.rows_written_to_row_groups as u64).to_le_bytes());
+            .copy_from_slice(&(encoder.frames.rows_written_to_row_groups() as u64).to_le_bytes());
         Ok(encoder.current_buffer.as_ptr())
     } else {
         Ok(std::ptr::null())
     }
-}
-
-fn write_pending_row_group(encoder: &mut StreamingParquetWriter) -> ParquetResult<()> {
-    let row_group_size = encoder.row_group_size;
-    let first_start = encoder.first_partition_start;
-    let mut rows_needed = row_group_size;
-    let mut last_partition_idx = 0;
-    let mut last_partition_end = 0;
-
-    for (idx, partition) in encoder.pending_partitions.iter().enumerate() {
-        let partition_rows = partition.columns[0].row_count;
-        let available_rows = if idx == 0 {
-            partition_rows.saturating_sub(first_start)
-        } else {
-            partition_rows
-        };
-
-        if available_rows >= rows_needed {
-            last_partition_idx = idx;
-            last_partition_end = if idx == 0 {
-                first_start + rows_needed
-            } else {
-                rows_needed
-            };
-            break;
-        } else {
-            rows_needed -= available_rows;
-            last_partition_idx = idx;
-            last_partition_end = partition_rows;
-        }
-    }
-
-    let partitions: Vec<&Partition> = encoder.pending_partitions[..=last_partition_idx]
-        .iter()
-        .collect();
-    encoder.chunked_writer.write_row_group_from_partitions(
-        &partitions,
-        first_start,
-        last_partition_end,
-    )?;
-
-    // Track rows written to row groups (always row_group_size for intermediate flushes)
-    encoder.rows_written_to_row_groups += row_group_size;
-
-    let last_partition_rows = encoder.pending_partitions[last_partition_idx].columns[0].row_count;
-
-    if last_partition_end >= last_partition_rows {
-        encoder.pending_partitions.drain(..=last_partition_idx);
-        encoder
-            .pending_row_group_buffers
-            .drain(..=last_partition_idx);
-        encoder.first_partition_start = 0;
-    } else {
-        encoder.pending_partitions.drain(..last_partition_idx);
-        encoder
-            .pending_row_group_buffers
-            .drain(..last_partition_idx);
-        encoder.first_partition_start = last_partition_end;
-    }
-
-    encoder.accumulated_rows = encoder
-        .pending_partitions
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| {
-            let rows = p.columns[0].row_count;
-            if idx == 0 {
-                rows.saturating_sub(encoder.first_partition_start)
-            } else {
-                rows
-            }
-        })
-        .sum();
-
-    Ok(())
 }
 
 #[no_mangle]
@@ -1370,20 +1415,9 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             encoder.current_buffer.set_len(0);
         }
 
-        if !encoder.pending_partitions.is_empty() && encoder.accumulated_rows > 0 {
-            let last_idx = encoder.pending_partitions.len() - 1;
-            let last_partition_end = encoder.pending_partitions[last_idx].columns[0].row_count;
-
-            let partitions: Vec<&Partition> = encoder.pending_partitions.iter().collect();
-            encoder.chunked_writer.write_row_group_from_partitions(
-                &partitions,
-                encoder.first_partition_start,
-                last_partition_end,
-            )?;
-
-            // Track remaining rows written in the final row group
-            encoder.rows_written_to_row_groups += encoder.accumulated_rows;
-        }
+        encoder
+            .frames
+            .write_remaining(&mut encoder.chunked_writer)?;
 
         encoder
             .chunked_writer
@@ -1396,7 +1430,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
         let data_len = encoder.current_buffer.len().saturating_sub(16) as u64;
         encoder.current_buffer[0..8].copy_from_slice(&data_len.to_le_bytes());
         encoder.current_buffer[8..16]
-            .copy_from_slice(&(encoder.rows_written_to_row_groups as u64).to_le_bytes());
+            .copy_from_slice(&(encoder.frames.rows_written_to_row_groups() as u64).to_le_bytes());
         Ok(encoder.current_buffer.as_ptr())
     };
 
@@ -1440,6 +1474,207 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetEncod
     } else {
         0
     }
+}
+
+/// Opens a [`PartitionFrameWriter`]; Java keeps column names and the `_pm` fd alive until destroy.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFrameEncoder_create(
+    mut env: JNIEnv,
+    _class: JClass,
+    col_count: jint,
+    col_names_ptr: *const u8,
+    col_names_len: jint,
+    col_meta_data: *const i64,
+    timestamp_index: jint,
+    dest_path: *const u8,
+    dest_path_len: jint,
+    compression_codec: jlong,
+    statistics_enabled: jboolean,
+    raw_array_encoding: jboolean,
+    row_group_size: jlong,
+    data_page_size: jlong,
+    version: jint,
+    bloom_filter_column_indexes: *const jint,
+    bloom_filter_column_count: jint,
+    bloom_filter_fpp: jdouble,
+    min_compression_ratio: jdouble,
+    parquet_meta_fd: jint,
+    squash_tracker: jlong,
+    seq_txn: jlong,
+) -> *mut PartitionFrameWriter {
+    let env = &mut env;
+    let create = || -> ParquetResult<PartitionFrameWriter> {
+        let template = create_partition_template(
+            col_count,
+            col_names_ptr,
+            col_names_len,
+            col_meta_data,
+            timestamp_index,
+            0,
+        )?;
+        let dest_path_len =
+            checked_slice_len::<u8>(i64::from(dest_path_len), "destination path length")?;
+        // SAFETY: JNI caller guarantees a valid pointer to `dest_path_len` bytes of UTF-8 path data.
+        let dest_path = unsafe {
+            std::str::from_utf8_unchecked(slice::from_raw_parts(dest_path, dest_path_len))
+        };
+        let dest_path = Path::new(dest_path);
+        let compression_options =
+            compression_from_i64(compression_codec).context("CompressionCodec")?;
+        let row_group_size = if row_group_size > 0 {
+            Some(row_group_size as usize)
+        } else {
+            None
+        };
+        let data_page_size = if data_page_size > 0 {
+            Some(data_page_size as usize)
+        } else {
+            None
+        };
+        let bloom_filter_cols = build_bloom_filter_set(
+            bloom_filter_column_indexes,
+            bloom_filter_column_count,
+            template.columns.len(),
+        )?;
+        let bloom_fpp = if bloom_filter_fpp > 0.0 && bloom_filter_fpp < 1.0 {
+            bloom_filter_fpp
+        } else {
+            DEFAULT_BLOOM_FILTER_FPP
+        };
+        let sorting_columns = template
+            .columns
+            .iter()
+            .position(|c| c.designated_timestamp)
+            .map(|i| vec![SortingColumn::new(i as i32, false, false)]);
+        let seq_txn = SeqTxn::new(seq_txn);
+
+        let file: ParquetResult<_> = File::create(dest_path).map_err(|e| e.into());
+        let file = file.with_context(|_| {
+            format!("could not create parquet file for {}", dest_path.display())
+        })?;
+        let sync_handle: ParquetResult<_> = file.try_clone().map_err(|e| e.into());
+        let sync_handle = sync_handle.context("could not duplicate parquet file handle")?;
+
+        let (schema, additional_meta) = crate::parquet_write::schema::to_parquet_schema(
+            &template,
+            raw_array_encoding != 0,
+            squash_tracker,
+            seq_txn,
+        )?;
+        let encodings = crate::parquet_write::schema::to_encodings(&template);
+        let compressions = crate::parquet_write::schema::to_compressions(&template);
+        let chunked_writer = ParquetWriter::new(file)
+            .with_version(version_from_i32(version)?)
+            .with_compression(compression_options)
+            .with_statistics(statistics_enabled != 0)
+            .with_raw_array_encoding(raw_array_encoding != 0)
+            .with_row_group_size(row_group_size)
+            .with_data_page_size(data_page_size)
+            .with_sorting_columns(sorting_columns.clone())
+            .with_bloom_filter_columns(bloom_filter_cols)
+            .with_bloom_filter_fpp(bloom_fpp)
+            .with_min_compression_ratio(min_compression_ratio)
+            .with_squash_tracker(squash_tracker)
+            .with_seq_txn(seq_txn)
+            .chunked_with_compressions(schema, encodings, compressions)?;
+
+        Ok(PartitionFrameWriter::new(
+            template,
+            sync_handle,
+            chunked_writer,
+            additional_meta,
+            row_group_size.unwrap_or(DEFAULT_ROW_GROUP_SIZE),
+            sorting_columns,
+            parquet_meta_fd,
+            squash_tracker,
+            seq_txn,
+        ))
+    };
+
+    match create() {
+        Ok(writer) => Box::into_raw(Box::new(writer)),
+        Err(mut err) => {
+            err.add_context("error in PartitionFrameEncoder.create");
+            err.into_cairo_exception()
+                .throw::<*mut PartitionFrameWriter>(env)
+        }
+    }
+}
+
+/// Hands one frame (layout as `writeStreamingParquetChunk`) to the writer. Its memory must
+/// stay valid until the returned count of rows written to row groups covers it.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFrameEncoder_writeFrame(
+    mut env: JNIEnv,
+    _class: JClass,
+    writer: *mut PartitionFrameWriter,
+    col_data_ptr: *const i64,
+    row_count: jlong,
+) -> jlong {
+    let env = &mut env;
+    if writer.is_null() {
+        let mut err = fmt_err!(InvalidType, "PartitionFrameWriter pointer is null");
+        err.add_context("error in PartitionFrameEncoder.writeFrame");
+        return err.into_cairo_exception().throw::<jlong>(env);
+    }
+    // SAFETY: from `Box::into_raw` in create; single-threaded JNI access, no aliasing.
+    let writer = unsafe { &mut *writer };
+    let mut write_frame = || -> ParquetResult<jlong> {
+        let row_count = checked_non_negative_usize(row_count, "row count")?;
+        if row_count > 0 {
+            let mut frame = Partition {
+                table: String::new(),
+                columns: writer.template().columns.clone(),
+            };
+            update_partition_data(&mut frame, col_data_ptr, row_count)?;
+            return Ok(writer.write_frame(frame)? as jlong);
+        }
+        Ok(writer.rows_written_to_row_groups() as jlong)
+    };
+    match write_frame() {
+        Ok(rows) => rows,
+        Err(mut err) => {
+            err.add_context("error in PartitionFrameEncoder.writeFrame");
+            err.into_cairo_exception().throw::<jlong>(env)
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFrameEncoder_finish(
+    mut env: JNIEnv,
+    _class: JClass,
+    writer: *mut PartitionFrameWriter,
+    sync: jboolean,
+) -> jlong {
+    let env = &mut env;
+    if writer.is_null() {
+        let mut err = fmt_err!(InvalidType, "PartitionFrameWriter pointer is null");
+        err.add_context("error in PartitionFrameEncoder.finish");
+        return err.into_cairo_exception().throw::<jlong>(env);
+    }
+    // SAFETY: Pointer was created by `Box::into_raw` in the create function.
+    let writer = unsafe { &mut *writer };
+    match writer.finish(sync != 0) {
+        Ok(size) => size as jlong,
+        Err(mut err) => {
+            err.add_context("error in PartitionFrameEncoder.finish");
+            err.into_cairo_exception().throw::<jlong>(env)
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFrameEncoder_destroy(
+    _env: JNIEnv,
+    _class: JClass,
+    writer: *mut PartitionFrameWriter,
+) {
+    if writer.is_null() {
+        return;
+    }
+    // SAFETY: from `Box::into_raw` in create; Java destroys it exactly once and never reuses it.
+    let _ = unsafe { Box::from_raw(writer) };
 }
 
 fn create_partition_template(
@@ -1670,6 +1905,51 @@ fn checked_row_group_buffers_ptr(
     Ok(row_group_buffers_ptr as *const crate::parquet_read::RowGroupBuffers)
 }
 
+/// A `parquet_columns` entry for an encoder column that the source parquet file does not hold,
+/// such as a column added after the file was written. The column exports as NULL.
+const ABSENT_PARQUET_COLUMN: i32 = -1;
+
+/// Reads the source parquet column of each encoder column: one entry per encoder column, either
+/// a column index of the source parquet file or `ABSENT_PARQUET_COLUMN`. The caller resolves the
+/// entries by column id, since the file keeps its own column set and order, which differs from
+/// the exported query's after a projection or DROP COLUMN.
+fn checked_parquet_columns<'a>(
+    parquet_columns_ptr: jlong,
+    parquet_column_count: jint,
+    encoder_column_count: usize,
+) -> ParquetResult<&'a [i32]> {
+    let parquet_column_count =
+        checked_non_negative_usize(i64::from(parquet_column_count), "parquet column count")?;
+    if parquet_column_count != encoder_column_count {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "parquet column count {} does not match encoder column count {}",
+            parquet_column_count,
+            encoder_column_count
+        ));
+    }
+    if parquet_columns_ptr == 0 {
+        return Err(fmt_err!(InvalidType, "parquet columns pointer is null"));
+    }
+    // SAFETY: Java passes the address of a list of `parquet_column_count` ints, which stays
+    // valid for the JNI call duration.
+    let parquet_columns =
+        unsafe { slice::from_raw_parts(parquet_columns_ptr as *const i32, parquet_column_count) };
+    if let Some((i, &parquet_column)) = parquet_columns
+        .iter()
+        .enumerate()
+        .find(|(_, &parquet_column)| parquet_column < ABSENT_PARQUET_COLUMN)
+    {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "invalid parquet column index {}, column index: {}",
+            parquet_column,
+            i
+        ));
+    }
+    Ok(parquet_columns)
+}
+
 fn checked_row_group_args(
     row_group_index: jint,
     row_group_lo: jint,
@@ -1727,6 +2007,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     symbol_data_ptr: jlong,
     source_parquet_addr: jlong,
     source_parquet_size: jlong,
+    parquet_columns_ptr: jlong,
+    parquet_column_count: jint,
     row_group_index: jint,
     row_group_lo: jint,
     row_group_hi: jint,
@@ -1746,6 +2028,11 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
         let (row_group_index, row_group_lo, row_group_hi, row_count) =
             checked_row_group_args(row_group_index, row_group_lo, row_group_hi)?;
         if row_count > 0 {
+            let parquet_columns = checked_parquet_columns(
+                parquet_columns_ptr,
+                parquet_column_count,
+                encoder.partition.columns.len(),
+            )?;
             let source_parquet_size =
                 checked_slice_len::<u8>(source_parquet_size, "source parquet size")?;
             if source_parquet_addr == 0 {
@@ -1780,12 +2067,15 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             )?;
             let mut row_group_bufs = RowGroupBuffers::new(allocator);
             let mut ctx = DecodeContext::new(source_parquet_addr as *const u8, source_parquet_size);
+            // Decode only the file columns the export reads, in encoder column order;
+            // convert_row_group_buffers_to_partition() maps them back to encoder columns.
             let columns: Vec<(i32, qdb_core::col_type::ColumnType)> = encoder
                 .partition
                 .columns
                 .iter()
-                .enumerate()
-                .map(|(i, col)| (i as i32, col.data_type))
+                .zip(parquet_columns)
+                .filter(|(_, &parquet_column)| parquet_column != ABSENT_PARQUET_COLUMN)
+                .map(|(col, &parquet_column)| (parquet_column, col.data_type))
                 .collect();
 
             decoder.decode_row_group(
@@ -1800,12 +2090,11 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             let partition = convert_row_group_buffers_to_partition(
                 &encoder.partition,
                 row_group_bufs.column_buffers(),
+                parquet_columns,
                 row_count,
                 symbol_data_ptr,
             )?;
-            encoder.pending_partitions.push(partition);
-            encoder.pending_row_group_buffers.push(Some(row_group_bufs));
-            encoder.accumulated_rows += row_count;
+            encoder.frames.push(partition, Some(row_group_bufs));
         }
 
         flush_pending_partitions(encoder)
@@ -1827,7 +2116,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
 /// then hands those buffers here. We copy them into encoder-owned storage so the pending
 /// partition no longer references the caller's pinned buffers, letting the caller release the
 /// decode resource as soon as this returns. Symbol values come from `symbol_data_ptr`,
-/// identical to the mmap path.
+/// identical to the mmap path. The caller decodes the file columns of the `parquet_columns`
+/// entries other than `ABSENT_PARQUET_COLUMN`, in encoder column order.
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEncoder_writeStreamingParquetChunkFromRowGroupBuffers(
     mut env: JNIEnv,
@@ -1836,6 +2126,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     allocator_ptr: *const QdbAllocator,
     symbol_data_ptr: jlong,
     row_group_buffers_ptr: jlong,
+    parquet_columns_ptr: jlong,
+    parquet_column_count: jint,
     row_count: jint,
 ) -> *const u8 {
     let env = &mut env;
@@ -1852,23 +2144,30 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     let mut write_chunk = || -> ParquetResult<*const u8> {
         let row_count = checked_streaming_buffer_row_count(row_count)?;
         if row_count > 0 {
+            let parquet_columns = checked_parquet_columns(
+                parquet_columns_ptr,
+                parquet_column_count,
+                encoder.partition.columns.len(),
+            )?;
             let row_group_buffers_ptr = checked_row_group_buffers_ptr(row_group_buffers_ptr)?;
             // SAFETY: Java passes the live pointer of a RowGroupBuffers it just decoded into;
             // it stays valid for this call and we only read from it.
             let source_bufs = unsafe { &*row_group_buffers_ptr };
             // SAFETY: Pointer was passed from Java and points to a valid allocator for the JNI call duration.
             let allocator = unsafe { &*allocator_ptr }.clone();
-            let owned_bufs =
-                source_bufs.copy_first_n_columns(encoder.partition.columns.len(), allocator)?;
+            let decoded_column_count = parquet_columns
+                .iter()
+                .filter(|&&parquet_column| parquet_column != ABSENT_PARQUET_COLUMN)
+                .count();
+            let owned_bufs = source_bufs.copy_first_n_columns(decoded_column_count, allocator)?;
             let partition = convert_row_group_buffers_to_partition(
                 &encoder.partition,
                 owned_bufs.column_buffers(),
+                parquet_columns,
                 row_count,
                 symbol_data_ptr,
             )?;
-            encoder.pending_partitions.push(partition);
-            encoder.pending_row_group_buffers.push(Some(owned_bufs));
-            encoder.accumulated_rows += row_count;
+            encoder.frames.push(partition, Some(owned_bufs));
         }
 
         flush_pending_partitions(encoder)
@@ -1884,9 +2183,13 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     }
 }
 
+/// Builds the partition of one decoded row group. `column_bufs` holds the decoded file columns
+/// of the `parquet_columns` entries other than `ABSENT_PARQUET_COLUMN`, in encoder column order;
+/// an absent encoder column becomes a column top over the whole row group, i.e. all NULL.
 fn convert_row_group_buffers_to_partition(
     partition_template: &Partition,
     column_bufs: &[crate::parquet_read::ColumnChunkBuffers],
+    parquet_columns: &[i32],
     row_count: usize,
     symbol_data_ptr: jlong,
 ) -> ParquetResult<Partition> {
@@ -1915,51 +2218,84 @@ fn convert_row_group_buffers_to_partition(
         &[]
     };
 
-    let mut symbol_data_idx = 0;
+    if parquet_columns.len() != partition_template.columns.len() {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "parquet column count {} does not match encoder column count {}",
+            parquet_columns.len(),
+            partition_template.columns.len()
+        ));
+    }
 
-    for (i, column_template) in partition_template.columns.iter().enumerate() {
-        let col_buf = column_bufs.get(i).ok_or_else(|| {
-            fmt_err!(
-                InvalidLayout,
-                "decoded column index {} out of range [0,{})",
-                i,
-                column_bufs.len()
-            )
-        })?;
-        if col_buf.column_top > row_count {
-            return Err(fmt_err!(
-                InvalidLayout,
-                "decoded column top {} exceeds row count {}, column index: {}",
-                col_buf.column_top,
-                row_count,
-                i
-            ));
-        }
+    let mut symbol_data_idx = 0;
+    let mut decoded_column_idx = 0;
+
+    for (i, (column_template, &parquet_column)) in partition_template
+        .columns
+        .iter()
+        .zip(parquet_columns)
+        .enumerate()
+    {
+        let col_buf = if parquet_column == ABSENT_PARQUET_COLUMN {
+            None
+        } else {
+            let col_buf = column_bufs.get(decoded_column_idx).ok_or_else(|| {
+                fmt_err!(
+                    InvalidLayout,
+                    "decoded column index {} out of range [0,{})",
+                    decoded_column_idx,
+                    column_bufs.len()
+                )
+            })?;
+            decoded_column_idx += 1;
+            if let Some(&[_, top_rows_hi]) = col_buf.top_rows().last() {
+                if top_rows_hi > row_count as u64 {
+                    return Err(fmt_err!(
+                        InvalidLayout,
+                        "decoded column top rows end {} past row count {}, column index: {}",
+                        top_rows_hi,
+                        row_count,
+                        i
+                    ));
+                }
+            }
+            Some(col_buf)
+        };
+        // An absent column has the empty layout of an all-null decoded chunk.
+        let (data_ptr, data_size, aux_ptr, aux_size) =
+            col_buf.map_or((std::ptr::null(), 0, std::ptr::null(), 0), |col_buf| {
+                (
+                    col_buf.data_ptr as *const u8,
+                    col_buf.data_size,
+                    col_buf.aux_ptr as *const u8,
+                    col_buf.aux_size,
+                )
+            });
         let mut column = *column_template;
         column.row_count = row_count;
         // A _pm-backed decoder may elide a known all-null chunk entirely. Materialized
         // buffers already contain their column-top null rows, so only the empty layout
         // becomes a writer column top; forwarding the decode annotation unconditionally
         // would apply those rows twice.
-        column.column_top = if col_buf.data_size != 0 || col_buf.aux_size != 0 {
+        column.column_top = if data_size != 0 || aux_size != 0 {
             0
         } else {
             row_count
         };
-        column.primary_data = if col_buf.data_size == 0 {
+        column.primary_data = if data_size == 0 {
             &[]
         } else {
-            if col_buf.data_ptr.is_null() {
+            if data_ptr.is_null() {
                 return Err(fmt_err!(
                     InvalidLayout,
                     "decoded primary data pointer is null with non-zero size {}, column index: {}",
-                    col_buf.data_size,
+                    data_size,
                     i
                 ));
             }
-            // SAFETY: `col_buf.data_ptr` points to decoded row group data owned by
+            // SAFETY: `data_ptr` points to decoded row group data owned by
             // `row_group_bufs`, which remains alive as long as the partition references it.
-            unsafe { slice::from_raw_parts(col_buf.data_ptr as *const u8, col_buf.data_size) }
+            unsafe { slice::from_raw_parts(data_ptr, data_size) }
         };
 
         if column.data_type.tag() == ColumnTypeTag::Symbol {
@@ -1993,20 +2329,20 @@ fn convert_row_group_buffers_to_partition(
                 column.symbol_offsets = &[];
             }
         } else {
-            column.secondary_data = if col_buf.aux_size == 0 {
+            column.secondary_data = if aux_size == 0 {
                 &[]
             } else {
-                if col_buf.aux_ptr.is_null() {
+                if aux_ptr.is_null() {
                     return Err(fmt_err!(
                         InvalidLayout,
                         "decoded auxiliary data pointer is null with non-zero size {}, column index: {}",
-                        col_buf.aux_size,
+                        aux_size,
                         i
                     ));
                 }
-                // SAFETY: `col_buf.aux_ptr` points to decoded row group auxiliary data owned by
+                // SAFETY: `aux_ptr` points to decoded row group auxiliary data owned by
                 // `row_group_bufs`, which remains alive as long as the partition references it.
-                unsafe { slice::from_raw_parts(col_buf.aux_ptr as *const u8, col_buf.aux_size) }
+                unsafe { slice::from_raw_parts(aux_ptr, aux_size) }
             };
             column.symbol_offsets = &[];
         }
@@ -2047,8 +2383,192 @@ mod validation_tests {
                 strided_timestamp_16: false,
                 designated_timestamp_ascending: false,
                 parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+                dense_symbol_dictionary: false,
             }],
         }
+    }
+
+    fn partition_of(data_types: &[ColumnType]) -> Partition {
+        let template = one_column_partition(ColumnTypeTag::Int.into_type()).columns[0];
+        Partition {
+            table: String::new(),
+            columns: data_types
+                .iter()
+                .enumerate()
+                .map(|(i, &data_type)| Column { id: i as i32, data_type, ..template })
+                .collect(),
+        }
+    }
+
+    fn int_column_bufs(allocator_state: &TestAllocatorState, values: &[i32]) -> ColumnChunkBuffers {
+        let mut column_bufs = ColumnChunkBuffers::new(allocator_state.allocator());
+        for value in values {
+            column_bufs
+                .data_vec
+                .extend_from_slice(&value.to_ne_bytes())
+                .unwrap();
+        }
+        column_bufs.refresh_ptrs().unwrap();
+        column_bufs
+    }
+
+    #[test]
+    fn parquet_columns_are_validated() {
+        let parquet_columns = [3i32, ABSENT_PARQUET_COLUMN, 0];
+        let ptr = parquet_columns.as_ptr() as jlong;
+        assert_eq!(
+            checked_parquet_columns(ptr, 3, 3).unwrap(),
+            &[3, ABSENT_PARQUET_COLUMN, 0]
+        );
+        assert_error_contains(
+            checked_parquet_columns(ptr, 2, 3),
+            "parquet column count 2 does not match encoder column count 3",
+        );
+        assert_error_contains(
+            checked_parquet_columns(ptr, -1, 3),
+            "parquet column count must not be negative: -1",
+        );
+        assert_error_contains(
+            checked_parquet_columns(0, 3, 3),
+            "parquet columns pointer is null",
+        );
+        let invalid = [0i32, -2];
+        assert_error_contains(
+            checked_parquet_columns(invalid.as_ptr() as jlong, 2, 2),
+            "invalid parquet column index -2, column index: 1",
+        );
+        let invalid = [i32::MIN];
+        assert_error_contains(
+            checked_parquet_columns(invalid.as_ptr() as jlong, 1, 1),
+            "invalid parquet column index -2147483648, column index: 0",
+        );
+    }
+
+    #[test]
+    fn decoded_partition_maps_decoded_columns_to_encoder_columns() {
+        // The file holds the decoded columns of encoder columns 0 and 2, in that order;
+        // encoder column 1 is absent from it.
+        let allocator_state = TestAllocatorState::new();
+        let column_bufs = vec![
+            int_column_bufs(&allocator_state, &[10, 11, 12]),
+            int_column_bufs(&allocator_state, &[20, 21, 22]),
+        ];
+        let int_type = ColumnTypeTag::Int.into_type();
+        let partition = partition_of(&[int_type, int_type, int_type]);
+
+        let converted = convert_row_group_buffers_to_partition(
+            &partition,
+            &column_bufs,
+            &[7, ABSENT_PARQUET_COLUMN, 4],
+            3,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(converted.columns.len(), 3);
+        let expected_first: Vec<u8> = [10i32, 11, 12]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        let expected_last: Vec<u8> = [20i32, 21, 22]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        assert_eq!(converted.columns[0].primary_data, expected_first.as_slice());
+        assert_eq!(converted.columns[0].column_top, 0);
+        assert_eq!(converted.columns[1].column_top, 3);
+        assert!(converted.columns[1].primary_data.is_empty());
+        assert!(converted.columns[1].secondary_data.is_empty());
+        assert_eq!(converted.columns[2].primary_data, expected_last.as_slice());
+        assert_eq!(converted.columns[2].column_top, 0);
+        for (i, column) in converted.columns.iter().enumerate() {
+            assert_eq!(column.id, i as i32);
+            assert_eq!(column.row_count, 3);
+        }
+
+        // Every encoder column absent: nothing decoded, all of them NULL.
+        let converted = convert_row_group_buffers_to_partition(
+            &partition,
+            &[],
+            &[ABSENT_PARQUET_COLUMN; 3],
+            3,
+            0,
+        )
+        .unwrap();
+        assert!(converted
+            .columns
+            .iter()
+            .all(|column| column.column_top == 3 && column.primary_data.is_empty()));
+    }
+
+    #[test]
+    fn decoded_partition_rejects_too_few_decoded_columns() {
+        let allocator_state = TestAllocatorState::new();
+        let column_bufs = vec![int_column_bufs(&allocator_state, &[1])];
+        let int_type = ColumnTypeTag::Int.into_type();
+        let partition = partition_of(&[int_type, int_type]);
+
+        assert_error_contains(
+            convert_row_group_buffers_to_partition(&partition, &column_bufs, &[0, 1], 1, 0),
+            "decoded column index 1 out of range [0,1)",
+        );
+        assert_error_contains(
+            convert_row_group_buffers_to_partition(&partition, &column_bufs, &[0], 1, 0),
+            "parquet column count 1 does not match encoder column count 2",
+        );
+    }
+
+    #[test]
+    fn decoded_partition_keeps_symbol_metadata_of_absent_symbol_columns() {
+        // Symbol metadata has an entry per SYMBOL encoder column, absent ones included, so
+        // the decoded SYMBOL column after an absent one takes the second entry.
+        let allocator_state = TestAllocatorState::new();
+        let column_bufs = vec![int_column_bufs(&allocator_state, &[0, 1])];
+        let symbol_type = ColumnTypeTag::Symbol.into_type();
+        let partition = partition_of(&[symbol_type, symbol_type]);
+        let first_values = [1u8, 2];
+        let first_offsets = [0u64];
+        let second_values = [3u8, 4, 5];
+        let second_offsets = [0u64, 1];
+        let metadata = [
+            first_values.as_ptr() as i64,
+            first_values.len() as i64,
+            first_offsets.as_ptr() as i64,
+            first_offsets.len() as i64,
+            second_values.as_ptr() as i64,
+            second_values.len() as i64,
+            second_offsets.as_ptr() as i64,
+            second_offsets.len() as i64,
+        ];
+
+        let converted = convert_row_group_buffers_to_partition(
+            &partition,
+            &column_bufs,
+            &[ABSENT_PARQUET_COLUMN, 0],
+            2,
+            metadata.as_ptr() as jlong,
+        )
+        .unwrap();
+
+        assert_eq!(converted.columns[0].column_top, 2);
+        assert!(converted.columns[0].primary_data.is_empty());
+        assert_eq!(converted.columns[0].secondary_data, &first_values);
+        assert_eq!(converted.columns[0].symbol_offsets, &first_offsets);
+        assert_eq!(converted.columns[1].column_top, 0);
+        assert_eq!(converted.columns[1].primary_data.len(), 8);
+        assert_eq!(converted.columns[1].secondary_data, &second_values);
+        assert_eq!(converted.columns[1].symbol_offsets, &second_offsets);
+    }
+
+    #[test]
+    fn decoded_partition_rejects_missing_symbol_metadata_of_absent_column() {
+        let symbol_type = ColumnTypeTag::Symbol.into_type();
+        let partition = partition_of(&[symbol_type]);
+
+        assert_error_contains(
+            convert_row_group_buffers_to_partition(&partition, &[], &[ABSENT_PARQUET_COLUMN], 1, 0),
+            "symbol metadata is missing, column index: 0",
+        );
     }
 
     #[test]
@@ -2064,6 +2584,7 @@ mod validation_tests {
             let result = convert_row_group_buffers_to_partition(
                 &partition,
                 &column_bufs,
+                &[0],
                 1,
                 metadata.as_ptr() as jlong,
             );
@@ -2077,7 +2598,7 @@ mod validation_tests {
         let partition = one_column_partition(ColumnTypeTag::Int.into_type());
 
         assert_error_contains(
-            convert_row_group_buffers_to_partition(&partition, &column_bufs, 1, 0),
+            convert_row_group_buffers_to_partition(&partition, &column_bufs, &[0], 1, 0),
             "decoded column index 0 out of range [0,0)",
         );
     }
@@ -2086,12 +2607,19 @@ mod validation_tests {
     fn decoded_partition_rejects_column_top_past_row_count() {
         let allocator_state = TestAllocatorState::new();
         let mut column_bufs = vec![ColumnChunkBuffers::new(allocator_state.allocator())];
-        column_bufs[0].column_top = 2;
+        column_bufs[0].add_top_rows(0, 2).unwrap();
         let partition = one_column_partition(ColumnTypeTag::Int.into_type());
 
         assert_error_contains(
-            convert_row_group_buffers_to_partition(&partition, &column_bufs, 1, 0),
-            "decoded column top 2 exceeds row count 1, column index: 0",
+            convert_row_group_buffers_to_partition(&partition, &column_bufs, &[0], 1, 0),
+            "decoded column top rows end 2 past row count 1, column index: 0",
+        );
+
+        // top rows up to the row count are of the decoded rows
+        column_bufs[0].reset();
+        column_bufs[0].add_top_rows(0, 1).unwrap();
+        assert!(
+            convert_row_group_buffers_to_partition(&partition, &column_bufs, &[0], 1, 0).is_ok()
         );
     }
 
@@ -2102,7 +2630,7 @@ mod validation_tests {
         let partition = one_column_partition(ColumnTypeTag::Symbol.into_type());
 
         assert_error_contains(
-            convert_row_group_buffers_to_partition(&partition, &column_bufs, 1, 0),
+            convert_row_group_buffers_to_partition(&partition, &column_bufs, &[0], 1, 0),
             "symbol metadata is missing, column index: 0",
         );
     }
@@ -2115,7 +2643,7 @@ mod validation_tests {
         let partition = one_column_partition(ColumnTypeTag::String.into_type());
 
         assert_error_contains(
-            convert_row_group_buffers_to_partition(&partition, &column_bufs, 1, 0),
+            convert_row_group_buffers_to_partition(&partition, &column_bufs, &[0], 1, 0),
             "decoded auxiliary data pointer is null with non-zero size 1, column index: 0",
         );
     }
@@ -2128,7 +2656,7 @@ mod validation_tests {
         let partition = one_column_partition(ColumnTypeTag::Int.into_type());
 
         assert_error_contains(
-            convert_row_group_buffers_to_partition(&partition, &column_bufs, 1, 0),
+            convert_row_group_buffers_to_partition(&partition, &column_bufs, &[0], 1, 0),
             "decoded primary data pointer is null with non-zero size 1, column index: 0",
         );
     }
@@ -2364,6 +2892,13 @@ mod validation_tests {
             ),
             "column count must not be negative",
         );
+    }
+
+    #[test]
+    fn negative_row_offset_is_rejected() {
+        assert_eq!(row_offset_from(0).unwrap(), 0);
+        assert_eq!(row_offset_from(i64::MAX).unwrap(), i64::MAX as usize);
+        assert_error_contains(row_offset_from(-1), "negative row_offset: -1");
     }
 }
 

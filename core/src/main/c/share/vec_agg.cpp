@@ -47,6 +47,7 @@
 #define SUM_INT_ACC F_AVX512(sumIntAcc)
 #define MIN_INT F_AVX512(minInt)
 #define MAX_INT F_AVX512(maxInt)
+#define MIN_MAX_COUNT_INT F_AVX512(minMaxCountInt)
 
 #define COUNT_LONG F_AVX512(countLong)
 #define SUM_LONG F_AVX512(sumLong)
@@ -73,6 +74,7 @@
 #define SUM_INT_ACC F_AVX2(sumIntAcc)
 #define MIN_INT F_AVX2(minInt)
 #define MAX_INT F_AVX2(maxInt)
+#define MIN_MAX_COUNT_INT F_AVX2(minMaxCountInt)
 
 #define COUNT_LONG F_AVX2(countLong)
 #define SUM_LONG F_AVX2(sumLong)
@@ -99,6 +101,7 @@
 #define SUM_INT_ACC F_SSE41(sumIntAcc)
 #define MIN_INT F_SSE41(minInt)
 #define MAX_INT F_SSE41(maxInt)
+#define MIN_MAX_COUNT_INT F_SSE41(minMaxCountInt)
 
 #define COUNT_LONG F_SSE41(countLong)
 #define SUM_LONG F_SSE41(sumLong)
@@ -125,6 +128,7 @@
 #define SUM_INT_ACC F_SSE2(sumIntAcc)
 #define MIN_INT F_SSE2(minInt)
 #define MAX_INT F_SSE2(maxInt)
+#define MIN_MAX_COUNT_INT F_SSE2(minMaxCountInt)
 
 #define COUNT_LONG F_SSE2(countLong)
 #define SUM_LONG F_SSE2(sumLong)
@@ -474,6 +478,47 @@ int32_t MAX_INT(int32_t *pi, int64_t count) {
     return max;
 }
 
+int64_t MIN_MAX_COUNT_INT(int32_t *pi, int64_t count, int32_t *minMax) {
+    if (count == 0) {
+        minMax[0] = I_MIN;
+        minMax[1] = I_MIN;
+        return 0;
+    }
+
+    const int32_t step = 16;
+    const auto remainder = (int32_t) (count % step);
+    const auto *lim = pi + count;
+    const auto *vec_lim = lim - remainder;
+
+    Vec16i vec;
+    Vec16ib bVec;
+    Vec16i vecMin = I_MAX;
+    Vec16i vecMax = I_MIN;
+    Vec16i vecCount = 0;
+    for (; pi < vec_lim; pi += step) {
+        _mm_prefetch(pi + 63 * step, _MM_HINT_T1);
+        vec.load(pi);
+        bVec = vec != I_MIN;
+        vecMin = min(vecMin, select(bVec, vec, I_MAX));
+        vecMax = max(vecMax, vec);
+        vecCount = if_add(bVec, vecCount, 1);
+    }
+
+    int32_t min = horizontal_min(vecMin);
+    int32_t max = horizontal_max(vecMax);
+    int64_t nonNulls = horizontal_add_x(vecCount);
+    for (; pi < lim; pi++) {
+        const int32_t i = *pi;
+        const bool isValue = i != I_MIN;
+        min = isValue && i < min ? i : min;
+        max = i > max ? i : max;
+        nonNulls += isValue;
+    }
+    minMax[0] = nonNulls > 0 ? min : I_MIN;
+    minMax[1] = max;
+    return nonNulls;
+}
+
 #endif
 
 #ifdef SUM_SHORT
@@ -717,7 +762,7 @@ double SUM_DOUBLE_KAHAN(double *d, int64_t count) {
     for (; d < lim_vec; d += step) {
         _mm_prefetch(d + 63 * step, _MM_HINT_T1);
         inputVec.load(d);
-        bVec = is_nan(inputVec);
+        bVec = !is_finite(inputVec);
         nancount = if_add(bVec, nancount, 1);
         yVec = select(bVec, 0, inputVec - cVec);
         tVec = sumVec + yVec;
@@ -744,7 +789,8 @@ double SUM_DOUBLE_KAHAN(double *d, int64_t count) {
     return nans < count ? sum : NAN;
 }
 
-double SUM_DOUBLE_NEUMAIER(double *d, int64_t count) {
+double SUM_DOUBLE_NEUMAIER(double *d, int64_t count, double *pC) {
+    *pC = 0.;
     if (count == 0) {
         return NAN;
     }
@@ -757,13 +803,13 @@ double SUM_DOUBLE_NEUMAIER(double *d, int64_t count) {
     Vec8d sumVec = 0.;
     Vec8d cVec = 0.;
     Vec8db bVec;
-    Vec8q nancount = 0;
+    Vec8q skippedVec = 0;
     Vec8d tVec;
     for (; d < lim_vec; d += step) {
         _mm_prefetch(d + 63 * step, _MM_HINT_T1);
         inputVec.load(d);
-        bVec = is_nan(inputVec);
-        nancount = if_add(bVec, nancount, 1);
+        bVec = !is_finite(inputVec);
+        skippedVec = if_add(bVec, skippedVec, 1);
         inputVec = select(bVec, 0, inputVec);
         tVec = sumVec + inputVec;
         bVec = abs(sumVec) >= abs(inputVec);
@@ -772,16 +818,31 @@ double SUM_DOUBLE_NEUMAIER(double *d, int64_t count) {
     }
 
     _mm_prefetch(d, _MM_HINT_T0);
-    double sum = horizontal_add(sumVec);
-    double c = horizontal_add(cVec);
-    int64_t nans = horizontal_add(nancount);
+    double sums[step];
+    double cs[step];
+    sumVec.store(sums);
+    cVec.store(cs);
+    double sum = 0.;
+    double c = 0.;
+    for (int i = 0; i < step; i++) {
+        const double x = sums[i];
+        const double t = sum + x;
+        if (std::abs(sum) >= std::abs(x)) {
+            c += (sum - t) + x;
+        } else {
+            c += (x - t) + sum;
+        }
+        c += cs[i];
+        sum = t;
+    }
+    int64_t skipped = horizontal_add(skippedVec);
     for (; d < lim; d++) {
         double input = *d;
-        if (PREDICT_FALSE(std::isnan(input))) {
-            nans++;
+        if (PREDICT_FALSE(!std::isfinite(input))) {
+            skipped++;
         } else {
             auto t = sum + input;
-            if (abs(sum) >= abs(input)) {
+            if (std::abs(sum) >= std::abs(input)) {
                 c += (sum - t) + input;
             } else {
                 c += (input - t) + sum;
@@ -790,7 +851,8 @@ double SUM_DOUBLE_NEUMAIER(double *d, int64_t count) {
         }
     }
 
-    return nans < count ? sum + c : D_NAN;
+    *pC = c;
+    return skipped < count ? sum : D_NAN;
 }
 
 double MIN_DOUBLE(double *d, int64_t count) {
@@ -807,14 +869,15 @@ double MIN_DOUBLE(double *d, int64_t count) {
     for (; d < lim_vec; d += step) {
         _mm_prefetch(d + 63 * step, _MM_HINT_T1);
         vec.load(d);
-        bVec = is_nan(vec);
-        vecMin = select(bVec, vecMin, min(vecMin, vec));
+        // not vec > D_MIN: VCL's AVX-512 operator > is an unordered compare, true for NaN
+        bVec = Vec8d(D_MIN) < vec;
+        vecMin = select(bVec, min(vecMin, vec), vecMin);
     }
 
     double min = horizontal_min(vecMin);
     for (; d < lim; d++) {
         double x = *d;
-        if (!std::isnan(x) && x < min) {
+        if (x < min && x > D_MIN) {
             min = x;
         }
     }
@@ -837,14 +900,14 @@ double MAX_DOUBLE(double *d, int64_t count) {
     for (; d < lim_vec; d += step) {
         _mm_prefetch(d + 63 * step, _MM_HINT_T1);
         vec.load(d);
-        bVec = is_nan(vec);
-        vecMax = select(bVec, vecMax, max(vecMax, vec));
+        bVec = vec < D_MAX;
+        vecMax = select(bVec, max(vecMax, vec), vecMax);
     }
 
     double max = horizontal_max(vecMax);
     for (; d < lim; d++) {
         double x = *d;
-        if (!std::isnan(x) && x > max) {
+        if (x > max && x < D_MAX) {
             max = x;
         }
     }
@@ -861,7 +924,7 @@ DOUBLE_LONG_DISPATCHER(countDouble)
 DOUBLE_DISPATCHER(sumDouble)
 DOUBLE_ACC_DISPATCHER(sumDoubleAcc)
 DOUBLE_DISPATCHER(sumDoubleKahan)
-DOUBLE_DISPATCHER(sumDoubleNeumaier)
+DOUBLE_COMP_DISPATCHER(sumDoubleNeumaier)
 DOUBLE_DISPATCHER(minDouble)
 DOUBLE_DISPATCHER(maxDouble)
 
@@ -874,6 +937,7 @@ INT_LONG_DISPATCHER(sumInt)
 INT_LONG_ACC_DISPATCHER(sumIntAcc)
 INT_INT_DISPATCHER(minInt)
 INT_INT_DISPATCHER(maxInt)
+INT_MIN_MAX_DISPATCHER(minMaxCountInt)
 
 LONG_LONG_DISPATCHER(countLong)
 LONG_LONG_DISPATCHER(sumLong)

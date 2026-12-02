@@ -164,6 +164,22 @@ public class ExpressionParser {
                 !moreCastTargetTypes.contains(targetTag);
     }
 
+    private static SqlException caseKeywordExpected(int position, int paramCount, boolean isElseValue) {
+        if (paramCount == 0) {
+            // after the operand of 'case x'
+            return SqlException.$(position, "'when' expected");
+        }
+        if (isElseValue) {
+            return SqlException.$(position, "'end' expected");
+        }
+        if ((paramCount % 2) != 0) {
+            // in the value after THEN
+            return SqlException.$(position, "'when', 'else' or 'end' expected");
+        }
+        // in the condition after WHEN
+        return SqlException.$(position, "'then' expected");
+    }
+
     private static boolean hasOffset(WindowExpression windowExpr) {
         int loKind = windowExpr.getRowsLoKind();
         int hiKind = windowExpr.getRowsHiKind();
@@ -174,6 +190,14 @@ public class ExpressionParser {
                     && windowExpr.getRowsHiExpr() != null;
         }
         return hasOffset;
+    }
+
+    private static boolean isCaseControlKeyword(CharSequence tok) {
+        return caseKeywords.get(tok) > -1 || SqlKeywords.isEndKeyword(tok);
+    }
+
+    private static boolean isCaseScope(Scope scope) {
+        return scope == Scope.CASE || scope == Scope.CASE_ELSE;
     }
 
     private static SqlException missingArgs(int position) {
@@ -342,6 +366,17 @@ public class ExpressionParser {
                 || branchTag == BRANCH_DECIMAL
                 || branchTag == BRANCH_RIGHT_BRACKET
                 || branchTag == BRANCH_RIGHT_PARENTHESIS;
+    }
+
+    // The '.' branch glues a dot written straight after an unquoted constant onto the constant's
+    // token, as in `1.`, so this checks whether the top of the stack is a constant ending in a dot.
+    // In valid input no other dot leaves such a constant on top: a dot extends a literal, as in
+    // `t.`, and glues to nothing after a type such as `decimal(10,2)`. Malformed input can, as in
+    // `1.ARRAY[2].`, where the stray dot leaves the earlier `1.` on top. A `(` after it then ends the
+    // value, and the malformed declaration still fails.
+    private boolean isConstantEndingInDot() {
+        final ExpressionNode node = opStack.peek();
+        return node != null && node.type == ExpressionNode.CONSTANT && Chars.endsWith(node.token, '.');
     }
 
     private boolean isCount() {
@@ -963,7 +998,7 @@ public class ExpressionParser {
         // validate is Query is allowed
         onNode(listener, node, argStackDepth, BRANCH_NONE);
         // we can compile query if all is well
-        node.queryModel = sqlParser.parseAsSubQuery(lexer, null, true, sqlParserCallback, decls, false);
+        node.queryModel = sqlParser.parseExpressionSubQuery(lexer, sqlParserCallback, decls);
         argStackDepth = onNode(listener, node, argStackDepth, BRANCH_NONE);
 
         // pop our control node if sub-query hasn't done it
@@ -1015,7 +1050,7 @@ public class ExpressionParser {
         assert prevBranch != BRANCH_BETWEEN_START;
         switch (prevBranch) {
             case BRANCH_OPERATOR, BRANCH_LEFT_PARENTHESIS, BRANCH_LEFT_BRACKET, BRANCH_COMMA, BRANCH_NONE,
-                 BRANCH_CASE_CONTROL, BRANCH_BETWEEN_END -> {
+                 BRANCH_CASE_START, BRANCH_CASE_CONTROL, BRANCH_BETWEEN_END -> {
                 // we have unary minus or unary complement, update op completely because it will change precedence
                 if (thisChar == '-') {
                     op = activeRegistry.unaryMinus;
@@ -1063,6 +1098,19 @@ public class ExpressionParser {
             }
         }
         return false;
+    }
+
+    /**
+     * Empties the parse stacks. {@link #parseExpr} empties them only on a {@link SqlException}; any
+     * other {@link Throwable}, such as a {@link StackOverflowError} from a deeply nested statement,
+     * unwinds past it and leaves their entries and raised bottoms behind, so
+     * {@link SqlParser#clear()} calls this before every statement.
+     */
+    void clear() {
+        argStackDepthStack.clear();
+        opStack.clear();
+        paramCountStack.clear();
+        scopeStack.clear();
     }
 
     void parseExpr(
@@ -1292,9 +1340,17 @@ public class ExpressionParser {
                     }
 
                     case '(':
-                        // check that we are handling a declare variable, and we have finished parsing it
-                        if (parsedDeclaration && prevBranch != BRANCH_LEFT_PARENTHESIS && prevBranch != BRANCH_LITERAL
-                                && !(prevBranch == BRANCH_OPERATOR && Chars.equals(opStack.peek().token, ":="))
+                        // A bracket after a finished declared value starts the statement that
+                        // follows it, as in `DECLARE @x := 1 (SELECT @x)`. The value is finished
+                        // only outside every bracket and right after a complete operand. After an
+                        // operator or a comma the bracket is the value's own operand, as in
+                        // `1 + (2)` or `f(a, (SELECT ...))`, and after a literal it opens a call.
+                        // An array type such as `::double[]` completes an operand at its `]`, and a
+                        // number such as `1.` completes one at its decimal point.
+                        if (parsedDeclaration && scopeStack.size() == 0
+                                && (isCompletedOperand(prevBranch) && prevBranch != BRANCH_LITERAL
+                                || prevBranch == BRANCH_ARRAY_TYPE_QUALIFIER_END
+                                || prevBranch == BRANCH_DOT && isConstantEndingInDot())
                         ) {
                             lexer.unparseLast();
                             break OUT;
@@ -1784,7 +1840,9 @@ public class ExpressionParser {
                             // replace:
                             // <literal or constant> IS NULL     -> <literal or constant> = NULL
                             // <literal or constant> IS NOT NULL -> <literal or constant> != NULL
-                            if (prevBranch == BRANCH_LITERAL || prevBranch == BRANCH_CONSTANT || prevBranch == BRANCH_RIGHT_PARENTHESIS) {
+                            // The operand can also end in a parameterised type, an array type or a
+                            // subscript, as in 'x::decimal(18, 3)', 'x::double[]' and 'x[1]'.
+                            if (isCompletedOperand(prevBranch) || prevBranch == BRANCH_ARRAY_TYPE_QUALIFIER_END) {
                                 tok = validateIsKeyword(lexer, tok, lastPos);
                             } else {
                                 throw SqlException.$(lastPos, "IS [NOT] not allowed here");
@@ -1887,9 +1945,11 @@ public class ExpressionParser {
                             }
                         }
                         createOperation(op, lastPos, operatorType);
-                    } else if (caseCount > 0 || nonLiteralBranches.excludes(thisBranch)) {
+                    } else if (nonLiteralBranches.excludes(thisBranch) || (caseCount > 0 && isCaseControlKeyword(tok))) {
                         // here we handle literals, in case of "case" statement some of these literals
-                        // are going to flush operation stack
+                        // are going to flush operation stack. WHEN, THEN, ELSE and END come after an
+                        // operand; any other word after an operand, such as FROM in 'extract(day from ts)',
+                        // goes to the branch below.
                         if (Chars.toLowerCaseAscii(thisChar) == 'c' && SqlKeywords.isCaseKeyword(tok)) {
                             if (prevBranch == BRANCH_DOT_DEREFERENCE) {
                                 throw SqlException.$(lastPos, "'case' is not allowed here");
@@ -1923,6 +1983,11 @@ public class ExpressionParser {
                                         if (paramCount <= 2) {
                                             throw SqlException.$(lastPos, "'then' expected");
                                         }
+                                        if ((paramCount % 2) == 0 && scopeStack.peek() == Scope.CASE) {
+                                            // an even count follows a WHEN condition or the ELSE value, and
+                                            // the ELSE value leaves the scope at CASE_ELSE
+                                            throw SqlException.$(lastPos, "'then' expected");
+                                        }
 
                                         // If the token is a right parenthesis:
                                         // Until the token at the top of the stack is a left parenthesis, pop operators
@@ -1934,6 +1999,15 @@ public class ExpressionParser {
                                         //     mismatched parentheses.
                                         while ((node = opStack.pop()) != null && !SqlKeywords.isCaseKeyword(node.token)) {
                                             argStackDepth = onNode(listener, node, argStackDepth, prevBranch);
+                                        }
+
+                                        // The flush has counted the values the final branch delivered. An
+                                        // empty bracket, as in 'case when a then () end', delivers none, yet
+                                        // paramCount counts one for the branch all the same. Emitted with
+                                        // that count, the CASE would take an operand of the expression
+                                        // around it in place of the missing value, or none at all.
+                                        if (argStackDepth == 0) {
+                                            throw missingArgs(lastPos);
                                         }
 
                                         // The final branch's value is already accounted for in paramCount and is
@@ -1951,9 +2025,15 @@ public class ExpressionParser {
                                             argStackDepth += argStackDepthStack.pop();
                                         }
 
-                                        // exiting CASE context, pop stuff off the stacks
-                                        Scope scope = scopeStack.pop();
-                                        assert scope == Scope.CASE : "Should have popped CASE, but got " + scope;
+                                        // exiting CASE context, pop stuff off the stacks. An END written
+                                        // inside a bracket that is still open, as in 'case when x then
+                                        // a[1, 2, 3, end]', finds the bracket's scope on top in place of
+                                        // the CASE's.
+                                        // The flush above finds no CASE at all after 'case.*', whose
+                                        // wildcard replaces it.
+                                        if (node == null || !isCaseScope(scopeStack.pop())) {
+                                            throw SqlException.$(node != null ? node.position : lastPos, "unbalanced 'case'");
+                                        }
                                         node.paramCount = paramCount;
                                         // add the number of 'case' arguments to the original stack depth
                                         argStackDepth = onNode(listener, node, argStackDepth + paramCount, prevBranch);
@@ -1973,22 +2053,37 @@ public class ExpressionParser {
                                         if (prevBranch == BRANCH_CASE_CONTROL) {
                                             throw missingArgs(lastPos);
                                         }
+                                        if (scopeStack.peek() == Scope.CASE_ELSE) {
+                                            // only END follows the ELSE value
+                                            throw SqlException.$(lastPos, "'end' expected");
+                                        }
                                         if (keywordIndex == IDX_ELSE && paramCount == 0) {
                                             throw SqlException.$(lastPos, "'when' expected");
                                         }
 
                                         // we need to track argument consumption so that operators and functions
                                         // do no steal parameters outside of local 'case' scope
-                                        int argCount = 0;
                                         while ((node = opStack.pop()) != null && !SqlKeywords.isCaseKeyword(node.token)) {
                                             argStackDepth = onNode(listener, node, argStackDepth, prevBranch);
-                                            argCount++;
+                                        }
+
+                                        // Past the first keyword, the tokens before this one are the operand
+                                        // of a WHEN or the value of a THEN, and END counts one operand for
+                                        // each. The check above refuses a keyword that directly follows
+                                        // another. An empty bracket, as in 'case when () then 1 end',
+                                        // delivers no value either. Ahead of the first keyword no value is
+                                        // valid only right after CASE: it is the searched form, 'case when'.
+                                        // Anything else there is the operand of the simple form, which must
+                                        // deliver a value: 'case () when' has none.
+                                        if ((paramCount > 0 || prevBranch != BRANCH_CASE_START) && argStackDepth == 0) {
+                                            throw missingArgs(lastPos);
                                         }
 
                                         if (paramCount == 0) {
-                                            if (argCount == 0) {
+                                            if (prevBranch == BRANCH_CASE_START) {
                                                 // this is 'case when', we will indicate that this is regular 'case'
-                                                // to the rewrite logic
+                                                // to the rewrite logic. The operator stack cannot tell: the
+                                                // operand of 'case abs(x) when' leaves it at ')'.
                                                 onNode(listener, expressionNodePool.next().of(ExpressionNode.LITERAL,
                                                         null, Integer.MIN_VALUE, -1), argStackDepth, prevBranch);
                                             }
@@ -2009,9 +2104,22 @@ public class ExpressionParser {
                                                 break;
                                         }
 
-                                        if (node != null) {
-                                            opStack.push(node);
+                                        // A WHEN, THEN or ELSE written inside a bracket that is still open,
+                                        // as in 'case when (a when b) then c end', has just flushed that
+                                        // bracket off the operator stack along with its content. Parsing on
+                                        // would let the bracket's ')', ']' or ',' flush the CASE as well,
+                                        // and leave END, or the bracket itself, with nothing to close.
+                                        // The flush finds no CASE at all after 'case.*', whose wildcard
+                                        // replaces it, or once the AND of a BETWEEN has flushed it.
+                                        if (node == null || !isCaseScope(scopeStack.peek())) {
+                                            throw SqlException.$(node != null ? node.position : lastPos, "unbalanced 'case'");
                                         }
+                                        if (keywordIndex == IDX_ELSE) {
+                                            // the scope records that the value that follows is the ELSE value,
+                                            // which only END can follow
+                                            scopeStack.update(Scope.CASE_ELSE);
+                                        }
+                                        opStack.push(node);
 
                                         argStackDepth = 0;
                                         paramCount++;
@@ -2063,7 +2171,11 @@ public class ExpressionParser {
                                 throw SqlException.$(lastPos, "'.' is unexpected here");
                             }
                         } else if (prevBranch == BRANCH_DOT_DEREFERENCE) {
-                            argStackDepth++;
+                            // The bracket ahead of the dot has delivered the value to read the
+                            // member from, and the flush counts the member. The '.' takes those two,
+                            // so this branch adds no operand of its own. Counting one here would let
+                            // the next operator through with an operand missing, as in '(a).b +',
+                            // and it would then take an operand that belongs to something else.
                             final ExpressionNode dotDereference = expressionNodePool.next().of(
                                     ExpressionNode.OPERATION, activeRegistry.dot.operator.token,
                                     activeRegistry.dot.precedence, lastPos);
@@ -2190,6 +2302,11 @@ public class ExpressionParser {
                         // literal can be at start of input, after a bracket or part of an operator
                         // all other cases are illegal and will be considered end-of-input
                         if (scopeStack.notEmpty()) {
+                            final Scope scope = scopeStack.peek();
+                            if (isCaseScope(scope)) {
+                                // only an operator or a CASE keyword can follow an operand here
+                                throw caseKeywordExpected(lastPos, paramCount, scope == Scope.CASE_ELSE);
+                            }
                             throw SqlException.$(lastPos, "dangling literal");
                         }
                         lexer.unparseLast();
@@ -2227,11 +2344,19 @@ public class ExpressionParser {
             }
 
             if (shadowParseMismatchFirstPosition != -1) {
+                CharSequence text = lexer.getContent();
+                int position = shadowParseMismatchFirstPosition;
+                if (text instanceof QueryVariablesText variablesText) {
+                    // A client's variables log as themselves, with the position in them. The
+                    // blanks their text holds ahead of them are no text, and there are a billion.
+                    text = variablesText.getVariables();
+                    position -= SqlParser.QUERY_VARIABLES_POSITION;
+                }
                 LOG.advisory()
                         .$("operator precedence compat mode: detected expression parsing behaviour change for query=[")
-                        .$(lexer.getContent())
+                        .$(text)
                         .$("] at position=")
-                        .$(shadowParseMismatchFirstPosition)
+                        .$(position)
                         .$();
             }
         } catch (SqlException e) {
@@ -2493,7 +2618,8 @@ public class ExpressionParser {
     }
 
     private enum Scope {
-        CASE, CAST, CAST_AS, PAREN, BRACKET, ARRAY
+        // CASE_ELSE is a CASE past its ELSE
+        CASE, CASE_ELSE, CAST, CAST_AS, PAREN, BRACKET, ARRAY
     }
 
     /**

@@ -169,6 +169,26 @@ public interface ColumnTypeDriver {
     );
 
     /**
+     * Column-top aware {@link #o3ColumnMerge}: any row of source 1 (the on-disk column) below {@code srcDataTop} has no
+     * entry in the column file and is merged in as this type's NULL. {@code srcAuxAddr1} / {@code srcDataAddr1} are
+     * UNBIASED - the file's first stored row is logical row {@code srcDataTop}.
+     *
+     * @param srcDataTop the column top of source 1, in rows
+     */
+    void o3ColumnMergeWithTop(
+            long timestampMergeIndexAddr,
+            long timestampMergeIndexCount,
+            long srcDataTop,
+            long srcAuxAddr1,
+            long srcDataAddr1,
+            long srcAuxAddr2,
+            long srcDataAddr2,
+            long dstAuxAddr,
+            long dstDataAddr,
+            long dstDataOffset
+    );
+
+    /**
      * Copies aux vector from source memory pointer to either the destination memory or directly to file.
      *
      * @param ff            the file facade for test simulation
@@ -210,6 +230,18 @@ public interface ColumnTypeDriver {
             MemoryCARW dstDataMem,
             MemoryCARW dstAuxMem
     );
+
+    /**
+     * Moves the column back to the start of row {@code pos} after a cancelled row, as {@link #setAppendPosition}
+     * does, but maps only pages that hold bytes the column already has. The memories must be at or past that row
+     * start, moved there only by appends of the cancelled row. A memory that the row did not move stays where it is:
+     * it can sit at the end of a page, where {@code jumpTo()} maps, and allocates, the next page.
+     *
+     * @param pos     the row to move back to, starting from 0
+     * @param auxMem  the auxiliary memory
+     * @param dataMem the data memory
+     */
+    void rewindAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem);
 
     /**
      * For now this method is called by WAL writer when data is rolled back (or row is cancelled). The

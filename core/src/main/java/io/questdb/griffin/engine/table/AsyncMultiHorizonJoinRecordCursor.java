@@ -250,7 +250,6 @@ class AsyncMultiHorizonJoinRecordCursor implements RecordCursor {
                         cursor,
                         slaveFactories.getQuick(s).getMetadata(),
                         cursor.getColumnMapping(),
-                        cursor.isExternal(),
                         executionContext.getPageFrameMinRows(),
                         executionContext.getPageFrameMaxRows(),
                         executionContext.getSharedQueryWorkerCount(),
@@ -258,6 +257,7 @@ class AsyncMultiHorizonJoinRecordCursor implements RecordCursor {
                 );
                 try {
                     atom.initSlaveTimeFrameCursors(
+                            executionContext,
                             s,
                             masterSource,
                             cursor,
