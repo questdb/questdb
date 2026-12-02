@@ -37,6 +37,25 @@ public interface TimeZoneRules {
     long getLocalOffset(long localEpoch, int year);
 
     /**
+     * Populates {@code out} with the unambiguous local-time range {@code [out[0], out[1])}
+     * containing {@code localEpoch} where every local time maps bijectively to UTC via
+     * {@code local - out[2]} (constant offset, no DST gap, no fall-back repeat, no overflow on
+     * subtraction, and strictly excluding {@code Long.MIN_VALUE} and {@code Long.MAX_VALUE}).
+     * <p>
+     * Leaves {@code out} unmodified and returns {@code false} when {@code localEpoch} falls in a
+     * DST gap, in a fall-back repeated hour, at an exact historic cutoff boundary, outside the
+     * safe subtraction range, or when this implementation does not support range queries.
+     *
+     * @param localEpoch local timestamp in the resolution of these rules
+     * @param out        array of length at least 3: {@code out[0] = safeLocalLo} (inclusive),
+     *                   {@code out[1] = safeLocalHi} (exclusive), {@code out[2] = offset}
+     * @return {@code true} when {@code out} holds a valid unambiguous range containing {@code localEpoch}
+     */
+    default boolean getLocalTransitionFreeRange(long localEpoch, long[] out) {
+        return false;
+    }
+
+    /**
      * Returns a span of local time no longer than the shortest one from the end of the local times
      * that a clock change of the zone repeats to the start of those that a later one repeats, or
      * {@code Long.MAX_VALUE} when the zone repeats local times at one clock change at most. A local

@@ -209,13 +209,20 @@ public class TimeZoneRulesNanosTest {
                     try {
                         barrier.await();
                         for (int j = 0; j < 2_000; j++) {
+                            final long[] range = new long[3];
                             if (london.getOffset(t2262) != Nanos.HOUR_NANOS
                                     || london.getLocalOffset(t2262) != Nanos.HOUR_NANOS
                                     || london.getNextDST(t2262) != Long.MAX_VALUE
+                                    || !london.getLocalTransitionFreeRange(t2262, range)
+                                    || range[2] != Nanos.HOUR_NANOS
                                     || cairo.getOffset(t2261) != 2 * Nanos.HOUR_NANOS
                                     || cairo.getNextDST(t2261) != Long.MAX_VALUE
+                                    || !cairo.getLocalTransitionFreeRange(t2261, range)
+                                    || range[2] != 2 * Nanos.HOUR_NANOS
                                     || cairo.getOffset(t2262) != 2 * Nanos.HOUR_NANOS
-                                    || cairo.getNextDST(t2262) != Long.MAX_VALUE) {
+                                    || cairo.getNextDST(t2262) != Long.MAX_VALUE
+                                    || !cairo.getLocalTransitionFreeRange(t2262, range)
+                                    || range[2] != 2 * Nanos.HOUR_NANOS) {
                                 mismatches.incrementAndGet();
                             }
                         }
@@ -311,6 +318,23 @@ public class TimeZoneRulesNanosTest {
         Assert.assertEquals(Nanos.HOUR_NANOS, rulesC.getLocalOffset(t2330));
         Assert.assertEquals(0L, rulesC.getDstGapOffset(t2330));
 
+        // getLocalTransitionFreeRange() on synthetic maxYear boundary rules:
+        // (a) utcFitsLocalOverflows: transition at 2262-04-11T22:30Z (+2h -> +3h), localBefore overflows Long.MAX_VALUE.
+        final long[] out = new long[3];
+        Assert.assertTrue(rulesA.getLocalTransitionFreeRange(t2200, out));
+        Assert.assertEquals(Long.MAX_VALUE, out[1]);
+        Assert.assertEquals(2 * Nanos.HOUR_NANOS, out[2]);
+        // (b) springStraddles: 2262-04-11T23:00Z (0 -> +1h), trLo = 23:00 fits, trHi overflows Long.MAX_VALUE.
+        Assert.assertTrue(rulesB.getLocalTransitionFreeRange(t2230, out));
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 11, 23, 0), out[1]);
+        Assert.assertEquals(0L, out[2]);
+        Assert.assertFalse(rulesB.getLocalTransitionFreeRange(t2330, out));
+        // (c) fallStraddles: 2262-04-11T23:00Z (+1h -> 0), trLo = 23:00 fits, trHi overflows Long.MAX_VALUE.
+        Assert.assertTrue(rulesC.getLocalTransitionFreeRange(t2230, out));
+        Assert.assertEquals(Nanos.toNanos(2262, false, 4, 11, 23, 0), out[1]);
+        Assert.assertEquals(Nanos.HOUR_NANOS, out[2]);
+        Assert.assertFalse(rulesC.getLocalTransitionFreeRange(t2330, out));
+
         // (d) First rule in maxYear is 10 minutes past Long.MAX_VALUE (2262-04-11T23:57Z): count == 0.
         final ZoneRules pastMaxValue = ZoneRules.of(
                 offM2,
@@ -328,6 +352,25 @@ public class TimeZoneRulesNanosTest {
         final TimeZoneRulesNanos rulesD = new TimeZoneRulesNanos(pastMaxValue);
         Assert.assertEquals(-2 * Nanos.HOUR_NANOS, rulesD.getOffset(Long.MAX_VALUE));
         Assert.assertEquals(-2 * Nanos.HOUR_NANOS, rulesD.getLocalOffset(Long.MAX_VALUE));
+        // rulesD has empty transitions in maxYear (idx == 0 && idx == n): maxSafe = Long.MAX_VALUE - 2h.
+        final long tJan2262 = Nanos.toNanos(2262, false, 1, 15, 0, 0);
+        Assert.assertTrue(rulesD.getLocalTransitionFreeRange(tJan2262, out));
+        Assert.assertEquals(Long.MAX_VALUE - 2 * Nanos.HOUR_NANOS, out[1]);
+        Assert.assertEquals(-2 * Nanos.HOUR_NANOS, out[2]);
+        Assert.assertFalse(rulesD.getLocalTransitionFreeRange(Long.MAX_VALUE - 2 * Nanos.HOUR_NANOS, out));
+
+        // (e) Europe/London and America/New_York nanosecond fall-back/gap boundaries and concurrent access.
+        final TimeZoneRulesNanos london = new TimeZoneRulesNanos(ZoneId.of("Europe/London").getRules());
+        final long lonFallStart = Nanos.toNanos(2024, true, 10, 27, 1, 0);
+        final long lonFallEnd = Nanos.toNanos(2024, true, 10, 27, 2, 0);
+        Assert.assertTrue(london.getLocalTransitionFreeRange(lonFallStart - 1, out));
+        Assert.assertEquals(lonFallStart, out[1]);
+        Assert.assertEquals(Nanos.HOUR_NANOS, out[2]);
+        Assert.assertFalse(london.getLocalTransitionFreeRange(lonFallStart, out));
+        Assert.assertFalse(london.getLocalTransitionFreeRange(lonFallEnd - 1, out));
+        Assert.assertTrue(london.getLocalTransitionFreeRange(lonFallEnd, out));
+        Assert.assertEquals(lonFallEnd, out[0]);
+        Assert.assertEquals(0L, out[2]);
         Assert.assertEquals(Long.MAX_VALUE, rulesD.getNextDST(Nanos.toNanos(2262, false, 4, 11, 0, 0)));
 
         // (e) Both rules fit inside maxYear (Jan 15 and Feb 15, 2262): count == ruleCount.

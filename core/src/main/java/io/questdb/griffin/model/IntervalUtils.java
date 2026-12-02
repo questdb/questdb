@@ -124,6 +124,8 @@ public final class IntervalUtils {
     private static final FiberLocal<LongList> tlCompileStaticIntervals = new FiberLocal<>(LongList::new);
     private static final FiberLocal<LongList> tlCompileTmp = new FiberLocal<>(LongList::new);
     private static final FiberLocal<StringSink> tlDateVarSink = new FiberLocal<>(StringSink::new);
+    // Scratch [safeLocalLo, safeLocalHi, offset] buffer for multi-interval localIntervalsToUtc() calls without a caller cache
+    private static final FiberLocal<long[]> tlDstRunBuf = new FiberLocal<>(() -> new long[3]);
     private static final FiberLocal<FlyweightCharSequence> tlExchangeCs = new FiberLocal<>(FlyweightCharSequence::new);
     private static final FiberLocal<LongList> tlExchangeFilterTemp = new FiberLocal<>(LongList::new);
     private static final FiberLocal<ObjectStackPool<StringSink>> tlExpansionSinks =
@@ -3361,6 +3363,138 @@ public final class IntervalUtils {
                 | DateVariableExpr.parseEncoded(effectiveSeq, es, ee, position);
         irList.add(word);
         return DateVariableExpr.hasKnownOffsetUnit(timestampDriver, word);
+    }
+
+    private static int convertLocalIntervalToUtcSlow(
+            TimeZoneRules tzRules,
+            LongList intervals,
+            int writeIndex,
+            long lo,
+            long hi,
+            @Nullable long[] runBuf
+    ) {
+        final long safeLocalLo = runBuf != null ? runBuf[0] : Long.MAX_VALUE;
+        final long safeLocalHi = runBuf != null ? runBuf[1] : Long.MIN_VALUE;
+        final long cachedOffset = runBuf != null ? runBuf[2] : 0;
+
+        // the first instant whose local time is lo or later
+        long start = Long.MIN_VALUE;
+        // When lo repeats, the instants from the transition to the second occurrence of lo
+        // fall outside the interval
+        long loTransition = Long.MIN_VALUE;
+        long loRepeat = Long.MIN_VALUE;
+        boolean hasLoTransition = false;
+        long nextTransition = Long.MIN_VALUE;
+        long slowOffset = 0;
+        long offsetAfterNextTransition = 0;
+        if (lo != Long.MIN_VALUE) {
+            if (lo >= safeLocalLo && lo < safeLocalHi) {
+                start = lo - cachedOffset;
+            } else {
+                // getLocalOffset() resolves a repeated local time to its first occurrence, and a
+                // skipped one to the offset from before the transition, which no instant has there
+                final long offset = tzRules.getLocalOffset(lo);
+                start = lo - offset;
+                if (tzRules.getOffset(start) != offset) {
+                    // getDstGapOffset() is the distance into the gap, so this is the transition
+                    start -= tzRules.getDstGapOffset(lo);
+                } else {
+                    nextTransition = tzRules.getNextDST(start);
+                    assert nextTransition > start || nextTransition == Long.MAX_VALUE;
+                    slowOffset = offset;
+                    offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
+                    hasLoTransition = canSubtractOffset(lo, offset);
+                    if (offsetAfterNextTransition < offset && lo - offsetAfterNextTransition >= nextTransition) {
+                        loTransition = nextTransition;
+                        loRepeat = lo - offsetAfterNextTransition;
+                    }
+                }
+            }
+        }
+
+        // the last instant whose local time is hi or earlier
+        long end = Long.MAX_VALUE;
+        // When hi repeats, the instants from the first occurrence of hi to the transition fall
+        // outside the interval
+        long hiFirst = Long.MIN_VALUE;
+        long hiTransition = Long.MIN_VALUE;
+        if (hi != Long.MAX_VALUE) {
+            if (hi >= safeLocalLo && hi < safeLocalHi) {
+                end = hi - cachedOffset;
+            } else if (hasLoTransition
+                    && canSubtractOffset(hi, slowOffset)
+                    && (end = hi - slowOffset) < nextTransition) {
+                assert end >= start;
+                if (offsetAfterNextTransition < slowOffset && hi - offsetAfterNextTransition >= nextTransition) {
+                    hiFirst = end;
+                    hiTransition = nextTransition;
+                    end = hi - offsetAfterNextTransition;
+                }
+            } else if (runBuf != null && tzRules.getLocalTransitionFreeRange(hi, runBuf)) {
+                end = hi - runBuf[2];
+            } else {
+                final long offset = tzRules.getLocalOffset(hi);
+                end = hi - offset;
+                if (tzRules.getOffset(end) != offset) {
+                    // right before the transition
+                    end -= tzRules.getDstGapOffset(hi) + 1;
+                } else {
+                    final long hiNextTransition = tzRules.getNextDST(end);
+                    assert hiNextTransition > end || hiNextTransition == Long.MAX_VALUE;
+                    final long hiOffsetAfter = hiNextTransition != Long.MAX_VALUE ? tzRules.getOffset(hiNextTransition) : offset;
+                    if (hiOffsetAfter < offset && hi - hiOffsetAfter >= hiNextTransition) {
+                        hiFirst = end;
+                        hiTransition = hiNextTransition;
+                        end = hi - hiOffsetAfter;
+                    }
+                }
+            }
+        }
+
+        if (start > end) {
+            // no instant has a local time in the interval, which falls entirely in a gap
+            return writeIndex;
+        }
+
+        // The instants between start and end that fall outside the interval: up to two holes,
+        // in order. When both ends repeat at the same transition, their holes are adjacent.
+        final boolean hasLoHole = loRepeat > loTransition;
+        final boolean hasHiHole = hiTransition > hiFirst + 1;
+        long hole1Lo = Long.MAX_VALUE;
+        long hole1Hi = Long.MAX_VALUE;
+        long hole2Lo = Long.MAX_VALUE;
+        long hole2Hi = Long.MAX_VALUE;
+        if (hasLoHole && hasHiHole) {
+            if (loTransition == hiTransition) {
+                hole1Lo = hiFirst + 1;
+                hole1Hi = loRepeat - 1;
+            } else {
+                hole1Lo = loTransition;
+                hole1Hi = loRepeat - 1;
+                hole2Lo = hiFirst + 1;
+                hole2Hi = hiTransition - 1;
+            }
+        } else if (hasLoHole) {
+            hole1Lo = loTransition;
+            hole1Hi = loRepeat - 1;
+        } else if (hasHiHole) {
+            hole1Lo = hiFirst + 1;
+            hole1Hi = hiTransition - 1;
+        }
+
+        intervals.setQuick(writeIndex, start);
+        if (hole1Lo == Long.MAX_VALUE) {
+            intervals.setQuick(writeIndex + 1, end);
+        } else {
+            intervals.setQuick(writeIndex + 1, hole1Lo - 1);
+            if (hole2Lo == Long.MAX_VALUE) {
+                intervals.add(hole1Hi + 1, end);
+            } else {
+                intervals.add(hole1Hi + 1, hole2Lo - 1);
+                intervals.add(hole2Hi + 1, end);
+            }
+        }
+        return writeIndex + 2;
     }
 
     /**
@@ -7254,14 +7388,40 @@ public final class IntervalUtils {
             applyFixedOffsetToUtc(tzRules.getOffset(0), intervals, startIndex, true);
             return;
         }
-        // Every instant in [nextTransitionFrom, nextTransition) has offset cachedOffset and the
-        // same next DST transition. Because nextTransitionFrom is the first occurrence of its local
-        // time, any local time x whose x - cachedOffset falls in [nextTransitionFrom, nextTransition)
-        // resolves to that instant with cachedOffset and cannot fall in a gap.
-        long nextTransitionFrom = nextDstCache != null ? nextDstCache[0] : Long.MAX_VALUE;
-        long nextTransition = nextDstCache != null ? nextDstCache[1] : Long.MIN_VALUE;
-        long cachedOffset = nextDstCache != null ? nextDstCache[2] : 0;
-        long offsetAfterNextTransition = nextDstCache != null ? nextDstCache[3] : 0;
+        // Single-interval uncached fast path skips FiberLocal lookup when no cross-interval cache exists.
+        if (nextDstCache == null && size - startIndex == 2) {
+            final long lo = intervals.getQuick(startIndex);
+            final long hi = intervals.getQuick(startIndex + 1);
+            if (lo > hi || convertLocalIntervalToUtcSlow(tzRules, intervals, startIndex, lo, hi, null) == startIndex) {
+                intervals.setPos(startIndex);
+                return;
+            }
+            if (intervals.size() > size) {
+                unionBracketExpandedIntervals(intervals, startIndex);
+            }
+            return;
+        }
+        // Every local time x in [safeLocalLo, safeLocalHi) maps bijectively to UTC via
+        // x - cachedOffset: constant offset, no DST gap, no fall-back repeat, no subtraction
+        // overflow, and strictly excluding Long.MIN_VALUE / Long.MAX_VALUE.
+        final long[] runBuf;
+        long safeLocalLo;
+        long safeLocalHi;
+        long cachedOffset;
+        if (nextDstCache != null) {
+            runBuf = nextDstCache;
+            safeLocalLo = runBuf[0];
+            safeLocalHi = runBuf[1];
+            cachedOffset = runBuf[2];
+        } else {
+            runBuf = tlDstRunBuf.get();
+            safeLocalLo = Long.MAX_VALUE;
+            safeLocalHi = Long.MIN_VALUE;
+            cachedOffset = 0;
+            runBuf[0] = Long.MAX_VALUE;
+            runBuf[1] = Long.MIN_VALUE;
+            runBuf[2] = 0;
+        }
         // the converted intervals go to writeIndex, and their extra pieces after the others
         int writeIndex = startIndex;
         for (int i = startIndex; i < size; i += 2) {
@@ -7270,125 +7430,27 @@ public final class IntervalUtils {
             if (lo > hi) {
                 continue;
             }
-
-            // the first instant whose local time is lo or later
-            long start = Long.MIN_VALUE;
-            // When lo repeats, the instants from the transition to the second occurrence of lo
-            // fall outside the interval
-            long loTransition = Long.MIN_VALUE;
-            long loRepeat = Long.MIN_VALUE;
-            if (lo != Long.MIN_VALUE) {
-                if (nextTransitionFrom < nextTransition
-                        && canSubtractOffset(lo, cachedOffset)
-                        && (start = lo - cachedOffset) >= nextTransitionFrom
-                        && start < nextTransition) {
-                    if (offsetAfterNextTransition < cachedOffset && lo - offsetAfterNextTransition >= nextTransition) {
-                        loTransition = nextTransition;
-                        loRepeat = lo - offsetAfterNextTransition;
-                    }
-                } else {
-                    // getLocalOffset() resolves a repeated local time to its first occurrence, and a
-                    // skipped one to the offset from before the transition, which no instant has there
-                    final long offset = tzRules.getLocalOffset(lo);
-                    start = lo - offset;
-                    if (tzRules.getOffset(start) != offset) {
-                        // getDstGapOffset() is the distance into the gap, so this is the transition
-                        start -= tzRules.getDstGapOffset(lo);
-                    } else {
-                        nextTransitionFrom = start;
-                        nextTransition = tzRules.getNextDST(start);
-                        assert nextTransition > start || nextTransition == Long.MAX_VALUE;
-                        cachedOffset = offset;
-                        offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
-                        if (offsetAfterNextTransition < offset && lo - offsetAfterNextTransition >= nextTransition) {
-                            loTransition = nextTransition;
-                            loRepeat = lo - offsetAfterNextTransition;
-                        }
-                    }
-                }
-            }
-
-            // the last instant whose local time is hi or earlier
-            long end = Long.MAX_VALUE;
-            // When hi repeats, the instants from the first occurrence of hi to the transition fall
-            // outside the interval
-            long hiFirst = Long.MIN_VALUE;
-            long hiTransition = Long.MIN_VALUE;
-            if (hi != Long.MAX_VALUE) {
-                if (nextTransitionFrom < nextTransition
-                        && canSubtractOffset(hi, cachedOffset)
-                        && (end = hi - cachedOffset) >= nextTransitionFrom
-                        && end < nextTransition) {
-                    if (offsetAfterNextTransition < cachedOffset && hi - offsetAfterNextTransition >= nextTransition) {
-                        hiFirst = end;
-                        hiTransition = nextTransition;
-                        end = hi - offsetAfterNextTransition;
-                    }
-                } else {
-                    final long offset = tzRules.getLocalOffset(hi);
-                    end = hi - offset;
-                    if (tzRules.getOffset(end) != offset) {
-                        // right before the transition
-                        end -= tzRules.getDstGapOffset(hi) + 1;
-                    } else {
-                        nextTransitionFrom = end;
-                        nextTransition = tzRules.getNextDST(end);
-                        assert nextTransition > end || nextTransition == Long.MAX_VALUE;
-                        cachedOffset = offset;
-                        offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
-                        if (offsetAfterNextTransition < offset && hi - offsetAfterNextTransition >= nextTransition) {
-                            hiFirst = end;
-                            hiTransition = nextTransition;
-                            end = hi - offsetAfterNextTransition;
-                        }
-                    }
-                }
-            }
-
-            if (start > end) {
-                // no instant has a local time in the interval, which falls entirely in a gap
+            if (lo >= safeLocalLo && hi < safeLocalHi) {
+                intervals.setQuick(writeIndex, lo - cachedOffset);
+                intervals.setQuick(writeIndex + 1, hi - cachedOffset);
+                writeIndex += 2;
                 continue;
             }
-
-            // The instants between start and end that fall outside the interval: up to two holes,
-            // in order. When both ends repeat at the same transition, their holes are adjacent.
-            final boolean hasLoHole = loRepeat > loTransition;
-            final boolean hasHiHole = hiTransition > hiFirst + 1;
-            long hole1Lo = Long.MAX_VALUE;
-            long hole1Hi = Long.MAX_VALUE;
-            long hole2Lo = Long.MAX_VALUE;
-            long hole2Hi = Long.MAX_VALUE;
-            if (hasLoHole && hasHiHole) {
-                if (loTransition == hiTransition) {
-                    hole1Lo = hiFirst + 1;
-                    hole1Hi = loRepeat - 1;
-                } else {
-                    hole1Lo = loTransition;
-                    hole1Hi = loRepeat - 1;
-                    hole2Lo = hiFirst + 1;
-                    hole2Hi = hiTransition - 1;
-                }
-            } else if (hasLoHole) {
-                hole1Lo = loTransition;
-                hole1Hi = loRepeat - 1;
-            } else if (hasHiHole) {
-                hole1Lo = hiFirst + 1;
-                hole1Hi = hiTransition - 1;
-            }
-
-            intervals.setQuick(writeIndex, start);
-            if (hole1Lo == Long.MAX_VALUE) {
-                intervals.setQuick(writeIndex + 1, end);
-            } else {
-                intervals.setQuick(writeIndex + 1, hole1Lo - 1);
-                if (hole2Lo == Long.MAX_VALUE) {
-                    intervals.add(hole1Hi + 1, end);
-                } else {
-                    intervals.add(hole1Hi + 1, hole2Lo - 1);
-                    intervals.add(hole2Hi + 1, end);
+            if (lo != Long.MIN_VALUE && hi != Long.MAX_VALUE && tzRules.getLocalTransitionFreeRange(lo, runBuf)) {
+                safeLocalLo = runBuf[0];
+                safeLocalHi = runBuf[1];
+                cachedOffset = runBuf[2];
+                if (hi < safeLocalHi) {
+                    intervals.setQuick(writeIndex, lo - cachedOffset);
+                    intervals.setQuick(writeIndex + 1, hi - cachedOffset);
+                    writeIndex += 2;
+                    continue;
                 }
             }
-            writeIndex += 2;
+            writeIndex = convertLocalIntervalToUtcSlow(tzRules, intervals, writeIndex, lo, hi, runBuf);
+            safeLocalLo = runBuf[0];
+            safeLocalHi = runBuf[1];
+            cachedOffset = runBuf[2];
         }
 
         // move the extra pieces down to the converted intervals
@@ -7400,10 +7462,9 @@ public final class IntervalUtils {
             intervals.setPos(writeIndex + pieceSize);
         }
         if (nextDstCache != null) {
-            nextDstCache[0] = nextTransitionFrom;
-            nextDstCache[1] = nextTransition;
+            nextDstCache[0] = safeLocalLo;
+            nextDstCache[1] = safeLocalHi;
             nextDstCache[2] = cachedOffset;
-            nextDstCache[3] = offsetAfterNextTransition;
         }
         if (pieceSize > 0) {
             unionBracketExpandedIntervals(intervals, startIndex);

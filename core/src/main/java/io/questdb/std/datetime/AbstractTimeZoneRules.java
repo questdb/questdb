@@ -148,6 +148,15 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         transitionsL2Cache = ruleCount > 0 ? new ConcurrentIntHashMap<>() : null;
     }
 
+    // Shifts a rule transition instant to local time, clamping positive-offset overflow at Long.MAX_VALUE.
+    private static long addOffsetSaturatingMax(long transition, long offset) {
+        assert offset >= 0 || transition >= Long.MIN_VALUE - offset;
+        if (offset > 0 && transition > Long.MAX_VALUE - offset) {
+            return Long.MAX_VALUE;
+        }
+        return transition + offset;
+    }
+
     // Adds the range unless the ranges hold it already. A zone repeats the same local times year
     // after year, so the ranges stay few.
     private static void addRange(LongList ranges, long lo, long hi) {
@@ -183,6 +192,22 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
             addRange(ranges, lo, day - 1);
             addRange(ranges, 0, hi - day);
         }
+    }
+
+    // Clamps [rawLo, rawHi) to local timestamps that safely subtract offset without hitting Long
+    // sentinels or overflowing, and writes [safeLo, safeHi, offset] into out when localEpoch fits.
+    private static boolean writeSafeRange(long localEpoch, long rawLo, long rawHi, long offset, long[] out) {
+        final long minSafe = offset >= 0 ? Long.MIN_VALUE + 1 + offset : Long.MIN_VALUE + 1;
+        final long maxSafe = offset < 0 ? Long.MAX_VALUE + offset : Long.MAX_VALUE;
+        final long safeLo = Math.max(rawLo, minSafe);
+        final long safeHi = Math.min(rawHi, maxSafe);
+        if (localEpoch >= safeLo && localEpoch < safeHi) {
+            out[0] = safeLo;
+            out[1] = safeHi;
+            out[2] = offset;
+            return true;
+        }
+        return false;
     }
 
     @Override
@@ -221,6 +246,22 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     public long getLocalOffset(long localEpoch) {
         final int y = getYear(localEpoch);
         return getLocalOffset(localEpoch, y);
+    }
+
+    @Override
+    public boolean getLocalTransitionFreeRange(long localEpoch, long[] out) {
+        if (standardOffset != Long.MIN_VALUE) {
+            return writeSafeRange(localEpoch, Long.MIN_VALUE, Long.MAX_VALUE, standardOffset, out);
+        }
+        if (localEpoch > localCutoffTransition) {
+            // Every x >= afterCutoff strictly satisfies x > localCutoffTransition, matching getLocalOffset().
+            final long afterCutoff = localCutoffTransition + 1;
+            if (ruleCount > 0) {
+                return localTransitionFreeRangeFromRules(localEpoch, getYear(localEpoch), afterCutoff, out);
+            }
+            return writeSafeRange(localEpoch, afterCutoff, Long.MAX_VALUE, lastWall, out);
+        }
+        return localTransitionFreeRangeFromHistory(localEpoch, out);
     }
 
     @Override
@@ -583,6 +624,70 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
             offsetAfter = tr.offsetAfter;
         }
         return offsetAfter;
+    }
+
+    private boolean localTransitionFreeRangeFromHistory(long localEpoch, long[] out) {
+        final int index = localHistoricTransitions.binarySearch(localEpoch, Vect.BIN_SEARCH_SCAN_UP);
+        if (index == -1) {
+            return writeSafeRange(localEpoch, Long.MIN_VALUE, localHistoricTransitions.getQuick(0), firstWall, out);
+        }
+        final int slot = index < 0 ? -index - 2 : index;
+        if ((slot & 1) == 0) {
+            // Even slot: localEpoch falls inside a historic gap, fall-back repeat, or transition boundary.
+            return false;
+        }
+        final int nextSlot = slot + 1;
+        if (nextSlot >= localHistoricTransitions.size()) {
+            // localEpoch equals localCutoffTransition; the slow path handles this exact cutoff tick.
+            return false;
+        }
+        final long rawLo = localHistoricTransitions.getQuick(slot);
+        final long rawHi = localHistoricTransitions.getQuick(nextSlot);
+        final long offset = wallOffsets[nextSlot >>> 1] * multiplier;
+        return writeSafeRange(localEpoch, rawLo, rawHi, offset, out);
+    }
+
+    private boolean localTransitionFreeRangeFromRules(long localEpoch, int year, long afterCutoff, long[] out) {
+        final Transition[] transitions = getTransitions(year);
+        final int n = transitions.length;
+        long offset = firstRuleOffsetBefore;
+        long rawLo = afterCutoff;
+        long rawHi = Long.MAX_VALUE;
+        int idx = 0;
+        for (; idx < n; idx++) {
+            final Transition tr = transitions[idx];
+            final long trLo = addOffsetSaturatingMax(tr.transition, Math.min(tr.offsetBefore, tr.offsetAfter));
+            if (localEpoch < trLo) {
+                offset = tr.offsetBefore;
+                rawHi = trLo;
+                break;
+            }
+            final long trHi = addOffsetSaturatingMax(tr.transition, Math.max(tr.offsetBefore, tr.offsetAfter));
+            if (localEpoch < trHi) {
+                // localEpoch falls inside this rule transition's gap or fall-back repeat.
+                return false;
+            }
+            offset = tr.offsetAfter;
+            rawLo = Math.max(afterCutoff, trHi);
+        }
+        if (idx == 0) {
+            final Transition[] prevTransitions = getTransitions(year - 1);
+            for (int i = prevTransitions.length - 1; i >= 0; i--) {
+                final Transition tr = prevTransitions[i];
+                if (tr.transition > cutoffTransition) {
+                    rawLo = Math.max(rawLo, addOffsetSaturatingMax(tr.transition, Math.max(tr.offsetBefore, tr.offsetAfter)));
+                    break;
+                }
+            }
+        }
+        if (idx == n && year < maxYear) {
+            final Transition[] nextTransitions = getTransitions(year + 1);
+            if (nextTransitions.length > 0) {
+                final Transition tr = nextTransitions[0];
+                rawHi = addOffsetSaturatingMax(tr.transition, Math.min(tr.offsetBefore, tr.offsetAfter));
+            }
+        }
+        return writeSafeRange(localEpoch, rawLo, rawHi, offset, out);
     }
 
     private long offsetFromHistory(long utcEpoch) {

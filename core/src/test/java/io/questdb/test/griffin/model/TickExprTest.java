@@ -14742,6 +14742,58 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDescendingNamedTzTickMatchesAscendingAcrossDst() throws Exception {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        // Descending bracket spanning full year with spring-forward and fall-back in Europe/London.
+        final String descBracket = "2025-[12,11,10,09,08,07,06,05,04,03,02,01]-[28,27,26,25,24,23,22,21,20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01]@Europe/London";
+        final String ascBracket = "2025-[01,02,03,04,05,06,07,08,09,10,11,12]-[01,02,03,04,05,06,07,08,09,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28]@Europe/London";
+        final LongList descOut = new LongList();
+        final LongList ascOut = new LongList();
+        final StringSink sink = new StringSink();
+        final long now = timestampDriver.fromSeconds(1_730_678_400L); // 2024-11-04T00:00:00Z (right after NY fall-back)
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, descBracket, 0, descBracket.length(), 0, descOut, sink, now);
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, ascBracket, 0, ascBracket.length(), 0, ascOut, sink, now);
+        Assert.assertEquals(ascOut.size(), descOut.size());
+        for (int i = 0; i < ascOut.size(); i++) {
+            Assert.assertEquals(ascOut.getQuick(i), descOut.getQuick(i));
+        }
+
+        // Descending compiled date-variable list crossing America/New_York fall-back (2024-11-03) and
+        // evaluated twice to exercise persistent nextDstCache across repeated evaluations.
+        final StringBuilder descVar = new StringBuilder("[");
+        final StringBuilder ascVar = new StringBuilder("[");
+        for (int i = 0; i < 40; i++) {
+            if (i > 0) {
+                descVar.append(',');
+                ascVar.append(',');
+            }
+            descVar.append(i == 0 ? "$today" : "$today-" + i + "d");
+            final int ascBack = 39 - i;
+            ascVar.append(ascBack == 0 ? "$today" : "$today-" + ascBack + "d");
+        }
+        descVar.append("]T01:30@America/New_York;15m");
+        ascVar.append("]T01:30@America/New_York;15m");
+        try (
+                CompiledTickExpression cDesc = IntervalUtils.compileTickExpr(timestampDriver, configuration, descVar, 0, descVar.length(), 0);
+                CompiledTickExpression cAsc = IntervalUtils.compileTickExpr(timestampDriver, configuration, ascVar, 0, ascVar.length(), 0)
+        ) {
+            for (int run = 0; run < 2; run++) {
+                final long evalNow = now + run * timestampDriver.fromDays(1);
+                descOut.clear();
+                ascOut.clear();
+                cDesc.evaluate(descOut, evalNow);
+                cAsc.evaluate(ascOut, evalNow);
+                Assert.assertEquals("run " + run, ascOut.size(), descOut.size());
+                // 40 days + 1 extra interval from 2024-11-03 fall-back split = 41 intervals (82 longs).
+                Assert.assertEquals("run " + run, 82, descOut.size());
+                for (int i = 0; i < ascOut.size(); i++) {
+                    Assert.assertEquals("run " + run + " idx " + i, ascOut.getQuick(i), descOut.getQuick(i));
+                }
+            }
+        }
+    }
+
+    @Test
     public void testStaticDayFilterNearMaxTimestampDoesNotWrap() throws SqlException {
         // On TIMESTAMP_NS, 2262-W14 covers 2262-03-31..2262-04-06 (5 days before Long.MAX_VALUE).
         // Filtering to #Sun advances currentDay by stride 7 past 2262-04-11; without overflow guarding

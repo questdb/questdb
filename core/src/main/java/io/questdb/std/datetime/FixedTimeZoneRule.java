@@ -47,6 +47,19 @@ public class FixedTimeZoneRule implements TimeZoneRules {
     }
 
     @Override
+    public boolean getLocalTransitionFreeRange(long localEpoch, long[] out) {
+        final long lo = offset >= 0 ? Long.MIN_VALUE + 1 + offset : Long.MIN_VALUE + 1;
+        final long hi = offset < 0 ? Long.MAX_VALUE + offset : Long.MAX_VALUE;
+        if (localEpoch >= lo && localEpoch < hi) {
+            out[0] = lo;
+            out[1] = hi;
+            out[2] = offset;
+            return true;
+        }
+        return false;
+    }
+
+    @Override
     public long getMinRepeatGap() {
         return Long.MAX_VALUE;
     }

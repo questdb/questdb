@@ -235,7 +235,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.numericTzOffset = ir.getQuick(IR_TZ_OFFSET_INDEX);
         this.hasElementSteps = dayFilterMask != 0 || numericTzOffset != Long.MIN_VALUE || tzRules != null;
         this.nextDstCache = tzRules != null && !tzRules.hasFixedOffset()
-                ? new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L, 0L}
+                ? new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L}
                 : null;
         this.durationOff = IR_PREFIX_SIZE;
         this.toOff = durationOff + durationPartCount;

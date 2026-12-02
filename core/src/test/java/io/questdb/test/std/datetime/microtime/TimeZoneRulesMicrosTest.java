@@ -29,6 +29,7 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.FixedTimeZoneRule;
+import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.microtime.TimeZoneRulesMicros;
@@ -129,6 +130,141 @@ public class TimeZoneRulesMicrosTest {
         Assert.assertEquals(0, rules.getDstGapOffset(MicrosFormatUtils.parseTimestamp("1997-10-26T01:01:00.000Z")));
         Assert.assertEquals(0, rules.getDstGapOffset(MicrosFormatUtils.parseTimestamp("1997-10-26T02:01:00.000Z")));
         Assert.assertEquals(0, rules.getDstGapOffset(MicrosFormatUtils.parseTimestamp("1997-10-26T03:01:00.000Z")));
+    }
+
+    @Test
+    public void testGetLocalTransitionFreeRange() {
+        final long[] out = new long[3];
+        final long hour = Micros.HOUR_MICROS;
+        final long minute = Micros.MINUTE_MICROS;
+
+        // 1. FixedTimeZoneRule: positive, negative, and zero offsets, plus Long sentinel boundaries.
+        final FixedTimeZoneRule plusTwo = new FixedTimeZoneRule(2 * hour);
+        Assert.assertTrue(plusTwo.getLocalTransitionFreeRange(0L, out));
+        Assert.assertEquals(Long.MIN_VALUE + 1 + 2 * hour, out[0]);
+        Assert.assertEquals(Long.MAX_VALUE, out[1]);
+        Assert.assertEquals(2 * hour, out[2]);
+        assertRangeFalseLeavesOutUnchanged(plusTwo, Long.MIN_VALUE, out);
+        assertRangeFalseLeavesOutUnchanged(plusTwo, Long.MIN_VALUE + 2 * hour, out);
+        assertRangeFalseLeavesOutUnchanged(plusTwo, Long.MAX_VALUE, out);
+
+        final FixedTimeZoneRule minusFive = new FixedTimeZoneRule(-5 * hour);
+        Assert.assertTrue(minusFive.getLocalTransitionFreeRange(0L, out));
+        Assert.assertEquals(Long.MIN_VALUE + 1, out[0]);
+        Assert.assertEquals(Long.MAX_VALUE - 5 * hour, out[1]);
+        Assert.assertEquals(-5 * hour, out[2]);
+        assertRangeFalseLeavesOutUnchanged(minusFive, Long.MIN_VALUE, out);
+        assertRangeFalseLeavesOutUnchanged(minusFive, Long.MAX_VALUE - 5 * hour, out);
+        assertRangeFalseLeavesOutUnchanged(minusFive, Long.MAX_VALUE, out);
+
+        // 2. Fixed IANA zone (standardOffset != Long.MIN_VALUE in AbstractTimeZoneRules).
+        final TimeZoneRulesMicros utc = new TimeZoneRulesMicros(ZoneId.of("UTC").getRules());
+        Assert.assertTrue(utc.getLocalTransitionFreeRange(0L, out));
+        Assert.assertEquals(Long.MIN_VALUE + 1, out[0]);
+        Assert.assertEquals(Long.MAX_VALUE, out[1]);
+        Assert.assertEquals(0L, out[2]);
+        assertRangeFalseLeavesOutUnchanged(utc, Long.MIN_VALUE, out);
+        assertRangeFalseLeavesOutUnchanged(utc, Long.MAX_VALUE, out);
+
+        // 3. Asia/Tokyo (historic transitions, no future DST rules: ruleCount == 0).
+        final ZoneRules tokyoZr = ZoneId.of("Asia/Tokyo").getRules();
+        final TimeZoneRulesMicros tokyo = new TimeZoneRulesMicros(tokyoZr);
+        final List<ZoneOffsetTransition> tokyoHist = tokyoZr.getTransitions();
+        final ZoneOffsetTransition tokyoFirst = tokyoHist.get(0);
+        final long tokyoFirstLo = tokyoFirst.toEpochSecond() * Micros.SECOND_MICROS
+                + Math.min(tokyoFirst.getOffsetBefore().getTotalSeconds(), tokyoFirst.getOffsetAfter().getTotalSeconds()) * Micros.SECOND_MICROS;
+        // Before first historic transition (index == -1).
+        Assert.assertTrue(tokyo.getLocalTransitionFreeRange(tokyoFirstLo - Micros.DAY_MICROS, out));
+        Assert.assertEquals(tokyoFirstLo, out[1]);
+        Assert.assertEquals(tokyoFirst.getOffsetBefore().getTotalSeconds() * Micros.SECOND_MICROS, out[2]);
+        // Exact last historic transition end (localCutoffTransition) returns false; +1us succeeds.
+        final ZoneOffsetTransition tokyoLast = tokyoHist.get(tokyoHist.size() - 1);
+        final long tokyoCutoff = tokyoLast.toEpochSecond() * Micros.SECOND_MICROS
+                + Math.max(tokyoLast.getOffsetBefore().getTotalSeconds(), tokyoLast.getOffsetAfter().getTotalSeconds()) * Micros.SECOND_MICROS;
+        assertRangeFalseLeavesOutUnchanged(tokyo, tokyoCutoff, out);
+        Assert.assertTrue(tokyo.getLocalTransitionFreeRange(tokyoCutoff + 1, out));
+        Assert.assertEquals(tokyoCutoff + 1, out[0]);
+        Assert.assertEquals(Long.MAX_VALUE, out[1]);
+        Assert.assertEquals(9 * hour, out[2]);
+
+        // 4. Recurring-DST zone (Europe/Berlin): gap, fall-back repeat, Jan (idx == 0), Jul (0 < idx < n),
+        // Dec (idx == n), historic odd/even slots, and maxYear.
+        final TimeZoneRulesMicros berlin = new TimeZoneRulesMicros(ZoneId.of("Europe/Berlin").getRules());
+        final long springGapStart = Micros.toMicros(2024, true, 3, 31, 2, 0);
+        final long springGapEnd = Micros.toMicros(2024, true, 3, 31, 3, 0);
+        final long fallRepeatStart = Micros.toMicros(2024, true, 10, 27, 2, 0);
+        final long fallRepeatEnd = Micros.toMicros(2024, true, 10, 27, 3, 0);
+        final long prevFallEnd = Micros.toMicros(2023, false, 10, 29, 3, 0);
+        final long nextSpringStart = Micros.toMicros(2025, false, 3, 30, 2, 0);
+
+        // Jan (idx == 0): [2023-10-29 03:00, 2024-03-31 02:00) with +1h
+        Assert.assertTrue(berlin.getLocalTransitionFreeRange(Micros.toMicros(2024, true, 1, 15, 12, 0), out));
+        Assert.assertEquals(prevFallEnd, out[0]);
+        Assert.assertEquals(springGapStart, out[1]);
+        Assert.assertEquals(hour, out[2]);
+        // Inside spring gap -> false
+        assertRangeFalseLeavesOutUnchanged(berlin, springGapStart, out);
+        assertRangeFalseLeavesOutUnchanged(berlin, springGapStart + 30 * minute, out);
+        assertRangeFalseLeavesOutUnchanged(berlin, springGapEnd - 1, out);
+        // Summer (0 < idx < n): [2024-03-31 03:00, 2024-10-27 02:00) with +2h
+        Assert.assertTrue(berlin.getLocalTransitionFreeRange(springGapEnd, out));
+        Assert.assertEquals(springGapEnd, out[0]);
+        Assert.assertEquals(fallRepeatStart, out[1]);
+        Assert.assertEquals(2 * hour, out[2]);
+        // Inside fall-back repeat -> false
+        assertRangeFalseLeavesOutUnchanged(berlin, fallRepeatStart, out);
+        assertRangeFalseLeavesOutUnchanged(berlin, fallRepeatStart + 30 * minute, out);
+        assertRangeFalseLeavesOutUnchanged(berlin, fallRepeatEnd - 1, out);
+        // Dec (idx == n): [2024-10-27 03:00, 2025-03-30 02:00) with +1h
+        Assert.assertTrue(berlin.getLocalTransitionFreeRange(fallRepeatEnd, out));
+        Assert.assertEquals(fallRepeatEnd, out[0]);
+        Assert.assertEquals(nextSpringStart, out[1]);
+        Assert.assertEquals(hour, out[2]);
+
+        // Max year (year == maxYear, idx == n skips year + 1 lookup).
+        final int maxYear = Micros.getYear(Long.MAX_VALUE);
+        final long lateMaxYear = Micros.toMicros(maxYear, false, 12, 15, 0, 0);
+        if (lateMaxYear > 0 && lateMaxYear < Long.MAX_VALUE) {
+            verifyLocalTransitionFreeRangeAt("Europe/Berlin(maxYear)", berlin, lateMaxYear, out);
+        }
+
+        // 5. Exhaustive check across every available IANA zone around first/last historic transition,
+        // cutoff year + 1, 2024 rule transitions, and extreme boundaries.
+        final List<String> allZones = new ArrayList<>(ZoneId.getAvailableZoneIds());
+        Collections.sort(allZones);
+        for (String id : allZones) {
+            final ZoneRules zr = ZoneId.of(id).getRules();
+            final TimeZoneRulesMicros rules = new TimeZoneRulesMicros(zr);
+            final List<ZoneOffsetTransition> hist = zr.getTransitions();
+            if (!hist.isEmpty()) {
+                final ZoneOffsetTransition[] histEdges = {hist.get(0), hist.get(hist.size() - 1)};
+                for (ZoneOffsetTransition tr : histEdges) {
+                    final long t = tr.toEpochSecond() * Micros.SECOND_MICROS;
+                    final long ob = tr.getOffsetBefore().getTotalSeconds() * Micros.SECOND_MICROS;
+                    final long oa = tr.getOffsetAfter().getTotalSeconds() * Micros.SECOND_MICROS;
+                    final long lLo = t + Math.min(ob, oa);
+                    final long lHi = t + Math.max(ob, oa);
+                    verifyLocalTransitionFreeRangeAt(id, rules, lLo - Micros.DAY_MICROS, out);
+                    verifyLocalTransitionFreeRangeAt(id, rules, lLo - 1, out);
+                    verifyLocalTransitionFreeRangeAt(id, rules, lLo, out);
+                    verifyLocalTransitionFreeRangeAt(id, rules, lHi - 1, out);
+                    verifyLocalTransitionFreeRangeAt(id, rules, lHi, out);
+                    verifyLocalTransitionFreeRangeAt(id, rules, lHi + 1, out);
+                    verifyLocalTransitionFreeRangeAt(id, rules, lHi + Micros.DAY_MICROS, out);
+                    final int nextYear = Micros.getYear(lHi) + 1;
+                    if (nextYear < maxYear) {
+                        verifyLocalTransitionFreeRangeAt(id, rules, Micros.toMicros(nextYear, false, 1, 15, 0, 0), out);
+                    }
+                }
+            }
+            verifyLocalTransitionFreeRangeAt(id, rules, Micros.toMicros(2024, true, 1, 15, 0, 0), out);
+            verifyLocalTransitionFreeRangeAt(id, rules, Micros.toMicros(2024, true, 7, 15, 0, 0), out);
+            verifyLocalTransitionFreeRangeAt(id, rules, Micros.toMicros(2024, true, 12, 15, 0, 0), out);
+            verifyLocalTransitionFreeRangeAt(id, rules, Long.MIN_VALUE, out);
+            verifyLocalTransitionFreeRangeAt(id, rules, Long.MIN_VALUE + 1, out);
+            verifyLocalTransitionFreeRangeAt(id, rules, Long.MAX_VALUE - 1, out);
+            verifyLocalTransitionFreeRangeAt(id, rules, Long.MAX_VALUE, out);
+        }
     }
 
     @Test
@@ -438,6 +574,47 @@ public class TimeZoneRulesMicrosTest {
                 }
             }
             micros += step;
+        }
+    }
+
+    private static void assertRangeFalseLeavesOutUnchanged(TimeZoneRules rules, long localEpoch, long[] out) {
+        out[0] = 111L;
+        out[1] = 222L;
+        out[2] = 333L;
+        Assert.assertFalse(rules.getLocalTransitionFreeRange(localEpoch, out));
+        Assert.assertEquals(111L, out[0]);
+        Assert.assertEquals(222L, out[1]);
+        Assert.assertEquals(333L, out[2]);
+    }
+
+    private static void verifyLocalTransitionFreeRangeAt(String zone, TimeZoneRules rules, long x, long[] out) {
+        out[0] = 111L;
+        out[1] = 222L;
+        out[2] = 333L;
+        if (!rules.getLocalTransitionFreeRange(x, out)) {
+            Assert.assertEquals(111L, out[0]);
+            Assert.assertEquals(222L, out[1]);
+            Assert.assertEquals(333L, out[2]);
+            return;
+        }
+        final long lo = out[0];
+        final long hi = out[1];
+        final long off = out[2];
+        Assert.assertTrue(zone + ": x not in [lo, hi)", x >= lo && x < hi);
+        Assert.assertTrue(zone + ": lo must exclude Long.MIN_VALUE", lo > Long.MIN_VALUE);
+        final long[] probes = {lo, x, hi - 1};
+        for (long p : probes) {
+            final long u = Math.subtractExact(p, off);
+            Assert.assertEquals(zone + ": getLocalOffset mismatch at " + p, off, rules.getLocalOffset(p));
+            Assert.assertEquals(zone + ": getOffset mismatch at " + u, off, rules.getOffset(u));
+            final long nextDst = rules.getNextDST(u);
+            if (nextDst != Long.MAX_VALUE) {
+                final long offAfter = rules.getOffset(nextDst);
+                Assert.assertFalse(
+                        zone + ": repeated local time inside safe range at " + p,
+                        offAfter < off && p - offAfter >= nextDst
+                );
+            }
         }
     }
 }

@@ -526,6 +526,276 @@ public class IntervalUtilsTest {
     }
 
     @Test
+    public void testLocalIntervalsToUtcDescendingDstTransitions() throws NumericException {
+        final long hour = Micros.HOUR_MICROS;
+        final long minute = Micros.MINUTE_MICROS;
+
+        // 1. Fall-back descending regression: an interval after the fall-back repeat followed by
+        // an earlier interval inside the repeat must NOT cache-hit onto the second occurrence and
+        // drop the first occurrence.
+        final TimeZoneRules berlin = new TimeZoneRulesMicros(ZoneId.of("Europe/Berlin").getRules());
+        final long berlinFall = MicrosTimestampDriver.floor("2024-10-27T00:00:00.000000Z");
+        final LongList intervals = new LongList();
+        intervals.add(berlinFall + 4 * hour, berlinFall + 4 * hour + 30 * minute);
+        intervals.add(berlinFall + 3 * hour, berlinFall + 3 * hour + 15 * minute);
+        intervals.add(berlinFall + 2 * hour + 30 * minute, berlinFall + 2 * hour + 45 * minute);
+        intervals.add(berlinFall + 2 * hour, berlinFall + 2 * hour);
+        intervals.add(berlinFall + hour, berlinFall + hour + 30 * minute);
+        assertLocalIntervalsToUtcMatchesUncached(berlin, intervals, 0);
+        // Verify exact intervals for [02:30, 02:45] both occurrences are present: [00:30Z, 00:45Z] & [01:30Z, 01:45Z].
+        final LongList berlinCheck = new LongList();
+        berlinCheck.add(berlinFall + 4 * hour, berlinFall + 4 * hour + 30 * minute);
+        berlinCheck.add(berlinFall + 2 * hour + 30 * minute, berlinFall + 2 * hour + 45 * minute);
+        IntervalUtils.localIntervalsToUtc(berlin, berlinCheck, 0);
+        final LongList expected = new LongList();
+        expected.add(berlinFall + 30 * minute, berlinFall + 45 * minute); // 00:30Z..00:45Z (first occurrence, CEST +2h)
+        expected.add(berlinFall + hour + 30 * minute, berlinFall + hour + 45 * minute); // 01:30Z..01:45Z (second occurrence, CET +1h)
+        expected.add(berlinFall + 3 * hour, berlinFall + 3 * hour + 30 * minute); // 03:00Z..03:30Z (CET +1h)
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(berlinCheck, 0));
+
+        // America/New_York fall-back (negative offsets: -4h -> -5h) & spring-forward gap descending.
+        final TimeZoneRules newYork = new TimeZoneRulesMicros(ZoneId.of("America/New_York").getRules());
+        final long nyFall = MicrosTimestampDriver.floor("2024-11-03T00:00:00.000000Z");
+        intervals.clear();
+        intervals.add(nyFall + 3 * hour, nyFall + 3 * hour + 30 * minute);
+        intervals.add(nyFall + hour + 15 * minute, nyFall + hour + 45 * minute);
+        intervals.add(nyFall + 30 * minute, nyFall + 45 * minute);
+        assertLocalIntervalsToUtcMatchesUncached(newYork, intervals, 0);
+
+        final long nySpring = MicrosTimestampDriver.floor("2024-03-10T00:00:00.000000Z");
+        intervals.clear();
+        intervals.add(nySpring + 4 * hour, nySpring + 4 * hour + 30 * minute);
+        intervals.add(nySpring + 2 * hour + 15 * minute, nySpring + 2 * hour + 45 * minute); // entirely in gap -> dropped
+        intervals.add(nySpring + 2 * hour + 30 * minute, nySpring + 3 * hour + 30 * minute); // lo in gap
+        intervals.add(nySpring + hour + 30 * minute, nySpring + 2 * hour + 30 * minute); // hi in gap
+        intervals.add(nySpring + hour, nySpring + hour + 30 * minute);
+        assertLocalIntervalsToUtcMatchesUncached(newYork, intervals, 0);
+
+        // Southern Hemisphere fall-back (Australia/Sydney) and nanosecond Europe/London fall-back descending.
+        final TimeZoneRules sydney = new TimeZoneRulesMicros(ZoneId.of("Australia/Sydney").getRules());
+        final long sydFall = MicrosTimestampDriver.floor("2024-04-07T00:00:00.000000Z");
+        intervals.clear();
+        intervals.add(sydFall + 4 * hour, sydFall + 4 * hour + 30 * minute);
+        intervals.add(sydFall + 2 * hour + 15 * minute, sydFall + 2 * hour + 45 * minute);
+        assertLocalIntervalsToUtcMatchesUncached(sydney, intervals, 0);
+
+        final TimeZoneRules londonNanos = new TimeZoneRulesNanos(ZoneId.of("Europe/London").getRules());
+        final long lonFallNanos = Nanos.toNanos(2024, true, 10, 27, 0, 0);
+        intervals.clear();
+        intervals.add(lonFallNanos + 3 * Nanos.HOUR_NANOS, lonFallNanos + 3 * Nanos.HOUR_NANOS + 10 * Nanos.MINUTE_NANOS);
+        intervals.add(lonFallNanos + Nanos.HOUR_NANOS + 15 * Nanos.MINUTE_NANOS, lonFallNanos + Nanos.HOUR_NANOS + 30 * Nanos.MINUTE_NANOS);
+        assertLocalIntervalsToUtcMatchesUncached(londonNanos, intervals, 0);
+
+        // 2. Cross-timezone FiberLocal isolation: warming the scratch buffer with America/New_York
+        // must never leak into a subsequent Europe/London call on the same thread (including when
+        // London starts with a gap/repeat or open-ended interval).
+        final TimeZoneRules london = new TimeZoneRulesMicros(ZoneId.of("Europe/London").getRules());
+        final long jan15 = MicrosTimestampDriver.floor("2025-01-15T10:00:00.000000Z");
+        intervals.clear();
+        intervals.add(jan15 + hour, jan15 + 2 * hour);
+        intervals.add(jan15, jan15 + 30 * minute);
+        IntervalUtils.localIntervalsToUtc(newYork, intervals, 0);
+
+        intervals.clear();
+        intervals.add(Long.MIN_VALUE, jan15 + hour);
+        intervals.add(Long.MIN_VALUE, jan15);
+        intervals.add(jan15 + 2 * hour, Long.MAX_VALUE);
+        intervals.add(jan15 + 3 * hour, Long.MAX_VALUE);
+        assertLocalIntervalsToUtcMatchesUncached(london, intervals, 0);
+
+        // 3. Single-interval (N=1) uncached paths: normal, inverted, gap, fall-back split, wide
+        // DST-straddling, open-ended, and non-zero startIndex prefix preservation.
+        final long jul15 = MicrosTimestampDriver.floor("2025-07-15T10:00:00.000000Z");
+        intervals.clear();
+        add(intervals, 7, 9);
+        intervals.add(jan15 + hour, jan15); // inverted single interval -> dropped, prefix kept
+        IntervalUtils.localIntervalsToUtc(newYork, intervals, 2);
+        TestUtils.assertEquals("[7,9]", toIntervalString(intervals, 0));
+
+        intervals.clear();
+        add(intervals, 7, 9);
+        intervals.add(nySpring + 2 * hour + 15 * minute, nySpring + 2 * hour + 45 * minute); // gap -> dropped
+        IntervalUtils.localIntervalsToUtc(newYork, intervals, 2);
+        TestUtils.assertEquals("[7,9]", toIntervalString(intervals, 0));
+
+        intervals.clear();
+        add(intervals, 7, 9);
+        intervals.add(nyFall + hour + 15 * minute, nyFall + hour + 45 * minute); // split -> 2 UTC intervals + prefix
+        assertLocalIntervalsToUtcMatchesUncached(newYork, intervals, 2);
+
+        intervals.clear();
+        intervals.add(jan15, jul15); // wide straddling spring DST
+        assertLocalIntervalsToUtcMatchesUncached(newYork, intervals, 0);
+
+        // Single interval where lo resolves with negative slowOffset (-5h) and hi overflows hi - slowOffset:
+        // canSubtractOffset(hi, slowOffset) is false, hi - (-5h) wraps negative so start > end drops it.
+        intervals.clear();
+        intervals.add(jan15, Long.MAX_VALUE - 10);
+        IntervalUtils.localIntervalsToUtc(newYork, intervals, 0);
+        Assert.assertEquals(0, intervals.size());
+
+        // Single interval with lo-only fall-back hole: [2024-10-27 02:30, 04:00] in Europe/Berlin
+        // splits into [00:30Z, 00:59:59.999999Z] and [01:30Z, 03:00Z].
+        intervals.clear();
+        intervals.add(berlinFall + 2 * hour + 30 * minute, berlinFall + 4 * hour);
+        IntervalUtils.localIntervalsToUtc(berlin, intervals, 0);
+        expected.clear();
+        expected.add(berlinFall + 30 * minute, berlinFall + hour - 1);
+        expected.add(berlinFall + hour + 30 * minute, berlinFall + 3 * hour);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        // Single interval spanning two distinct fall-back transitions (two holes -> three UTC pieces):
+        // [2024-10-27 02:30, 2025-10-26 02:30] in Europe/Berlin.
+        final long berlinFall2025 = MicrosTimestampDriver.floor("2025-10-26T00:00:00.000000Z");
+        intervals.clear();
+        intervals.add(berlinFall + 2 * hour + 30 * minute, berlinFall2025 + 2 * hour + 30 * minute);
+        IntervalUtils.localIntervalsToUtc(berlin, intervals, 0);
+        expected.clear();
+        expected.add(berlinFall + 30 * minute, berlinFall + hour - 1);
+        expected.add(berlinFall + hour + 30 * minute, berlinFall2025 + 30 * minute);
+        expected.add(berlinFall2025 + hour, berlinFall2025 + hour + 30 * minute);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        intervals.clear();
+        intervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+        IntervalUtils.localIntervalsToUtc(newYork, intervals, 0);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(Long.MIN_VALUE, intervals.getQuick(0));
+        Assert.assertEquals(Long.MAX_VALUE, intervals.getQuick(1));
+
+        // 4. Custom TimeZoneRules inheriting default getLocalTransitionFreeRange (returns false)
+        // must still produce exact UTC intervals on ascending, descending, gap, and repeat batches.
+        final TimeZoneRules noRangeSupport = new SlowOnlyTimeZoneRules(berlin);
+        intervals.clear();
+        intervals.add(berlinFall + 4 * hour, berlinFall + 4 * hour + 30 * minute);
+        intervals.add(berlinFall + 2 * hour + 30 * minute, berlinFall + 2 * hour + 45 * minute);
+        intervals.add(berlinFall - 2 * hour, berlinFall - hour);
+        final LongList actualCustom = new LongList();
+        actualCustom.add(intervals);
+        IntervalUtils.localIntervalsToUtc(noRangeSupport, actualCustom, 0);
+        final LongList expectedCustom = new LongList();
+        expectedCustom.add(intervals);
+        IntervalUtils.localIntervalsToUtc(berlin, expectedCustom, 0);
+        TestUtils.assertEquals(toIntervalString(expectedCustom, 0), toIntervalString(actualCustom, 0));
+    }
+
+    @Test
+    public void testLocalIntervalsToUtcDescendingUsesTransitionFreeCache() throws NumericException {
+        final long minute = Micros.MINUTE_MICROS;
+        final long second = Micros.SECOND_MICROS;
+        final long hour = Micros.HOUR_MICROS;
+        final long day = Micros.DAY_MICROS;
+
+        // 1. 1,000 descending, ascending, and random-order slots within one DST season (NY Jan/Jul/Dec).
+        final CountingTimeZoneRules ny = new CountingTimeZoneRules(new TimeZoneRulesMicros(ZoneId.of("America/New_York").getRules()));
+        final long[] seasons = {
+                MicrosTimestampDriver.floor("2025-01-15T00:00:00.000000Z"),
+                MicrosTimestampDriver.floor("2025-07-15T00:00:00.000000Z"),
+                MicrosTimestampDriver.floor("2025-12-15T00:00:00.000000Z")
+        };
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        for (long seasonStart : seasons) {
+            final LongList desc = new LongList(2_000);
+            final LongList asc = new LongList(2_000);
+            for (int i = 0; i < 1_000; i++) {
+                final long loAsc = seasonStart + i * minute;
+                asc.add(loAsc, loAsc + 30 * second);
+                final long loDesc = seasonStart + (999 - i) * minute;
+                desc.add(loDesc, loDesc + 30 * second);
+            }
+            ny.reset();
+            IntervalUtils.localIntervalsToUtc(ny, desc, 0);
+            Assert.assertEquals("descending 1,000 slots in one season must hit cache after 1 lookup", 1, ny.totalCalls);
+
+            ny.reset();
+            IntervalUtils.localIntervalsToUtc(ny, asc, 0);
+            Assert.assertEquals("ascending 1,000 slots in one season must hit cache after 1 lookup", 1, ny.totalCalls);
+
+            // Reversing the descending result must match ascending exactly.
+            Assert.assertEquals(asc.size(), desc.size());
+            for (int i = 0; i < 1_000; i++) {
+                Assert.assertEquals(asc.getQuick(2 * i), desc.getQuick(2 * (999 - i)));
+                Assert.assertEquals(asc.getQuick(2 * i + 1), desc.getQuick(2 * (999 - i) + 1));
+            }
+
+            // Random permutation within the same DST season also uses a single range lookup.
+            final int[] perm = new int[1_000];
+            for (int i = 0; i < 1_000; i++) {
+                perm[i] = i;
+            }
+            for (int i = 999; i > 0; i--) {
+                final int j = rnd.nextInt(i + 1);
+                final int tmp = perm[i];
+                perm[i] = perm[j];
+                perm[j] = tmp;
+            }
+            final LongList shuffled = new LongList(2_000);
+            for (int idx : perm) {
+                final long lo = seasonStart + idx * minute;
+                shuffled.add(lo, lo + 30 * second);
+            }
+            ny.reset();
+            IntervalUtils.localIntervalsToUtc(ny, shuffled, 0);
+            Assert.assertEquals("shuffled 1,000 slots in one season must hit cache after 1 lookup", 1, ny.totalCalls);
+            for (int i = 0; i < 1_000; i++) {
+                final int orig = perm[i];
+                Assert.assertEquals(asc.getQuick(2 * orig), shuffled.getQuick(2 * i));
+                Assert.assertEquals(asc.getQuick(2 * orig + 1), shuffled.getQuick(2 * i + 1));
+            }
+        }
+
+        // 2. 336 descending days across 2025 in Europe/London (spanning spring-forward and fall-back).
+        final CountingTimeZoneRules london = new CountingTimeZoneRules(new TimeZoneRulesMicros(ZoneId.of("Europe/London").getRules()));
+        final LongList londonDesc = new LongList(336 * 2);
+        for (int m = 12; m >= 1; m--) {
+            for (int d = 28; d >= 1; d--) {
+                final long lo = Micros.toMicros(2025, false, m, d, 0, 0);
+                londonDesc.add(lo, lo + day - 1);
+            }
+        }
+        final LongList londonExpected = new LongList(londonDesc.size());
+        londonExpected.add(londonDesc);
+        london.reset();
+        IntervalUtils.localIntervalsToUtc(london, londonDesc, 0);
+        Assert.assertTrue("336 descending London days should make O(transitions) lookups, got " + london.totalCalls, london.totalCalls <= 8);
+        assertLocalIntervalsToUtcMatchesUncached(london.delegate, londonExpected, 0);
+
+        // 3. 1,000 descending days spanning 3 years (6 DST seasons) in America/New_York.
+        final long start2023 = MicrosTimestampDriver.floor("2023-01-01T09:00:00.000000Z");
+        final LongList ny3yrDesc = new LongList(2_000);
+        for (int i = 999; i >= 0; i--) {
+            final long lo = start2023 + i * day;
+            ny3yrDesc.add(lo, lo + hour);
+        }
+        ny.reset();
+        IntervalUtils.localIntervalsToUtc(ny, ny3yrDesc, 0);
+        Assert.assertEquals("1,000 descending days across 6 NY DST seasons should make 6 lookups", 6, ny.totalCalls);
+
+        // 4. Asia/Tokyo (no future DST transitions) descending 1,000 slots.
+        final CountingTimeZoneRules tokyo = new CountingTimeZoneRules(new TimeZoneRulesMicros(ZoneId.of("Asia/Tokyo").getRules()));
+        final LongList tokyoDesc = new LongList(2_000);
+        for (int i = 999; i >= 0; i--) {
+            final long lo = seasons[0] + i * minute;
+            tokyoDesc.add(lo, lo + 30 * second);
+        }
+        tokyo.reset();
+        IntervalUtils.localIntervalsToUtc(tokyo, tokyoDesc, 0);
+        Assert.assertEquals("Asia/Tokyo descending 1,000 slots must make 1 lookup", 1, tokyo.totalCalls);
+
+        // 5. Nanosecond resolution: 1,000 descending slots in America/New_York.
+        final CountingTimeZoneRules nyNanos = new CountingTimeZoneRules(new TimeZoneRulesNanos(ZoneId.of("America/New_York").getRules()));
+        final long jan15Nanos = Nanos.toNanos(2025, false, 1, 15, 0, 0);
+        final LongList nanosDesc = new LongList(2_000);
+        for (int i = 999; i >= 0; i--) {
+            final long lo = jan15Nanos + i * Nanos.MINUTE_NANOS;
+            nanosDesc.add(lo, lo + 30 * Nanos.SECOND_NANOS);
+        }
+        nyNanos.reset();
+        IntervalUtils.localIntervalsToUtc(nyNanos, nanosDesc, 0);
+        Assert.assertEquals("nanos descending 1,000 slots must make 1 lookup", 1, nyNanos.totalCalls);
+    }
+
+    @Test
     public void testLocalIntervalsToUtcDropsInvertedIntervals() throws NumericException {
         final long hour = Micros.HOUR_MICROS;
         final TimeZoneRules london = new TimeZoneRulesMicros(ZoneId.of("Europe/London").getRules());
@@ -1469,6 +1739,27 @@ public class IntervalUtilsTest {
         Assert.assertEquals(expected, expectedCount, count);
     }
 
+    private void assertLocalIntervalsToUtcMatchesUncached(TimeZoneRules rules, LongList input, int startIndex) {
+        final LongList actual = new LongList(input.size());
+        actual.add(input);
+        IntervalUtils.localIntervalsToUtc(rules, actual, startIndex);
+        IntervalUtils.sortAndUnionInPlace(actual, startIndex);
+
+        final LongList expected = new LongList(input.size());
+        for (int i = 0; i < startIndex; i++) {
+            expected.add(input.getQuick(i));
+        }
+        final LongList single = new LongList(4);
+        for (int i = startIndex, n = input.size(); i < n; i += 2) {
+            single.clear();
+            single.add(input.getQuick(i), input.getQuick(i + 1));
+            IntervalUtils.localIntervalsToUtc(rules, single, 0);
+            expected.add(single);
+        }
+        IntervalUtils.sortAndUnionInPlace(expected, startIndex);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(actual, 0));
+    }
+
     private void runTestIntersectInplace(LongList intervals, int divider, String expected) {
         LongList copy = new LongList();
         copy.add(intervals, divider, intervals.size());
@@ -1531,5 +1822,160 @@ public class IntervalUtilsTest {
 
         list.add(lo);
         list.add(hi);
+    }
+
+    private static class CountingTimeZoneRules implements TimeZoneRules {
+        final TimeZoneRules delegate;
+        int totalCalls;
+
+        private CountingTimeZoneRules(TimeZoneRules delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public long getDstGapOffset(long localEpoch) {
+            totalCalls++;
+            return delegate.getDstGapOffset(localEpoch);
+        }
+
+        @Override
+        public long getLocalOffset(long localEpoch) {
+            totalCalls++;
+            return delegate.getLocalOffset(localEpoch);
+        }
+
+        @Override
+        public long getLocalOffset(long localEpoch, int year) {
+            totalCalls++;
+            return delegate.getLocalOffset(localEpoch, year);
+        }
+
+        @Override
+        public boolean getLocalTransitionFreeRange(long localEpoch, long[] out) {
+            totalCalls++;
+            return delegate.getLocalTransitionFreeRange(localEpoch, out);
+        }
+
+        @Override
+        public long getMinRepeatGap() {
+            return delegate.getMinRepeatGap();
+        }
+
+        @Override
+        public long getNextDST(long utcEpoch) {
+            totalCalls++;
+            return delegate.getNextDST(utcEpoch);
+        }
+
+        @Override
+        public long getNextDST(long utcEpoch, int year) {
+            totalCalls++;
+            return delegate.getNextDST(utcEpoch, year);
+        }
+
+        @Override
+        public long getOffset(long utcEpoch) {
+            totalCalls++;
+            return delegate.getOffset(utcEpoch);
+        }
+
+        @Override
+        public long getOffset(long utcEpoch, int year) {
+            totalCalls++;
+            return delegate.getOffset(utcEpoch, year);
+        }
+
+        @Override
+        public long getStandardOffset() {
+            return delegate.getStandardOffset();
+        }
+
+        @Override
+        public boolean hasFixedOffset() {
+            return delegate.hasFixedOffset();
+        }
+
+        @Override
+        public boolean hasRepeatedTimesOfDay() {
+            return delegate.hasRepeatedTimesOfDay();
+        }
+
+        @Override
+        public boolean isRepeatedTimeOfDay(long timeOfDay) {
+            return delegate.isRepeatedTimeOfDay(timeOfDay);
+        }
+
+        void reset() {
+            totalCalls = 0;
+        }
+    }
+
+    // Delegates every method except getLocalTransitionFreeRange() so the default (false) path runs.
+    private static class SlowOnlyTimeZoneRules implements TimeZoneRules {
+        private final TimeZoneRules delegate;
+
+        private SlowOnlyTimeZoneRules(TimeZoneRules delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public long getDstGapOffset(long localEpoch) {
+            return delegate.getDstGapOffset(localEpoch);
+        }
+
+        @Override
+        public long getLocalOffset(long localEpoch) {
+            return delegate.getLocalOffset(localEpoch);
+        }
+
+        @Override
+        public long getLocalOffset(long localEpoch, int year) {
+            return delegate.getLocalOffset(localEpoch, year);
+        }
+
+        @Override
+        public long getMinRepeatGap() {
+            return delegate.getMinRepeatGap();
+        }
+
+        @Override
+        public long getNextDST(long utcEpoch) {
+            return delegate.getNextDST(utcEpoch);
+        }
+
+        @Override
+        public long getNextDST(long utcEpoch, int year) {
+            return delegate.getNextDST(utcEpoch, year);
+        }
+
+        @Override
+        public long getOffset(long utcEpoch) {
+            return delegate.getOffset(utcEpoch);
+        }
+
+        @Override
+        public long getOffset(long utcEpoch, int year) {
+            return delegate.getOffset(utcEpoch, year);
+        }
+
+        @Override
+        public long getStandardOffset() {
+            return delegate.getStandardOffset();
+        }
+
+        @Override
+        public boolean hasFixedOffset() {
+            return delegate.hasFixedOffset();
+        }
+
+        @Override
+        public boolean hasRepeatedTimesOfDay() {
+            return delegate.hasRepeatedTimesOfDay();
+        }
+
+        @Override
+        public boolean isRepeatedTimeOfDay(long timeOfDay) {
+            return delegate.isRepeatedTimeOfDay(timeOfDay);
+        }
     }
 }
