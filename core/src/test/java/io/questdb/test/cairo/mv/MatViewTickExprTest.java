@@ -58,9 +58,10 @@ import org.junit.Test;
  * value of a row that does not parse as a tick expression acts as a null value there, rather than
  * invalidating the view, while the query of the view keeps failing on it when a user runs it.
  * <p>
- * The statements that check the query of a view, as they create or alter it, open the query without
- * running it for anyone, and a tick expression fails nothing there, so they succeed before the range
- * from 09:30 to "now" starts, when it starts after it ends.
+ * View DDL checks and compiles the query of a view without running it for anyone (and
+ * {@code CREATE VIEW}/{@code ALTER VIEW} open no cursor of the view body), so a tick expression
+ * fails nothing there and those statements succeed before the range from 09:30 to "now" starts,
+ * when it starts after it ends.
  */
 public class MatViewTickExprTest extends AbstractCairoTest {
     // 2024-01-02, before the range from 09:30 to "now" starts, and after
@@ -967,11 +968,11 @@ public class MatViewTickExprTest extends AbstractCairoTest {
     public void testViewOverLazilyBoundJoinsCreatedAndAlteredBeforeRangeStart() throws Exception {
         // A parallel HORIZON JOIN binds the filter of the table it joins, and a parallel WINDOW JOIN
         // its join filter, when it reads its first row, and a serial one when it opens. CREATE VIEW
-        // opens the query of the view, and ALTER VIEW also reads its first row. At 03:00, when the
-        // range from 09:30 to "now" starts after it ends, both succeed either way. The query of the
-        // view fails on the range when it runs at 03:00, and returns the rows of the range at 12:00.
-        // ALTER VIEW fails on a first row that fails for another reason, and a query fails on the
-        // range when it runs at 03:00 after that.
+        // and ALTER VIEW compile the query of the view without opening a cursor of its body. At
+        // 03:00, when the range from 09:30 to "now" starts after it ends, both succeed either way.
+        // The query of the view fails on the range when it runs at 03:00, and returns the rows of
+        // the range at 12:00. A body whose scalar sub-query fails when read is also recorded by
+        // ALTER VIEW and fails when read, leaving the compile probe flag down.
         final boolean isParallelHorizonJoinEnabled = sqlExecutionContext.isParallelHorizonJoinEnabled();
         final boolean isParallelWindowJoinEnabled = sqlExecutionContext.isParallelWindowJoinEnabled();
         assertMemoryLeak(() -> {
@@ -1023,10 +1024,9 @@ public class MatViewTickExprTest extends AbstractCairoTest {
 
                 sqlExecutionContext.setParallelHorizonJoinEnabled(true);
                 setCurrentMicros(NOW_0300);
-                assertStatementFails(
-                        "ALTER VIEW parallel0 AS (SELECT avg(q.bid) a FROM t HORIZON JOIN (SELECT * FROM q WHERE bid > (SELECT bid FROM q) OR bid < 0) q ON (t.sym = q.sym) RANGE FROM 0s TO 0s STEP 1s AS h)",
-                        "scalar sub-query returned more than one row"
-                );
+                execute("ALTER VIEW parallel0 AS (SELECT avg(q.bid) a FROM t HORIZON JOIN (SELECT * FROM q WHERE bid > (SELECT bid FROM q) OR bid < 0) q ON (t.sym = q.sym) RANGE FROM 0s TO 0s STEP 1s AS h)");
+                drainViewQueue();
+                assertViewFails("parallel0", "scalar sub-query returned more than one row");
                 assertCompileProbeDown();
             } finally {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallelHorizonJoinEnabled);
@@ -1037,13 +1037,11 @@ public class MatViewTickExprTest extends AbstractCairoTest {
 
     @Test
     public void testViewReprobedAfterExpiryChangeBeforeRangeStart() throws Exception {
-        // CREATE VIEW checks the query of the view again, by opening it and reading its first row,
+        // CREATE VIEW compiles the query of the view again, without opening a cursor of its body,
         // when a row-expiry policy changes while it creates the view. At 03:00, when the range from
-        // 09:30 to "now" starts after it ends, that check succeeds too: over a parallel HORIZON JOIN,
-        // which binds the filter of the table it joins when it reads its first row, and over a
-        // filter that the JIT compiles. A check that fails for another reason fails CREATE VIEW, as
-        // does a first check that fails as it opens the query, and a query fails on the range when
-        // it runs at 03:00 after each of them.
+        // 09:30 to "now" starts after it ends, that check succeeds too: over a parallel HORIZON JOIN
+        // and over a filter that the JIT compiles. A body whose scalar sub-query fails when read is
+        // also recorded and fails when read, leaving the compile probe flag down.
         final boolean isParallelHorizonJoinEnabled = sqlExecutionContext.isParallelHorizonJoinEnabled();
         assertMemoryLeak(() -> {
             setCurrentMicros(NOW_0300);
@@ -1081,16 +1079,14 @@ public class MatViewTickExprTest extends AbstractCairoTest {
 
                 setCurrentMicros(NOW_0300);
                 isExpiryPolicyUpdateArmed = true;
-                assertStatementFails(
-                        "CREATE VIEW w3 AS (SELECT avg(q.bid) a FROM t HORIZON JOIN (SELECT * FROM q WHERE bid > (SELECT bid FROM q) OR bid < 0) q ON (t.sym = q.sym) RANGE FROM 0s TO 0s STEP 1s AS h)",
-                        "scalar sub-query returned more than one row"
-                );
+                execute("CREATE VIEW w3 AS (SELECT avg(q.bid) a FROM t HORIZON JOIN (SELECT * FROM q WHERE bid > (SELECT bid FROM q) OR bid < 0) q ON (t.sym = q.sym) RANGE FROM 0s TO 0s STEP 1s AS h)");
                 Assert.assertFalse(isExpiryPolicyUpdateArmed);
                 assertCompileProbeDown();
-                assertStatementFails(
-                        "CREATE VIEW w4 AS (SELECT * FROM t WHERE ts > (SELECT ts FROM t))",
-                        "scalar sub-query returned more than one row"
-                );
+                execute("CREATE VIEW w4 AS (SELECT * FROM t WHERE ts > (SELECT ts FROM t))");
+                assertCompileProbeDown();
+                drainViewQueue();
+                assertViewFails("w3", "scalar sub-query returned more than one row");
+                assertViewFails("w4", "scalar sub-query returned more than one row");
                 assertCompileProbeDown();
             } finally {
                 isExpiryPolicyUpdateArmed = false;
@@ -1101,13 +1097,11 @@ public class MatViewTickExprTest extends AbstractCairoTest {
 
     @Test
     public void testViewsCreatedBeforeRangeStartRunAfterIt() throws Exception {
-        // At 03:00 the range from 09:30 to "now" starts after it ends. CREATE VIEW, CREATE
-        // MATERIALIZED VIEW and ALTER VIEW open the query of the view to check it, and ALTER VIEW
-        // reads its first row too, which evaluates the range, a runtime constant condition on it,
-        // and the value of the row: they succeed, also when that value does not parse. The query of
-        // a view fails on the range or on the value when it runs at 03:00, and returns the rows of
-        // the range at 12:00, also after a restart, after which the materialized views refresh and
-        // stay valid.
+        // At 03:00 the range from 09:30 to "now" starts after it ends. CREATE VIEW and ALTER VIEW
+        // compile the query of the view (including JIT-compiled filters) without running it for
+        // anyone, so they succeed even when the range starts after it ends or a row value does not
+        // parse. The query of a view fails on the range or on the value when it runs at 03:00, and
+        // returns the rows of the range at 12:00, also after a restart.
         assertMemoryLeak(() -> {
             setCurrentMicros(NOW_0300);
             createRangeTables();
