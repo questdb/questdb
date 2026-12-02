@@ -387,9 +387,9 @@ public class ShowTableStorageTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRowCountNeverNegativeWhileCommitting() throws Exception {
-        // rowCount comes from a consistent _txn snapshot. A read of _txn that a commit overlaps is repeated,
-        // not reported as -1.
+    public void testTxnCountsConsistentWhileCommitting() throws Exception {
+        // rowCount and partitionCount come from a consistent _txn snapshot. A read of _txn that a commit
+        // overlaps is repeated, not reported torn.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 1)");
@@ -418,17 +418,22 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                 }
             });
             writerThread.start();
-            long negativeReads = 0;
+            long badReads = 0;
             long commitsDuringReads;
             try {
                 started.await();
                 final long commitsBefore = commits.get();
-                try (RecordCursorFactory factory = select("SELECT rowCount FROM table_storage() WHERE tableName = 'x'")) {
+                try (RecordCursorFactory factory = select("SELECT rowCount, partitionCount FROM table_storage() WHERE tableName = 'x'")) {
+                    // every commit appends to the one partition, so rowCount never goes down
+                    long previousRowCount = 1;
                     for (int i = 0; i < 5_000; i++) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             Assert.assertTrue(cursor.hasNext());
-                            if (cursor.getRecord().getLong(0) < 0) {
-                                negativeReads++;
+                            final long rowCount = cursor.getRecord().getLong(0);
+                            if (cursor.getRecord().getLong(1) != 1 || rowCount < previousRowCount) {
+                                badReads++;
+                            } else {
+                                previousRowCount = rowCount;
                             }
                         }
                     }
@@ -443,7 +448,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
             }
             // the test relies on the writer committing while the reads run
             Assert.assertTrue(commitsDuringReads > 0);
-            Assert.assertEquals(0, negativeReads);
+            Assert.assertEquals(0, badReads);
         });
     }
 
