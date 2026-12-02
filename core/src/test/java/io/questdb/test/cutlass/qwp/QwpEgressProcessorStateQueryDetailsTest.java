@@ -182,7 +182,7 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
                 Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP, state.isDesignatedTimestampRequested());
                 Assert.assertEquals(set == QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES, state.isBinaryValueOmissionRequested());
             }
-            // the row-window bits, the reserved timeout bit and unknown bits
+            // the row-window bits, the timeout bit and unknown bits
             // request none of the details
             state.setQueryDetails(QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
                     | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT | 0x200, 5);

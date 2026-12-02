@@ -145,6 +145,16 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * fragmented send buffer.
      */
     private boolean handshakeFlushPending;
+    /**
+     * True when the current query carried a per-query timeout
+     * ({@code QwpEgressMsgKind#QUERY_FLAG_TIMEOUT}). Such a client understands
+     * {@code STATUS_QUERY_TIMEOUT}, so the processor reports a timeout of its
+     * query with that status rather than {@code STATUS_LIMIT_EXCEEDED}.
+     * {@code handleQueryRequest} sets it per {@code QUERY_REQUEST}, and it lasts
+     * until the next one, so the error paths of a streaming continuation
+     * ({@code resumeSend}, a {@code CREDIT} resume) still see it.
+     */
+    private boolean hasQueryTimeout;
     // Whether the current query's filter is JIT-compiled, for QUERY_FLAG_STATS.
     // Kept and cleared with the per-query details below.
     private boolean isQueryJitCompiled;
@@ -602,6 +612,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         recvBufferLen = 0;
         wsHandshakeSent = false;
         handshakeFlushPending = false;
+        hasQueryTimeout = false;
         pendingCacheResetMask = 0;
         pendingDisconnectAfterFlush = false;
         pendingHandshakeBytes = 0;
@@ -1037,6 +1048,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return streamingPageFrameCursor != null ? streamingPageFrameCursor : streamingCursor;
     }
 
+    public boolean hasQueryTimeout() {
+        return hasQueryTimeout;
+    }
+
     /**
      * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_OMIT_BINARY_VALUES}.
      */
@@ -1299,6 +1314,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
 
     public void setHandshakeFlushPending(boolean pending) {
         this.handshakeFlushPending = pending;
+    }
+
+    public void setHasQueryTimeout(boolean hasQueryTimeout) {
+        this.hasQueryTimeout = hasQueryTimeout;
     }
 
     public void setPendingCacheResetMask(byte mask) {
