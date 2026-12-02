@@ -187,7 +187,7 @@ final class Decorrelation implements OptimiserPass {
         mapping.clear();
         ctx.endStep(0);
         tmpColumnIds.clear();
-        return domains.inlineSourceReads(decorrelate(plan), context.getExecutionContext().isParallelGroupByEnabled());
+        return decorrelate(plan);
     }
 
     @Override

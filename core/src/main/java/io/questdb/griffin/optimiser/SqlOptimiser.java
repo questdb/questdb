@@ -145,8 +145,11 @@ public final class SqlOptimiser implements Mutable {
         final ProjectionMerge projectionMerge = new ProjectionMerge(context, columnIds);
         passes.add(new SumNormalisation(context, characterStore, columns, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
         passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
-        passes.add(new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, columns, tmpColumnMap, tmpSlaveKeys, tmpValues,
-                tmpPairs, tmpConjuncts));
+        final FilterPushdown filterPushdown = new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, columns, tmpColumnMap,
+                tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
+        passes.add(filterPushdown);
+        // Inlining copies a source after placement moved its filters into it.
+        passes.add(new SourceReadInlining(context, planNodes, substitution, filterPushdown));
         // Nesting comes before pruning, which fills the read sets of the join steps that nesting builds.
         passes.add(new JoinNesting(context, planNodes.joins, planNodes.joinInputs, filters));
         // Window calls merge before pruning drops the columns a merge leaves unread.

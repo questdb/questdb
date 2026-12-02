@@ -8346,6 +8346,84 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralDomainKeepsFiltersPlacedOnItsSource() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (i INT)");
+            execute("CREATE TABLE x (k INT, v INT)");
+            execute("CREATE TABLE y (k INT, c INT)");
+            execute("INSERT INTO a VALUES (1), (2)");
+            execute("INSERT INTO x VALUES (1, 10), (2, 3), (3, 7)");
+            execute("INSERT INTO y VALUES (1, 100), (2, 20), (3, 3), (4, 4)");
+            // the WHERE conjunct reaches x only through filter placement, after decorrelation built the domain
+            assertQuery("SELECT a.i, x.k, x.v, l.s FROM a CROSS JOIN x JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k) l ON true WHERE x.v > 5 ORDER BY a.i, x.k")
+                    .withPlan("""
+                            Encode sort
+                              keys: [i, k]
+                                SelectedRecord
+                                    Hash Left Outer Join Light
+                                      condition: l.__qdb_outer_ref__0_k=x.k
+                                        Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Async JIT Filter workers: 1
+                                              filter: 5<v
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: x
+                                        Hash
+                                            SelectedRecord
+                                                GroupBy vectorized: false
+                                                  keys: [__qdb_outer_ref__0_k]
+                                                  values: [sum(c)]
+                                                    Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k<k
+                                                        Cross Join
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: y
+                                                            Async JIT Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k]
+                                                              filter: 5<v
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: x
+                            """)
+                    .returns("""
+                            i\tk\tv\ts
+                            1\t1\t10\t27
+                            1\t3\t7\t4
+                            2\t1\t10\t27
+                            2\t3\t7\t4
+                            """);
+            assertQuery("SELECT * FROM (SELECT x.k, x.v, l.s FROM x CROSS JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k) l) WHERE v > 5 ORDER BY k")
+                    .withPlanContaining("""
+                                                            Async JIT Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k]
+                                                              filter: 5<v
+                            """)
+                    .returns("""
+                            k\tv\ts
+                            1\t10\t27
+                            3\t7\t4
+                            """);
+            // a conjunct of the LATERAL body that reads only the outer column joins the one placement moved
+            assertQuery("SELECT a.i, x.k, x.v, l.s FROM a CROSS JOIN x JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k AND x.k > 1) l ON true WHERE x.v > 5 ORDER BY a.i, x.k")
+                    .withPlanContaining("""
+                                                            Async JIT Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k]
+                                                              filter: (5<v and 1<k)
+                            """)
+                    .returns("""
+                            i\tk\tv\ts
+                            1\t1\t10\tnull
+                            1\t3\t7\t4
+                            2\t1\t10\tnull
+                            2\t3\t7\t4
+                            """);
+        });
+    }
+
+    @Test
     public void testNestedLateralJoinsGrowLinearly() throws Exception {
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
         assertMemoryLeak(() -> {

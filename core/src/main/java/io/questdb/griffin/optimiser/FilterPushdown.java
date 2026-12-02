@@ -178,6 +178,14 @@ final class FilterPushdown implements OptimiserPass {
         return "filter placement";
     }
 
+    /**
+     * Places the filter, which placement left over a source read that {@link SourceReadInlining} has since replaced
+     * with a copy of the read's source, into the copy; returns what replaces the filter.
+     */
+    LogicalPlan pushIntoInlinedRead(FilterPlan filter) throws SqlException {
+        return pushDownScopedFilter(filter);
+    }
+
     private static boolean canPushThroughProjection(BoundExpression expression, ProjectPlan project) {
         if (expression instanceof ColumnExpression column) {
             if (ColumnType.isTimestamp(column.getDataType())) {
