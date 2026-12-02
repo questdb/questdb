@@ -840,7 +840,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
             final long start = stampFileTime(ff, path);
             // a files facade that reports no times gives the code under test none to compare
             while (start > 0 && stampFileTime(ff, path) <= start) {
-                Os.pause();
+                Os.sleep(1);
             }
         }
     }
