@@ -1626,6 +1626,33 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSharedCopyClosedByItsOpener() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = strictCopy(base, true)) {
+                try (RecordCursor opener = factory.getSharedCursor(sqlExecutionContext, 1)) {
+                    try (RecordCursor other = factory.getSharedCursor(sqlExecutionContext, 2)) {
+                        assertRows(other, 1, 2);
+                    }
+                    Assert.assertEquals(0, base.closeCalls);
+                    assertRows(opener, 1, 5);
+                    Assert.assertFalse(opener.hasNext());
+                }
+                Assert.assertEquals(1, base.closeCalls);
+
+                final RecordCursor opener = factory.getSharedCursor(sqlExecutionContext, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    opener.close();
+                    Assert.assertEquals(1, base.closeCalls);
+                    assertRows(cursor, 1, 5);
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertEquals(2, base.closeCalls);
+            }
+        });
+    }
+
+    @Test
     public void testSharedCopyCalculateSize() throws Exception {
         assertMemoryLeak(() -> {
             final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
@@ -2304,6 +2331,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
     private static class CountingFactory extends AbstractRecordCursorFactory {
         private final RecordCursorFactory base;
         private int calculateSizeCalls;
+        private int closeCalls;
         private RuntimeException closeFailure;
         private CairoException getterFailure;
         private int hasNextCalls;
@@ -2343,6 +2371,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
                 @Override
                 public void close() {
+                    closeCalls++;
                     cursor.close();
                     if (closeFailure != null) {
                         throw closeFailure;
