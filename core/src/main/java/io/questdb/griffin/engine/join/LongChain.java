@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.join;
 
 import io.questdb.cairo.Reopenable;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.engine.CompressedOffsets;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.std.MemoryTag;
@@ -65,6 +66,7 @@ public class LongChain implements Closeable, Mutable, Reopenable {
     // Unsafe.{malloc,realloc,free} calls degrade to the global-only overloads.
     @Nullable
     private MemoryTracker memoryTracker;
+    private ReverseExcludingCursor reverseExcludingCursor;
 
     public LongChain(long valuePageSize, int valueMaxPages) {
         this(valuePageSize, valueMaxPages, false);
@@ -112,6 +114,20 @@ public class LongChain implements Closeable, Mutable, Reopenable {
         return heapSize;
     }
 
+    /**
+     * Returns a cursor that scans all entries in reverse insertion order while skipping the
+     * chain rooted at {@code excludedHead} (or none when {@code excludedHead == CHAIN_END}).
+     * Because links inside a chain always point to strictly smaller offsets, a two-pointer
+     * merge excludes the chain in O(1) extra memory without disturbing bucket links.
+     */
+    public ReverseExcludingCursor getReverseCursorExcluding(int excludedHead) {
+        if (reverseExcludingCursor == null) {
+            reverseExcludingCursor = new ReverseExcludingCursor();
+        }
+        reverseExcludingCursor.of(excludedHead);
+        return reverseExcludingCursor;
+    }
+
     public int put(long value, int parentOffset) {
         checkCapacity();
 
@@ -134,6 +150,10 @@ public class LongChain implements Closeable, Mutable, Reopenable {
 
     public void setMemoryTracker(@Nullable MemoryTracker memoryTracker) {
         this.memoryTracker = memoryTracker;
+    }
+
+    public long size() {
+        return (heapPos - heapStart) / CHAIN_VALUE_SIZE;
     }
 
     private void checkCapacity() {
@@ -201,6 +221,43 @@ public class LongChain implements Closeable, Mutable, Reopenable {
 
         void of(int startOffset) {
             this.nextOffset = startOffset;
+        }
+    }
+
+    public class ReverseExcludingCursor {
+        private long excludedRawOffset;
+        private long nextRawOffset;
+
+        public boolean hasNext(SqlExecutionCircuitBreaker circuitBreaker) {
+            int skipped = 0;
+            while (nextRawOffset >= 0) {
+                if (nextRawOffset == excludedRawOffset) {
+                    final int prev = Unsafe.getInt(heapStart + nextRawOffset + 8);
+                    excludedRawOffset = prev != CHAIN_END
+                            ? CompressedOffsets.uncompressAligned4(prev)
+                            : -1L;
+                    nextRawOffset -= CHAIN_VALUE_SIZE;
+                    if ((++skipped & 1023) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                    }
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        public long next() {
+            final long value = Unsafe.getLong(heapStart + nextRawOffset);
+            nextRawOffset -= CHAIN_VALUE_SIZE;
+            return value;
+        }
+
+        void of(int excludedHead) {
+            nextRawOffset = heapPos - heapStart - CHAIN_VALUE_SIZE;
+            excludedRawOffset = excludedHead != CHAIN_END
+                    ? CompressedOffsets.uncompressAligned4(excludedHead)
+                    : -1L;
         }
     }
 }

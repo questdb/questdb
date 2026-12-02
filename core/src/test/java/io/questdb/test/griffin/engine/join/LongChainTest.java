@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.join.LongChain;
 import io.questdb.log.Log;
@@ -32,6 +33,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -201,6 +203,92 @@ public class LongChainTest {
                     Assert.assertEquals(value, cursor.next());
                 }
                 Assert.assertFalse(cursor.hasNext());
+            }
+        });
+    }
+
+    @Test
+    public void testReverseExcludingCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Empty keepClosed chain returns no rows and does not allocate.
+            try (LongChain closed = new LongChain(64, 4, true)) {
+                Assert.assertEquals(0, closed.size());
+                LongChain.ReverseExcludingCursor rev = closed.getReverseCursorExcluding(-1);
+                Assert.assertFalse(rev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+                Assert.assertEquals(0, closed.getHeapSize());
+            }
+
+            // 2. Multi-bucket interleaved puts across repeated grow() reallocations.
+            try (LongChain chain = new LongChain(64, Integer.MAX_VALUE, true)) {
+                chain.reopen();
+                final int bucketCount = 5;
+                final int totalRows = 3000;
+                final int[] tails = new int[bucketCount];
+                for (int b = 0; b < bucketCount; b++) {
+                    tails[b] = -1;
+                }
+                final int[] bucketOfRow = new int[totalRows];
+                final Rnd rnd = new Rnd(12345L, 67890L);
+                for (int i = 0; i < totalRows; i++) {
+                    final int b = rnd.nextInt(bucketCount);
+                    bucketOfRow[i] = b;
+                    tails[b] = chain.put(i, tails[b]);
+                }
+                Assert.assertEquals(totalRows, chain.size());
+
+                // Excluding -1 (CHAIN_END) yields every entry in reverse insertion order.
+                LongChain.ReverseExcludingCursor allRev = chain.getReverseCursorExcluding(-1);
+                for (int i = totalRows - 1; i >= 0; i--) {
+                    Assert.assertTrue(allRev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+                    // Repeated hasNext() before next() must be idempotent.
+                    Assert.assertTrue(allRev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+                    Assert.assertEquals(i, allRev.next());
+                }
+                Assert.assertFalse(allRev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+
+                // Excluding each individual bucket yields its exact complement in reverse order
+                // and leaves all bucket chains intact.
+                for (int excluded = 0; excluded < bucketCount; excluded++) {
+                    LongChain.ReverseExcludingCursor rev = chain.getReverseCursorExcluding(tails[excluded]);
+                    for (int i = totalRows - 1; i >= 0; i--) {
+                        if (bucketOfRow[i] == excluded) {
+                            continue;
+                        }
+                        Assert.assertTrue(rev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+                        Assert.assertEquals(i, rev.next());
+                    }
+                    Assert.assertFalse(rev.hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+
+                    // Original bucket cursor still returns every element of the excluded bucket.
+                    LongChain.Cursor bucketCursor = chain.getCursor(tails[excluded]);
+                    for (int i = totalRows - 1; i >= 0; i--) {
+                        if (bucketOfRow[i] == excluded) {
+                            Assert.assertTrue(bucketCursor.hasNext());
+                            Assert.assertEquals(i, bucketCursor.next());
+                        }
+                    }
+                    Assert.assertFalse(bucketCursor.hasNext());
+                }
+
+                // clear() resets size() to 0 and yields empty reverse cursor.
+                chain.clear();
+                Assert.assertEquals(0, chain.size());
+                Assert.assertFalse(chain.getReverseCursorExcluding(-1).hasNext(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+            }
+
+            // 3. Long contiguous excluded run consults the circuit breaker and single-bucket exclusion yields empty.
+            try (LongChain chain = new LongChain(64, Integer.MAX_VALUE)) {
+                int tail = -1;
+                for (int i = 0; i < 4096; i++) {
+                    tail = chain.put(i, tail);
+                }
+                Assert.assertEquals(4096, chain.size());
+                final CountingSqlExecutionCircuitBreaker cb = new CountingSqlExecutionCircuitBreaker(
+                        SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                );
+                LongChain.ReverseExcludingCursor rev = chain.getReverseCursorExcluding(tail);
+                Assert.assertFalse(rev.hasNext(cb));
+                Assert.assertTrue("expected breaker checks during long skipped run, got " + cb.getCheckCount(), cb.getCheckCount() >= 3);
             }
         });
     }

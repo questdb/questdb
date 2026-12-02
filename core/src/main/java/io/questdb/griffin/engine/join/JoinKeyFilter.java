@@ -31,8 +31,9 @@ import io.questdb.cairo.sql.Record;
  * outer join consults to skip rows that the hash join drops anyway. For CROSS and nested loop LEFT
  * joins, SqlCodeGenerator connects the two only when every key column of the hash join reads the
  * master side of the join that consults it. For implied-key outer joins, SqlCodeGenerator connects
- * the two when every key column lies within the outer join's output columns, and the cursor checks
- * candidate NULL-extended rows (with both sides populated) before scanning the opposite side.
+ * the two when every key column lies within the outer join's output columns: the cursor checks all
+ * attached filters on candidate NULL-extended rows before scanning the opposite side, and gates
+ * master-only filters (reading columns below the outer join's column split) before Phase 2 scans.
  */
 public interface JoinKeyFilter {
 

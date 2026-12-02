@@ -2110,9 +2110,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return renamed;
     }
 
+    private static int getImpliedKeyOuterJoinColumnSplit(RecordCursorFactory factory) {
+        if (factory instanceof HashOuterJoinFilteredLightRecordCursorFactory lightOuterJoin) {
+            return lightOuterJoin.getColumnSplit();
+        }
+        return ((HashOuterJoinFilteredRecordCursorFactory) factory).getColumnSplit();
+    }
+
     // Connects a CROSS, nested loop LEFT, or implied-key outer join to the table of an INNER hash
     // join that reads its rows, see JoinKeyFilter.
     private static void setJoinKeyFilter(RecordCursorFactory targetJoin, RecordCursorFactory hashJoin) {
+        setJoinKeyFilter(targetJoin, hashJoin, true);
+    }
+
+    private static void setJoinKeyFilter(RecordCursorFactory targetJoin, RecordCursorFactory hashJoin, boolean isMasterOnly) {
         final JoinKeyFilter filter;
         if (hashJoin instanceof HashJoinLightRecordCursorFactory lightJoin) {
             filter = lightJoin.getJoinKeyFilter();
@@ -2126,9 +2137,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         } else if (targetJoin instanceof NestedLoopLeftJoinRecordCursorFactory leftJoin) {
             leftJoin.setJoinKeyFilter(filter);
         } else if (targetJoin instanceof HashOuterJoinFilteredLightRecordCursorFactory lightOuterJoin) {
-            lightOuterJoin.addJoinKeyFilter(filter);
+            lightOuterJoin.addJoinKeyFilter(filter, isMasterOnly);
         } else if (targetJoin instanceof HashOuterJoinFilteredRecordCursorFactory fullFatOuterJoin) {
-            fullFatOuterJoin.addJoinKeyFilter(filter);
+            fullFatOuterJoin.addJoinKeyFilter(filter, isMasterOnly);
         }
     }
 
@@ -10816,13 +10827,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         && areMasterKeysBelow(keylessJoinColumnSplit) ? keylessJoin : null;
                                 final boolean keepImpliedKeyJoins = impliedKeyJoins != null && impliedKeyJoinsMaster == master;
                                 ObjList<RecordCursorFactory> matchedImpliedKeyJoins = null;
+                                IntList matchedImpliedKeyMasterOnly = null;
                                 if (joinType == IQueryModel.JOIN_INNER && keepImpliedKeyJoins) {
                                     for (int k = 0, kn = impliedKeyJoins.size(); k < kn; k++) {
                                         if (areMasterKeysBelow(impliedKeyJoinColCounts.getQuick(k))) {
                                             if (matchedImpliedKeyJoins == null) {
                                                 matchedImpliedKeyJoins = new ObjList<>();
+                                                matchedImpliedKeyMasterOnly = new IntList();
                                             }
-                                            matchedImpliedKeyJoins.add(impliedKeyJoins.getQuick(k));
+                                            final RecordCursorFactory outerJoin = impliedKeyJoins.getQuick(k);
+                                            matchedImpliedKeyJoins.add(outerJoin);
+                                            matchedImpliedKeyMasterOnly.add(areMasterKeysBelow(getImpliedKeyOuterJoinColumnSplit(outerJoin)) ? 1 : 0);
                                         }
                                     }
                                 }
@@ -10865,12 +10880,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 }
                                 if (matchedImpliedKeyJoins != null) {
                                     for (int k = 0, kn = matchedImpliedKeyJoins.size(); k < kn; k++) {
-                                        setJoinKeyFilter(matchedImpliedKeyJoins.getQuick(k), master);
+                                        setJoinKeyFilter(matchedImpliedKeyJoins.getQuick(k), master, matchedImpliedKeyMasterOnly.getQuick(k) != 0);
                                     }
                                 }
                                 if (physicalImpliedKey
-                                        && !isMasterOnlyJoinFilter
-                                        && !isSlaveOnlyJoinFilter
                                         && (master instanceof HashOuterJoinFilteredLightRecordCursorFactory
                                         || master instanceof HashOuterJoinFilteredRecordCursorFactory)) {
                                     if (physicalJoinType != IQueryModel.JOIN_LEFT_OUTER || !keepImpliedKeyJoins) {

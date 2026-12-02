@@ -1231,6 +1231,262 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImpliedKeyNullExtensionParquetCacheEvictionAndVolatileSlave() throws Exception {
+        // Exercises shouldEmitNullExtendedMaster() over:
+        // 1. A >256-frame Parquet slave (exceeding ParquetDecodeHint.SCATTERED's 256-buffer cap on
+        //    default 256MB cache) and a multi-partition Parquet slave under cache eviction, across
+        //    BOOL/BYTE/SHORT/INT keys with unmatched NULL/0/false rows.
+        // 2. A non-deterministic filtered slave (FilteredRecordCursorFactory supports random access,
+        //    so it enters the light join) verifying shouldEmitNullExtendedMaster() never rewinds
+        //    slaveCursor via toTop().
+        assertMemoryLeak(() -> {
+            final int savedRowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+            final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
+            try {
+                // >256 Parquet frames via small row groups (270 frames across 10 day partitions).
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64L * 1024L);
+
+                execute("CREATE TABLE b_pq ("
+                        + "k_bool BOOLEAN, k_byte BYTE, k_short SHORT, k_int INT, v INT, pad VARCHAR, ts TIMESTAMP"
+                        + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO b_pq "
+                        + "SELECT "
+                        + "  (x % 2 = 0), "
+                        + "  (x % 20)::BYTE, "
+                        + "  (x % 30)::SHORT, "
+                        + "  CASE WHEN x % 10 = 0 THEN NULL ELSE ((x % 30) + 1)::INT END, "
+                        + "  ((x * 17) % 100 + 50)::INT, "
+                        + "  lpad(x::STRING, 64, 'p')::VARCHAR, "
+                        + "  timestamp_sequence('2025-01-01T00:00:00.000000Z', 320_000_000L) "
+                        + "FROM long_sequence(2700)");
+                execute("ALTER TABLE b_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+
+                execute("CREATE TABLE a_pq ("
+                        + "k_bool BOOLEAN, k_byte BYTE, k_short SHORT, k_int INT, v INT"
+                        + ")");
+                execute("INSERT INTO a_pq "
+                        + "SELECT "
+                        + "  (x % 5 = 0), "
+                        + "  CASE WHEN x % 3 = 0 THEN 0::BYTE ELSE ((x % 19) + 1)::BYTE END, "
+                        + "  CASE WHEN x % 3 = 0 THEN 0::SHORT ELSE ((x % 29) + 1)::SHORT END, "
+                        + "  CASE WHEN x % 3 = 0 THEN NULL ELSE ((x % 30) + 1)::INT END, "
+                        + "  CASE WHEN x % 2 = 0 THEN 10 ELSE 100 END "
+                        + "FROM long_sequence(60)");
+
+                // Verify light implied-key (ReverseExcludingCursor) matches full-fat bit-for-bit
+                // with toTop() across LEFT, RIGHT, and FULL joins on all four key types.
+                final String[] sqls = {
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_bool = b.k_bool",
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_byte = b.k_byte",
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_short = b.k_short",
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
+                        "SELECT count(b.pad), count() FROM a_pq a RIGHT JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
+                        "SELECT count(b.pad), count() FROM a_pq a FULL JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
+                };
+                for (String sql : sqls) {
+                    try (
+                            RecordCursorFactory lightFactory = compile(sql, false);
+                            RecordCursorFactory fullFatFactory = compile(sql, true)
+                    ) {
+                        TestUtils.assertEquals(sql, fetchAllWithToTop(fullFatFactory), fetchAllWithToTop(lightFactory));
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, savedRowGroupSize);
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
+            }
+
+            // Non-deterministic filtered slave: 1-row table b filtered by rnd_double() < 0.5.
+            // Because Phase 1 snapshots b once into slaveChain and shouldEmitNullExtendedMaster()
+            // walks slaveChain without calling slaveCursor.toTop(), all 20 identical NULL-key
+            // master rows must observe the SAME snapshot of b (either 0 or 20 NULL-extended rows).
+            execute("CREATE TABLE a_vol (k INT, v INT)");
+            execute("INSERT INTO a_vol SELECT NULL::INT, 100 FROM long_sequence(20)");
+            execute("CREATE TABLE b_vol (k INT, v INT)");
+            execute("INSERT INTO b_vol VALUES (1, 10)");
+
+            final String volSql = "SELECT count() FROM a_vol a LEFT JOIN (SELECT k, v FROM b_vol WHERE rnd_double() < 0.5) b ON a.v > b.v WHERE a.k = b.k";
+            try (RecordCursorFactory factory = compile(volSql, false)) {
+                assertPlanContains(factory, "Hash Left Outer Join Light");
+                assertPlanContains(factory, "impliedKey: true");
+                for (int iter = 0; iter < 16; iter++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        final long cnt = cursor.getRecord().getLong(0);
+                        Assert.assertTrue("expected all-or-nothing snapshot (0 or 20), got " + cnt, cnt == 0L || cnt == 20L);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPrePhase2MasterOnlyJoinKeyFilterPrunesSkewedBuckets() throws Exception {
+        // Verifies gated pre-Phase-2 master-only JoinKeyFilter pruning across:
+        // - S1.07 (BOOL skewed 90% false + c_true_only on a.k = c.k WHERE a.k = b.k)
+        // - INT 90% NULL skewed + c_nonnull on a.k = c.k WHERE a.k = b.k
+        // - 3-table selective c on unrelated master column a.x = c.x WHERE a.k = b.k
+        // - Master-only and slave-only ON filters with selective c
+        // - RIGHT and FULL joins when c rejects the master NULL sentinel
+        // - Adversarial ordering (1,500 matching rows first so the 1,024-row gate turns off,
+        //   followed by 1,500 skewed dropped rows re-arming the gate via CHAIN_STEP_RECHECK)
+        // - Non-selective 100%-matching c on uniform keys (correctness + toTop parity)
+        final int n = 2_000;
+        final long maxLinearChecks = 100_000L;
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a_s107 (k BOOLEAN, ki INT, x INT, v INT)");
+            execute("INSERT INTO a_s107 "
+                    + "SELECT (x % 20 = 0), "
+                    + "CASE WHEN x % 20 != 0 THEN NULL ELSE ((x % 50) + 1)::INT END, "
+                    + "x::INT, ((x * 31) % 100)::INT FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE b_s107 (k BOOLEAN, ki INT, v INT)");
+            execute("INSERT INTO b_s107 "
+                    + "SELECT (x % 20 = 0), "
+                    + "CASE WHEN x % 20 != 0 THEN NULL ELSE ((x % 50) + 1)::INT END, "
+                    + "((x * 17) % 100)::INT FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE c_true (k BOOLEAN)");
+            execute("INSERT INTO c_true VALUES (true)");
+            execute("CREATE TABLE c_nonnull (ki INT)");
+            execute("INSERT INTO c_nonnull SELECT x::INT FROM long_sequence(50)");
+            execute("CREATE TABLE c_sel_x (x INT)");
+            execute("INSERT INTO c_sel_x SELECT (x * 100)::INT FROM long_sequence(20)");
+
+            // Adversarial ordering: 1,500 matching rows first (turns gate off at 1,024),
+            // followed by 1,500 skewed false rows (1,500 x 1,500 = 2.25M without re-arming).
+            execute("CREATE TABLE a_adv (k BOOLEAN, v INT)");
+            execute("INSERT INTO a_adv SELECT (x <= 1500), ((x * 31) % 100)::INT FROM long_sequence(3000)");
+            execute("CREATE TABLE b_adv (k BOOLEAN, v INT)");
+            execute("INSERT INTO b_adv SELECT (x <= 10), ((x * 17) % 100)::INT FROM long_sequence(1510)");
+
+            final String[] linearQueries = {
+                    "SELECT count() FROM a_s107 a LEFT JOIN b_s107 b ON a.v < b.v JOIN c_true c ON a.k = c.k WHERE a.k = b.k",
+                    "SELECT count() FROM a_s107 a LEFT JOIN b_s107 b ON a.v < b.v JOIN c_nonnull c ON a.ki = c.ki WHERE a.ki = b.ki",
+                    "SELECT count() FROM a_s107 a LEFT JOIN b_s107 b ON a.v < b.v JOIN c_sel_x c ON a.x = c.x WHERE a.k = b.k",
+                    "SELECT count() FROM a_s107 a LEFT JOIN b_s107 b ON a.v < b.v JOIN c_sel_x c ON a.x = c.x WHERE a.ki = b.ki",
+                    "SELECT count() FROM a_s107 a LEFT JOIN b_s107 b ON a.v > 50 JOIN c_true c ON a.k = c.k WHERE a.k = b.k",
+                    "SELECT count() FROM a_s107 a LEFT JOIN b_s107 b ON b.v > 50 JOIN c_true c ON a.k = c.k WHERE a.k = b.k",
+                    "SELECT count() FROM a_s107 a RIGHT JOIN b_s107 b ON a.v < b.v JOIN c_true c ON a.k = c.k WHERE a.k = b.k",
+                    "SELECT count() FROM a_s107 a FULL JOIN b_s107 b ON a.v < b.v JOIN c_true c ON a.k = c.k WHERE a.k = b.k",
+                    "SELECT count() FROM a_s107 a RIGHT JOIN b_s107 b ON a.v < b.v JOIN c_nonnull c ON a.ki = c.ki WHERE a.ki = b.ki",
+                    "SELECT count() FROM a_s107 a FULL JOIN b_s107 b ON a.v < b.v JOIN c_nonnull c ON a.ki = c.ki WHERE a.ki = b.ki",
+                    "SELECT count() FROM a_adv a LEFT JOIN b_adv b ON a.v < b.v JOIN c_true c ON a.k = c.k WHERE a.k = b.k",
+            };
+
+            for (String sql : linearQueries) {
+                final String expectedLight;
+                try (RecordCursorFactory f = compile(sql, false)) {
+                    expectedLight = fetchAllWithToTop(f);
+                }
+                final String expectedFullFat;
+                try (RecordCursorFactory f = compile(sql, true)) {
+                    expectedFullFat = fetchAllWithToTop(f);
+                }
+                TestUtils.assertEquals("light vs full-fat mismatch: " + sql, expectedLight, expectedFullFat);
+
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    final long[] rowsAndChecks = countRowsAndBreakerChecks(sql, isFullFat);
+                    Assert.assertEquals(1L, rowsAndChecks[0]);
+                    Assert.assertTrue(
+                            "expected linear breaker checks (< " + maxLinearChecks + "), got " + rowsAndChecks[1]
+                                    + " for fullFat=" + isFullFat + " sql=" + sql,
+                            rowsAndChecks[1] < maxLinearChecks
+                    );
+                }
+            }
+
+            // Non-selective 100%-matching c on uniform keys (gate turns off after 1,024 rows).
+            execute("CREATE TABLE a_unif (k INT, x INT, v INT)");
+            execute("INSERT INTO a_unif SELECT x::INT, x::INT, (x % 100)::INT FROM long_sequence(2500)");
+            execute("CREATE TABLE b_unif (k INT, v INT)");
+            execute("INSERT INTO b_unif SELECT x::INT, ((x % 100) + 1)::INT FROM long_sequence(2500)");
+            execute("CREATE TABLE c_all (x INT)");
+            execute("INSERT INTO c_all SELECT x::INT FROM long_sequence(2500)");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (RecordCursorFactory f = compile(
+                        "SELECT count() FROM a_unif a LEFT JOIN b_unif b ON a.v < b.v JOIN c_all c ON a.x = c.x WHERE a.k = b.k",
+                        isFullFat
+                )) {
+                    TestUtils.assertEquals("count\n2500\n", fetchAllWithToTop(f));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPrePhase2MasterOnlyJoinKeyFilterRightFullSoundnessAcrossDml() throws Exception {
+        // Soundness test for RIGHT and FULL joins when a master-only JoinKeyFilter (a.x = c.x)
+        // rejects a NULL-key master row that matches a NULL-key slave row:
+        //   a = (k=null, x=99, v=10) matches b = (k=null, v=50) on a.v < b.v.
+        // When c contains NULL on x, Phase 2 MUST still run for a=(null, 99, 10) to mark
+        // b=(null, 50) matched; otherwise Phase 3 would emit spurious (null, null, null, 50).
+        // Meanwhile b=(null, 5) matches no row of a and MUST be emitted when c contains NULL.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ra (k INT, x INT, v INT)");
+            execute("INSERT INTO ra VALUES (null, 99, 10), (1, 1, 10), (null, 1, 100)");
+            execute("CREATE TABLE rb (k INT, v INT)");
+            execute("INSERT INTO rb VALUES (null, 50), (null, 5), (1, 50)");
+            execute("CREATE TABLE rc (x INT)");
+            execute("INSERT INTO rc VALUES (1)");
+
+            // Master-only ON filter soundness: a=(k=1, x=99, v=100) is non-NULL on k and rejected
+            // by c=(x=null), yet satisfies a.v > 50 so masterHasAnyFilterMatch must become true
+            // and suppress NULL-extended b rows in Phase 3.
+            execute("CREATE TABLE ma (k INT, x INT, v INT)");
+            execute("INSERT INTO ma VALUES (1, 99, 100)");
+            execute("CREATE TABLE mb (k INT, v INT)");
+            execute("INSERT INTO mb VALUES (null, 1)");
+            execute("CREATE TABLE mc (x INT)");
+            execute("INSERT INTO mc VALUES (null)");
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (
+                        RecordCursorFactory rightFactory = compile(
+                                "SELECT ra.x ax, rb.v bv FROM ra RIGHT JOIN rb ON ra.v < rb.v JOIN rc ON ra.x = rc.x WHERE ra.k = rb.k ORDER BY 1, 2",
+                                isFullFat
+                        );
+                        RecordCursorFactory fullFactory = compile(
+                                "SELECT ra.x ax, rb.v bv FROM ra FULL JOIN rb ON ra.v < rb.v JOIN rc ON ra.x = rc.x WHERE ra.k = rb.k ORDER BY 1, 2",
+                                isFullFat
+                        );
+                        RecordCursorFactory masterOnlyRightFactory = compile(
+                                "SELECT ma.x ax, mb.v bv FROM ma RIGHT JOIN mb ON ma.v > 50 JOIN mc ON ma.x = mc.x WHERE ma.k = mb.k ORDER BY 1, 2",
+                                isFullFat
+                        );
+                        RecordCursorFactory masterOnlyFullFactory = compile(
+                                "SELECT ma.x ax, mb.v bv FROM ma FULL JOIN mb ON ma.v > 50 JOIN mc ON ma.x = mc.x WHERE ma.k = mb.k ORDER BY 1, 2",
+                                isFullFat
+                        )
+                ) {
+                    // Phase 1: rc has only x=1 (no NULL) -> Phase 3 pruned by masterNullRecord.
+                    // ra=(1, 1, 10) matches rb=(1, 50); ra=(null, 1, 100) matches nothing in rb
+                    // on 100 < {50, 5, 50} -> NULL-extended in FULL only.
+                    TestUtils.assertEquals("ax\tbv\n1\t50\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbv\n1\tnull\n1\t50\n", fetchAllWithToTop(fullFactory));
+
+                    // Phase 2: INSERT NULL into rc -> same compiled factories must NOT emit
+                    // spurious (null, 50) for rb=(null, 50) [matched by ra=(null, 99, 10)],
+                    // and MUST emit (null, 5) for truly unmatched rb=(null, 5).
+                    execute("INSERT INTO rc VALUES (null)");
+                    TestUtils.assertEquals("ax\tbv\nnull\t5\n1\t50\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbv\nnull\t5\n1\tnull\n1\t50\n", fetchAllWithToTop(fullFactory));
+
+                    // Phase 3: Remove NULL from rc -> same factories prune Phase 3 again.
+                    execute("TRUNCATE TABLE rc");
+                    execute("INSERT INTO rc VALUES (1)");
+                    TestUtils.assertEquals("ax\tbv\n1\t50\n", fetchAllWithToTop(rightFactory));
+                    TestUtils.assertEquals("ax\tbv\n1\tnull\n1\t50\n", fetchAllWithToTop(fullFactory));
+
+                    // Master-only ON filter on RIGHT/FULL with NULL in mc: ma=(1, 99, 100) satisfies
+                    // ma.v > 50, so mb=(null, 1) IS matched and must NOT emit (null, 1).
+                    TestUtils.assertEquals("ax\tbv\n", fetchAllWithToTop(masterOnlyRightFactory));
+                    TestUtils.assertEquals("ax\tbv\n", fetchAllWithToTop(masterOnlyFullFactory));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testJoinKeyFilterSkipsQuadraticScanOnMostlyNullKeys() throws Exception {
         // With N = 2,000 and 50% NULL-sentinel keys failing the correlated ON predicate, an unpruned
         // per-row opposite-side scan performs > 1,000 * 2,000 = 2,000,000 circuit-breaker checks.

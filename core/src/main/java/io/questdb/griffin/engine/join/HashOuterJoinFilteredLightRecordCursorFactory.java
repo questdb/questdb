@@ -88,6 +88,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
     private Function filter;
     private @Nullable ObjList<JoinKeyFilter> joinKeyFilters;
     private Map joinKeyMap;
+    private @Nullable ObjList<JoinKeyFilter> masterOnlyJoinKeyFilters;
     private Map matchIdsMap;
     private LongChain slaveChain;
     private @Nullable SymbolTranslatingRecord symbolTranslatingRecord;
@@ -191,17 +192,27 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         }
     }
 
-    public void addJoinKeyFilter(@NotNull JoinKeyFilter filter) {
+    public void addJoinKeyFilter(@NotNull JoinKeyFilter filter, boolean isMasterOnly) {
         assert isImpliedKey;
         if (joinKeyFilters == null) {
             joinKeyFilters = new ObjList<>(2);
         }
         joinKeyFilters.add(filter);
+        if (isMasterOnly) {
+            if (masterOnlyJoinKeyFilters == null) {
+                masterOnlyJoinKeyFilters = new ObjList<>(2);
+            }
+            masterOnlyJoinKeyFilters.add(filter);
+        }
     }
 
     @Override
     public boolean followedOrderByAdvice() {
         return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER && masterFactory.followedOrderByAdvice();
+    }
+
+    public int getColumnSplit() {
+        return columnSplit;
     }
 
     @Override
@@ -896,6 +907,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         private final boolean isPreservingMaster;
         private final boolean isPreservingSlave;
         private final Record masterNullRecord;
+        private final ImpliedKeyFilterGate masterOnlyFilterGate = new ImpliedKeyFilterGate();
         private final @Nullable Map matchIdsMap;
         private final @Nullable Decimal128 nullCheckDecimal128;
         private final @Nullable Decimal256 nullCheckDecimal256;
@@ -904,10 +916,13 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         private boolean hasAnyNonNullMasterRow;
         private boolean isCurrentMasterKeyNull;
         private boolean isKnownEmpty;
+        private boolean isMasterNullChecked;
+        private boolean isPhase3PrunedByMasterNull;
         private boolean isScanningUnmatchedSlave;
         private boolean isSlaveEmpty;
         private boolean isUnmatchedSlaveBucketProbed;
         private boolean masterHasAnyFilterMatch;
+        private int phase2ChainSteps;
         private boolean slaveHasAnyFilterMatch;
 
         public ImpliedKeyHashOuterJoinLightRecordCursor(
@@ -948,6 +963,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             if (!isMapBuilt) {
                 final Record keyRecord = symbolTranslatingRecord != null ? symbolTranslatingRecord : slaveCursor.getRecord();
                 buildSlaveMap(keyRecord);
+                masterOnlyFilterGate.setBucketStats(slaveChain.size(), joinKeyMap.size());
                 isMapBuilt = true;
             }
 
@@ -955,6 +971,14 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 if (!isScanningUnmatchedSlave) {
                     while (slaveChainCursor.hasNext()) {
+                        if (masterOnlyJoinKeyFilters != null
+                                && !masterOnlyFilterGate.isActive()
+                                && phase2ChainSteps < ImpliedKeyFilterGate.CHAIN_STEP_RECHECK
+                                && ++phase2ChainSteps == ImpliedKeyFilterGate.CHAIN_STEP_RECHECK
+                                && canPruneCurrentMasterRow()
+                                && masterOnlyFilterGate.isRowDroppedOnLongChain(masterOnlyJoinKeyFilters, record)) {
+                            break;
+                        }
                         slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                         if (isMasterOnlyFilter || filter.getBool(record)) {
                             if (isPreservingSlave && isCurrentMasterKeyNull) {
@@ -978,10 +1002,22 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
             if (!isScanningUnmatchedSlave) {
                 assert masterNullKeyColIndices != null && masterNullKeyColTypes != null;
+                if (isPreservingSlave && masterOnlyJoinKeyFilters != null && !isMasterNullChecked) {
+                    isMasterNullChecked = true;
+                    record.hasMaster(false);
+                    record.hasSlave(false);
+                    isPhase3PrunedByMasterNull = !ImpliedKeyFilterGate.matchesAll(masterOnlyJoinKeyFilters, record);
+                }
                 while (masterCursor.hasNext()) {
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     hasAnyMasterRow = true;
                     record.hasMaster(true);
+
+                    if (masterOnlyJoinKeyFilters != null
+                            && (!isPreservingSlave || isPhase3PrunedByMasterNull)
+                            && masterOnlyFilterGate.isRowDropped(masterOnlyJoinKeyFilters, record)) {
+                        continue;
+                    }
 
                     boolean masterOnlyPassed = true;
                     if (isMasterOnlyFilter) {
@@ -1001,8 +1037,15 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                     );
                     if (!isCurrentMasterKeyNull) {
                         hasAnyNonNullMasterRow = true;
+                        if (isPreservingSlave
+                                && !isPhase3PrunedByMasterNull
+                                && masterOnlyJoinKeyFilters != null
+                                && masterOnlyFilterGate.isRowDropped(masterOnlyJoinKeyFilters, record)) {
+                            continue;
+                        }
                     }
                     int skippedChainHead = LongChain.CHAIN_END;
+                    boolean masterDroppedInChain = false;
                     if (masterOnlyPassed) {
                         MapKey key = joinKeyMap.withKey();
                         key.put(masterRecord, masterKeySink);
@@ -1013,8 +1056,18 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                                 skippedChainHead = chainHead;
                             }
                             slaveChainCursor = slaveChain.getCursor(chainHead);
+                            phase2ChainSteps = 0;
                             record.hasSlave(true);
                             while (slaveChainCursor.hasNext()) {
+                                if (masterOnlyJoinKeyFilters != null
+                                        && !masterOnlyFilterGate.isActive()
+                                        && phase2ChainSteps < ImpliedKeyFilterGate.CHAIN_STEP_RECHECK
+                                        && ++phase2ChainSteps == ImpliedKeyFilterGate.CHAIN_STEP_RECHECK
+                                        && canPruneCurrentMasterRow()
+                                        && masterOnlyFilterGate.isRowDroppedOnLongChain(masterOnlyJoinKeyFilters, record)) {
+                                    masterDroppedInChain = true;
+                                    break;
+                                }
                                 slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                                 if (isMasterOnlyFilter || filter.getBool(record)) {
                                     if (isPreservingSlave && isCurrentMasterKeyNull) {
@@ -1027,14 +1080,17 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                         }
                     }
 
-                    if (isPreservingMaster && isCurrentMasterKeyNull && shouldEmitNullExtendedMaster(masterOnlyPassed, skippedChainHead)) {
+                    if (!masterDroppedInChain
+                            && isPreservingMaster
+                            && isCurrentMasterKeyNull
+                            && shouldEmitNullExtendedMaster(masterOnlyPassed, skippedChainHead)) {
                         record.hasSlave(false);
                         return true;
                     }
                 }
             }
 
-            if (!isPreservingSlave) {
+            if (!isPreservingSlave || isPhase3PrunedByMasterNull) {
                 return false;
             }
             isScanningUnmatchedSlave = true;
@@ -1073,8 +1129,12 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             hasAnyNonNullMasterRow = false;
             masterHasAnyFilterMatch = false;
             isCurrentMasterKeyNull = false;
+            isMasterNullChecked = false;
+            isPhase3PrunedByMasterNull = false;
             isScanningUnmatchedSlave = false;
             isUnmatchedSlaveBucketProbed = false;
+            phase2ChainSteps = 0;
+            masterOnlyFilterGate.reset(masterOnlyJoinKeyFilters);
             record.hasMaster(true);
             record.hasSlave(true);
             if (matchIdsMap != null) {
@@ -1118,6 +1178,10 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             isSlaveEmpty = joinKeyMap.size() == 0;
         }
 
+        private boolean canPruneCurrentMasterRow() {
+            return !isPreservingSlave || isPhase3PrunedByMasterNull || !isCurrentMasterKeyNull;
+        }
+
         private void markSlaveMatched(Record matchedSlave) {
             assert matchIdsMap != null;
             MapKey keys = matchIdsMap.withKey();
@@ -1127,12 +1191,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
         private boolean matchesJoinKeyFilters() {
             assert joinKeyFilters != null;
-            for (int i = 0, n = joinKeyFilters.size(); i < n; i++) {
-                if (!joinKeyFilters.getQuick(i).hasMatch(record)) {
-                    return false;
-                }
-            }
-            return true;
+            return ImpliedKeyFilterGate.matchesAll(joinKeyFilters, record);
         }
 
         private boolean shouldEmitNullExtendedMaster(boolean masterOnlyPassed, int skippedChainHead) {
@@ -1160,19 +1219,15 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
             record.hasMaster(true);
             record.hasSlave(true);
-            final MapRecordCursor mapCursor = joinKeyMap.getCursor();
-            while (mapCursor.hasNext()) {
-                final int chainHead = mapCursor.getRecord().getValue().getInt(0);
-                if (chainHead == skippedChainHead) {
-                    continue;
-                }
-                final LongChain.Cursor chainCursor = slaveChain.getCursor(chainHead);
-                while (chainCursor.hasNext()) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                    slaveCursor.recordAt(slaveRecord, chainCursor.next());
-                    if (filter.getBool(record)) {
-                        return false;
-                    }
+            // Walk slaveChain in reverse insertion order (skipping the NULL-sentinel chain in O(1)
+            // memory) so multi-partition Parquet slaves visit each frame monotonically at most once
+            // instead of thrashing the decode cache bucket by bucket.
+            final LongChain.ReverseExcludingCursor revCursor = slaveChain.getReverseCursorExcluding(skippedChainHead);
+            while (revCursor.hasNext(circuitBreaker)) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                slaveCursor.recordAt(slaveRecord, revCursor.next());
+                if (filter.getBool(record)) {
+                    return false;
                 }
             }
             return true;
@@ -1255,8 +1310,12 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             hasAnyNonNullMasterRow = false;
             masterHasAnyFilterMatch = false;
             isCurrentMasterKeyNull = false;
+            isMasterNullChecked = false;
+            isPhase3PrunedByMasterNull = false;
             isScanningUnmatchedSlave = false;
             isUnmatchedSlaveBucketProbed = false;
+            phase2ChainSteps = 0;
+            masterOnlyFilterGate.reset(masterOnlyJoinKeyFilters);
             record.of(masterRecord, slaveRecord);
             record.hasMaster(true);
             record.hasSlave(true);
