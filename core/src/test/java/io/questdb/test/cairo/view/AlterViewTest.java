@@ -27,6 +27,7 @@ package io.questdb.test.cairo.view;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
@@ -174,15 +175,16 @@ public class AlterViewTest extends AbstractViewTest {
                 return super.openRW(name, opts);
             }
         };
-        // the engine pools a compiler under the default facade first, as a test that ran before this one does
+        // the engine pools a compiler under the default facade first, as a test that ran before this one does, and a
+        // compiler writes the definition through the facade it was built with, so ALTER VIEW runs on one of its own
         assertMemoryLeak(() -> createTableWithRows("x"));
         assertMemoryLeak(ff, () -> {
             execute("CREATE VIEW v AS (SELECT a FROM x)");
             drainWalAndViewQueues();
             final String viewSql = "SELECT a, a * 2 b FROM x";
             isWriteFailing.set(true);
-            try {
-                execute("ALTER VIEW v AS (" + viewSql + ")");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                execute(compiler, "ALTER VIEW v AS (" + viewSql + ")");
                 Assert.fail("expected the write of the definition to fail");
             } catch (SqlException e) {
                 Assert.fail("the storage error became an error in the statement: " + e.getFlyweightMessage());
