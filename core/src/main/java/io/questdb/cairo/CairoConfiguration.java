@@ -1326,6 +1326,13 @@ public interface CairoConfiguration {
 
     int getTableRegistryCompactionThreshold();
 
+    /**
+     * Maximum age, in milliseconds, of a partition size that {@code table_storage()} reuses: the longest a change the
+     * cache cannot see, such as an edit by an external tool, stays unreported. 0 or less disables the cache. Reloadable,
+     * and a new value applies to the sizes cached before it.
+     */
+    long getTableStorageCacheTTL();
+
     @NotNull
     TelemetryConfiguration getTelemetryConfiguration();
 
