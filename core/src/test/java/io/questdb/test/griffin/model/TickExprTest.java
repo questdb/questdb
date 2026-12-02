@@ -40,6 +40,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -8598,10 +8599,12 @@ public class TickExprTest {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long now = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
         final long start = timestampDriver.parseFloorLiteral("2024-01-02T09:00:00.000000Z");
-        final String nullUnit = ColumnType.isTimestampNano(timestampType.getTimestampType()) ? "n" : "u";
-        assertParseFails("[$now - 1h];" + durationToNull(start), now, IntervalUtils.TICK_CHECK_ALL, 7, "Invalid duration unit: " + nullUnit);
-        assertParseFails("$now;" + durationToNull(now), now, IntervalUtils.TICK_CHECK_ALL, 7, "Invalid duration unit: " + nullUnit);
-        assertParseFails("[1970-01-01];" + durationToNull(0), now, IntervalUtils.TICK_CHECK_ALL, 7, "Invalid duration unit: " + nullUnit);
+        final String expectedTsError = ColumnType.isTimestampNano(timestampType.getTimestampType())
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        assertParseFails("[$now - 1h];" + durationToNull(start), now, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+        assertParseFails("$now;" + durationToNull(now), now, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+        assertParseFails("[1970-01-01];" + durationToNull(0), now, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
         final String[] durations = {
                 "", "1h", "1h30m", "+1h", "-1h", "1_000h", "0h", "2147483647y", "-2147483648h", "1u", "1T", "1s", "1m",
                 "1d", "1w", "1M", "1y", "1n", "1000n", "1h".repeat(100_000), durationToNull(start), durationToNull(now),
@@ -14085,6 +14088,333 @@ public class TickExprTest {
             // Cross-epoch business-day shift (90,000bd = 126,000d > Long.MAX_VALUE / DAY_NANOS) from 2026 lands in 1681.
             final long crossEpochBd = DateExpressionEvaluator.evaluate(timestampDriver, "$today - 90000bd", 0, "$today - 90000bd".length(), nowEarlyUtc, 0);
             Assert.assertEquals(1681, timestampDriver.getYear(crossEpochBd));
+        }
+    }
+
+    @Test
+    public void testDurationOverflowFailsActionablyAndPreservesJitBounds() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long dayDuration = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+        final long minFullDayStart = -maxDayStart;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long dec2 = timestampDriver.parseFloorLiteral("2026-12-02T12:00:00.000000Z");
+        final long dec2Day = timestampDriver.startOfDay(dec2, 0);
+        final long daysToMinFull = (dec2Day / dayDuration) - (minFullDayStart / dayDuration);
+        final long daysToMaxFull = (maxFullDayStart / dayDuration) - (dec2Day / dayDuration);
+        final String expectedTsError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+
+        // 1. Wrapping single-part durations near minFullDayStart / maxFullDayStart (including the
+        //    Australia/Sydney 2262 DST fall-back wrap on TIMESTAMP_NS and the -281d wrap on TIMESTAMP),
+        //    whole-day durations, day ranges, bound-only per-slot timezone lists, and $now durations.
+        //    On TIMESTAMP_NS all valid years are 4-digit (1677..2262), so both parser and compiled IR
+        //    report the exact timestamp-range overflow error; on TIMESTAMP (micros), 6-digit boundary
+        //    years (-290308 / 294247) run directly in compiled IR while 4-digit year expressions test
+        //    both parser and compiled IR identically.
+        final String[] bothPathOverflowExprs = isNano
+                ? new String[]{
+                "$today - " + daysToMinFull + "dT03:15@Australia/Sydney;-7d",
+                "$today - " + daysToMinFull + "d@Australia/Sydney;-24h",
+                "$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d;-7d",
+                "[$today - " + daysToMinFull + "d]T[03:15@Australia/Sydney,04:00@UTC];-7d",
+                "$today - 349yT03:15@Australia/Sydney;-78d",
+                "$today + " + daysToMaxFull + "dT23:50@Australia/Sydney;1d",
+                "$todayT00:30@America/New_York;3000M-3000M-3470M3470M",
+                "$todayT22:30@America/Sao_Paulo;250y-250y-290y290y",
+                "$todayT00:30@America/New_York;300y-300y",
+                "$now@Europe/London;213504d"
+        }
+                : new String[]{
+                "[$today]T[18:00@Australia/Sydney,04:00@UTC];-3600000M",
+                "$todayT00:30@America/New_York;3600000M-3600000M",
+                "$today..$today + 1d;2147483647d",
+                "$now@Europe/London;2147483647d"
+        };
+        for (String expr : bothPathOverflowExprs) {
+            assertDateExprOverflowFails(expr, dec2, expectedTsError);
+        }
+        if (!isNano) {
+            for (String expr : new String[]{
+                    "$today - " + daysToMinFull + "dT18:00@Australia/Sydney;-281d",
+                    "$today - " + daysToMinFull + "d@Australia/Sydney;-8h",
+                    "$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d;-7d",
+                    "$today + " + daysToMaxFull + "dT23:50@Australia/Sydney;1d"
+            }) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                        timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+                    try {
+                        compiled.validate(dec2);
+                        Assert.fail("validate should fail: " + expr);
+                    } catch (SqlException e) {
+                        TestUtils.assertEquals(expr, expectedTsError, e.getFlyweightMessage());
+                        Assert.assertEquals(expr, 7, e.getPosition());
+                    }
+                    out.clear();
+                    out.add(11L, 22L);
+                    try {
+                        compiled.evaluate(out, dec2);
+                        Assert.fail("evaluate should fail: " + expr);
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals(expr, expectedTsError, e.getFlyweightMessage());
+                        Assert.assertEquals(expr, 7, e.getPosition());
+                    }
+                    Assert.assertEquals(expr, 2, out.size());
+                    Assert.assertEquals(11L, out.getQuick(0));
+                    Assert.assertEquals(22L, out.getQuick(1));
+                }
+            }
+        }
+
+        // 2. Durations that overflow at 1970-01-01 still get a safe JIT upper bound of 3, so a
+        //    runtime date where the duration stays in range (e.g. 1960 for +300y-300y on NANO)
+        //    never exceeds getMaxIntervalCount(). Non-overflowing point/sub-second durations also
+        //    evaluate and bound accurately across both TIMESTAMP and TIMESTAMP_NS.
+        assertMaxIntervalCount("$now@Europe/London;1h", 10, 2);
+        assertMaxIntervalCount("$now@Europe/London;400d", 10, 3);
+        assertMaxIntervalCount("$now@Europe/London;-400d", 10, 3);
+        assertParseFails("2025-01-24;1x", dec2, IntervalUtils.TICK_CHECK_ALL, 7, "Invalid duration unit: x");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now;1h", 0, "$now;1h".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2, out.getQuick(0));
+            Assert.assertEquals(dec2 + timestampDriver.fromHours(1) - 1, out.getQuick(1));
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today;1000n1000u1T1s1m1w", 0, "$today;1000n1000u1T1s1m1w".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            final long expectedDelta = timestampDriver.fromMicros(1001)
+                    + timestampDriver.fromMillis(1)
+                    + timestampDriver.fromSeconds(1)
+                    + timestampDriver.fromMinutes(1)
+                    + timestampDriver.fromWeeks(1);
+            Assert.assertEquals(dec2Day, out.getQuick(0));
+            Assert.assertEquals(dec2Day + expectedDelta - 1, out.getQuick(1));
+        }
+        // Adding a calendar month starting inside minYear (base < nextMinYearStart) preserves exact date/time.
+        final String minYearPlusMonth = "$today - " + daysToMinFull + "d;1M";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, minYearPlusMonth, 0, minYearPlusMonth.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(minFullDayStart, out.getQuick(0));
+            Assert.assertEquals(minFullDayStart + timestampDriver.fromDays(isNano ? 30 : 31) - 1, out.getQuick(1));
+        }
+        if (isNano) {
+            final String cancel300y = "$todayT00:30@America/New_York;300y-300y";
+            assertMaxIntervalCount(cancel300y, 10, 3);
+            final long now1960 = timestampDriver.parseFloorLiteral("1960-10-30T12:00:00.000000Z");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, cancel300y, 0, cancel300y.length(), 0)) {
+                out.clear();
+                compiled.evaluate(out, now1960);
+                Assert.assertEquals(0, out.size());
+            }
+            assertMaxIntervalCount("$now@Europe/London;213504d", 10, 3);
+            // Static date literals with overflowing durations also fail cleanly without wrapping.
+            assertParseFails("1678-01-01T03:15@Australia/Sydney;-110d", dec2, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+            assertParseFails("2262-04-10T23:50@Australia/Sydney;1d", dec2, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+            assertParseFails("2026-08-30T00:30@America/New_York;3000M-3000M-3470M3470M", dec2, IntervalUtils.TICK_CHECK_ALL, 7, expectedTsError);
+            // Calendar addition landing inside minYear (1677) without overflowing must preserve
+            // time-of-day exactly instead of clamping via Nanos.yearNanos(1677).
+            final String in1677 = "$todayT03:15@Australia/Sydney;-349y";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, in1677, 0, in1677.length(), 0)) {
+                Assert.assertEquals(3, compiled.getMaxIntervalCount(10));
+                out.clear();
+                compiled.evaluate(out, dec2);
+                Assert.assertEquals(2, out.size());
+                final long expectedStart = DateExpressionEvaluator.evaluate(timestampDriver, "$today - 349y", 0, 13, dec2, 0)
+                        + timestampDriver.fromHours(3) + timestampDriver.fromMinutes(15);
+                final long expectedEnd = dec2Day + timestampDriver.fromHours(3) + timestampDriver.fromMinutes(15) - 1;
+                final LongList expected = new LongList();
+                expected.add(expectedStart, expectedEnd);
+                final TimeZoneRules sydney = configuration.getDefaultDateLocale().getZoneRules(
+                        Numbers.decodeLowInt(configuration.getDefaultDateLocale().matchZone("Australia/Sydney", 0, 16)),
+                        timestampDriver.getTZRuleResolution()
+                );
+                IntervalUtils.localIntervalsToUtc(sydney, expected, 0);
+                Assert.assertEquals(expected.getQuick(0), out.getQuick(0));
+                Assert.assertEquals(expected.getQuick(1), out.getQuick(1));
+            }
+        }
+    }
+
+    @Test
+    public void testFixedTimezoneOffsetClampsWithoutWrapping() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long dayDuration = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayDuration) * dayDuration;
+        final long minFullDayStart = -maxDayStart;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long dec2 = timestampDriver.parseFloorLiteral("2026-12-02T12:00:00.000000Z");
+        final long dec2Day = timestampDriver.startOfDay(dec2, 0);
+        final long daysToMinFull = (dec2Day / dayDuration) - (minFullDayStart / dayDuration);
+        final long daysToMaxFull = (maxFullDayStart / dayDuration) - (dec2Day / dayDuration);
+
+        // Choose an offset exceeding the margin below minFullDayStart / above maxFullDayStart+endOfDay
+        // (4.02h on MICRO, 23.79h on NANO).
+        final String posTz = isNano ? "+23:59" : "+05:00";
+        final String negTz = isNano ? "-23:59" : "-05:00";
+        final long posOffset = isNano
+                ? timestampDriver.fromHours(23) + timestampDriver.fromMinutes(59)
+                : timestampDriver.fromHours(5);
+
+        // 1. Contiguous 2-day range near minFullDayStart with positive numeric offset must clamp
+        //    Day 1 to Long.MIN_VALUE + 1 and merge with Day 2 into 1 interval (matching bound 1).
+        final String minRange = "$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d@" + posTz;
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, minRange, 0, minRange.length(), 0)) {
+            Assert.assertEquals(1, compiled.getMaxIntervalCount(10));
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(Long.MIN_VALUE + 1, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(minFullDayStart + dayDuration) - posOffset, out.getQuick(1));
+        }
+
+        // 2. Contiguous 2-day range near maxFullDayStart with negative numeric offset must clamp
+        //    Day 2 to Long.MAX_VALUE and merge with Day 1 into 1 interval (matching bound 1).
+        final String maxRange = "$today + " + (daysToMaxFull - 1) + "d..$today + " + daysToMaxFull + "d@" + negTz;
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, maxRange, 0, maxRange.length(), 0)) {
+            Assert.assertEquals(1, compiled.getMaxIntervalCount(10));
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals((maxFullDayStart - dayDuration) + posOffset, out.getQuick(0));
+            Assert.assertEquals(Long.MAX_VALUE, out.getQuick(1));
+        }
+
+        // 3. On TIMESTAMP_NS, verify parseTickExpr parity on 2262 (where Nanos.yearNanos does not
+        //    clamp) for both clamped ranges and intervals shifted completely past Long.MAX_VALUE.
+        if (isNano) {
+            out.clear();
+            parseTickExprWithNow(timestampDriver, maxRange, 0, maxRange.length(), 0, out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals((maxFullDayStart - dayDuration) + posOffset, out.getQuick(0));
+            Assert.assertEquals(Long.MAX_VALUE, out.getQuick(1));
+
+            out.clear();
+            parseTickExpr(timestampDriver, "2262-04-11T23:40:00@-01:00", 0, "2262-04-11T23:40:00@-01:00".length(), 0, out);
+            Assert.assertEquals(0, out.size());
+        }
+
+        // 4. Fixed-offset named zones (@Etc/GMT-5 == +05:00, @Etc/GMT+5 == -05:00) clamp identically
+        //    instead of dropping valid UTC timestamps on the boundary day.
+        if (!isNano) {
+            final String namedMinDay = "$today - " + daysToMinFull + "d@Etc/GMT-5";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, namedMinDay, 0, namedMinDay.length(), 0)) {
+                Assert.assertEquals(1, compiled.getMaxIntervalCount(10));
+                out.clear();
+                compiled.evaluate(out, dec2);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(Long.MIN_VALUE + 1, out.getQuick(0));
+                Assert.assertEquals(timestampDriver.endOfDay(minFullDayStart) - posOffset, out.getQuick(1));
+            }
+            final String namedMaxDay = "$today + " + daysToMaxFull + "d@Etc/GMT+5";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, namedMaxDay, 0, namedMaxDay.length(), 0)) {
+                Assert.assertEquals(1, compiled.getMaxIntervalCount(10));
+                out.clear();
+                compiled.evaluate(out, dec2);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(maxFullDayStart + posOffset, out.getQuick(0));
+                Assert.assertEquals(Long.MAX_VALUE, out.getQuick(1));
+            }
+        }
+
+        // 5. Point intervals shifted completely outside (Long.MIN_VALUE, Long.MAX_VALUE] drop to [].
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now@" + posTz, 0, ("$now@" + posTz).length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, Long.MIN_VALUE + 1_000L);
+            Assert.assertEquals(0, out.size());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now@" + negTz, 0, ("$now@" + negTz).length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, Long.MAX_VALUE - 1_000L);
+            Assert.assertEquals(0, out.size());
+        }
+        // Empty 0-duration intervals at boundaries with wrapping numeric offsets drop cleanly,
+        // while non-wrapping empty intervals preserve their shifted bounds under numeric offsets
+        // and drop under fixed-offset named zones (@UTC / @Etc/GMT*).
+        final String zeroAtMin = "$today - " + daysToMinFull + "d@" + posTz + ";0s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, zeroAtMin, 0, zeroAtMin.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
+        }
+        final String zeroAtMax = "$today + " + daysToMaxFull + "dT23:59@" + negTz + ";0s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, zeroAtMax, 0, zeroAtMax.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
+        }
+        final String zeroNormalPos = "$today@" + posTz + ";0s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, zeroNormalPos, 0, zeroNormalPos.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2Day - posOffset, out.getQuick(0));
+            Assert.assertEquals(dec2Day - 1 - posOffset, out.getQuick(1));
+        }
+        final String zeroNormalNeg = "$today@" + negTz + ";0s";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, zeroNormalNeg, 0, zeroNormalNeg.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2Day + posOffset, out.getQuick(0));
+            Assert.assertEquals(dec2Day - 1 + posOffset, out.getQuick(1));
+        }
+        // Zero numeric offset (+00:00), zero named offset (@UTC), and day-filtered empty lists.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@+00:00", 0, "$today@+00:00".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2Day, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(dec2Day), out.getQuick(1));
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@UTC", 0, "$today@UTC".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(dec2Day, out.getQuick(0));
+            Assert.assertEquals(timestampDriver.endOfDay(dec2Day), out.getQuick(1));
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@UTC;0s", 0, "$today@UTC;0s".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@" + posTz + "#Sun", 0, ("$today@" + posTz + "#Sun").length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$today@UTC#Sun", 0, "$today@UTC#Sun".length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, dec2);
+            Assert.assertEquals(0, out.size());
         }
     }
 

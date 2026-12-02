@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TickCalendarServiceFactory;
@@ -43,6 +44,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.cairo.TestTickCalendarService;
@@ -3171,6 +3173,96 @@ public class CompiledFilterTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .returns(expectedWithNull);
             assertSqlRunWithJit(query);
+        });
+    }
+
+    @Test
+    public void testDateVariableDurationOverflowAndNumericOffsetClampAcrossJitModes() throws Exception {
+        // Duration overflow must fail with an actionable range error (never a JIT bound mismatch)
+        // across all JIT modes, including cached plans re-evaluated at a later clock value, and
+        // boundary numeric timezone offsets on contiguous ranges must clamp and merge into 1 interval.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_ns (ts TIMESTAMP, tn TIMESTAMP_NS, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_ns VALUES ('2026-12-02T00:00:00.000000Z', '2026-12-02T00:00:00.000000000Z', 1)");
+            execute("CREATE TABLE t_us (ts TIMESTAMP, tm TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_us VALUES ('2026-12-02T00:00:00.000000Z', '2026-12-02T00:00:00.000000Z', 1)");
+            execute("INSERT INTO t_us VALUES ('2026-12-02T00:00:01.000000Z', -9223372036854775807L::TIMESTAMP, 2)");
+            execute("INSERT INTO t_us VALUES ('2026-12-02T00:00:02.000000Z', 9223372036854775807L::TIMESTAMP, 3)");
+
+            final long dec2 = MicrosFormatUtils.parseTimestamp("2026-12-02T12:00:00.000000Z");
+            final long dec10 = MicrosFormatUtils.parseTimestamp("2026-12-10T12:00:00.000000Z");
+            final String expectedNsErr = "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]";
+            final int[] jitModes = {
+                    SqlJitMode.JIT_MODE_ENABLED,
+                    SqlJitMode.JIT_MODE_FORCE_SCALAR,
+                    SqlJitMode.JIT_MODE_DISABLED
+            };
+
+            try {
+                // 1. Fresh queries with overflowing durations fail at compile time in every JIT mode.
+                setCurrentMicros(dec2);
+                final String[] overflowSqls = {
+                        "SELECT k FROM t_ns WHERE tn IN '$today - 127540dT03:15@Australia/Sydney;-7d'",
+                        "SELECT count() FROM t_ns WHERE tn IN '$today - 127540dT03:15@Australia/Sydney;-7d'",
+                        "SELECT k FROM t_ns WHERE tn NOT IN '$today - 127540dT03:15@Australia/Sydney;-7d'",
+                        "SELECT k FROM t_ns WHERE tn IN '$today - 349yT03:15@Australia/Sydney;-78d'",
+                        "SELECT k FROM t_ns WHERE tn IN '[$today - 127540d]T[03:15@Australia/Sydney,04:00@UTC];-7d'",
+                        "SELECT k FROM t_ns WHERE tn IN '$todayT00:30@America/New_York;3000M-3000M-3470M3470M'"
+                };
+                for (String sql : overflowSqls) {
+                    for (int mode : jitModes) {
+                        sqlExecutionContext.setJitMode(mode);
+                        assertExceptionNoLeakCheck(sql, sql.indexOf("'$"), expectedNsErr);
+                    }
+                }
+
+                // 2. A JIT plan compiled on Dec 10 (where -127540d is 1677-09-30, so -7d -> 1677-09-23
+                //    is valid) and then re-opened at Dec 2 (where -7d overflows Long.MIN_VALUE) must
+                //    fail with the actionable timestamp range error, never a JIT bound mismatch.
+                final String cachedSql = "SELECT k FROM t_ns WHERE tn IN '$today - 127540dT03:15@Australia/Sydney;-7d'";
+                for (int mode : jitModes) {
+                    sqlExecutionContext.setJitMode(mode);
+                    setCurrentMicros(dec10);
+                    try (RecordCursorFactory factory = select(cachedSql)) {
+                        Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                        assertFactory(factory).withContext(sqlExecutionContext).returns("k\n");
+                        setCurrentMicros(dec2);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                // consume
+                            }
+                            Assert.fail("expected overflow at Dec 2 for jitMode=" + mode);
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), expectedNsErr);
+                        }
+                    }
+                }
+
+                // 3. Contiguous numeric-offset ranges near TIMESTAMP min/max clamp and merge into 1
+                //    interval cleanly across all JIT modes.
+                setCurrentMicros(dec2);
+                final long dayMicros = Micros.DAY_MICROS;
+                final long maxDayStart = (Long.MAX_VALUE / dayMicros) * dayMicros;
+                final long dec2Day = Micros.floorDD(dec2);
+                final long daysToMinFull = (dec2Day / dayMicros) - (-maxDayStart / dayMicros);
+                final long daysToMaxFull = ((maxDayStart - dayMicros) / dayMicros) - (dec2Day / dayMicros);
+
+                final String minRangeSql = "SELECT k FROM t_us WHERE tm IN '$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d@+05:00'";
+                final String maxRangeSql = "SELECT k FROM t_us WHERE tm IN '$today + " + (daysToMaxFull - 1) + "d..$today + " + daysToMaxFull + "d@-05:00'";
+                for (int mode : jitModes) {
+                    sqlExecutionContext.setJitMode(mode);
+                    assertQuery(minRangeSql).noLeakCheck().returns("k\n2\n");
+                    assertQuery(maxRangeSql).noLeakCheck().returns("k\n3\n");
+                    try (RecordCursorFactory fMin = select(minRangeSql);
+                         RecordCursorFactory fMax = select(maxRangeSql)) {
+                        Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED, fMin.usesCompiledFilter());
+                        Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED, fMax.usesCompiledFilter());
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                setCurrentMicros(-1);
+            }
         });
     }
 

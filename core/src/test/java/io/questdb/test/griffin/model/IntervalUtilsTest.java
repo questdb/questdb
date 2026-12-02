@@ -631,15 +631,32 @@ public class IntervalUtilsTest {
         expected.add(day + hour, Long.MAX_VALUE);
         TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
 
-        // Negative fixed offset via IANA named zone (Etc/GMT+5 is UTC-5).
+        // Negative fixed offset via IANA named zone (Etc/GMT+5 is UTC-5), including unbounded
+        // sentinels and upper-boundary clamping/dropping.
         final TimeZoneRules minusFive = new TimeZoneRulesMicros(ZoneId.of("Etc/GMT+5").getRules());
         Assert.assertTrue(minusFive.hasFixedOffset());
         intervals.clear();
         intervals.add(day, day + hour - 1);
+        intervals.add(Long.MIN_VALUE, day - 1);
+        intervals.add(day + 3 * hour, Long.MAX_VALUE);
+        intervals.add(Long.MAX_VALUE - 6 * hour, Long.MAX_VALUE - hour); // clamps end to Long.MAX_VALUE
+        intervals.add(Long.MAX_VALUE - 4 * hour, Long.MAX_VALUE - hour); // fully past Long.MAX_VALUE -> dropped
         IntervalUtils.localIntervalsToUtc(minusFive, intervals, 0);
-        Assert.assertEquals(2, intervals.size());
-        Assert.assertEquals(day + 5 * hour, intervals.getQuick(0));
-        Assert.assertEquals(day + 6 * hour - 1, intervals.getQuick(1));
+        expected.clear();
+        expected.add(day + 5 * hour, day + 6 * hour - 1);
+        expected.add(Long.MIN_VALUE, day + 5 * hour - 1);
+        expected.add(day + 8 * hour, Long.MAX_VALUE);
+        expected.add(Long.MAX_VALUE - hour, Long.MAX_VALUE);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+        // Positive fixed offset lower-boundary clamping and dropping.
+        intervals.clear();
+        intervals.add(Long.MIN_VALUE + hour, Long.MIN_VALUE + 3 * hour); // clamps start to Long.MIN_VALUE + 1
+        intervals.add(Long.MIN_VALUE + 1, Long.MIN_VALUE + hour); // fully before Long.MIN_VALUE + 1 -> dropped
+        IntervalUtils.localIntervalsToUtc(plusTwo, intervals, 0);
+        expected.clear();
+        expected.add(Long.MIN_VALUE + 1, Long.MIN_VALUE + hour);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
     }
 
     @Test

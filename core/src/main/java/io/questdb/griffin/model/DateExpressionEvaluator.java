@@ -66,12 +66,14 @@ public class DateExpressionEvaluator {
             "Date expression day is outside valid full-day TIMESTAMP range [-290308-12-22, 294247-01-09]";
     private static final int MICRO_MAX_YEAR = 294247;
     private static final int MICRO_MIN_YEAR = -290308;
+    private static final long MICRO_NEXT_MIN_YEAR_START = Micros.yearMicros(MICRO_MIN_YEAR + 1, false);
     private static final String MICRO_TIMESTAMP_RANGE_ERROR =
             "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
     private static final String NANO_FULL_DAY_RANGE_ERROR =
             "Date expression day is outside valid full-day TIMESTAMP_NS range [1677-09-22, 2262-04-10]";
     private static final int NANO_MAX_YEAR = 2262;
     private static final int NANO_MIN_YEAR = 1677;
+    private static final long NANO_NEXT_MIN_YEAR_START = Nanos.yearNanos(NANO_MIN_YEAR + 1, false);
     private static final String NANO_TIMESTAMP_RANGE_ERROR =
             "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]";
     private static final int SATURDAY = 6;
@@ -303,11 +305,26 @@ public class DateExpressionEvaluator {
         if (offsetValue == 0) {
             return base;
         }
+        final boolean isNano = ColumnType.isTimestampNano(driver.getTimestampType());
         return switch (normalizedUnit) {
-            case 'n' -> ColumnType.isTimestampNano(driver.getTimestampType())
+            case 'n' -> isNano
                     ? safeAddTicks(base, offsetValue)
                     : safeAddTicks(base, offsetValue / 1000L);
-            case 'u', 'T', 's', 'm', 'h', 'd', 'w' -> safeAddScaled(base, offsetValue, driver.add(0, normalizedUnit, 1));
+            case 'u' -> safeAddTicks(base, isNano ? offsetValue * Nanos.MICRO_NANOS : offsetValue);
+            case 'T' -> safeAddTicks(base, offsetValue * (isNano ? Nanos.MILLI_NANOS : Micros.MILLI_MICROS));
+            case 's' -> safeAddTicks(base, offsetValue * (isNano ? Nanos.SECOND_NANOS : Micros.SECOND_MICROS));
+            case 'm' -> isNano
+                    ? safeAddScaled(base, offsetValue, Nanos.MINUTE_NANOS, Long.MAX_VALUE / Nanos.MINUTE_NANOS)
+                    : safeAddTicks(base, offsetValue * Micros.MINUTE_MICROS);
+            case 'h' -> isNano
+                    ? safeAddScaled(base, offsetValue, Nanos.HOUR_NANOS, Long.MAX_VALUE / Nanos.HOUR_NANOS)
+                    : safeAddTicks(base, offsetValue * Micros.HOUR_MICROS);
+            case 'd' -> isNano
+                    ? safeAddScaled(base, offsetValue, Nanos.DAY_NANOS, Long.MAX_VALUE / Nanos.DAY_NANOS)
+                    : safeAddScaled(base, offsetValue, Micros.DAY_MICROS, Long.MAX_VALUE / Micros.DAY_MICROS);
+            case 'w' -> isNano
+                    ? safeAddScaled(base, offsetValue, Nanos.WEEK_NANOS, Long.MAX_VALUE / Nanos.WEEK_NANOS)
+                    : safeAddScaled(base, offsetValue, Micros.WEEK_MICROS, Long.MAX_VALUE / Micros.WEEK_MICROS);
             case 'M', 'y' -> safeAddCalendar(driver, base, normalizedUnit, offsetValue);
             default -> Numbers.LONG_NULL;
         };
@@ -370,7 +387,9 @@ public class DateExpressionEvaluator {
      * if the result overflows or underflows {@code (Long.MIN_VALUE, Long.MAX_VALUE]}.
      */
     static long safeAddDays(TimestampDriver driver, long timestamp, long days) {
-        return safeAddScaled(timestamp, days, driver.fromDays(1));
+        return ColumnType.isTimestampNano(driver.getTimestampType())
+                ? safeAddScaled(timestamp, days, Nanos.DAY_NANOS, Long.MAX_VALUE / Nanos.DAY_NANOS)
+                : safeAddScaled(timestamp, days, Micros.DAY_MICROS, Long.MAX_VALUE / Micros.DAY_MICROS);
     }
 
     static long safeAddTicks(long base, long delta) {
@@ -456,17 +475,14 @@ public class DateExpressionEvaluator {
         final boolean isNano = ColumnType.isTimestampNano(driver.getTimestampType());
         final int minYear = isNano ? NANO_MIN_YEAR : MICRO_MIN_YEAR;
         final int maxYear = isNano ? NANO_MAX_YEAR : MICRO_MAX_YEAR;
-        final long dayDuration = driver.fromDays(1);
-        final long nextMinYearStart = isNano
-                ? Nanos.yearNanos(minYear + 1, false)
-                : Micros.yearMicros(minYear + 1, false);
+        final long dayDuration = isNano ? Nanos.DAY_NANOS : Micros.DAY_MICROS;
+        final long nextMinYearStart = isNano ? NANO_NEXT_MIN_YEAR_START : MICRO_NEXT_MIN_YEAR_START;
 
         final int baseYear;
         final int baseMonth;
         final int baseDay;
         final long timeOfDay;
-        final boolean isBaseInMinYear = base < nextMinYearStart;
-        if (isBaseInMinYear) {
+        if (base < nextMinYearStart) {
             baseYear = minYear;
             final boolean minLeap = CommonUtils.isLeapYear(minYear);
             final long yearLen = (minLeap ? 366L : 365L) * dayDuration;
@@ -510,9 +526,6 @@ public class DateExpressionEvaluator {
         if (targetYear < minYear || targetYear > maxYear) {
             return Numbers.LONG_NULL;
         }
-        if (!isBaseInMinYear && targetYear > minYear && targetYear < maxYear) {
-            return driver.add(base, unit, offsetValue);
-        }
 
         final int ty = (int) targetYear;
         final boolean targetLeap = CommonUtils.isLeapYear(ty);
@@ -540,7 +553,7 @@ public class DateExpressionEvaluator {
      * Returns {@link Numbers#LONG_NULL} if the exact mathematical sum lies outside
      * {@code (Long.MIN_VALUE, Long.MAX_VALUE]}.
      */
-    private static long safeAddScaled(long base, long count, long unitTicks) {
+    private static long safeAddScaled(long base, long count, long unitTicks, long maxSingle) {
         if (base == Numbers.LONG_NULL) {
             return Numbers.LONG_NULL;
         }
@@ -550,7 +563,6 @@ public class DateExpressionEvaluator {
         if (count == Long.MIN_VALUE) {
             return Numbers.LONG_NULL;
         }
-        final long maxSingle = Long.MAX_VALUE / unitTicks;
         final long absCount = count < 0 ? -count : count;
         if (absCount <= maxSingle) {
             return safeAddTicks(base, count * unitTicks);

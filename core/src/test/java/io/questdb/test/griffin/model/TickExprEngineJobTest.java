@@ -1295,14 +1295,40 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                     engineJob.setNowAndFixClock(now, driver.getTimestampType());
                     user.setNowAndFixClock(now, driver.getTimestampType());
 
-                    for (String[] tc : new String[][]{
+                    final CairoConfiguration calendarConfig = tickCalendarConfiguration(256, 1024);
+                    final long tradingFriday = driver.parseFloorLiteral("2025-01-24T00:00:00.000000Z");
+                    final long daysToTradingFriday = (today - tradingFriday) / dayDuration;
+                    final long minFullDayStart = -maxDayStart;
+                    final long daysToMinFull = (today / dayDuration) - (minFullDayStart / dayDuration);
+                    final String[][] cases = isNano
+                            ? new String[][]{
                             {a1Range, expectedDayError},
                             {"[$today, " + a1Range + "]", expectedDayError},
                             {"[" + a1Range + "@UTC]", expectedDayError},
                             {"$today + 2147483647bd", expectedTsError},
-                            {"[$today, $today + 2147483647y]", expectedTsError}
-                    }) {
-                        try (CompiledTickExpression compiled = compile(driver, tc[0])) {
+                            {"[$today, $today + 2147483647y]", expectedTsError},
+                            {"$today - " + daysToMinFull + "dT03:15@Australia/Sydney;-7d", expectedTsError},
+                            {"[$today - " + daysToMinFull + "d]T[03:15@Australia/Sydney,04:00@UTC];-7d", expectedTsError},
+                            {"$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d;-7d", expectedTsError},
+                            {"$todayT00:30@America/New_York;3000M-3000M-3470M3470M", expectedTsError},
+                            {"$now@Europe/London;213504d", expectedTsError},
+                            {"$today - " + daysToTradingFriday + "d#XNYS;2147483647y", expectedTsError}
+                    }
+                            : new String[][]{
+                            {a1Range, expectedDayError},
+                            {"[$today, " + a1Range + "]", expectedDayError},
+                            {"[" + a1Range + "@UTC]", expectedDayError},
+                            {"$today + 2147483647bd", expectedTsError},
+                            {"[$today, $today + 2147483647y]", expectedTsError},
+                            {"$today - " + daysToMinFull + "dT18:00@Australia/Sydney;-281d", expectedTsError},
+                            {"[$today]T[18:00@Australia/Sydney,04:00@UTC];-3600000M", expectedTsError},
+                            {"$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d;-7d", expectedTsError},
+                            {"$now@Europe/London;2147483647d", expectedTsError},
+                            {"$today - " + daysToTradingFriday + "d#XNYS;2147483647y", expectedTsError}
+                    };
+                    for (String[] tc : cases) {
+                        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                                driver, calendarConfig, tc[0], 0, tc[0].length(), 0)) {
                             // Engine job (background job): lenient, preserves prior intervals
                             compiled.init(null, engineJob);
                             intervals.clear();

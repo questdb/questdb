@@ -30,12 +30,14 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
@@ -987,6 +989,143 @@ public class WalTickExprTest extends AbstractCairoTest {
             sb.append(TIMESTAMPS[i]).append('\t').append(values.charAt(i)).append('\n');
         }
         return sb.toString();
+    }
+
+    @Test
+    public void testParallelWalApplyDurationOverflowAndNumericOffsetClampNeverSuspends() throws Exception {
+        // When WAL apply runs with sharedQueryWorkerCount > 0 (as in ServerMain), UPDATE compiles
+        // JIT filters. Overflowing durations must fail at client compile time before WAL commit,
+        // and any already-sequenced / clock-shifted WAL UPDATE (including legacy segments and
+        // boundary numeric timezone ranges) must apply cleanly without suspending the WAL table.
+        assertMemoryLeak(() -> {
+            final long dec2 = MicrosFormatUtils.parseTimestamp("2026-12-02T12:00:00.000000Z");
+            final long dec10 = MicrosFormatUtils.parseTimestamp("2026-12-10T12:00:00.000000Z");
+            final String expectedNsErr = "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]";
+
+            try {
+                setCurrentMicros(dec2);
+                execute("CREATE TABLE wt_ns_empty (ts TIMESTAMP, tn TIMESTAMP_NS, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                drainWalQueueWithWorkers(2);
+                final TableToken emptyToken = engine.verifyTableName("wt_ns_empty");
+                final long emptyTxnBefore = engine.getTableSequencerAPI().lastTxn(emptyToken);
+
+                // 1. Fresh client UPDATEs with overflowing durations fail before WAL commit.
+                for (String expr : new String[]{
+                        "$today - 127540dT03:15@Australia/Sydney;-7d",
+                        "$today - 349yT03:15@Australia/Sydney;-78d",
+                        "[$today - 127540d]T[03:15@Australia/Sydney,04:00@UTC];-7d",
+                        "$todayT00:30@America/New_York;3000M-3000M-3470M3470M"
+                }) {
+                    final String sql = "UPDATE wt_ns_empty SET k = 1 WHERE tn IN '" + expr + "'";
+                    assertExceptionNoLeakCheck(sql, sql.indexOf("'$"), expectedNsErr);
+                }
+                Assert.assertEquals(emptyTxnBefore, engine.getTableSequencerAPI().lastTxn(emptyToken));
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(emptyToken));
+
+                // 2. Legacy / pre-sequenced WAL UPDATEs with overflowing durations (empty and
+                //    non-empty tables, IN and NOT IN, single-part wrap, bound-only, cancelling M)
+                //    apply cleanly under parallel JIT WAL apply without suspending the table.
+                writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 1 WHERE tn IN '$today - 127540dT03:15@Australia/Sydney;-7d'", "k");
+                writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 2 WHERE tn IN '[$today - 127540d]T[03:15@Australia/Sydney,04:00@UTC];-7d'", "k");
+                writeLegacyUpdate(emptyToken, "UPDATE wt_ns_empty SET k = 3 WHERE tn IN '$todayT00:30@America/New_York;3000M-3000M-3470M3470M'", "k");
+                drainWalQueueWithWorkers(2);
+                Assert.assertFalse("empty table suspended", engine.getTableSequencerAPI().isSuspended(emptyToken));
+                Assert.assertEquals(
+                        engine.getTableSequencerAPI().lastTxn(emptyToken),
+                        engine.getTableSequencerAPI().getTxnTracker(emptyToken).getWriterTxn()
+                );
+
+                // 3. Non-empty table: prepared UPDATE compiled when valid (Dec 10) and committed
+                //    at a clock where duration overflows (Dec 2) must evaluate leniently to empty
+                //    (IN updates 0 rows, NOT IN updates all non-NULL rows) without suspending.
+                execute("CREATE TABLE wt_ns_rows (ts TIMESTAMP, tn TIMESTAMP_NS, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO wt_ns_rows VALUES ('2026-12-02T00:00:00.000000Z', '2026-12-02T00:00:00.000000000Z', 1)");
+                execute("INSERT INTO wt_ns_rows VALUES ('2026-12-02T00:00:01.000000Z', NULL, 1)");
+                drainWalQueueWithWorkers(2);
+                final TableToken rowsToken = engine.verifyTableName("wt_ns_rows");
+
+                setCurrentMicros(dec10);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cqIn = compiler.compile(
+                            "UPDATE wt_ns_rows SET k = 9 WHERE tn IN '$today - 127540dT03:15@Australia/Sydney;-7d'",
+                            sqlExecutionContext
+                    );
+                    final CompiledQuery cqNotIn = compiler.compile(
+                            "UPDATE wt_ns_rows SET k = 5 WHERE tn NOT IN '$today - 127540dT03:15@Australia/Sydney;-7d'",
+                            sqlExecutionContext
+                    );
+                    setCurrentMicros(dec2);
+                    try (OperationFuture fut = cqIn.execute(null)) {
+                        fut.await();
+                    }
+                    try (OperationFuture fut = cqNotIn.execute(null)) {
+                        fut.await();
+                    }
+                }
+                drainWalQueueWithWorkers(2);
+                Assert.assertFalse("rows table suspended", engine.getTableSequencerAPI().isSuspended(rowsToken));
+                assertQuery("SELECT k FROM wt_ns_rows ORDER BY ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                k
+                                5
+                                5
+                                """);
+
+                // 4. Contiguous numeric-offset range near TIMESTAMP min on a WAL table applies
+                //    cleanly with parallel JIT workers and updates the boundary row.
+                setCurrentMicros(dec2);
+                execute("CREATE TABLE wt_us_tz (ts TIMESTAMP, tm TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO wt_us_tz VALUES ('2026-12-02T00:00:00.000000Z', -9223372036854775807L::TIMESTAMP, 1)");
+                execute("INSERT INTO wt_us_tz VALUES ('2026-12-02T00:00:01.000000Z', '2026-12-02T00:00:00.000000Z', 1)");
+                drainWalQueueWithWorkers(2);
+                final TableToken tzToken = engine.verifyTableName("wt_us_tz");
+
+                final long dayMicros = Micros.DAY_MICROS;
+                final long maxDayStart = (Long.MAX_VALUE / dayMicros) * dayMicros;
+                final long daysToMinFull = (Micros.floorDD(dec2) / dayMicros) - (-maxDayStart / dayMicros);
+                update("UPDATE wt_us_tz SET k = 7 WHERE tm IN '$today - " + daysToMinFull + "d..$today - " + (daysToMinFull - 1) + "d@+05:00'");
+                drainWalQueueWithWorkers(2);
+                Assert.assertFalse("tz table suspended", engine.getTableSequencerAPI().isSuspended(tzToken));
+                assertQuery("SELECT k FROM wt_us_tz ORDER BY ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                k
+                                7
+                                1
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    private void drainWalQueueWithWorkers(int sharedQueryWorkerCount) {
+        try (ApplyWal2TableJob walApplyJob = new ApplyWal2TableJob(engine, sharedQueryWorkerCount)) {
+            while (walApplyJob.run()) {
+                // drain all
+            }
+        }
+    }
+
+    private void writeLegacyUpdate(TableToken token, String sql, String updatedColumn) {
+        try (
+                TableRecordMetadata metadata = sqlExecutionContext.getMetadataForWrite(token);
+                WalWriter writer = engine.getWalWriter(token);
+                UpdateOperation operation = new UpdateOperation(
+                        token,
+                        metadata.getTableId(),
+                        metadata.getMetadataVersion(),
+                        0,
+                        new ObjList<>(updatedColumn)
+                )
+        ) {
+            operation.withSqlStatement(sql);
+            operation.withContext(sqlExecutionContext);
+            writer.apply(operation);
+        }
     }
 
     private void assertApplied(TableToken token, String values) throws Exception {

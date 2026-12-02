@@ -1910,9 +1910,12 @@ public final class IntervalUtils {
             } catch (NumericException e) {
                 throw SqlException.$(position, "Duration not a number: ").put(seq, numStart, i);
             }
-            timestamp = timestampDriver.add(timestamp, c, period);
-            if (timestamp == Numbers.LONG_NULL) {
+            if (timestampDriver.add(0, c, 1) == Numbers.LONG_NULL) {
                 throw SqlException.$(position, "Invalid duration unit: ").put(c);
+            }
+            timestamp = DateExpressionEvaluator.safeAdd(timestampDriver, timestamp, c, period);
+            if (timestamp == Numbers.LONG_NULL) {
+                throw SqlException.$(position, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
             }
             numStart = i + 1;
         }
@@ -2293,8 +2296,6 @@ public final class IntervalUtils {
             int tzHi,
             int position
     ) throws SqlException {
-        int currentSize = out.size();
-
         // Pre-parse timezone once outside the loop to avoid repeated parsing
         long numericOffset;
         TimeZoneRules tzRules;
@@ -2305,17 +2306,7 @@ public final class IntervalUtils {
             if (l != Long.MIN_VALUE) {
                 // Numeric offset - convert minutes to timestamp units
                 numericOffset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
-                // Numeric offset - simple subtraction loop
-                for (int i = outSizeBeforeConversion; i < currentSize; i += 2) {
-                    final long lo = out.getQuick(i);
-                    final long hi = out.getQuick(i + 1);
-                    if (lo != Long.MIN_VALUE) {
-                        out.setQuick(i, lo - numericOffset);
-                    }
-                    if (hi != Long.MAX_VALUE) {
-                        out.setQuick(i + 1, hi - numericOffset);
-                    }
-                }
+                applyFixedOffsetToUtc(numericOffset, out, outSizeBeforeConversion, false);
             } else {
                 // Named timezone - get timezone rules
                 tzRules = dateLocale.getZoneRules(
@@ -6313,8 +6304,21 @@ public final class IntervalUtils {
             int index = out.size();
             timestampDriver.parseInterval(seq, lo, p, operation, out);
             long low = decodeIntervalLo(out, index);
-            long endExclusive = addDuration(timestampDriver, low, seq, p + 1, lim, position);
-            if (!isDurationAfterCalendar) {
+            if (isDurationAfterCalendar) {
+                try {
+                    validateDuration(timestampDriver, seq, p + 1, lim, position);
+                } catch (SqlException e) {
+                    out.setPos(index);
+                    throw e;
+                }
+            } else {
+                long endExclusive;
+                try {
+                    endExclusive = addDuration(timestampDriver, low, seq, p + 1, lim, position);
+                } catch (SqlException e) {
+                    out.setPos(index);
+                    throw e;
+                }
                 long intervalLo = resolveDurationLo(low, endExclusive);
                 long intervalHi = resolveDurationHi(low, endExclusive);
                 replaceHiLoInterval(intervalLo, intervalHi, operation, out);
@@ -6325,10 +6329,11 @@ public final class IntervalUtils {
         }
         try {
             long loMicros = timestampDriver.parseAnyFormat(seq, lo, p);
-            long endExclusive = addDuration(timestampDriver, loMicros, seq, p + 1, lim, position);
             if (isDurationAfterCalendar) {
+                validateDuration(timestampDriver, seq, p + 1, lim, position);
                 encodeInterval(loMicros, loMicros, operation, out);
             } else {
+                long endExclusive = addDuration(timestampDriver, loMicros, seq, p + 1, lim, position);
                 long intervalLo = resolveDurationLo(loMicros, endExclusive);
                 long intervalHi = resolveDurationHi(loMicros, endExclusive);
                 encodeInterval(intervalLo, intervalHi, operation, out);
@@ -7063,28 +7068,59 @@ public final class IntervalUtils {
         return lo1 < lo2 || (lo1 == lo2 && hi1 < hi2);
     }
 
+    static void applyFixedOffsetToUtc(long offset, LongList intervals, int startIndex, boolean dropEmpty) {
+        assert offset != Long.MIN_VALUE;
+        final int size = intervals.size();
+        if (size <= startIndex) {
+            return;
+        }
+        if (offset == 0 && !dropEmpty) {
+            return;
+        }
+        int writeIndex = startIndex;
+        for (int i = startIndex; i < size; i += 2) {
+            final long lo = intervals.getQuick(i);
+            final long hi = intervals.getQuick(i + 1);
+            if (lo > hi) {
+                if (!dropEmpty && (offset > 0 ? hi >= Long.MIN_VALUE + 1 + offset : lo <= Long.MAX_VALUE + offset)) {
+                    intervals.setQuick(writeIndex++, lo - offset);
+                    intervals.setQuick(writeIndex++, hi - offset);
+                }
+                continue;
+            }
+            final long start;
+            final long end;
+            if (offset > 0) {
+                final long minValidLocal = Long.MIN_VALUE + 1 + offset;
+                if (hi < minValidLocal) {
+                    continue;
+                }
+                start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : (lo < minValidLocal ? Long.MIN_VALUE + 1 : lo - offset);
+                end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : hi - offset;
+            } else if (offset < 0) {
+                final long maxValidLocal = Long.MAX_VALUE + offset;
+                if (lo > maxValidLocal) {
+                    continue;
+                }
+                start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : lo - offset;
+                end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : (hi > maxValidLocal ? Long.MAX_VALUE : hi - offset);
+            } else {
+                start = lo;
+                end = hi;
+            }
+            intervals.setQuick(writeIndex++, start);
+            intervals.setQuick(writeIndex++, end);
+        }
+        intervals.setPos(writeIndex);
+    }
+
     static void localIntervalsToUtc(TimeZoneRules tzRules, LongList intervals, int startIndex, @Nullable long[] nextDstCache) {
         final int size = intervals.size();
         if (size <= startIndex) {
             return;
         }
         if (tzRules.hasFixedOffset()) {
-            final long offset = tzRules.getOffset(0);
-            int writeIndex = startIndex;
-            for (int i = startIndex; i < size; i += 2) {
-                final long lo = intervals.getQuick(i);
-                final long hi = intervals.getQuick(i + 1);
-                if (lo > hi) {
-                    continue;
-                }
-                final long start = lo == Long.MIN_VALUE ? Long.MIN_VALUE : lo - offset;
-                final long end = hi == Long.MAX_VALUE ? Long.MAX_VALUE : hi - offset;
-                if (start <= end) {
-                    intervals.setQuick(writeIndex++, start);
-                    intervals.setQuick(writeIndex++, end);
-                }
-            }
-            intervals.setPos(writeIndex);
+            applyFixedOffsetToUtc(tzRules.getOffset(0), intervals, startIndex, true);
             return;
         }
         // Every instant in [nextTransitionFrom, nextTransition) has offset cachedOffset and the

@@ -304,9 +304,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             @Nullable long[] nextDstCache
     ) {
         if (numericTzOffset != Long.MIN_VALUE) {
-            for (int i = startIndex, size = out.size(); i < size; i++) {
-                out.setQuick(i, out.getQuick(i) - numericTzOffset);
-            }
+            IntervalUtils.applyFixedOffsetToUtc(numericTzOffset, out, startIndex, false);
         } else if (tzRules != null) {
             IntervalUtils.localIntervalsToUtc(tzRules, out, startIndex, nextDstCache);
         }
@@ -535,8 +533,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // them before it intersects them.
         if (exchangeSchedule != null) {
             IntervalUtils.applyTickCalendarFilter(timestampDriver, exchangeSchedule, outIntervals, outStart);
-            if (hasDurationWithExchange) {
-                applyDurationToAllIntervals(outIntervals, outStart);
+            if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart)) {
+                return;
             }
         }
 
@@ -941,7 +939,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             long encoded = ir.getQuick(durationOff + i);
             char unit = (char) ((encoded >>> 32) & 0xFFFF);
             int value = (int) encoded;
-            result = timestampDriver.add(result, unit, value);
+            result = DateExpressionEvaluator.safeAdd(timestampDriver, result, unit, value);
+            if (result == Numbers.LONG_NULL) {
+                return Numbers.LONG_NULL;
+            }
         }
         return result;
     }
@@ -963,11 +964,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         out.setPos(writeIdx);
     }
 
-    private void applyDurationToAllIntervals(LongList out, int startIndex) {
+    private boolean applyDurationToAllIntervals(LongList out, int startIndex) {
         for (int i = startIndex + 1; i < out.size(); i += 2) {
             long hi = out.getQuick(i);
-            out.setQuick(i, applyDuration(hi));
+            long extendedHi = applyDuration(hi);
+            if (extendedHi == Numbers.LONG_NULL) {
+                return failTimestampOverflow(out, startIndex);
+            }
+            out.setQuick(i, extendedHi);
         }
+        return true;
     }
 
     /**
@@ -1041,6 +1047,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // repeat but the duration has fixed length no greater than the shortest gap between two clock
     // changes of the zone.
     private long countIntervals(long start, long end, TimeZoneRules rules) {
+        if (end == Numbers.LONG_NULL) {
+            return 3;
+        }
         final long year = timestampDriver.fromDays(366);
         if (end > start + year || end < start - year) {
             // the end of a longer duration can overflow on some date, which puts it at another time
@@ -1070,7 +1079,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
             final long end = applyDuration(0);
             final long year = timestampDriver.fromDays(366);
-            if (end > year || end < -year) {
+            if (end == Numbers.LONG_NULL || end > year || end < -year) {
                 // the end of a longer duration can overflow on some date
                 return 3;
             }
@@ -1091,7 +1100,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return true;
     }
 
-    private void emitDayInterval(long dayStart, LongList out) {
+    private boolean emitDayInterval(long dayStart, LongList out) {
         if (timeOverrideCount > 0) {
             for (int j = 0; j < timeOverrideCount; j++) {
                 long offset = ir.getQuick(toOff + j * 3);
@@ -1104,6 +1113,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 long hi;
                 if (durationPartCount > 0 && !hasDurationWithExchange) {
                     long endExclusive = applyDuration(anchor);
+                    if (endExclusive == Numbers.LONG_NULL) {
+                        return false;
+                    }
                     lo = IntervalUtils.resolveDurationLo(anchor, endExclusive);
                     hi = IntervalUtils.resolveDurationHi(anchor, endExclusive);
                 } else {
@@ -1113,6 +1125,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         } else if (durationPartCount > 0 && !hasDurationWithExchange) {
             long endExclusive = applyDuration(dayStart);
+            if (endExclusive == Numbers.LONG_NULL) {
+                return false;
+            }
             out.add(
                     IntervalUtils.resolveDurationLo(dayStart, endExclusive),
                     IntervalUtils.resolveDurationHi(dayStart, endExclusive)
@@ -1120,6 +1135,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         } else {
             out.add(dayStart, timestampDriver.endOfDay(dayStart));
         }
+        return true;
     }
 
     /**
@@ -1222,6 +1238,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     mergeThresholdSize,
                     mergeSize
             );
+            if (currentDay == Numbers.LONG_NULL) {
+                return -1;
+            }
             if (currentDay > endDay) {
                 break;
             }
@@ -1263,7 +1282,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 }
             }
             final int dayStart = out.size();
-            emitDayInterval(currentDay, out);
+            if (!emitDayInterval(currentDay, out)) {
+                failTimestampOverflow(out, outStart);
+                return Numbers.LONG_NULL;
+            }
             if (isClipped) {
                 IntervalUtils.clipIntervals(out, dayStart, clipLo, clipHi);
             }
@@ -1328,9 +1350,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, timestamp)) {
                 return failFullDayOverflow(out, outStart);
             }
-            emitDayInterval(timestamp, out);
+            if (!emitDayInterval(timestamp, out)) {
+                return failTimestampOverflow(out, outStart);
+            }
         } else if (durationPartCount > 0 && !hasDurationWithExchange) {
             long endExclusive = applyDuration(timestamp);
+            if (endExclusive == Numbers.LONG_NULL) {
+                return failTimestampOverflow(out, outStart);
+            }
             out.add(IntervalUtils.resolveDurationLo(timestamp, endExclusive),
                     IntervalUtils.resolveDurationHi(timestamp, endExclusive));
         } else {
@@ -1366,7 +1393,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         long hi = spanHi;
         if (durationPartCount > 0) {
             final long durBase = hasDurationWithExchange ? spanHi : spanLo;
-            final long durEnd = safeApplyDuration(durBase);
+            final long durEnd = applyDuration(durBase);
             if (durEnd == Numbers.LONG_NULL) {
                 return false;
             }
@@ -1561,8 +1588,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     checks
             );
         } catch (SqlException e) {
+            outIntervals.setPos(outStart);
             if (isLenient) {
-                outIntervals.setPos(outStart);
                 return;
             }
             throw CairoException.nonCritical().position(e.getPosition()).put(e.getFlyweightMessage());
@@ -1614,20 +1641,6 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 Numbers.decodeLowInt(zoneMatch),
                 timestampDriver.getTZRuleResolution()
         );
-    }
-
-    private long safeApplyDuration(long timestamp) {
-        long result = timestamp;
-        for (int i = 0; i < durationPartCount; i++) {
-            final long encoded = ir.getQuick(durationOff + i);
-            final char unit = (char) ((encoded >>> 32) & 0xFFFF);
-            final int value = (int) encoded;
-            result = DateExpressionEvaluator.safeAdd(timestampDriver, result, unit, value);
-            if (result == Numbers.LONG_NULL) {
-                return Numbers.LONG_NULL;
-            }
-        }
-        return result;
     }
 
     /**

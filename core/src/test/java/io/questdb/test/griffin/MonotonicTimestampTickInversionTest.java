@@ -674,7 +674,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                     // Parse-on-eval (ir == null) and IR lookahead overflows near timestamp limits keep residual filter
                     assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}) IN '$today#Sat'", true, parseMicros("2262-04-07T12:00:00.000000Z"), new long[]{parseMicros("2262-04-07T12:00:00.000000Z")});
                     assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}) IN '$today#Sat;1h;1d;2'", true, parseMicros("2262-04-07T12:00:00.000000Z"), new long[]{parseMicros("2262-04-07T12:00:00.000000Z")});
-                    assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}) IN '$today#Sat;1h;1d;2'", true, parseMicros("1677-09-22T00:00:00.000000Z"), new long[]{parseMicros("1677-09-22T00:00:00.000000Z")});
+                    assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}) IN '$today+1y#Sat;1h;1d;2'", true, parseMicros("1677-09-22T00:00:00.000000Z"), new long[]{parseMicros("1677-09-22T00:00:00.000000Z")});
 
                     // Partially-filtered non-empty lists (static or earlier element survives while overflowing dynamic element is dropped)
                     assertHeldFactoryAcrossClocks("dateadd('d', -86200, {ts}) IN '[2020-01-01, $today#workday]'", true, sunday, new long[]{sunday, monday});
@@ -1299,8 +1299,10 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                             ('2024-06-15T12:00:00.000000Z', '2024-06-15T12:00:00.000000Z', 2),
                             ('2025-06-15T12:00:00.000000Z', '2025-06-15T12:00:00.000000Z', 3)""");
                 final String[] microPredicates = {
-                        // Single-function default-TIMESTAMP trigger hitting exact Long.MIN_VALUE on 2026-12-02.
-                        "timestamp_floor('1h', {ts}, null, '00:00', 'Australia/Sydney') IN '$today-106772780d;-4h-54s-775T-808u'",
+                        // Single-function default-TIMESTAMP trigger hitting Long.MIN_VALUE + 1 on 2026-12-02.
+                        "timestamp_floor('1h', {ts}, null, '00:00', 'Australia/Sydney') IN '$today-106772780d;-4h-54s-775T-807u'",
+                        // Outer +1 shifts Long.MIN_VALUE + 1 to exact Long.MIN_VALUE (open lower bound) on 2026-12-02.
+                        "timestamp_floor('1h', {ts}, null, '00:00', 'Australia/Sydney') + 1 IN '$today-106772780d;-4h-54s-775T-807u'",
                         // Degenerate [MIN, MIN] and [MAX, MAX] boundary points across named-zone functions.
                         "timestamp_floor('1U', {ts}, null, '00:00', 'Australia/Sydney') + 14454775807 IN '$today-106772780dT00:00:00;-1u'",
                         "to_timezone({ts}, 'Australia/Sydney') + 14454775807 IN '$today-106772780dT00:00:00;-1u'",
@@ -1316,7 +1318,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 // A cached factory compiled 5 days later (inside safe bounds -> EXACT) must fail
                 // closed instead of returning non-matching rows if re-executed on 2026-12-02.
                 final String easiestSql =
-                        "SELECT ts, v FROM t WHERE timestamp_floor('1h', ts, null, '00:00', 'Australia/Sydney') IN '$today-106772780d;-4h-54s-775T-808u'";
+                        "SELECT ts, v FROM t WHERE timestamp_floor('1h', ts, null, '00:00', 'Australia/Sydney') + 1 IN '$today-106772780d;-4h-54s-775T-807u'";
                 setCurrentMicros(parseMicros("2026-12-07T12:30:00.000000Z"));
                 try (RecordCursorFactory factory = select(easiestSql)) {
                     Assert.assertFalse(Chars.contains(getPlanSink(easiestSql).getSink(), "ilter"));

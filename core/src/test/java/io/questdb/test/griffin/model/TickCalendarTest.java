@@ -4129,6 +4129,53 @@ public class TickCalendarTest {
         Assert.assertEquals(intervalToString(driver, out1), intervalToString(driver, out2));
     }
 
+    @Test
+    public void testDurationOverflowAfterCalendarFailsActionably() throws SqlException {
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final boolean isNano = ColumnType.isTimestampNano(timestampType);
+            final String expectedErr = isNano
+                    ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                    : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+            final long friday = driver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+            final String expr = "$today#XNYS;2147483647y";
+            Assert.assertEquals("error: " + expectedErr, parseTickExpr(driver, expr, friday));
+            Assert.assertEquals("error: " + expectedErr, evaluateCompiledTickExpr(driver, expr, friday));
+            // Non-overflowing post-calendar duration, invalid post-calendar duration on a date
+            // variable, parseAnyFormat point-in-time with calendar, and calendar without duration.
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]", timestampType),
+                    evaluateCompiledTickExpr(driver, "$today#XNYS;1h", friday)
+            );
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, "$today#XNYS;1x", friday));
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z}]", timestampType),
+                    parseTickExpr(driver, "$todayT15:00:00Z#XNYS;1h", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T20:59:59.999999Z}]", timestampType),
+                    evaluateCompiledTickExpr(driver, "$today#XNYS", friday)
+            );
+            // Static dates (both interval and point-in-time parseAnyFormat paths) with calendar and
+            // valid, invalid, or overflowing durations.
+            Assert.assertEquals("error: " + expectedErr, parseTickExpr(driver, "2025-01-24#XNYS;2147483647y", friday));
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, "[2025-01-24]#XNYS;1x", friday));
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T00:00:00.000000Z, hi=2025-01-24T00:59:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, "2025-01-24;1h", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z}]", timestampType),
+                    parseTickExpr(driver, "[2025-01-24T15:00:00.000000Z]#XNYS;1h", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, "2025-01-24T15:00:00.000000Z;1h", friday)
+            );
+            Assert.assertEquals("error: " + expectedErr, parseTickExpr(driver, "2025-01-24T15:00:00.000000Z;2147483647y", friday));
+        }
+    }
+
     /**
      * Adds the extent of the time slot on the day: its hour, minute or second, or the point in time
      * of a time with a zone, such as 15:00:00Z, 15:00:00UTC or 15:00:00+01:00. A slot with a
