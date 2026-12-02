@@ -1859,6 +1859,139 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testIContainsAsciiStrLikeAndGeoWrappersScanFilterCost() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            execute("CREATE TABLE a_geo (id INT, c INT, v INT, s VARCHAR, str STRING, j VARCHAR, lat DOUBLE, lon DOUBLE, r DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO a_geo VALUES
+                    (1, 1, 100, 'AlphaNeedle12345_x', 'alpha_str_1', '{"lat":37.77,"lon":-122.42}', 37.77, -122.42, 10.0, '2024-01-05T01:00:00.000000Z'),
+                    (2, 2, 200, 'beta_other_value',   'beta_str_2',  '{"lat":10.0,"lon":10.0}',     10.0,  10.0,   10.0, '2024-01-05T02:00:00.000000Z'),
+                    (3, NULL, 300, NULL,               NULL,          NULL,                          NULL,  NULL,   NULL, '2024-01-05T03:00:00.000000Z'),
+                    (4, 1, 400, 'prefix_ALPHANEEDLE12345', 'alpha_4', '{"lat":37.78,"lon":-122.41}', 37.78, -122.41, 10.0, '2024-01-06T01:00:00.000000Z')
+                    """);
+
+            // 1. Complexity checks: ASCII VARCHAR ILIKE, STRING LIKE, and all 5 geo wrappers over json_extract
+            Assert.assertTrue(exprComplexityOn("a_geo", "s ILIKE '%alpha%'") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexityOn("a_geo", "s ILIKE '%alphaneedle12345%'") >= Function.COMPLEXITY_STRING_OP);
+            Assert.assertTrue(exprComplexityOn("a_geo", "str LIKE '%alpha%'") >= Function.COMPLEXITY_STRING_OP);
+            for (String expensiveGeo : new String[]{
+                    "geo_within_radius_latlon(json_extract(j, '$.lat')::double, json_extract(j, '$.lon')::double, 37.77, -122.42, 100000.0)",
+                    "within_box(json_extract(j, '$.lat')::double, json_extract(j, '$.lon')::double, 30.0, -130.0, 40.0, -110.0)",
+                    "within_box(json_extract(j, '$.lat')::double, json_extract(j, '$.lon')::double, lat - 1.0, lon - 1.0, lat + 1.0, lon + 1.0)",
+                    "within_radius(json_extract(j, '$.lat')::double, json_extract(j, '$.lon')::double, 37.77, -122.42, 10.0)",
+                    "within_radius(json_extract(j, '$.lat')::double, json_extract(j, '$.lon')::double, lat, lon, r)",
+            }) {
+                Assert.assertTrue(expensiveGeo, exprComplexityOn("a_geo", expensiveGeo) >= Function.COMPLEXITY_JSON);
+            }
+
+            // 2. Equi RIGHT JOIN with cheap sibling a.id > 0: drops expensive predicate and recovers Async JIT Filter
+            final String[] expensivePredicates = {
+                    "a.s ILIKE '%alpha%'",
+                    "a.s ILIKE '%alphaneedle12345%'",
+                    "a.str LIKE '%alpha%'",
+                    "geo_within_radius_latlon(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 37.77, -122.42, 100000.0)",
+                    "within_box(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 30.0, -130.0, 40.0, -110.0)",
+                    "within_box(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, a.lat - 1.0, a.lon - 1.0, a.lat + 1.0, a.lon + 1.0)",
+                    "within_radius(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 37.77, -122.42, 10.0)",
+                    "within_radius(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, a.lat, a.lon, a.r)",
+            };
+            for (String pred : expensivePredicates) {
+                final String sql = "SELECT a.id, b.k FROM a_geo a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND " + pred + " ORDER BY a.id, b.k";
+                sink.clear();
+                printSql(sql);
+                final String actual = sink.toString();
+                sink.clear();
+                printSql(sql.replaceFirst(" FROM a_geo a ", " FROM (SELECT * FROM a_geo LIMIT 1000000) a "));
+                Assert.assertEquals("Row mismatch for: " + sql, sink.toString(), actual);
+
+                final String below = planFrom(sql, "Hash Join Light");
+                Assert.assertTrue("Expected JIT scan filter on cheap sibling for: " + sql + '\n' + below,
+                        below.contains("Async JIT Filter") && below.contains("filter: 0<id"));
+                Assert.assertFalse("Expected expensive predicate pruned from scan for: " + sql + '\n' + below,
+                        below.contains("ilike") || below.contains("like") || below.contains("json_extract")
+                                || below.contains("within_box") || below.contains("within_radius")
+                                || below.contains("geo_within_radius_latlon"));
+            }
+
+            // 3. Plain-column geo wrappers and cheap arithmetic stay cheap on DIRECT scan (no additive false positive)
+            for (String cheapGeo : new String[]{
+                    "geo_within_radius_latlon(a.lat, a.lon, 37.77, -122.42, 100000.0)",
+                    "within_box(a.lat, a.lon, 30.0, -130.0, 40.0, -110.0)",
+                    "within_box(a.lat + 1.0, a.lon + 1.0, a.lat - 1.0, a.lon - 1.0, a.lat + 2.0, a.lon + 2.0)",
+                    "within_radius(a.lat, a.lon, 37.77, -122.42, 10.0)",
+                    "within_radius(a.lat, a.lon, a.lat, a.lon, a.r)",
+            }) {
+                final String sql = "SELECT a.id, b.k FROM a_geo a RIGHT JOIN b ON a.id = b.k WHERE " + cheapGeo + " ORDER BY a.id, b.k";
+                final String below = planFrom(sql, "Hash Join Light");
+                Assert.assertTrue("Expected plain-column geo predicate to stay on scan for: " + sql + '\n' + below,
+                        below.contains("Filter"));
+            }
+
+            // 4. Conditional Filter: expensive predicate is NOT duplicated onto scan below Hash Right Outer Join
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            for (String condPred : new String[]{
+                    "NOT (a.s ILIKE '%alphaneedle12345%')",
+                    "(geo_within_radius_latlon(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 37.77, -122.42, 100000.0) OR a.id IS NULL)",
+                    "(within_box(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 30.0, -130.0, 40.0, -110.0) OR a.id IS NULL)",
+                    "(within_radius(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 37.77, -122.42, 10.0) OR a.id IS NULL)",
+            }) {
+                final String sql = "SELECT a.id, b.k FROM a_geo a RIGHT JOIN b ON a.id = b.k WHERE a.c >= $1 AND " + condPred + " ORDER BY a.id, b.k";
+                sink.clear();
+                printSql(sql);
+                final String actual = sink.toString();
+                sink.clear();
+                printSql(sql.replaceFirst(" FROM a_geo a ", " FROM (SELECT * FROM a_geo LIMIT 1000000) a "));
+                Assert.assertEquals("Conditional row mismatch for: " + sql, sink.toString(), actual);
+
+                final String below = planFrom(sql, "Hash Right Outer Join Light");
+                Assert.assertTrue(below, below.contains("Conditional Filter"));
+                final int guardLineEnd = below.indexOf('\n', below.indexOf("Conditional Filter"));
+                Assert.assertTrue(below, guardLineEnd > 0);
+                final String belowConditional = below.substring(guardLineEnd);
+                Assert.assertTrue("Expected JIT filter on cheap c>=$0::int below Conditional Filter for: " + sql + '\n' + below,
+                        belowConditional.contains("Async JIT Filter") && belowConditional.contains("filter: c>=$0::int"));
+                Assert.assertFalse("Expensive predicate leaked into Conditional Filter scan for: " + sql + '\n' + below,
+                        belowConditional.contains("ilike") || belowConditional.contains("json_extract")
+                                || belowConditional.contains("within_box") || belowConditional.contains("within_radius")
+                                || belowConditional.contains("geo_within_radius_latlon"));
+            }
+
+            // 5. Chained non-equi + equi RIGHT JOIN: prefers cheap a.id > 0 over earlier expensive null-rejector
+            execute("CREATE TABLE d_geo (k INT)");
+            execute("INSERT INTO d_geo VALUES (1), (2), (NULL)");
+            for (String chainedPred : new String[]{
+                    "a.s ILIKE '%alphaneedle12345%'",
+                    "geo_within_radius_latlon(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 37.77, -122.42, 100000.0)",
+                    "within_box(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 30.0, -130.0, 40.0, -110.0)",
+            }) {
+                final String sql = "SELECT a.id, b.k, d.k FROM a_geo a RIGHT JOIN b ON a.v > b.v RIGHT JOIN d_geo d ON a.id = d.k"
+                        + " WHERE " + chainedPred + " AND a.id > 0 ORDER BY a.id, b.k, d.k";
+                sink.clear();
+                printSql(sql);
+                final String actual = sink.toString();
+                sink.clear();
+                printSql(sql.replaceFirst(" FROM a_geo a ", " FROM (SELECT * FROM a_geo LIMIT 1000000) a "));
+                Assert.assertEquals("Chained row mismatch for: " + sql, sink.toString(), actual);
+
+                final String plan = explainPlan(sql);
+                final String marker = chainedPred.contains("ILIKE")
+                        ? "ilike"
+                        : chainedPred.contains("geo_within_radius_latlon")
+                        ? "geo_within_radius_latlon"
+                        : "within_box";
+                Assert.assertEquals("Expected single evaluation in outermost filter for: " + sql + '\n' + plan,
+                        1, countOccurrences(plan, marker));
+                final String below = planFrom(sql, "Hash Join Light");
+                Assert.assertTrue("Expected cheap 0<a.id chosen for intermediate filter: " + below, below.contains("filter: 0<a.id"));
+                Assert.assertFalse("Expected expensive predicate absent below Hash Join Light: " + below,
+                        below.contains(marker) || below.contains("json_extract"));
+            }
+        });
+    }
+
     private static void appendBalancedOr(StringBuilder sb, int lo, int hi) {
         if (lo == hi) {
             sb.append("a.c = ").append(lo);

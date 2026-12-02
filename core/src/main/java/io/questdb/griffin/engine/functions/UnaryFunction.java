@@ -97,7 +97,8 @@ public interface UnaryFunction extends Function {
         if (other == this) {
             return true;
         }
-        if (other instanceof UnaryFunction that) {
+        if (other != null && getClass() == other.getClass()) {
+            final UnaryFunction that = (UnaryFunction) other;
             return getArg().isEquivalentTo(that.getArg());
         }
         return false;

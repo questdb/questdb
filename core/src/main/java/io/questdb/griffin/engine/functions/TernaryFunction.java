@@ -86,7 +86,8 @@ public interface TernaryFunction extends Function {
         if (other == this) {
             return true;
         }
-        if (other instanceof TernaryFunction that) {
+        if (other != null && getClass() == other.getClass()) {
+            final TernaryFunction that = (TernaryFunction) other;
             return getLeft().isEquivalentTo(that.getLeft())
                     && getCenter().isEquivalentTo(that.getCenter())
                     && getRight().isEquivalentTo(that.getRight());

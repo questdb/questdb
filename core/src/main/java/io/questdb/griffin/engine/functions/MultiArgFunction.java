@@ -87,10 +87,11 @@ public interface MultiArgFunction extends Function {
         if (other == this) {
             return true;
         }
-        if (other instanceof MultiArgFunction that) {
+        if (other != null && getClass() == other.getClass()) {
+            final MultiArgFunction that = (MultiArgFunction) other;
             ObjList<Function> thatArgs = that.args();
             ObjList<Function> thisArgs = args();
-            if (thatArgs.size() == thisArgs.size()) {
+            if (thisArgs != null && thatArgs != null && thatArgs.size() == thisArgs.size()) {
                 for (int i = 0, n = thisArgs.size(); i < n; i++) {
                     if (!thisArgs.getQuick(i).isEquivalentTo(thatArgs.getQuick(i))) {
                         return false;
@@ -143,13 +144,16 @@ public interface MultiArgFunction extends Function {
     @Override
     default boolean isRuntimeConstant() {
         final ObjList<Function> args = args();
-        for (int i = 0, n = args.size(); i < n; i++) {
+        boolean anyRuntimeConst = false;
+        for (int i = args.size() - 1; i >= 0; i--) {
             final Function function = args.getQuick(i);
-            if (!function.isRuntimeConstant() && !function.isConstant()) {
+            if (function.isRuntimeConstant()) {
+                anyRuntimeConst = true;
+            } else if (!function.isConstant()) {
                 return false;
             }
         }
-        return true;
+        return anyRuntimeConst;
     }
 
     @Override
@@ -195,6 +199,17 @@ public interface MultiArgFunction extends Function {
         for (int i = 0, n = args.size(); i < n; i++) {
             final Function function = args.getQuick(i);
             if (!function.supportsParallelism()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    default boolean supportsRandomAccess() {
+        final ObjList<Function> args = args();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            if (!args.getQuick(i).supportsRandomAccess()) {
                 return false;
             }
         }

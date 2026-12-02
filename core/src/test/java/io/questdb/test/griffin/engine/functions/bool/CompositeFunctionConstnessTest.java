@@ -32,9 +32,11 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.QuaternaryFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
@@ -167,6 +169,109 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
             Assert.assertFalse(acc.isRuntimeConstant());
         }
         Assert.assertTrue("expected linear leaf checks, got " + leafCalls[0], leafCalls[0] <= n * 3L);
+    }
+
+    @Test
+    public void testCompositeIsEquivalentToRequiresExactClass() {
+        final Function argA = new StubBooleanFunction(false, false, true);
+        final Function argB = new StubBooleanFunction(false, false, false);
+        final Function argC = new StubBooleanFunction(false, false, true);
+
+        final UnaryFunction u1a = new StubUnaryBooleanFunctionA(argA);
+        final UnaryFunction u1b = new StubUnaryBooleanFunctionA(argA);
+        final UnaryFunction u2 = new StubUnaryBooleanFunctionB(argA);
+        Assert.assertTrue(u1a.isEquivalentTo(u1b));
+        Assert.assertFalse(u1a.isEquivalentTo(u2));
+        Assert.assertFalse(u2.isEquivalentTo(u1a));
+        Assert.assertFalse(u1a.isEquivalentTo(null));
+
+        final BinaryFunction b1a = new StubBinaryBooleanFunction(argA, argB);
+        final BinaryFunction b1b = new StubBinaryBooleanFunction(argA, argB);
+        final BinaryFunction b2 = new StubBinaryBooleanFunctionB(argA, argB);
+        Assert.assertTrue(b1a.isEquivalentTo(b1b));
+        Assert.assertFalse(b1a.isEquivalentTo(b2));
+        Assert.assertFalse(b2.isEquivalentTo(b1a));
+        Assert.assertFalse(b1a.isEquivalentTo(null));
+
+        final TernaryFunction t1a = new StubTernaryBooleanFunction(argA, argB, argC);
+        final TernaryFunction t1b = new StubTernaryBooleanFunction(argA, argB, argC);
+        final TernaryFunction t2 = new StubTernaryBooleanFunctionB(argA, argB, argC);
+        Assert.assertTrue(t1a.isEquivalentTo(t1b));
+        Assert.assertFalse(t1a.isEquivalentTo(t2));
+        Assert.assertFalse(t2.isEquivalentTo(t1a));
+        Assert.assertFalse(t1a.isEquivalentTo(null));
+
+        final ObjList<Function> list1 = new ObjList<>(2);
+        list1.add(argA);
+        list1.add(argB);
+        final ObjList<Function> list2 = new ObjList<>(2);
+        list2.add(argA);
+        list2.add(argB);
+        final MultiArgFunction m1a = new StubMultiArgBooleanFunctionA(list1);
+        final MultiArgFunction m1b = new StubMultiArgBooleanFunctionA(list2);
+        final MultiArgFunction m2 = new StubMultiArgBooleanFunctionB(list2);
+        Assert.assertTrue(m1a.isEquivalentTo(m1b));
+        Assert.assertFalse(m1a.isEquivalentTo(m2));
+        Assert.assertFalse(m2.isEquivalentTo(m1a));
+        Assert.assertFalse(m1a.isEquivalentTo(null));
+    }
+
+    @Test
+    public void testMultiArgFunctionIsRuntimeConstantTruthTableShortCircuitAndRandomAccess() {
+        // Empty MultiArgFunction is constant, never runtime-constant, and supports random access.
+        final MultiArgFunction empty = new StubMultiArgBooleanFunctionA(new ObjList<>());
+        Assert.assertTrue(empty.isConstant());
+        Assert.assertFalse(empty.isRuntimeConstant());
+        Assert.assertTrue(empty.supportsRandomAccess());
+
+        // All 64 combinations of (c0, rc0, c1, rc1, c2, rc2) for 3 args:
+        // must match (all (c || rc)) && (any rc), and short-circuit right-to-left.
+        for (int mask = 0; mask < 64; mask++) {
+            final boolean c0 = (mask & 1) != 0;
+            final boolean rc0 = (mask & 2) != 0;
+            final boolean c1 = (mask & 4) != 0;
+            final boolean rc1 = (mask & 8) != 0;
+            final boolean c2 = (mask & 16) != 0;
+            final boolean rc2 = (mask & 32) != 0;
+
+            final boolean expected = (c0 || rc0) && (c1 || rc1) && (c2 || rc2) && (rc0 || rc1 || rc2);
+            final long[] leftCalls = new long[1];
+            final ObjList<Function> fnArgs = new ObjList<>(3);
+            fnArgs.add(new CountingBooleanFunction(c0, rc0, true, leftCalls));
+            fnArgs.add(new StubBooleanFunction(c1, rc1, true));
+            fnArgs.add(new StubBooleanFunction(c2, rc2, true));
+
+            final MultiArgFunction fn = new StubMultiArgBooleanFunctionA(fnArgs);
+            Assert.assertEquals("mask=" + mask, expected, fn.isRuntimeConstant());
+            if ((!c2 && !rc2) || (!c1 && !rc1)) {
+                Assert.assertEquals("mask=" + mask, 0, leftCalls[0]);
+            }
+            if (!(c0 && rc0) && !(c1 && rc1) && !(c2 && rc2)) {
+                Assert.assertFalse("mask=" + mask, fn.isConstant() && fn.isRuntimeConstant());
+            }
+        }
+
+        // supportsRandomAccess() must AND all children
+        final Function raTrue = new StubBooleanFunction(false, false, true);
+        final Function raFalse = new StubBooleanFunction(false, false, true) {
+            @Override
+            public boolean supportsRandomAccess() {
+                return false;
+            }
+        };
+        final ObjList<Function> allTrue = new ObjList<>(3);
+        allTrue.add(raTrue);
+        allTrue.add(raTrue);
+        allTrue.add(raTrue);
+        Assert.assertTrue(new StubMultiArgBooleanFunctionA(allTrue).supportsRandomAccess());
+
+        for (int falsePos = 0; falsePos < 3; falsePos++) {
+            final ObjList<Function> mixed = new ObjList<>(3);
+            for (int i = 0; i < 3; i++) {
+                mixed.add(i == falsePos ? raFalse : raTrue);
+            }
+            Assert.assertFalse("falsePos=" + falsePos, new StubMultiArgBooleanFunctionA(mixed).supportsRandomAccess());
+        }
     }
 
     @Test
@@ -621,6 +726,66 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
         @Override
         public Function getRight() {
             return right;
+        }
+    }
+
+    private static class StubBinaryBooleanFunctionB extends StubBinaryBooleanFunction {
+        StubBinaryBooleanFunctionB(Function left, Function right) {
+            super(left, right);
+        }
+    }
+
+    private static class StubMultiArgBooleanFunctionA extends BooleanFunction implements MultiArgFunction {
+        private final ObjList<Function> args;
+
+        StubMultiArgBooleanFunctionA(ObjList<Function> args) {
+            this.args = args;
+        }
+
+        @Override
+        public ObjList<Function> args() {
+            return args;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return true;
+        }
+    }
+
+    private static class StubMultiArgBooleanFunctionB extends StubMultiArgBooleanFunctionA {
+        StubMultiArgBooleanFunctionB(ObjList<Function> args) {
+            super(args);
+        }
+    }
+
+    private static class StubTernaryBooleanFunctionB extends StubTernaryBooleanFunction {
+        StubTernaryBooleanFunctionB(Function left, Function center, Function right) {
+            super(left, center, right);
+        }
+    }
+
+    private static class StubUnaryBooleanFunctionA extends BooleanFunction implements UnaryFunction {
+        private final Function arg;
+
+        StubUnaryBooleanFunctionA(Function arg) {
+            this.arg = arg;
+        }
+
+        @Override
+        public Function getArg() {
+            return arg;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return arg.getBool(rec);
+        }
+    }
+
+    private static class StubUnaryBooleanFunctionB extends StubUnaryBooleanFunctionA {
+        StubUnaryBooleanFunctionB(Function arg) {
+            super(arg);
         }
     }
 }

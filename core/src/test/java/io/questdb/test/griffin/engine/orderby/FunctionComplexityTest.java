@@ -31,6 +31,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.QuaternaryFunction;
@@ -52,16 +53,20 @@ import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.File;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -424,6 +429,111 @@ public class FunctionComplexityTest extends AbstractCairoTest {
                 "Composite Function classes must override getOwnComplexity() instead of getComplexity(): " + violations,
                 violations.isEmpty()
         );
+    }
+
+    @Test
+    public void testNoNonArityFunctionHoldsChildFunctionsOutsideAllowlist() throws Exception {
+        final URL location = Function.class.getProtectionDomain().getCodeSource().getLocation();
+        Assert.assertNotNull(location);
+        final Path root = new File(location.toURI()).toPath();
+        final Path functionsDir = root.resolve("io/questdb/griffin/engine/functions");
+        if (!Files.isDirectory(functionsDir)) {
+            return;
+        }
+
+        // Concrete non-aggregate, non-window Function classes that hold child Function fields without
+        // implementing an arity interface. Keep this list tight: any new composite wrapper should
+        // implement Unary/Binary/Ternary/Quaternary/MultiArgFunction so AST walkers
+        // (isExpensiveDirectScanFilter, validateAnchorPurity, offerStateTo, foldBoundaryArgs) see it.
+        final Set<String> allowlist = Set.of(
+                "io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction",
+                "io.questdb.griffin.engine.functions.activity.CancelQueryFunctionFactory$Func",
+                "io.questdb.griffin.engine.functions.bind.CompiledFilterSymbolBindVariable",
+                "io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction",
+                "io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction",
+                "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchConstIntFunction",
+                "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchDualPicker",
+                "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchPicker",
+                "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchSinglePicker",
+                "io.questdb.griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceFunction",
+                "io.questdb.griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceVariableFunction",
+                "io.questdb.griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$ConstPoint1GeoDistanceFunction",
+                "io.questdb.griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$GeoDistanceFunction",
+                "io.questdb.griffin.engine.functions.json.JsonExtractBooleanFunction",
+                "io.questdb.griffin.engine.functions.json.JsonExtractDateFunction",
+                "io.questdb.griffin.engine.functions.json.JsonExtractFloatFunction",
+                "io.questdb.griffin.engine.functions.json.JsonExtractFunction",
+                "io.questdb.griffin.engine.functions.json.JsonExtractIntFunction",
+                "io.questdb.griffin.engine.functions.json.JsonExtractLongFunction",
+                "io.questdb.griffin.engine.functions.json.JsonExtractShortFunction",
+                "io.questdb.griffin.engine.functions.json.JsonExtractTimestampFunction",
+                "io.questdb.griffin.engine.functions.str.ConcatFunctionFactory$ConstConcatFunction",
+                "io.questdb.griffin.engine.functions.table.WaitWalFunction"
+        );
+
+        final List<String> violations = new ArrayList<>();
+        final Set<String> seenAllowlisted = new HashSet<>();
+        int scanned = 0;
+        final ClassLoader loader = Function.class.getClassLoader();
+        try (Stream<Path> paths = Files.walk(functionsDir)) {
+            for (Path p : (Iterable<Path>) paths.filter(path -> path.toString().endsWith(".class"))::iterator) {
+                final String rel = root.relativize(p).toString();
+                final String className = rel.substring(0, rel.length() - ".class".length()).replace(File.separatorChar, '.');
+                final Class<?> clazz = Class.forName(className, false, loader);
+                if (!Function.class.isAssignableFrom(clazz)
+                        || clazz.isInterface()
+                        || Modifier.isAbstract(clazz.getModifiers())
+                        || GroupByFunction.class.isAssignableFrom(clazz)
+                        || RuntimeConstFunction.class.isAssignableFrom(clazz)
+                        || className.contains(".window.")) {
+                    continue;
+                }
+                scanned++;
+                final boolean isArity = UnaryFunction.class.isAssignableFrom(clazz)
+                        || BinaryFunction.class.isAssignableFrom(clazz)
+                        || TernaryFunction.class.isAssignableFrom(clazz)
+                        || QuaternaryFunction.class.isAssignableFrom(clazz)
+                        || MultiArgFunction.class.isAssignableFrom(clazz);
+                if (isArity || !holdsChildFunctionField(clazz)) {
+                    continue;
+                }
+                if (allowlist.contains(className)) {
+                    seenAllowlisted.add(className);
+                } else {
+                    violations.add(className);
+                }
+            }
+        }
+        Assert.assertTrue("Expected > 500 concrete Function classes, scanned " + scanned, scanned > 500);
+        Assert.assertTrue(
+                "Concrete Function classes holding child Function fields must implement an arity interface: " + violations,
+                violations.isEmpty()
+        );
+        final Set<String> stale = new HashSet<>(allowlist);
+        stale.removeAll(seenAllowlisted);
+        Assert.assertTrue("Stale entries in non-arity child-holder allowlist: " + stale, stale.isEmpty());
+    }
+
+    private static boolean holdsChildFunctionField(Class<?> clazz) {
+        for (Class<?> cur = clazz; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            for (Field f : cur.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                final Class<?> ft = f.getType();
+                if (Function.class.isAssignableFrom(ft)) {
+                    return true;
+                }
+                if (ft.isArray() && Function.class.isAssignableFrom(ft.getComponentType())) {
+                    return true;
+                }
+                if ((ObjList.class.isAssignableFrom(ft) || ReadOnlyObjList.class.isAssignableFrom(ft))
+                        && f.getGenericType().getTypeName().contains("Function")) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean declaresNoArgMethod(Class<?> clazz, String name) {

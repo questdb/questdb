@@ -92,7 +92,8 @@ public interface BinaryFunction extends Function {
         if (other == this) {
             return true;
         }
-        if (other instanceof BinaryFunction that) {
+        if (other != null && getClass() == other.getClass()) {
+            final BinaryFunction that = (BinaryFunction) other;
             return getLeft().isEquivalentTo(that.getLeft()) && getRight().isEquivalentTo(that.getRight());
         }
         return false;
