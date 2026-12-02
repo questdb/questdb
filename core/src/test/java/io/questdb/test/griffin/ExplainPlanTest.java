@@ -4303,6 +4303,129 @@ public class ExplainPlanTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testImpliedKeyOuterJoinVolatileOnPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table a (id int, k int, ts timestamp, d date)");
+            execute("create table b (id int, k int, ts timestamp, d date)");
+            execute("create table c (id int, k int)");
+
+            assertQuery("select count() from a left join b on rnd_boolean() where a.k = b.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: b.k=a.k
+                                  impliedKey: true
+                                  filter: rnd_boolean()
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
+                            """);
+
+            try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
+                fullFatCompiler.setFullFatJoins(true);
+
+                assertQuery("select count() from a left join b on rnd_boolean() where a.k = b.k")
+                        .noLeakCheck()
+                        .withCompiler(fullFatCompiler)
+                        .assertsPlan("""
+                                Count
+                                    Hash Left Outer Join
+                                      condition: b.k=a.k
+                                      impliedKey: true
+                                      filter: rnd_boolean()
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                """);
+
+                assertQuery("select count() from a right join b on b.ts < dateadd('m', -1, systimestamp()) where a.k = b.k")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Count
+                                    Hash Right Outer Join Light
+                                      condition: b.k=a.k
+                                      impliedKey: true
+                                      filter: b.ts<dateadd('m',-1,systimestamp())
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                """);
+
+                assertQuery("select count() from a right join b on b.ts < dateadd('m', -1, systimestamp()) where a.k = b.k")
+                        .noLeakCheck()
+                        .withCompiler(fullFatCompiler)
+                        .assertsPlan("""
+                                Count
+                                    Hash Right Outer Join
+                                      condition: b.k=a.k
+                                      impliedKey: true
+                                      filter: b.ts<dateadd('m',-1,systimestamp())
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                """);
+            }
+
+            assertQuery("select count() from a full join b on b.d < sysdate() where a.k = b.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Full Outer Join Light
+                                  condition: b.k=a.k
+                                  impliedKey: true
+                                  filter: b.d<sysdate()
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
+                            """);
+
+            assertQuery("select count() from a left join b on rnd_boolean() join c on a.k = c.k and b.k = c.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Join Light
+                                  condition: c.k=b.k
+                                    Hash Left Outer Join Light
+                                      condition: b.k=a.k
+                                      impliedKey: true
+                                      filter: rnd_boolean()
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: c
+                            """);
+        });
+    }
+
     @Ignore
     //FIXME
     //@Ignore("Fails with 'io.questdb.griffin.SqlException: [17] unexpected token: b'")

@@ -29,15 +29,18 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
@@ -49,6 +52,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
@@ -2651,9 +2655,371 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testVolatileOnFilterMixedNullAndNonNullKeysLightAndFullFat() throws Exception {
+        // Exercises the non-shortcut paths (joinKeyMap.size() > 1 and hasAnyNonNullMasterRow == true)
+        // in shouldEmitNullExtendedMaster() and shouldEmitUnmatchedSlave(), with multiple rows in the
+        // NULL bucket alongside non-NULL buckets. Only the NULL-key pairs can satisfy the ON filter
+        // after the clock ticks, so re-evaluating any NULLxNULL pair would silently drop the row.
+        assertMemoryLeak(() -> {
+            final long baseMicros = 1_700_000_000_000_000L;
+            final long oneMinMicros = 60_000_000L;
+            // Threshold sits at base + 10_000us: all Phase 2 evaluations see false (ticks 1k..4k),
+            // while any re-evaluation on tick >= 11k would flip false -> true.
+            final long crossTs = (baseMicros - oneMinMicros) + 10_000L;
+            execute("CREATE TABLE a (id INT, k INT, ts TIMESTAMP)");
+            execute("INSERT INTO a VALUES "
+                    + "(0, null, " + crossTs + "::TIMESTAMP), "
+                    + "(1, null, " + crossTs + "::TIMESTAMP), "
+                    + "(2, 1, " + (crossTs + 1_000_000L) + "::TIMESTAMP)");
+            execute("CREATE TABLE b (id INT, k INT, ts TIMESTAMP)");
+            execute("INSERT INTO b VALUES "
+                    + "(0, null, " + crossTs + "::TIMESTAMP), "
+                    + "(1, null, " + crossTs + "::TIMESTAMP), "
+                    + "(2, 1, " + (crossTs + 1_000_000L) + "::TIMESTAMP)");
+
+            final AtomicLong onClockCalls = new AtomicLong();
+            // Advance by 2_500us per systimestamp() evaluation only: after 4 Phase 2 evaluations
+            // (2 NULL a rows x 2 NULL b rows), clock reaches base + 10_000us; any 5th evaluation
+            // crosses crossTs (b.ts < systimestamp() - 1m becomes true) and would drop a row.
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1) {
+                @Override
+                public long getMicrosecondTimestamp() {
+                    return baseMicros + onClockCalls.incrementAndGet() * 2_500L;
+                }
+            }) {
+                ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd());
+
+                final String leftSql = "SELECT a.id aid, b.id bid FROM a LEFT JOIN b "
+                        + "ON a.id < 2 AND b.id < 2 AND b.ts < dateadd('m', -1, systimestamp()) "
+                        + "WHERE a.k = b.k ORDER BY 1, 2";
+                final String rightSql = "SELECT a.id aid, b.id bid FROM a RIGHT JOIN b "
+                        + "ON a.id < 2 AND b.id < 2 AND b.ts < dateadd('m', -1, systimestamp()) "
+                        + "WHERE a.k = b.k ORDER BY 1, 2";
+                final String fullSql = "SELECT a.id aid, b.id bid FROM a FULL JOIN b "
+                        + "ON a.id < 2 AND b.id < 2 AND b.ts < dateadd('m', -1, systimestamp()) "
+                        + "WHERE a.k = b.k ORDER BY 1, 2";
+
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    final String modeSuffix = isFullFat ? "" : " Light";
+
+                    // LEFT: a_0 (2 evals: 2.5k, 5k -> false) + a_1 (2 evals: 7.5k, 10k -> false).
+                    // Both must emit NULL-extended without re-probing the NULL bucket (which would see >=12.5k -> true).
+                    assertQueryWithEvalCount(leftSql, isFullFat, ctx, "Hash Left Outer Join" + modeSuffix, onClockCalls, 4L, """
+                            aid\tbid
+                            0\tnull
+                            1\tnull
+                            """);
+
+                    // RIGHT: Phase 2 runs 4 evals (2.5k..10k -> false). Phase 3 rewinds master, skips NULL a_0/a_1,
+                    // tests only non-NULL a_2 (a.id < 2 is false), and emits both NULL-extended slave rows.
+                    assertQueryWithEvalCount(rightSql, isFullFat, ctx, "Hash Right Outer Join" + modeSuffix, onClockCalls, 4L, """
+                            aid\tbid
+                            null\t0
+                            null\t1
+                            """);
+
+                    // FULL: both master and slave NULL-key rows survive with zero double evaluation.
+                    assertQueryWithEvalCount(fullSql, isFullFat, ctx, "Hash Full Outer Join" + modeSuffix, onClockCalls, 4L, """
+                            aid\tbid
+                            null\t0
+                            null\t1
+                            0\tnull
+                            1\tnull
+                            """);
+
+                    // Verify mid-stream toTop() resets hasAnyNonNullMasterRow cleanly across passes.
+                    final String unorderedRightSql = "SELECT a.id aid, b.id bid FROM a RIGHT JOIN b "
+                            + "ON a.id < 2 AND b.id < 2 AND b.ts < dateadd('m', -1, systimestamp()) "
+                            + "WHERE a.k = b.k";
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        compiler.setFullFatJoins(isFullFat);
+                        try (RecordCursorFactory factory = select(compiler, unorderedRightSql, ctx)) {
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                onClockCalls.set(0L);
+                                Assert.assertTrue(cursor.hasNext());
+                                cursor.toTop();
+                                onClockCalls.set(0L);
+                                int rows = 0;
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                                Assert.assertEquals(2, rows);
+                                Assert.assertEquals(4L, onClockCalls.get());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testVolatileOnFilterRndNoDroppedRows() throws Exception {
+        // Implied-key LEFT/RIGHT/FULL joins with volatile rnd_*() ON predicates must never
+        // double-evaluate NULL-sentinel pairs or drop preserved rows across WHERE promotion,
+        // later INNER JOIN promotion, JoinKeyFilter chains, all NULL-sentinel key types,
+        // and both light and full-fat execution modes.
+        assertMemoryLeak(() -> {
+            final String[][] typeSpecs = {
+                    {"INT", "null"},
+                    {"VARCHAR", "null"},
+                    {"BYTE", "0::BYTE"},
+                    {"SHORT", "0::SHORT"},
+                    {"CHAR", "0::CHAR"},
+                    {"BOOLEAN", "false"},
+            };
+            final String[] joinTypes = {"LEFT", "RIGHT", "FULL"};
+            final String[] onPredicates = {"rnd_boolean()", "rnd_int(0, 1, 0) = 1"};
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+                for (String joinType : joinTypes) {
+                    final String expectedOp = switch (joinType) {
+                        case "LEFT" -> "Hash Left Outer Join" + modeSuffix;
+                        case "RIGHT" -> "Hash Right Outer Join" + modeSuffix;
+                        default -> "Hash Full Outer Join" + modeSuffix;
+                    };
+                    for (String[] spec : typeSpecs) {
+                        final String type = spec[0];
+                        final String sentinel = spec[1];
+                        execute("DROP TABLE IF EXISTS a");
+                        execute("DROP TABLE IF EXISTS b");
+                        execute("CREATE TABLE a (id INT, k " + type + ")");
+                        execute("CREATE TABLE b (id INT, k " + type + ")");
+                        if (joinType.equals("RIGHT")) {
+                            execute("INSERT INTO a VALUES (1, " + sentinel + ")");
+                            execute("INSERT INTO b SELECT x::INT, " + sentinel + " FROM long_sequence(100)");
+                        } else {
+                            execute("INSERT INTO a SELECT x::INT, " + sentinel + " FROM long_sequence(100)");
+                            execute("INSERT INTO b VALUES (1, " + sentinel + ")");
+                        }
+
+                        for (String on : onPredicates) {
+                            final String sql = "SELECT count() FROM a " + joinType + " JOIN b ON " + on + " WHERE a.k = b.k";
+                            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                                ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd());
+                                final long count = querySingleLongWithPlanCheck(sql, isFullFat, ctx, expectedOp);
+                                if (joinType.equals("FULL")) {
+                                    Assert.assertTrue("FULL join dropped rows for " + type + " / " + on + ": " + count, count >= 100L);
+                                } else {
+                                    Assert.assertEquals("dropped rows for " + joinType + " / " + type + " / " + on, 100L, count);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Also verify promotion via a later INNER JOIN and trailing JoinKeyFilter chain.
+            execute("DROP TABLE IF EXISTS a");
+            execute("DROP TABLE IF EXISTS b");
+            execute("DROP TABLE IF EXISTS c");
+            execute("CREATE TABLE a (id INT, k INT)");
+            execute("CREATE TABLE b (id INT, k INT)");
+            execute("CREATE TABLE c (id INT, k INT)");
+            execute("INSERT INTO a SELECT x::INT, null FROM long_sequence(100)");
+            execute("INSERT INTO b VALUES (1, null)");
+            execute("INSERT INTO c VALUES (1, null)");
+
+            final String[] joinQueries = {
+                    "SELECT count() FROM a LEFT JOIN b ON rnd_boolean() JOIN c ON a.k = c.k AND b.k = c.k",
+                    "SELECT count() FROM a LEFT JOIN b ON rnd_boolean() JOIN c ON a.k = c.k WHERE a.k = b.k",
+                    "SELECT count() FROM a RIGHT JOIN b ON rnd_boolean() JOIN c ON a.k = c.k AND b.k = c.k",
+                    "SELECT count() FROM a FULL JOIN b ON rnd_boolean() JOIN c ON a.k = c.k AND b.k = c.k",
+            };
+            final long[] minExpected = {100L, 100L, 1L, 100L};
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (int q = 0; q < joinQueries.length; q++) {
+                    try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                        ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd());
+                        final long count = querySingleLongWithPlanCheck(joinQueries[q], isFullFat, ctx, "impliedKey: true");
+                        Assert.assertTrue("dropped rows for " + joinQueries[q] + ": " + count, count >= minExpected[q]);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testVolatileOnFilterSystimestampAndSysdateClockCrossing() throws Exception {
+        // Reproduces live-clock crossing between Phase 2 and shouldEmitUnmatchedSlave() /
+        // shouldEmitNullExtendedMaster() for systimestamp() and sysdate() across LEFT, RIGHT,
+        // and FULL implied-key joins in both light and full-fat execution modes.
+        assertMemoryLeak(() -> {
+            final long baseMicros = 1_700_000_000_000_000L;
+            final long oneMinMicros = 60_000_000L;
+
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+
+                // 1. RIGHT and FULL with systimestamp(): staggered timestamps cross cutoff during Phase 2 -> Phase 3.
+                for (String joinType : new String[]{"RIGHT", "FULL"}) {
+                    execute("DROP TABLE IF EXISTS a");
+                    execute("DROP TABLE IF EXISTS b");
+                    execute("CREATE TABLE a (id INT, k INT)");
+                    execute("CREATE TABLE b (id INT, k INT, ts TIMESTAMP)");
+                    execute("INSERT INTO a VALUES (1, null)");
+                    execute("INSERT INTO b SELECT (x - 1)::INT, null, ("
+                            + (baseMicros - oneMinMicros + 55_000L) + " + (x - 1) * 1000)::TIMESTAMP FROM long_sequence(100)");
+
+                    final AtomicLong ticks = new AtomicLong(baseMicros);
+                    final boolean[] armed = {false};
+                    final MicrosecondClock saved = testMicrosClock;
+                    testMicrosClock = () -> armed[0] ? ticks.addAndGet(1_000L) : baseMicros;
+                    try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                        ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd());
+                        final String sql = "SELECT count() FROM a " + joinType
+                                + " JOIN b ON b.ts < dateadd('m', -1, systimestamp()) WHERE a.k = b.k";
+                        final String expectedOp = joinType.equals("RIGHT")
+                                ? "Hash Right Outer Join" + modeSuffix
+                                : "Hash Full Outer Join" + modeSuffix;
+                        final long count = querySingleLongWithArmedClock(sql, isFullFat, ctx, expectedOp, ticks, baseMicros, armed);
+                        if (joinType.equals("RIGHT")) {
+                            Assert.assertEquals("systimestamp() RIGHT dropped rows (fullFat=" + isFullFat + ")", 100L, count);
+                        } else {
+                            Assert.assertTrue("systimestamp() FULL dropped rows (fullFat=" + isFullFat + "): " + count, count >= 100L);
+                        }
+                    } finally {
+                        testMicrosClock = saved;
+                    }
+                }
+
+                // 2. LEFT with systimestamp(): each row's timestamp sits between call 2i+1 and 2i+2.
+                execute("DROP TABLE IF EXISTS a");
+                execute("DROP TABLE IF EXISTS b");
+                execute("CREATE TABLE a (id INT, k INT, ts TIMESTAMP)");
+                execute("CREATE TABLE b (id INT, k INT)");
+                execute("INSERT INTO a SELECT (x - 1)::INT, null, ("
+                        + (baseMicros - oneMinMicros + 1_500L) + " + (x - 1) * 2000)::TIMESTAMP FROM long_sequence(100)");
+                execute("INSERT INTO b VALUES (1, null)");
+
+                final AtomicLong leftTicks = new AtomicLong(baseMicros);
+                final boolean[] leftArmed = {false};
+                final MicrosecondClock savedLeft = testMicrosClock;
+                testMicrosClock = () -> leftArmed[0] ? leftTicks.addAndGet(1_000L) : baseMicros;
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                    ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd());
+                    final String sql = "SELECT count() FROM a LEFT JOIN b ON a.ts < dateadd('m', -1, systimestamp()) WHERE a.k = b.k";
+                    final long count = querySingleLongWithArmedClock(sql, isFullFat, ctx, "Hash Left Outer Join" + modeSuffix, leftTicks, baseMicros, leftArmed);
+                    Assert.assertEquals("systimestamp() LEFT dropped rows (fullFat=" + isFullFat + ")", 100L, count);
+                } finally {
+                    testMicrosClock = savedLeft;
+                }
+
+                // 3. RIGHT with sysdate(): advancing millisecond clock crosses cutoff between Phase 2 and Phase 3.
+                execute("DROP TABLE IF EXISTS a");
+                execute("DROP TABLE IF EXISTS b");
+                execute("CREATE TABLE a (id INT, k INT)");
+                execute("CREATE TABLE b (id INT, k INT, d DATE)");
+                execute("INSERT INTO a VALUES (1, null)");
+                execute("INSERT INTO b SELECT (x - 1)::INT, null, ("
+                        + (baseMicros / 1_000L + 55L) + " + (x - 1))::DATE FROM long_sequence(100)");
+
+                final AtomicLong dateTicks = new AtomicLong(baseMicros);
+                final boolean[] dateArmed = {false};
+                final MicrosecondClock savedDate = testMicrosClock;
+                testMicrosClock = () -> dateArmed[0] ? dateTicks.addAndGet(1_000L) : baseMicros;
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                    ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd());
+                    final String sql = "SELECT count() FROM a RIGHT JOIN b ON b.d < sysdate() WHERE a.k = b.k";
+                    final long count = querySingleLongWithArmedClock(sql, isFullFat, ctx, "Hash Right Outer Join" + modeSuffix, dateTicks, baseMicros, dateArmed);
+                    Assert.assertEquals("sysdate() RIGHT dropped rows (fullFat=" + isFullFat + ")", 100L, count);
+                } finally {
+                    testMicrosClock = savedDate;
+                }
+            }
+        });
+    }
+
     private static void assertPlanContains(RecordCursorFactory factory, String expectedSubstring) {
         planSink.of(factory, sqlExecutionContext);
         TestUtils.assertContains(planSink.getSink(), expectedSubstring);
+    }
+
+    private void assertQueryWithEvalCount(
+            String sql,
+            boolean isFullFat,
+            SqlExecutionContext ctx,
+            String expectedOperator,
+            AtomicLong onClockCalls,
+            long expectedCalls,
+            String expectedRows
+    ) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            compiler.setFullFatJoins(isFullFat);
+            try (RecordCursorFactory factory = select(compiler, sql, ctx)) {
+                planSink.of(factory, ctx);
+                TestUtils.assertContains(planSink.getSink(), expectedOperator);
+                TestUtils.assertContains(planSink.getSink(), "impliedKey: true");
+                final StringSink sink = new StringSink();
+                onClockCalls.set(0L);
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                }
+                Assert.assertEquals("expected exact ON evaluation count (zero NULLxNULL re-evaluation)",
+                        expectedCalls, onClockCalls.get());
+                TestUtils.assertEquals(expectedRows, sink.toString());
+            }
+        }
+    }
+
+    private long querySingleLongWithArmedClock(
+            String sql,
+            boolean isFullFat,
+            SqlExecutionContext ctx,
+            String expectedSubstring,
+            AtomicLong ticks,
+            long baseMicros,
+            boolean[] armed
+    ) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            compiler.setFullFatJoins(isFullFat);
+            try (RecordCursorFactory factory = select(compiler, sql, ctx)) {
+                planSink.of(factory, ctx);
+                TestUtils.assertContains(planSink.getSink(), expectedSubstring);
+                TestUtils.assertContains(planSink.getSink(), "impliedKey: true");
+                Assert.assertFalse("unexpected Nested Loop in plan: " + planSink.getSink(),
+                        planSink.getSink().toString().contains("Nested Loop"));
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    ticks.set(baseMicros);
+                    armed[0] = true;
+                    try {
+                        Assert.assertTrue(cursor.hasNext());
+                        final long val = cursor.getRecord().getLong(0);
+                        Assert.assertFalse(cursor.hasNext());
+                        return val;
+                    } finally {
+                        armed[0] = false;
+                    }
+                }
+            }
+        }
+    }
+
+    private long querySingleLongWithPlanCheck(
+            String sql,
+            boolean isFullFat,
+            SqlExecutionContext ctx,
+            String expectedSubstring
+    ) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            compiler.setFullFatJoins(isFullFat);
+            try (RecordCursorFactory factory = select(compiler, sql, ctx)) {
+                planSink.of(factory, ctx);
+                TestUtils.assertContains(planSink.getSink(), expectedSubstring);
+                TestUtils.assertContains(planSink.getSink(), "impliedKey: true");
+                Assert.assertFalse("unexpected Nested Loop in plan: " + planSink.getSink(),
+                        planSink.getSink().toString().contains("Nested Loop"));
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    final long val = cursor.getRecord().getLong(0);
+                    Assert.assertFalse(cursor.hasNext());
+                    return val;
+                }
+            }
+        }
     }
 
     private static String bruteForceOracle(

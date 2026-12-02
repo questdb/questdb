@@ -901,6 +901,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         private final @Nullable Decimal256 nullCheckDecimal256;
         private final FullOuterJoinRecord record;
         private boolean hasAnyMasterRow;
+        private boolean hasAnyNonNullMasterRow;
         private boolean isCurrentMasterKeyNull;
         private boolean isKnownEmpty;
         private boolean isScanningUnmatchedSlave;
@@ -998,12 +999,20 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                             nullCheckDecimal128,
                             nullCheckDecimal256
                     );
+                    if (!isCurrentMasterKeyNull) {
+                        hasAnyNonNullMasterRow = true;
+                    }
+                    int skippedChainHead = LongChain.CHAIN_END;
                     if (masterOnlyPassed) {
                         MapKey key = joinKeyMap.withKey();
                         key.put(masterRecord, masterKeySink);
                         MapValue value = key.findValue();
                         if (value != null) {
-                            slaveChainCursor = slaveChain.getCursor(value.getInt(0));
+                            final int chainHead = value.getInt(0);
+                            if (isCurrentMasterKeyNull) {
+                                skippedChainHead = chainHead;
+                            }
+                            slaveChainCursor = slaveChain.getCursor(chainHead);
                             record.hasSlave(true);
                             while (slaveChainCursor.hasNext()) {
                                 slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
@@ -1018,7 +1027,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                         }
                     }
 
-                    if (isPreservingMaster && isCurrentMasterKeyNull && shouldEmitNullExtendedMaster(masterOnlyPassed)) {
+                    if (isPreservingMaster && isCurrentMasterKeyNull && shouldEmitNullExtendedMaster(masterOnlyPassed, skippedChainHead)) {
                         record.hasSlave(false);
                         return true;
                     }
@@ -1061,6 +1070,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             super.toTop();
             filter.toTop();
             hasAnyMasterRow = false;
+            hasAnyNonNullMasterRow = false;
             masterHasAnyFilterMatch = false;
             isCurrentMasterKeyNull = false;
             isScanningUnmatchedSlave = false;
@@ -1125,7 +1135,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             return true;
         }
 
-        private boolean shouldEmitNullExtendedMaster(boolean masterOnlyPassed) {
+        private boolean shouldEmitNullExtendedMaster(boolean masterOnlyPassed, int skippedChainHead) {
             if (isSlaveEmpty) {
                 return true;
             }
@@ -1142,11 +1152,21 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                     return false;
                 }
             }
+            // Phase 2 already evaluated every slave row in the NULL-sentinel bucket against this
+            // master row and found no match; skip that bucket so volatile ON predicates are never
+            // double-evaluated (and deterministic filters avoid redundant work).
+            if (skippedChainHead != LongChain.CHAIN_END && joinKeyMap.size() == 1) {
+                return true;
+            }
             record.hasMaster(true);
             record.hasSlave(true);
             final MapRecordCursor mapCursor = joinKeyMap.getCursor();
             while (mapCursor.hasNext()) {
-                final LongChain.Cursor chainCursor = slaveChain.getCursor(mapCursor.getRecord().getValue().getInt(0));
+                final int chainHead = mapCursor.getRecord().getValue().getInt(0);
+                if (chainHead == skippedChainHead) {
+                    continue;
+                }
+                final LongChain.Cursor chainCursor = slaveChain.getCursor(chainHead);
                 while (chainCursor.hasNext()) {
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     slaveCursor.recordAt(slaveRecord, chainCursor.next());
@@ -1187,11 +1207,28 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                     return false;
                 }
             }
+            // Phase 2 already evaluated every NULL-key master row against this NULL-key slave row
+            // (and would have marked it in matchIdsMap on any match); only non-NULL master rows
+            // remain untested, avoiding double evaluation of volatile ON predicates.
+            if (!hasAnyNonNullMasterRow) {
+                record.hasMaster(false);
+                record.hasSlave(true);
+                return true;
+            }
             masterCursor.toTop();
             record.hasMaster(true);
             record.hasSlave(true);
             while (masterCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                if (isNullKey(
+                        masterRecord,
+                        masterNullKeyColIndices,
+                        masterNullKeyColTypes,
+                        nullCheckDecimal128,
+                        nullCheckDecimal256
+                )) {
+                    continue;
+                }
                 if (filter.getBool(record)) {
                     record.hasMaster(false);
                     return false;
@@ -1215,6 +1252,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             isSlaveEmpty = false;
             slaveHasAnyFilterMatch = false;
             hasAnyMasterRow = false;
+            hasAnyNonNullMasterRow = false;
             masterHasAnyFilterMatch = false;
             isCurrentMasterKeyNull = false;
             isScanningUnmatchedSlave = false;

@@ -9737,7 +9737,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         && impliedKeyJoins != null
                                         && impliedKeyJoinsMaster == master
                                         && !joinFilter.isRandom()
-                                        && !joinFilter.isNonDeterministic();
+                                        && !joinFilter.isNonDeterministic()
+                                        && joinFilter.isStableWithinExecution();
                                 master = switch (physicalCrossJoinType) {
                                     case IQueryModel.JOIN_CROSS_LEFT -> new NestedLoopLeftJoinRecordCursorFactory(
                                             joinMetadata,
@@ -10731,7 +10732,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             && !isMasterOnlyJoinFilter
                                             && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), false);
                                     joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);
-                                    final boolean isDeterministic = !joinFilter.isRandom() && !joinFilter.isNonDeterministic();
+                                    final boolean isDeterministic = !joinFilter.isRandom()
+                                            && !joinFilter.isNonDeterministic()
+                                            && joinFilter.isStableWithinExecution();
                                     isMasterOnlyJoinFilter &= isDeterministic;
                                     isSlaveOnlyJoinFilter &= isDeterministic;
                                 }
@@ -10886,7 +10889,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 } else if (keepImpliedKeyJoins
                                         && !downgradedThisJoin
                                         && (physicalJoinType == IQueryModel.JOIN_INNER || physicalJoinType == IQueryModel.JOIN_LEFT_OUTER)
-                                        && (hashJoinFilter == null || (!hashJoinFilter.isRandom() && !hashJoinFilter.isNonDeterministic()))) {
+                                        && (hashJoinFilter == null || (!hashJoinFilter.isRandom() && !hashJoinFilter.isNonDeterministic() && hashJoinFilter.isStableWithinExecution()))) {
                                     impliedKeyJoinsMaster = master;
                                 }
                                 if (joinType == IQueryModel.JOIN_INNER

@@ -48,7 +48,7 @@ import java.io.Closeable;
 public class LongChain implements Closeable, Mutable, Reopenable {
     // Marks the end of a chain. Compressed offsets are unsigned, so callers test this for
     // equality: every offset from the 8GB mark upwards has its top bit set.
-    private static final int CHAIN_END = -1;
+    static final int CHAIN_END = -1;
     private static final long CHAIN_VALUE_SIZE = 12;
     // Upper bound enforced by the compressed-offset encoding (offsets are 4-byte-aligned and
     // stored as 32-bit ints), independent of any user-supplied byte cap.
