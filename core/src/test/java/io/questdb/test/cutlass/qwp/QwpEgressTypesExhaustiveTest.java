@@ -28,6 +28,7 @@ import io.questdb.client.cutlass.qwp.client.ColumnView;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 import io.questdb.client.cutlass.qwp.client.RowView;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.std.Long256Impl;
@@ -45,6 +46,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -1159,6 +1161,88 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     }
 
     @Test
+    public void testIntervalBoundsAndUnits() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                List<String> cells = collectCells("""
+                        SELECT
+                            interval('2024-01-01T00:00:00.000000Z'::TIMESTAMP, '2024-01-01T23:59:59.999999Z'::TIMESTAMP) micros,
+                            interval('1969-12-31T23:59:59.999999999Z'::TIMESTAMP_NS, '2024-01-01T00:00:00.000001500Z'::TIMESTAMP_NS) nanos,
+                            1:3 raw,
+                            interval(NULL::TIMESTAMP, '2024-01-01'::TIMESTAMP) no_bound,
+                            NULL::INTERVAL typed_null
+                        """, null);
+                Assert.assertEquals(List.of(
+                        // the schema: one type and, for an INTERVAL, its unit per column
+                        "INTERVAL MICROS|INTERVAL NANOS|INTERVAL RAW|INTERVAL MICROS|INTERVAL MICROS",
+                        "[" + micros("2024-01-01T00:00:00Z") + ", " + (micros("2024-01-01T00:00:00Z") + 86_399_999_999L) + "]"
+                                + "|[-1, " + nanos("2024-01-01T00:00:00.000001500Z") + "]"
+                                + "|[1, 3]|NULL|NULL"
+                ), cells);
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalManyBatchesWithNulls() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // More rows than one batch carries, every third interval NULL.
+                final int rowCount = 40_000;
+                List<String> cells = collectCells("""
+                        SELECT x, interval(
+                            CASE WHEN x % 3 = 0 THEN NULL ELSE (x * 1_000)::TIMESTAMP END,
+                            (x * 1_000 + 999)::TIMESTAMP
+                        ) i
+                        FROM long_sequence(40_000)
+                        """, null);
+                Assert.assertEquals(rowCount + 1, cells.size());
+                Assert.assertEquals("LONG|INTERVAL MICROS", cells.get(0));
+                for (int x = 1; x <= rowCount; x++) {
+                    String interval = x % 3 == 0 ? "NULL" : "[" + x * 1_000L + ", " + (x * 1_000L + 999) + "]";
+                    Assert.assertEquals(x + "|" + interval, cells.get(x));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalOfToday() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                final long[] bounds = new long[2];
+                final byte[] unit = {-1};
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    client.execute("SELECT today() t", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            Assert.assertEquals(QwpConstants.TYPE_INTERVAL, batch.getColumnWireType(0));
+                            unit[0] = batch.getIntervalUnit(0);
+                            bounds[0] = batch.getIntervalLo(0, 0);
+                            bounds[1] = batch.getIntervalHi(0, 0);
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                            Assert.assertEquals(1, totalRows);
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            Assert.fail(message);
+                        }
+                    });
+                }
+                Assert.assertEquals(QwpConstants.INTERVAL_UNIT_MICROS, unit[0]);
+                // a whole UTC day, both ends included
+                Assert.assertEquals(0, bounds[0] % 86_400_000_000L);
+                Assert.assertEquals(bounds[0] + 86_399_999_999L, bounds[1]);
+            }
+        });
+    }
+
+    @Test
     public void testLong() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startEgressServer()) {
@@ -1292,6 +1376,114 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
                 Assert.assertTrue(hits[0]);
                 Assert.assertTrue(hits[1]);
                 Assert.assertFalse("getLong256 must return false for NULL row", hits[2]);
+            }
+        });
+    }
+
+    @Test
+    public void testNullAndIntervalEmptyResult() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // the schema still arrives, with the unit of the INTERVAL
+                List<String> cells = collectCells(
+                        "SELECT NULL n, interval(0::TIMESTAMP_NS, 1::TIMESTAMP_NS) i FROM long_sequence(0)",
+                        null
+                );
+                Assert.assertEquals(List.of("NULL|INTERVAL NANOS"), cells);
+            }
+        });
+    }
+
+    @Test
+    public void testNullAndIntervalInRowWindow() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                List<String> cells = collectCells(
+                        "SELECT x, NULL n, interval(x::TIMESTAMP, (x + 1)::TIMESTAMP) i FROM long_sequence(100)",
+                        new QwpQueryOptions().skipRows(10).maxRows(3)
+                );
+                Assert.assertEquals(List.of(
+                        "LONG|NULL|INTERVAL MICROS",
+                        "11|NULL|[11, 12]",
+                        "12|NULL|[12, 13]",
+                        "13|NULL|[13, 14]"
+                ), cells);
+            }
+        });
+    }
+
+    @Test
+    public void testNullColumns() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // The NULL and NaN literals and a CASE whose every branch is NULL
+                // are untyped NULLs, around a column whose values must survive
+                // them, over more rows than one batch carries.
+                final int rowCount = 40_000;
+                List<String> cells = collectCells("""
+                        SELECT NULL a, x, NaN b, CASE WHEN x > 0 THEN NULL END c
+                        FROM long_sequence(40_000)
+                        """, null);
+                Assert.assertEquals(rowCount + 1, cells.size());
+                Assert.assertEquals("NULL|LONG|NULL|NULL", cells.get(0));
+                for (int x = 1; x <= rowCount; x++) {
+                    Assert.assertEquals("NULL|" + x + "|NULL|NULL", cells.get(x));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNullColumnsThroughViews() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                final int[] rows = {0};
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    client.execute("SELECT NULL n, x FROM long_sequence(3)", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            Assert.assertEquals("n", batch.getColumnName(0));
+                            Assert.assertEquals(QwpConstants.TYPE_NULL, batch.getColumnWireType(0));
+                            Assert.assertEquals(0, batch.nonNullCount(0));
+                            ColumnView column = batch.column(0);
+                            Assert.assertNotEquals(0, column.nullBitmapAddr());
+                            batch.forEachRow(row -> {
+                                Assert.assertTrue(row.isNull(0));
+                                Assert.assertNull(row.getString(0));
+                                Assert.assertTrue(column.isNull(row.getRowIndex()));
+                                Assert.assertEquals(row.getRowIndex() + 1, row.getLongValue(1));
+                                rows[0]++;
+                            });
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                            Assert.assertEquals(3, totalRows);
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            Assert.fail(message);
+                        }
+                    });
+                }
+                Assert.assertEquals(3, rows[0]);
+            }
+        });
+    }
+
+    @Test
+    public void testNullColumnsWithUnionAndCte() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                List<String> cells = collectCells("""
+                        WITH t AS (SELECT NULL n, x FROM long_sequence(2))
+                        SELECT n, x FROM t
+                        UNION ALL
+                        SELECT NULL, 3L FROM long_sequence(1)
+                        """, null);
+                Assert.assertEquals(List.of("NULL|LONG", "NULL|1", "NULL|2", "NULL|3"), cells);
             }
         });
     }
@@ -1868,6 +2060,86 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
                 Assert.assertNull(values.get(3));
             }
         });
+    }
+
+    /**
+     * Runs {@code sql} and returns its cells as text: first the schema, the wire
+     * type of each column and, for an INTERVAL, its unit; then each row, a LONG
+     * as its value, an INTERVAL as {@code [lo, hi]}, and a NULL as {@code NULL}.
+     * Columns are separated by {@code |}.
+     */
+    private static List<String> collectCells(String sql, QwpQueryOptions options) {
+        final List<String> cells = new ArrayList<>();
+        final StringSink sink = new StringSink();
+        try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+            client.connect();
+            QwpColumnBatchHandler handler = new QwpColumnBatchHandler() {
+                @Override
+                public void onBatch(QwpColumnBatch batch) {
+                    final int columnCount = batch.getColumnCount();
+                    if (cells.isEmpty()) {
+                        sink.clear();
+                        for (int c = 0; c < columnCount; c++) {
+                            if (c > 0) sink.put('|');
+                            byte wireType = batch.getColumnWireType(c);
+                            sink.put(QwpConstants.getTypeName(wireType));
+                            if (wireType == QwpConstants.TYPE_INTERVAL) {
+                                sink.put(' ').put(intervalUnitName(batch.getIntervalUnit(c)));
+                            }
+                        }
+                        cells.add(sink.toString());
+                    }
+                    for (int r = 0; r < batch.getRowCount(); r++) {
+                        sink.clear();
+                        for (int c = 0; c < columnCount; c++) {
+                            if (c > 0) sink.put('|');
+                            if (batch.isNull(c, r)) {
+                                sink.put("NULL");
+                            } else if (batch.getColumnWireType(c) == QwpConstants.TYPE_INTERVAL) {
+                                sink.put('[').put(batch.getIntervalLo(c, r)).put(", ").put(batch.getIntervalHi(c, r)).put(']');
+                            } else {
+                                sink.put(batch.getLongValue(c, r));
+                            }
+                        }
+                        cells.add(sink.toString());
+                    }
+                }
+
+                @Override
+                public void onEnd(long totalRows) {
+                }
+
+                @Override
+                public void onError(byte status, String message) {
+                    Assert.fail("egress query error: " + message);
+                }
+            };
+            if (options != null) {
+                client.execute(sql, handler, options);
+            } else {
+                client.execute(sql, handler);
+            }
+        }
+        return cells;
+    }
+
+    private static String intervalUnitName(byte unit) {
+        return switch (unit) {
+            case QwpConstants.INTERVAL_UNIT_RAW -> "RAW";
+            case QwpConstants.INTERVAL_UNIT_MICROS -> "MICROS";
+            case QwpConstants.INTERVAL_UNIT_NANOS -> "NANOS";
+            default -> "UNKNOWN(" + unit + ")";
+        };
+    }
+
+    private static long micros(String instant) {
+        Instant parsed = Instant.parse(instant);
+        return parsed.getEpochSecond() * 1_000_000L + parsed.getNano() / 1_000;
+    }
+
+    private static long nanos(String instant) {
+        Instant parsed = Instant.parse(instant);
+        return parsed.getEpochSecond() * 1_000_000_000L + parsed.getNano();
     }
 
     /**
