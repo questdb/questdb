@@ -1,0 +1,326 @@
+# Tries to reproduce the network blackouts of hosted macOS agents (Master CI build
+# 295310, where a checkout hung twice for 9 minutes and a name lookup timed out in
+# between).
+#
+# Each agent puts load on its network in turns: a burst of parallel connections, the
+# download a checkout does, and the download `git clone` does. Meanwhile it probes
+# the network every second: the VM's gateway, DNS through the system resolver, over
+# UDP through the host's proxy and through Cloudflare, over TCP, new TLS connections
+# and long-lived ones. A job that sees a failure ends "succeeded with issues". Every
+# job publishes its probe log; the packets captured around a failure go with it.
+#
+# The pipeline runs only on request. The hosted agents are shared: keep `jobs` small.
+#   az pipelines run --name macos-net-probe --branch <branch> --parameters jobs=1
+
+trigger: none
+pr: none
+
+parameters:
+  - name: jobs
+    displayName: "Number of macOS agents"
+    type: number
+    default: 1
+  - name: minutes
+    displayName: "Minutes to probe (at most 75)"
+    type: number
+    default: 55
+  - name: loadPauseSeconds
+    displayName: "Pause between two loads (negative: probes only)"
+    type: number
+    default: 10
+
+jobs:
+  - job: probe
+    displayName: "macOS network probe"
+    timeoutInMinutes: 90
+    strategy:
+      parallel: ${{ parameters.jobs }}
+    pool:
+      vmImage: "macOS-15-arm64"
+    steps:
+      - checkout: none
+      - bash: |
+          set -u
+          OUT="$(Agent.TempDirectory)/net-probe"
+          mkdir -p "$OUT/pcap"
+          IFACE=$(route -n get default | awk '/interface:/{print $2}')
+          GW=$(route -n get default | awk '/gateway:/{print $2}')
+          {
+            sw_vers
+            python3 --version
+            git --version
+            echo "interface=$IFACE gateway=$GW"
+            ifconfig "$IFACE"
+            scutil --dns | grep -E 'nameserver|resolver #' | head -8
+            echo "egress, as Cloudflare sees it:"
+            curl -sS -m 10 https://1.1.1.1/cdn-cgi/trace | grep -E '^(ip|colo|loc)='
+          } 2>&1 | tee "$OUT/environment.txt"
+
+          # One file per minute; the probe deletes the minutes without a failure.
+          sudo tcpdump -i "$IFACE" -s 96 -G 60 -w "$OUT/pcap/%H%M%S.pcap" >/dev/null 2>&1 &
+
+          python3 - "${{ parameters.minutes }}" "${{ parameters.loadPauseSeconds }}" "$OUT" "$GW" <<'PY'
+          import glob
+          import os
+          import socket
+          import ssl
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          import time
+
+          MINUTES, LOAD_PAUSE, OUT, GW = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3], sys.argv[4]
+          END = time.time() + MINUTES * 60
+          CLOUDFLARE = ("1.1.1.1", "1.0.0.1")
+          REPO = "https://github.com/questdb/questdb"
+
+          CTX = ssl.create_default_context()
+          # The probe tests reachability, not identity; a missing CA bundle must not look like an outage.
+          CTX.check_hostname = False
+          CTX.verify_mode = ssl.CERT_NONE
+
+          lock = threading.Lock()
+          runs, fails, last_ok, incidents = {}, {}, {}, []
+          log = open(os.path.join(OUT, "probe.log"), "a", buffering=1)
+
+
+          def now():
+              t = time.time()
+              return time.strftime("%H:%M:%S", time.gmtime(t)) + ".%03d" % (t % 1 * 1000)
+
+
+          def record(name, ok, detail, is_load=False):
+              """Logs every result to the file; the job log gets changes of state and every load."""
+              line = "%s %-13s %s %s" % (now(), name, "ok  " if ok else "FAIL", detail)
+              with lock:
+                  runs[name] = runs.get(name, 0) + 1
+                  if not ok:
+                      fails[name] = fails.get(name, 0) + 1
+                      incidents.append(time.time())
+                  is_change = last_ok.get(name) != ok
+                  last_ok[name] = ok
+                  log.write(line + "\n")
+              if is_change or is_load:
+                  print(line, flush=True)
+
+
+          def every(name, period, probe, *args):
+              while time.time() < END:
+                  start = time.time()
+                  try:
+                      ok, detail = probe(*args)
+                  except Exception as e:
+                      ok, detail = False, "%s: %s" % (type(e).__name__, e)
+                  record(name, ok, "%s %dms" % (detail, (time.time() - start) * 1000))
+                  time.sleep(max(0.0, period - (time.time() - start)))
+
+
+          def dns_question(name):
+              labels = b"".join(bytes([len(p)]) + p.encode() for p in name.split("."))
+              return struct.pack(">HHHHHH", os.getpid() & 0xFFFF, 0x0100, 1, 0, 0, 0) + labels + b"\0" + struct.pack(">HH", 1, 1)
+
+
+          QUESTION = dns_question("github.com")
+
+
+          def ping(host):
+              rc = subprocess.run(["ping", "-c", "1", host], capture_output=True, timeout=2).returncode
+              return rc == 0, "rc=%d" % rc
+
+
+          def dns_system(name):
+              """Resolves as git does; the system resolver answers from its cache until the TTL expires."""
+              return True, socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+
+
+          def dns_udp(server):
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                  s.settimeout(2)
+                  s.sendto(QUESTION, (server, 53))
+                  rcode = s.recvfrom(512)[0][3] & 0xF
+                  return rcode == 0, "rcode=%d" % rcode
+
+
+          def dns_tcp(server):
+              with socket.create_connection((server, 53), timeout=3) as s:
+                  s.sendall(struct.pack(">H", len(QUESTION)) + QUESTION)
+                  answer = s.recv(512)
+                  return len(answer) > 5 and answer[5] & 0xF == 0, "bytes=%d" % len(answer)
+
+
+          def tls(ip, host, timeout):
+              raw = socket.create_connection((ip, 443), timeout=timeout)
+              try:
+                  return CTX.wrap_socket(raw, server_hostname=host)
+              except Exception:
+                  raw.close()
+                  raise
+
+
+          def new_flow(ip, host):
+              with tls(ip, host, 3) as s:
+                  return True, s.version()
+
+
+          def head(s, host):
+              s.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: net-probe\r\n\r\n" % host).encode())
+              answer = b""
+              while b"\r\n\r\n" not in answer:
+                  chunk = s.recv(4096)
+                  if not chunk:
+                      raise ConnectionError("peer closed the flow")
+                  answer += chunk
+              return answer
+
+
+          def long_flow(name, ip, host, period):
+              """Sends a request on one connection for as long as the peer keeps it open.
+
+              A timeout on a flow that answered before is the signature to look for: an
+              established connection that went silent. A peer that closes an idle flow is
+              normal; the probe opens another one and says so.
+              """
+              s, answered = None, 0
+              while time.time() < END:
+                  start = time.time()
+                  note = ""
+                  try:
+                      try:
+                          if s is None:
+                              s, answered = tls(ip, host, 5), 0
+                          answer = head(s, host)
+                      except (ConnectionError, ssl.SSLEOFError) as e:
+                          if answered == 0:
+                              raise
+                          note = " reopened: %s after %d answers" % (e, answered)
+                          s.close()
+                          s, answered = tls(ip, host, 5), 0
+                          answer = head(s, host)
+                      answered += 1
+                      ok, detail = True, "answers=%d%s" % (answered, note)
+                      if b"connection: close" in answer.lower():
+                          s.close()
+                          s = None
+                  except Exception as e:
+                      ok, detail = False, "flow with %d answers: %s: %s" % (answered, type(e).__name__, e)
+                      if s is not None:
+                          s.close()
+                      s = None
+                  record(name, ok, "%s %dms" % (detail, (time.time() - start) * 1000))
+                  time.sleep(max(0.0, period - (time.time() - start)))
+
+
+          def burst(repo):
+              """Opens 100 connections at once: pressure on the address translation of the VM's host."""
+              errors = []
+
+              def connect(i):
+                  try:
+                      with tls(CLOUDFLARE[i % 2], "one.one.one.one", 10) as s:
+                          head(s, "one.one.one.one")
+                  except Exception as e:
+                      errors.append(type(e).__name__)
+
+              flows = [threading.Thread(target=connect, args=(i,)) for i in range(100)]
+              for f in flows:
+                  f.start()
+              for f in flows:
+                  f.join()
+              return not errors, "%d of 100 connections failed %s" % (len(errors), sorted(set(errors)))
+
+
+          def git(*args):
+              p = subprocess.run(("git",) + args, capture_output=True, text=True, timeout=660)
+              return p.returncode == 0, "" if p.returncode == 0 else " | ".join(p.stderr.strip().splitlines()[-3:])
+
+
+          def fetch_http1(repo):
+              """The download of the pipeline's checkout step: 800 MB over one HTTP/1.1 connection."""
+              subprocess.run(["git", "init", "-q", repo], check=True)
+              return git("-C", repo, "-c", "http.version=HTTP/1.1", "fetch", "--force", "--no-tags", "--no-recurse-submodules",
+                         "--depth=1", REPO, "+refs/heads/master:refs/remotes/origin/master")
+
+
+          def clone_http2(repo):
+              """The download of a plain `git clone --depth 1`, as c-questdb-client's pipeline runs it."""
+              return git("clone", "-q", "--depth", "1", "--no-checkout", REPO, os.path.join(repo, "questdb"))
+
+
+          def load_loop():
+              """Takes the loads in turns; each blackout seen so far began under one of the downloads."""
+              loads = (("burst", burst), ("fetch_http1", fetch_http1), ("clone_http2", clone_http2))
+              count = 0
+              while time.time() < END:
+                  name, load = loads[count % len(loads)]
+                  count += 1
+                  start = time.time()
+                  with tempfile.TemporaryDirectory(prefix="net-probe-repo") as repo:
+                      try:
+                          ok, detail = load(repo)
+                      except Exception as e:
+                          ok, detail = False, "%s: %s" % (type(e).__name__, e)
+                  record(name, ok, "#%d %s %dms" % (count, detail, (time.time() - start) * 1000), is_load=True)
+                  time.sleep(LOAD_PAUSE)
+
+
+          def housekeeping():
+              """Dumps the routing state once per failing minute and deletes captures far from any failure."""
+              last_dump = 0.0
+              while time.time() < END:
+                  time.sleep(5)
+                  with lock:
+                      seen = list(incidents)
+                  if seen and seen[-1] > last_dump + 60:
+                      last_dump = time.time()
+                      with open(os.path.join(OUT, "state-%s.txt" % now()[:8].replace(":", "")), "w") as f:
+                          subprocess.run("netstat -rn -f inet; arp -an; ifconfig; scutil --dns", shell=True, stdout=f,
+                                         stderr=subprocess.STDOUT, timeout=30)
+                  for pcap in glob.glob(os.path.join(OUT, "pcap", "*.pcap")):
+                      written = os.stat(pcap).st_mtime
+                      is_near_failure = any(written - 330 <= t <= written + 30 for t in seen)
+                      if time.time() - written > 120 and not is_near_failure:
+                          os.remove(pcap)
+
+
+          github = socket.gethostbyname("github.com")
+          print("%s probing for %g minutes, gateway %s, github.com at %s" % (now(), MINUTES, GW, github), flush=True)
+          probes = [
+              (every, "gw_ping", 1, ping, GW),
+              (every, "dns_system", 2, dns_system, "github.com"),
+              (every, "dns_udp_gw", 1, dns_udp, GW),
+              (every, "dns_udp_cf", 1, dns_udp, CLOUDFLARE[0]),
+              (every, "dns_tcp_cf", 2, dns_tcp, CLOUDFLARE[0]),
+              (every, "new_flow_gh", 3, new_flow, github, "github.com"),
+              (every, "new_flow_cf", 3, new_flow, CLOUDFLARE[0], "one.one.one.one"),
+              (long_flow, "long_flow_gh", github, "github.com", 5),
+              (long_flow, "long_flow_cf", CLOUDFLARE[0], "one.one.one.one", 2),
+              (housekeeping,),
+          ]
+          if LOAD_PAUSE >= 0:
+              probes.append((load_loop,))
+          threads = [threading.Thread(target=p[0], args=p[1:], daemon=True) for p in probes]
+          for t in threads:
+              t.start()
+          while time.time() < END:
+              time.sleep(1)
+          time.sleep(5)  # let the probes in flight report
+
+          print("%s summary (failures/runs):" % now())
+          for name in sorted(runs):
+              print("  %-13s %d/%d" % (name, fails.get(name, 0), runs[name]))
+          if fails:
+              print("##vso[task.logissue type=warning]network failures: %s" % ", ".join("%s=%d" % kv for kv in sorted(fails.items())))
+              print("##vso[task.complete result=SucceededWithIssues;]")
+          PY
+
+          sudo pkill tcpdump
+          sudo chmod -R a+rX "$OUT"
+          ls -la "$OUT" "$OUT/pcap"
+        displayName: "Probe the network"
+
+      - publish: $(Agent.TempDirectory)/net-probe
+        artifact: net-probe-$(System.JobId)-$(System.JobAttempt)
+        displayName: "Publish probe log and captures"
+        condition: always()
