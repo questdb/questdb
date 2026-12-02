@@ -67,6 +67,7 @@ import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortKeys;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -170,12 +171,13 @@ public final class PlanVerifier {
     public static final String SET_OPERATION_MERGE_ORDER = "UNION ALL merge reads a branch order the plan does not prove, or sorts its right branch without a merge";
     public static final String SET_OPERATION_SHAPE = "set operation branches and output differ in column count";
     public static final String SET_OPERATION_SYMBOLS = "set operation symbol columns are not ascending output indexes";
-    public static final String SHARED_READ = "decorrelation domain reads its input in a way its shared source does not serve";
-    public static final String SHARED_SOURCE_IDS = "shared source input and source id lists differ in length";
-    public static final String SHARED_SOURCE_UNRECORDED = "decorrelation domain shares a join input the statement does not record";
+    public static final String SHARED_SOURCE_UNRECORDED = "plan reads a node from another place the statement does not record";
     public static final String SORT_ALGORITHM = "sort algorithm contradicts the sort or its input";
     public static final String SORT_KEYS = "sort has no keys or keys and directions differ in length";
     public static final String SORT_TIMESTAMP = "sort designates a timestamp other than its first key";
+    public static final String SOURCE_READ_ALGORITHM = "source read reads its source otherwise than the source serves it";
+    public static final String SOURCE_READ_COLUMNS = "source read columns do not pair with source columns of their types";
+    public static final String SOURCE_READ_SOURCE = "source read reads a join input that its join does not order before the step holding the read";
     public static final String STAGE = "plan is not at the stage the pass requires";
     public static final String TIMESTAMP_READ = "consumer reads a designated timestamp its input does not designate";
     public static final String TIMESTAMP_TYPE = "designated timestamp is not a timestamp column";
@@ -190,6 +192,11 @@ public final class PlanVerifier {
     public static final String WINDOW_SHAPE = "window functions, specs and column ids differ in length";
     private final ObjList<BoundExpression> checkedExpressions;
     private final ObjList<DomainReadPlan> domainReads = new ObjList<>();
+    /**
+     * The join steps whose input the walk is in, outermost first, each after its join in {@link #walkedJoins}.
+     */
+    private final ObjList<JoinInput> walkedJoinSteps = new ObjList<>();
+    private final ObjList<JoinPlan> walkedJoins = new ObjList<>();
     private final IntList checkedReadIds;
     private final IntHashSet columnIds;
     private final DecorrelationVerifier decorrelation;
@@ -315,9 +322,9 @@ public final class PlanVerifier {
     }
 
     /**
-     * Verifies that the plan has no decorrelation domain that re-reads a join input, and no domain read, when its
-     * statement records none, {@code hasSharedSources}: operator planning counts the consumers of shared sources only
-     * for a statement that records one, see {@link OperatorPlanning#countSharedConsumers}.
+     * Verifies that the plan has no source read and no domain read when its statement records none,
+     * {@code hasSharedSources}: operator planning counts the consumers of shared sources only for a statement that
+     * records one, see {@link OperatorPlanning#countSharedConsumers}.
      */
     public void verifySharedSources(LogicalPlan root, boolean hasSharedSources) {
         if (hasSharedSources) {
@@ -420,6 +427,8 @@ public final class PlanVerifier {
         outerInputs.clear();
         releasedBranches.clear();
         visited.clear();
+        walkedJoinSteps.clear();
+        walkedJoins.clear();
     }
 
     private void column(int columnId, int dataType, boolean isCast) {
@@ -541,6 +550,38 @@ public final class PlanVerifier {
         domainReads.add(read);
     }
 
+    /**
+     * Checks a source read: each of its columns pairs with a column of its source of its type, and the source is an
+     * input of a join whose step the walk is in, ordered before that step, so the generator builds the source first
+     * and in the same frame. {@link PhysicalChoiceVerifier#sourceRead} checks how it reads the source.
+     */
+    private void sourceRead(SourceReadPlan read) {
+        final OutputSchema output = read.getOutput();
+        final JoinInput source = read.getSource();
+        final IntList sourceIds = read.getSourceColumnIds();
+        if (source == null || source.getInput() == null) {
+            fail(SOURCE_READ_SOURCE);
+        }
+        final OutputSchema sourceOutput = source.getInput().getOutput();
+        if (sourceIds.size() != output.getColumnCount()) {
+            fail(SOURCE_READ_COLUMNS);
+        }
+        for (int i = 0, n = sourceIds.size(); i < n; i++) {
+            final int index = sourceOutput.getColumnIndexById(sourceIds.getQuick(i));
+            if (index < 0 || sourceOutput.getColumnType(index) != output.getColumnType(i)) {
+                fail(SOURCE_READ_COLUMNS, output.getColumnId(i));
+            }
+        }
+        for (int i = walkedJoins.size() - 1; i >= 0; i--) {
+            final ObjList<JoinInput> ordered = walkedJoins.getQuick(i).getOrderedInputs();
+            final int sourceIndex = ordered.indexOf(source);
+            if (sourceIndex > -1 && sourceIndex < ordered.indexOf(walkedJoinSteps.getQuick(i))) {
+                return;
+            }
+        }
+        fail(SOURCE_READ_SOURCE);
+    }
+
     private void fill(FillPlan fill) {
         forwards(fill, FILL_TIMESTAMP);
         final int count = fill.getTargetColumnIds().size();
@@ -634,9 +675,6 @@ public final class PlanVerifier {
         noColumnReads(aggregate.getOffset());
         noColumnReads(aggregate.getTimezone());
         if (aggregate instanceof AggregatePlan plain) {
-            if (plain.getSharedInputIds().size() != plain.getSharedSourceIds().size()) {
-                fail(SHARED_SOURCE_IDS);
-            }
             groupingSets(plain);
         }
         if (aggregate instanceof SampleByPlan sample) {
@@ -842,7 +880,11 @@ public final class PlanVerifier {
                 continue;
             }
             if (!step.isDependent()) {
+                walkedJoins.add(join);
+                walkedJoinSteps.add(step);
                 plan(step.getInput());
+                walkedJoins.setPos(walkedJoins.size() - 1);
+                walkedJoinSteps.setPos(walkedJoinSteps.size() - 1);
                 continue;
             }
             if (stage.compareTo(PlanStage.DECORRELATED) >= 0) {
@@ -1025,6 +1067,7 @@ public final class PlanVerifier {
                 forwards(distinct, OUTPUT_TIMESTAMP);
             }
             case DomainReadPlan read -> domainRead(read);
+            case SourceReadPlan read -> sourceRead(read);
             case FillPlan fill -> fill(fill);
             case WindowPlan window -> window(window);
             case JoinPlan join -> join(join);
@@ -1190,7 +1233,7 @@ public final class PlanVerifier {
     }
 
     private int sharedSource(LogicalPlan plan) {
-        if (plan instanceof AggregatePlan aggregate && aggregate.getSharedSource() != null || plan instanceof DomainReadPlan) {
+        if (plan instanceof SourceReadPlan || plan instanceof DomainReadPlan) {
             node = plan;
             fail(SHARED_SOURCE_UNRECORDED);
         }

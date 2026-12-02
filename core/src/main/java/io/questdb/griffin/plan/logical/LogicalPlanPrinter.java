@@ -331,6 +331,17 @@ public final class LogicalPlanPrinter {
                 outputNames(plan.getOutput());
                 sink.put('\n');
             }
+            case SourceReadPlan read -> {
+                sink.put("SourceRead\n");
+                attribute(depth, "columns");
+                outputNames(plan.getOutput());
+                sink.put('\n');
+                final CharSequence alias = read.getSource().getBindingAlias();
+                if (alias != null) {
+                    attribute(depth, "source");
+                    sink.put(alias).put('\n');
+                }
+            }
             case FillPlan fill -> printFill(fill, depth);
             case WindowPlan window -> printWindow(window, depth);
             case JoinPlan join -> {

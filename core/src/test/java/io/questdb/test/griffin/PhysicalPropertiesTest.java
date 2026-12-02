@@ -50,14 +50,18 @@ import io.questdb.griffin.plan.logical.PhysicalProperties.ScanDirection;
 import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.std.Chars;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -820,18 +824,28 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSharedReadRecordedOnDecorrelationDomain() throws Exception {
+    public void testSourceReadRecordedOnDecorrelationDomain() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
             execute("CREATE TABLE u (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO u VALUES ('2024-01-03T00:00:00.000000Z', 5)");
             final String lateral = " o JOIN LATERAL (SELECT x y FROM t WHERE x <= o.x) r ORDER BY o.x, r.y";
-            assertSharedRead(AggregatePlan.SharedRead.SOURCE, "SELECT o.x, o.c, r.y FROM (SELECT x, count() c FROM t GROUP BY x)" + lateral);
-            final String head = "SELECT o.x, r.c FROM (SELECT x, count() c FROM t GROUP BY x UNION SELECT x, count() c FROM u GROUP BY x) o"
+            assertSourceRead(SourceReadPlan.Algorithm.SHARED, null, "SELECT o.x, o.c, r.y FROM (SELECT x, count() c FROM t GROUP BY x)" + lateral);
+            final String union = "SELECT o.x, r.c FROM (SELECT x, count() c FROM t GROUP BY x UNION SELECT x, count() c FROM u GROUP BY x) o"
                     + " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
-            assertSharedRead(AggregatePlan.SharedRead.SET_OPERATION_HEAD, head);
-            assertSharedRead(AggregatePlan.SharedRead.NONE, "SELECT o.x, r.y FROM (SELECT x FROM t UNION ALL SELECT x FROM u)" + lateral);
-            assertQuery(head)
+            assertSourceRead(SourceReadPlan.Algorithm.REGENERATED, null, union);
+            assertSourceRead(null, null, "SELECT o.x, r.y FROM (SELECT x FROM t UNION ALL SELECT x FROM u)" + lateral);
+            final String groupingSets = "SELECT o.x, r.c FROM (SELECT x, count() n FROM t GROUP BY ROLLUP(x)) o"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
+            assertSourceRead(null, null, groupingSets);
+            final String counts = " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
+            final String countUnion = "SELECT o.x, r.c FROM (SELECT count() x FROM t UNION ALL SELECT count() x FROM u) o" + counts;
+            assertSourceRead(SourceReadPlan.Algorithm.REGENERATED, null, "SELECT o.x, r.c FROM (SELECT count() x FROM t) o" + counts);
+            assertSourceRead(SourceReadPlan.Algorithm.REGENERATED, null, countUnion);
+            assertSourceRead(SourceReadPlan.Algorithm.SHARED, RowCopy.SHARED, "SELECT o.x, o.n, r.y FROM (SELECT x, rnd_int() n FROM t)" + lateral);
+            assertSourceRead(SourceReadPlan.Algorithm.SHARED, RowCopy.SHARED,
+                    "SELECT o.x, r.y FROM (SELECT t.x, l.c FROM t CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > t.x) l)" + lateral);
+            assertQuery(union)
                     .returns("""
                             x\tc
                             1\t3
@@ -839,6 +853,21 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             3\t1
                             4\t0
                             5\t0
+                            """);
+            assertQuery(countUnion)
+                    .returns("""
+                            x\tc
+                            1\t3
+                            4\t0
+                            """);
+            assertQuery(groupingSets)
+                    .returns("""
+                            x\tc
+                            null\t0
+                            1\t3
+                            2\t2
+                            3\t1
+                            4\t0
                             """);
         });
     }
@@ -1219,13 +1248,20 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertSharedRead(AggregatePlan.SharedRead expected, String sql) throws Exception {
+    private static void assertSourceRead(@Nullable SourceReadPlan.Algorithm expected, RowCopy expectedCopy, String sql) throws Exception {
         try (
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                 RecordCursorFactory ignore = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
         ) {
-            final AggregatePlan domain = find(compiler.getPlanForTesting(), AggregatePlan.class, aggregate -> aggregate.getSharedSource() != null);
-            Assert.assertEquals(expected, domain.getSharedRead());
+            final SourceReadPlan read = find(compiler.getPlanForTesting(), SourceReadPlan.class,
+                    sourceRead -> Chars.equals("o", sourceRead.getSource().getBindingAlias()));
+            if (expected == null) {
+                Assert.assertNull(read);
+                return;
+            }
+            Assert.assertNotNull(read);
+            Assert.assertEquals(expected, read.getAlgorithm());
+            Assert.assertEquals(expectedCopy, read.getSource().getInput().getOutputCopy());
         }
     }
 

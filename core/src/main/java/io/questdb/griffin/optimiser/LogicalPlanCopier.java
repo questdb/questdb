@@ -52,6 +52,7 @@ import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -73,9 +74,9 @@ import io.questdb.std.ObjList;
  * renames, in place, the columns and outer columns one node reads and forwards. Plan nodes come from the
  * statement's plan-node pools, expressions from the level's {@link BoundExpressionRewriter} and column ids from the
  * {@link OptimiserContext} allocator, so copies live as long as the original; a changed expression is a fresh
- * description, unchanged ones are shared. A decorrelation domain that shares a source inside a copied subtree
- * shares that source's copy, and a copied domain read reads the copy of its producer when the subtree holds the
- * producer, else the producer itself.
+ * description, unchanged ones are shared. A copied source read reads the copy of its source when the subtree holds
+ * the source, else the source itself, and a copied domain read reads the copy of its producer when the subtree holds
+ * the producer, else the producer itself.
  */
 final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     private final IntIntHashMap columnIds;
@@ -84,11 +85,11 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     private final ObjList<JoinInput> copiedInputs = new ObjList<>();
     private final ObjList<AggregatePlan> copiedProducers = new ObjList<>();
     private final ObjList<DomainReadPlan> copiedReads = new ObjList<>();
+    private final ObjList<SourceReadPlan> copiedSourceReads = new ObjList<>();
     private final PlanVisitor nodeColumnIds = this::assignNodeColumnIds;
     private final ObjList<JoinInput> originalInputs = new ObjList<>();
     private final ObjList<AggregatePlan> originalProducers = new ObjList<>();
     private final PlanNodePools planNodes;
-    private final ObjList<AggregatePlan> sharingCopies = new ObjList<>();
     private final PlanFactRecorder sourceFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new PlanFactRecorder() : null;
     private IntIntHashMap remappedIds;
 
@@ -157,21 +158,15 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         copiedInputs.clear();
         copiedProducers.clear();
         copiedReads.clear();
+        copiedSourceReads.clear();
         originalInputs.clear();
         originalProducers.clear();
-        sharingCopies.clear();
     }
 
     private AggregatePlan cloneAggregate(AggregatePlan aggregate) {
         final AggregatePlan clone = planNodes.aggregates.next().of(aggregate.getChild(), aggregate.getPosition());
         cloneGrouping(aggregate, clone);
         clone.getGroupingSets().addAll(aggregate.getGroupingSets());
-        clone.getSharedInputIds().addAll(aggregate.getSharedInputIds());
-        clone.getSharedSourceIds().addAll(aggregate.getSharedSourceIds());
-        if (aggregate.getSharedSource() != null) {
-            clone.setSharedSource(aggregate.getSharedSource());
-            sharingCopies.add(clone);
-        }
         if (aggregate.getReaderCount() > 0) {
             originalProducers.add(aggregate);
             copiedProducers.add(clone);
@@ -287,6 +282,13 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                 final DomainReadPlan readClone = planNodes.domainReads.next().of(read.getProducer(), read.getPosition());
                 readClone.getProducerColumnIds().addAll(read.getProducerColumnIds());
                 copiedReads.add(readClone);
+                yield readClone;
+            }
+            case SourceReadPlan read -> {
+                final SourceReadPlan readClone = planNodes.sourceReads.next().of(read.getSource(), read.getPosition());
+                readClone.getSourceColumnIds().addAll(read.getSourceColumnIds());
+                copiedSourceReads.add(readClone);
+                planNodes.recordSharedSource();
                 yield readClone;
             }
             case LatestByPlan latest -> {
@@ -445,11 +447,11 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     }
 
     private void shareCopiedSources() {
-        for (int i = 0, n = sharingCopies.size(); i < n; i++) {
-            final AggregatePlan copy = sharingCopies.getQuick(i);
-            final int index = originalInputs.indexOf(copy.getSharedSource());
+        for (int i = 0, n = copiedSourceReads.size(); i < n; i++) {
+            final SourceReadPlan read = copiedSourceReads.getQuick(i);
+            final int index = originalInputs.indexOf(read.getSource());
             if (index > -1) {
-                copy.setSharedSource(copiedInputs.getQuick(index));
+                read.setSource(copiedInputs.getQuick(index));
             }
         }
         for (int i = 0, n = copiedReads.size(); i < n; i++) {
@@ -502,11 +504,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                 remapColumnIds(project.getRequestedOrder().getColumnIds(), columnIds);
                 project.setRequestedOrderColumnId(remapColumnId(project.getRequestedOrderColumnId(), columnIds));
             }
-            case AggregatePlan aggregate -> {
-                remapColumnIds(aggregate.getSharedInputIds(), columnIds);
-                remapColumnIds(aggregate.getSharedSourceIds(), columnIds);
-            }
             case DomainReadPlan read -> remapColumnIds(read.getProducerColumnIds(), columnIds);
+            case SourceReadPlan read -> remapColumnIds(read.getSourceColumnIds(), columnIds);
             case WindowPlan window -> {
                 remapColumnIds(window.getFunctionColumnIds(), columnIds);
                 remapColumnIds(window.getQueryOrder().getColumnIds(), columnIds);

@@ -1456,7 +1456,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                           FROM lp_cross_a a CROSS JOIN lp_cross_b b JOIN lp_cross_c c ON b.k=c.k) x
                     JOIN LATERAL (SELECT x.s v FROM long_sequence(1)) l ON true
                     """)
-                    .noLeakCheck().inferRandomAccess().sizeMayVary().withPlanContaining(LEADING_CROSS_PLAN.indent(16)).returns("""
+                    .noLeakCheck().inferRandomAccess().sizeMayVary().withPlanContaining(LEADING_CROSS_PLAN.indent(20)).returns("""
                             id\tv
                             1\t1.0
                             1\t2.0
@@ -1470,7 +1470,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                     FROM (SELECT a.id, row_number() OVER () rn FROM lp_cross_a a CROSS JOIN lp_cross_b b JOIN lp_cross_c c ON b.k=c.k) x
                     JOIN LATERAL (SELECT x.rn v FROM long_sequence(1)) l ON true
                     """)
-                    .noLeakCheck().inferRandomAccess().sizeMayVary().withPlanContaining(TRAILING_CROSS_PLAN.indent(16)).returns("""
+                    .noLeakCheck().inferRandomAccess().sizeMayVary().withPlanContaining(TRAILING_CROSS_PLAN.indent(20)).returns("""
                             id\tv
                             1\t1
                             2\t2

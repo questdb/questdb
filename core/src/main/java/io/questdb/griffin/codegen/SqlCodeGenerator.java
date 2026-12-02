@@ -73,6 +73,7 @@ import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.BytecodeAssembler;
@@ -280,14 +281,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     /**
      * Whether the plan derives that rewinding the factory computes its rows again, see
-     * {@link PhysicalProperties#rewindRecomputes}, wherever the factory does, so the planner copies the rows a consumer
-     * reads again. The plan may derive a recomputation the factory does not run: a decorrelation domain that reads the
-     * leading branch of its input from the head of its shared source's set operation, see
-     * {@link AggregatePlan.SharedRead#SET_OPERATION_HEAD}, keeps the branch's own plan, which may stream, while the
-     * generator builds a shared cursor of the head in its place.
+     * {@link PhysicalProperties#rewindRecomputes}, exactly where the factory does, so the planner copies the rows a
+     * consumer reads again.
      */
     private static boolean isRecomputationDerived(PhysicalProperties.Capability derived, boolean isRecomputing) {
-        return !isRecomputing || derived == PhysicalProperties.Capability.YES;
+        return isAgreed(derived, isRecomputing);
     }
 
     private static String physicalPropertyMismatch(LogicalPlan plan, RecordCursorFactory factory) {
@@ -519,16 +517,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
-     * Builds the factory the consumer of the plan reads: the plan's own operator, see {@link #generateOperator}, or the
-     * shared cursor of the set operation head the frame reads in its place, under the copy of its rows the consumer
-     * reads, see {@link #copyRows}.
+     * Builds the factory the consumer of the plan reads: the plan's own operator, see {@link #generateOperator}, under
+     * the copy of its rows the consumer reads, see {@link #copyRows}. A build of a source read's source again reads the
+     * head of the source's set operations through a shared cursor of the factory the generator built for the head, its
+     * copy included, see {@link GenerationFrame#sharedHeadTarget}.
      */
     RecordCursorFactory generate(GenerationFrame frame, LogicalPlan plan, SqlExecutionContext executionContext) throws SqlException {
-        final RecordCursorFactory factory;
         if (plan == frame.sharedHeadTarget) {
             frame.sharedHeadTarget = null;
-            factory = frame.shareCursor(frame.sharedHeadEntry);
-        } else if (plan instanceof AggregatePlan producer && producer.getReaderCount() > 0) {
+            return frame.shareCursor(frame.sharedHeadEntry);
+        }
+        final RecordCursorFactory factory;
+        if (plan instanceof AggregatePlan producer && producer.getReaderCount() > 0) {
             factory = generateProducer(frame, producer, executionContext);
         } else {
             factory = generateOperator(frame, plan, executionContext);
@@ -565,6 +565,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     scanGenerator.generatePostingDistinct(frame, aggregate, scan, executionContext);
             case AggregatePlan aggregate -> aggregateGenerator.generateAggregate(frame, aggregate, executionContext);
             case DomainReadPlan read -> aggregateGenerator.generateDomainRead(frame, read, executionContext);
+            case SourceReadPlan read -> aggregateGenerator.generateSourceRead(frame, read, executionContext);
             case HorizonJoinPlan horizon -> aggregateGenerator.generateHorizonJoin(frame, horizon, executionContext);
             case JoinPlan join -> joinGenerator.generateJoin(frame, join, executionContext);
             case WindowJoinPlan windowJoin ->

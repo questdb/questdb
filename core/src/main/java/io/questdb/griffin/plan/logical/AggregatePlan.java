@@ -29,13 +29,12 @@ import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 
 /**
- * A GROUP BY grouping, or a decorrelation domain that may re-read a join input it shares with its master.
+ * A GROUP BY grouping, or a decorrelation domain: the distinct values of the outer columns of a LATERAL join, which
+ * it reads from the master input that defines them, see {@link SourceReadPlan}, or from a copy of the master prefix.
  */
 public final class AggregatePlan extends GroupingPlan {
     public static final ObjectFactory<AggregatePlan> FACTORY = AggregatePlan::new;
     private final ObjList<IntList> groupingSets = new ObjList<>();
-    private final IntList sharedInputIds = new IntList();
-    private final IntList sharedSourceIds = new IntList();
     private Algorithm algorithm;
     private HashJoinAggregation hashJoin;
     private boolean isStreamBackward;
@@ -45,18 +44,12 @@ public final class AggregatePlan extends GroupingPlan {
     private LimitPlan requestedTopK;
     private int requestedTopKColumnId = -1;
     private int sharedConsumerCount;
-    private LogicalPlan sharedHead;
-    private SetOperationPlan sharedOperation;
-    private SharedRead sharedRead;
-    private JoinInput sharedSource;
     private int streamKeyIndex = -1;
 
     @Override
     public void clear() {
         super.clear();
         groupingSets.clear();
-        sharedInputIds.clear();
-        sharedSourceIds.clear();
         algorithm = null;
         hashJoin = null;
         isStreamBackward = false;
@@ -66,10 +59,6 @@ public final class AggregatePlan extends GroupingPlan {
         requestedTopK = null;
         requestedTopKColumnId = -1;
         sharedConsumerCount = 0;
-        sharedHead = null;
-        sharedOperation = null;
-        sharedRead = null;
-        sharedSource = null;
         streamKeyIndex = -1;
     }
 
@@ -117,9 +106,10 @@ public final class AggregatePlan extends GroupingPlan {
 
     /**
      * The number of consumers that read the rows the generator computes once for the aggregate through shared
-     * cursors, which {@code OperatorPlanning} counts: the decorrelation domains of the query level whose shared source
-     * re-reads the aggregate, and the domain reads of a decorrelation domain that read it through a shared cursor,
-     * see {@link DomainReadPlan.Algorithm#SHARED}. A domain read that builds the domain's plan again reads none.
+     * cursors, which {@code OperatorPlanning} counts: the source reads of the query level whose source the aggregate
+     * is, under column projections, see {@link SourceReadPlan}, and the domain reads of a decorrelation domain that
+     * read it through a shared cursor, see {@link DomainReadPlan.Algorithm#SHARED}. A read that builds the plan again
+     * reads none.
      */
     public int getSharedConsumerCount() {
         checkPhysicalRead("AggregatePlan.sharedConsumerCount");
@@ -156,52 +146,6 @@ public final class AggregatePlan extends GroupingPlan {
     }
 
     /**
-     * The leading branch of the input's set operation, under column projections, that the generator reads from the head
-     * of {@link #getSharedOperation()} when the aggregate reads its input that way, see {@link SharedRead#SET_OPERATION_HEAD}.
-     */
-    public LogicalPlan getSharedHead() {
-        checkPhysicalRead("AggregatePlan.sharedHead");
-        return sharedHead;
-    }
-
-    /**
-     * Input column ids of a relation that re-reads {@link #getSharedSource()}, paired with
-     * {@link #getSharedSourceIds()}, so the generator can read the source's factory instead. The pairs map columns
-     * rather than read them: a pass that drops an input column may leave its pair. Operator planning replaces them
-     * with one pair per input column, in input order, when the aggregate reads the source's factory, see
-     * {@link SharedRead#SOURCE}.
-     */
-    public IntList getSharedInputIds() {
-        return sharedInputIds;
-    }
-
-    /**
-     * The set operation under the column projections of the shared source's input, whose head the generator reads the
-     * leading branch of the aggregate's input from, see {@link #getSharedHead()}.
-     */
-    public SetOperationPlan getSharedOperation() {
-        checkPhysicalRead("AggregatePlan.sharedOperation");
-        return sharedOperation;
-    }
-
-    /**
-     * How the generator reads the input of a decorrelation domain that re-reads {@link #getSharedSource()}, which
-     * operator planning records; null for an aggregate without a shared source, and before planning.
-     */
-    public SharedRead getSharedRead() {
-        checkPhysicalRead("AggregatePlan.sharedRead");
-        return sharedRead;
-    }
-
-    public JoinInput getSharedSource() {
-        return sharedSource;
-    }
-
-    public IntList getSharedSourceIds() {
-        return sharedSourceIds;
-    }
-
-    /**
      * The index of the grouping expression a stream GROUP BY finishes its groups by, -1 for a hash GROUP BY. The key
      * never decreases along the input rows, so the GROUP BY emits the groups of each key value once the input moves
      * past it, in the order of the key, and in reverse order when it scans its input backward, see
@@ -235,8 +179,8 @@ public final class AggregatePlan extends GroupingPlan {
     }
 
     /**
-     * Whether other consumers read the aggregate's rows: decorrelation domains that re-read it through their shared
-     * source, see {@link #getSharedConsumerCount()}, or domain reads of the decorrelation domain, see
+     * Whether other consumers read the aggregate's rows: source reads of it, see {@link #getSharedConsumerCount()},
+     * or domain reads of the decorrelation domain, see
      * {@link #getReaderCount()}, which read it through shared cursors whenever its GROUP BY serves them.
      */
     public boolean hasSharedConsumers() {
@@ -282,26 +226,6 @@ public final class AggregatePlan extends GroupingPlan {
     }
 
     /**
-     * Reads the leading branch of the input, {@code head}, from the head of {@code operation}, see
-     * {@link SharedRead#SET_OPERATION_HEAD}.
-     */
-    public void setSharedHead(SetOperationPlan operation, LogicalPlan head) {
-        sharedRead = SharedRead.SET_OPERATION_HEAD;
-        sharedOperation = operation;
-        sharedHead = head;
-    }
-
-    public void setSharedRead(SharedRead sharedRead) {
-        this.sharedRead = sharedRead;
-        sharedOperation = null;
-        sharedHead = null;
-    }
-
-    public void setSharedSource(JoinInput sharedSource) {
-        this.sharedSource = sharedSource;
-    }
-
-    /**
      * Records how the GROUP BY groups its rows: by hash for a negative {@code streamKeyIndex}, else as a stream by the
      * grouping expression at that index, scanning backward when {@code isStreamBackward}, see
      * {@link #getStreamKeyIndex()}.
@@ -316,8 +240,6 @@ public final class AggregatePlan extends GroupingPlan {
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
         visitor.facts("groupingSets", groupingSets);
-        visitor.columnIds("sharedInputIds", sharedInputIds);
-        visitor.columnIds("sharedSourceIds", sharedSourceIds);
         visitor.fact("algorithm", algorithm);
         visitor.reference("hashJoin", hashJoin);
         visitor.fact("isStreamBackward", isStreamBackward);
@@ -327,10 +249,6 @@ public final class AggregatePlan extends GroupingPlan {
         visitor.reference("requestedTopK", requestedTopK);
         visitor.fact("requestedTopKColumnId", requestedTopKColumnId);
         visitor.fact("sharedConsumerCount", sharedConsumerCount);
-        visitor.reference("sharedHead", sharedHead);
-        visitor.reference("sharedOperation", sharedOperation);
-        visitor.fact("sharedRead", sharedRead);
-        visitor.reference("sharedSource", sharedSource);
         visitor.fact("streamKeyIndex", streamKeyIndex);
     }
 
@@ -342,26 +260,5 @@ public final class AggregatePlan extends GroupingPlan {
      */
     public enum Algorithm {
         HASH_JOIN, PARALLEL, PARALLEL_STOLEN_FILTER, SERIAL, VECTORISED
-    }
-
-    /**
-     * How the generator reads the input of a decorrelation domain that re-reads its shared source, see
-     * {@link #getSharedRead()}.
-     */
-    public enum SharedRead {
-        /**
-         * Through the factory the generator builds for the shared source, which serves shared cursors, by the columns
-         * {@link #getSharedInputIds()} and {@link #getSharedSourceIds()} pair.
-         */
-        SOURCE,
-        /**
-         * Generates the input, reading its leading branch from the head of the shared source's set operation, which
-         * serves shared cursors.
-         */
-        SET_OPERATION_HEAD,
-        /**
-         * Generates the input.
-         */
-        NONE
     }
 }

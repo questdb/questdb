@@ -91,7 +91,6 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
-import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -100,6 +99,7 @@ import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -469,41 +469,6 @@ public final class AggregateFactoryGenerator {
     }
 
     /**
-     * Generates the input of a decorrelation domain with its leading branch read from the head of its shared source's
-     * set operation, which the generator built with the source, see {@link AggregatePlan.SharedRead#SET_OPERATION_HEAD}.
-     */
-    private RecordCursorFactory generateSharedHead(GenerationFrame frame, AggregatePlan aggregate, SqlExecutionContext executionContext)
-            throws SqlException {
-        final int entry = frame.sharedEntry(LogicalPlans.leadingBranch(aggregate.getSharedOperation()));
-        if (entry < 0) {
-            throw new IllegalStateException("shared set operation is not generated before its consumer");
-        }
-        if (!aggregate.getSharedHead().getOutput().hasColumnTypesOf(frame.sharedFactory(entry).getMetadata())) {
-            throw new IllegalStateException("shared set operation head differs from the branch its consumer reads from it");
-        }
-        frame.sharedHeadTarget = aggregate.getSharedHead();
-        frame.sharedHeadEntry = entry;
-        try {
-            return codeGenerator.generate(frame, aggregate.getChild(), executionContext);
-        } finally {
-            frame.sharedHeadTarget = null;
-        }
-    }
-
-    /**
-     * Reads the factory the generator built for the shared source of a decorrelation domain, through the input columns
-     * the source columns operator planning maps them onto, see {@link AggregatePlan.SharedRead#SOURCE}.
-     */
-    private RecordCursorFactory generateSharedSource(GenerationFrame frame, AggregatePlan aggregate) {
-        final JoinInput source = aggregate.getSharedSource();
-        final int entry = frame.sharedEntry(source.getInput());
-        if (entry < 0) {
-            throw new IllegalStateException("shared source is not generated before its consumer");
-        }
-        return selectPaired(frame.shareCursor(entry), source.getSourceOutput(), aggregate.getChild().getOutput(), aggregate.getSharedSourceIds());
-    }
-
-    /**
      * Builds the parallel GROUP BY that steals the filter of its input, over the factory under that filter.
      */
     private RecordCursorFactory generateStolenFilterGroupBy(GenerationFrame frame, AggregatePlan aggregate, SqlExecutionContext executionContext)
@@ -780,12 +745,7 @@ public final class AggregateFactoryGenerator {
         if (aggregate.getAlgorithm() == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER) {
             return generateStolenFilterGroupBy(frame, aggregate, executionContext);
         }
-        final RecordCursorFactory base = switch (aggregate.getSharedRead()) {
-            case SOURCE -> generateSharedSource(frame, aggregate);
-            case SET_OPERATION_HEAD -> generateSharedHead(frame, aggregate, executionContext);
-            case null, default ->
-                    codeGenerator.generate(frame, PlanToFactoryRules.aggregateBase(aggregate), executionContext);
-        };
+        final RecordCursorFactory base = codeGenerator.generate(frame, PlanToFactoryRules.aggregateBase(aggregate), executionContext);
         return generate(frame, aggregate, base, executionContext);
     }
 
@@ -902,6 +862,38 @@ public final class AggregateFactoryGenerator {
             base = frame.shareCursor(entry);
         }
         return selectPaired(base, producer.getOutput(), read.getOutput(), read.getProducerColumnIds());
+    }
+
+    /**
+     * Reads the rows of the read's source through the columns the read pairs: through a shared cursor of the factory
+     * the frame holds for the source, which the generator built before the read, or from a factory it builds for the
+     * source's plan again, see {@link SourceReadPlan.Algorithm}. That build reads the head of the source's set
+     * operations through a shared cursor of the factory the frame holds for the head, see
+     * {@link PhysicalProperties#sharedHead}.
+     */
+    RecordCursorFactory generateSourceRead(GenerationFrame frame, SourceReadPlan read, SqlExecutionContext executionContext) throws SqlException {
+        final LogicalPlan source = read.getSource().getInput();
+        final RecordCursorFactory base;
+        if (read.getAlgorithm() == SourceReadPlan.Algorithm.REGENERATED) {
+            final LogicalPlan head = PhysicalProperties.sharedHead(source);
+            final int headEntry = head != null ? frame.sharedEntry(head) : -1;
+            if (headEntry >= 0) {
+                frame.sharedHeadTarget = head;
+                frame.sharedHeadEntry = headEntry;
+            }
+            try {
+                base = codeGenerator.generate(frame, source, executionContext);
+            } finally {
+                frame.sharedHeadTarget = null;
+            }
+        } else {
+            final int entry = frame.sharedEntry(source);
+            if (entry < 0) {
+                throw new IllegalStateException("source read precedes its source");
+            }
+            base = frame.shareSourceCursor(entry, read.getSource().getBindingAlias());
+        }
+        return selectPaired(base, source.getOutput(), read.getOutput(), read.getSourceColumnIds());
     }
 
     /**

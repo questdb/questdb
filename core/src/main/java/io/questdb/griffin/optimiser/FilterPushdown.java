@@ -53,7 +53,6 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanRewriter;
-import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
@@ -94,10 +93,6 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjList<BoundExpression> nullRejectingCopied = new ObjList<>();
     private final ObjList<BoundExpression> nullRejectingCopies = new ObjList<>();
     private final IntList nullRejectingCopySources = new IntList();
-    private final PlanVisitor sharedDomainFilters = plan -> {
-        filterSharedDomain(plan);
-        return TreeWalk.CONTINUE;
-    };
     private final ObjList<BoundExpression> tmpExpressions;
     private final IntList transitiveFactNullRejections;
     private final IntList transitiveFactOrigins;
@@ -161,9 +156,7 @@ final class FilterPushdown implements OptimiserPass {
         plan.rewriteBottomUp(joinFilters);
         // Pushdown and pruning read the ordered-branch marks when they drop an aggregate's input order.
         aggregateInputOrder.collectOrderedBranchAggregates(plan);
-        final LogicalPlan pushed = pushDownFilters(plan);
-        pushed.walkBottomUp(sharedDomainFilters);
-        return pushed;
+        return pushDownFilters(plan);
     }
 
     @Override
@@ -690,39 +683,6 @@ final class FilterPushdown implements OptimiserPass {
                 deriveTransitiveFilters(join, predicate);
             }
         }
-    }
-
-    /**
-     * A decorrelation domain re-reads a master input; the master's own filters also narrow the
-     * domain to the keys the join can match.
-     */
-    private void filterSharedDomain(LogicalPlan plan) {
-        if (!(plan instanceof AggregatePlan aggregate) || aggregate.getSharedSource() == null
-                || !(aggregate.getChild() instanceof ScanPlan scan)) {
-            return;
-        }
-        final LogicalPlan source = LogicalPlans.skipFilters(aggregate.getSharedSource().getInput());
-        if (source == aggregate.getSharedSource().getInput() || !(source instanceof ScanPlan sourceScan)
-                || !sourceScan.getTableToken().equals(scan.getTableToken())) {
-            return;
-        }
-        columnMap.clear();
-        final IntList inputIds = aggregate.getSharedInputIds();
-        final IntList sourceIds = aggregate.getSharedSourceIds();
-        for (int i = 0, n = inputIds.size(); i < n; i++) {
-            final int keyIndex = columnMap.keyIndex(sourceIds.getQuick(i));
-            if (keyIndex > -1 && scan.getOutput().getColumnIndexById(inputIds.getQuick(i)) >= 0) {
-                columnMap.putAt(keyIndex, sourceIds.getQuick(i), inputIds.getQuick(i));
-            }
-        }
-        LogicalPlan input = scan;
-        for (LogicalPlan filter = aggregate.getSharedSource().getInput(); filter != source; filter = filter.inputAt(0)) {
-            final BoundExpression predicate = ((FilterPlan) filter).getPredicate();
-            if (LogicalPlans.isStableWithinExecution(predicate) && LogicalPlans.readsOnly(predicate, columnMap)) {
-                input = filters.next().of(input, context.getRewriter().copyRemappedColumns(predicate, columnMap), predicate.getPosition());
-            }
-        }
-        aggregate.replaceInput(0, input);
     }
 
     /**

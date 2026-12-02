@@ -338,10 +338,10 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
-     * The aggregate reads the input of a column projection beneath it directly: the keys, the aggregate calls and the
-     * shared input ids map through the projection, which leaves the plan. {@code boundary} is the LIMIT the projection
-     * sits under, the last of a chain of LIMITs between the aggregate and the projection, or null when the aggregate
-     * reads the projection itself.
+     * The aggregate reads the input of a column projection beneath it directly: the keys and the aggregate calls map
+     * through the projection, which leaves the plan. {@code boundary} is the LIMIT the projection sits under, the last
+     * of a chain of LIMITs between the aggregate and the projection, or null when the aggregate reads the projection
+     * itself.
      */
     void absorbColumnProject(AggregatePlan aggregate, ProjectPlan project, @Nullable UnaryPlan boundary) {
         final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
@@ -355,13 +355,6 @@ final class ProjectionMerge implements OptimiserPass {
         final int timestampIndex = project.getOutput().getColumnIndexById(aggregate.getTimestampColumnId());
         if (timestampIndex >= 0) {
             aggregate.setTimestampColumnId(((ColumnExpression) project.getExpressions().getQuick(timestampIndex)).getColumnId());
-        }
-        final IntList sharedIds = aggregate.getSharedInputIds();
-        for (int i = 0, n = sharedIds.size(); i < n; i++) {
-            final int index = project.getOutput().getColumnIndexById(sharedIds.getQuick(i));
-            if (index >= 0) {
-                sharedIds.setQuick(i, ((ColumnExpression) project.getExpressions().getQuick(index)).getColumnId());
-            }
         }
         if (boundary == null) {
             aggregate.replaceInput(0, project.getChild());

@@ -32,7 +32,6 @@ import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -47,7 +46,6 @@ import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
-import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
@@ -74,6 +72,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortKeys;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
@@ -94,8 +93,8 @@ import org.jetbrains.annotations.Nullable;
  * time frames of its slave, the LATEST BY algorithm of a derived
  * input, the timestamp a projection over a window join drops and whether a filter runs in parallel. The walk asks
  * {@link #requiresInputTimestamp} which inputs of a node must designate their timestamp and, before it plans a query
- * level, counts the decorrelation domains that re-read each aggregate, see {@link #countSharedConsumers}; it decides
- * how each domain reads its input from the join inputs the generator builds before it, see {@link #planSharedRead}, and
+ * level, counts the source reads that read each aggregate, see {@link #countSharedConsumers}; it decides how a
+ * decorrelation domain reads the master input that defines its outer columns, see {@link #planSourceRead}, and
  * whether a domain read reads its producer through a shared cursor, when the producer's GROUP BY serves them, or builds
  * the producer's plan again, see {@link #planDomainRead}. The generator builds exactly what it records. From the same
  * properties it rejects a time series join, a SAMPLE BY and an aggregate function whose input does not deliver the
@@ -106,9 +105,11 @@ final class OperatorPlanning implements Mutable {
     // The parallel GROUP BY over grouping sets needs one map per set for the owner and for each worker.
     private static final int PARALLEL_GROUPING_SETS_MAP_BUDGET = 256;
     private static final PlanVisitor SHARED_CONSUMERS = plan -> {
-        if (plan instanceof AggregatePlan aggregate && aggregate.getSharedSource() != null
-                && sharedTarget(aggregate.getSharedSource().getInput()) instanceof AggregatePlan target && !target.hasGroupingSets()) {
-            target.setSharedConsumerCount(target.getSharedConsumerCount() + 1);
+        if (plan instanceof SourceReadPlan read) {
+            final AggregatePlan target = LogicalPlans.sharedReadTarget(read.getSource().getInput());
+            if (target != null) {
+                target.setSharedConsumerCount(target.getSharedConsumerCount() + 1);
+            }
         }
         return TreeWalk.CONTINUE;
     };
@@ -463,6 +464,16 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * True when the plan reads the rows of a master input through a source read, under single-input operators.
+     */
+    private static boolean isSourceRead(LogicalPlan plan) {
+        while (plan.inputCount() == 1) {
+            plan = plan.inputAt(0);
+        }
+        return plan instanceof SourceReadPlan;
+    }
+
+    /**
      * Decides how the generator reads the producer of a domain read: through a shared cursor of the factory it builds
      * once for the producer when the producer's GROUP BY serves them, counting the read as one more consumer of the
      * producer's rows, else from a factory it builds for the producer's plan again.
@@ -513,14 +524,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * The aggregate a decorrelation domain re-reads through its shared source, as the generator finds it: under the
-     * column projections and the leading branches of the set operations of the source's input.
-     */
-    private static LogicalPlan sharedTarget(LogicalPlan source) {
-        return LogicalPlans.unwrapColumnProjections(LogicalPlans.leadingBranch(source));
-    }
-
-    /**
      * Rejects the full-fat temporal join step whose map value cannot hold a slave column, see
      * {@link PlanToFactoryRules#fullFatTemporalRejectedColumn}.
      */
@@ -567,15 +570,13 @@ final class OperatorPlanning implements Mutable {
      * over page frames of a table whose parquet partitions store no column in a converted type, which the vectorised
      * one cannot read, else the parallel one when every key and aggregate function supports parallelism and the base
      * exposes page frames or a filter the GROUP BY steals, unless a keyless aggregate stops early over an unfiltered
-     * base; serial otherwise, as is a consumer that re-reads a shared source's cursor. The parallel GROUP BY over
-     * grouping sets also needs workers and a bounded number of maps.
+     * base; serial otherwise, as is a decorrelation domain that reads its master input, see {@link SourceReadPlan}. The
+     * parallel GROUP BY over grouping sets also needs workers and a bounded number of maps.
      */
     private AggregatePlan.Algorithm aggregateAlgorithm(AggregatePlan aggregate, LogicalPlan base) {
         final SqlExecutionContext executionContext = context.getExecutionContext();
-        final JoinInput source = aggregate.getSharedSource();
         final int workerCount = executionContext.getSharedQueryWorkerCount();
-        if (!executionContext.isParallelGroupByEnabled() || source != null
-                && PhysicalProperties.supportsSharedCursors(source.getInput()) != PhysicalProperties.Capability.NO
+        if (!executionContext.isParallelGroupByEnabled() || isSourceRead(base)
                 || aggregate.hasGroupingSets() && (workerCount == 0 || aggregate.getGroupingSets().size() > PARALLEL_GROUPING_SETS_MAP_BUDGET / (workerCount + 1))) {
             return AggregatePlan.Algorithm.SERIAL;
         }
@@ -854,36 +855,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Maps every input column of the decorrelation domain onto the column of its shared source it reads, by the pair
-     * decorrelation recorded for it, else by name, and, when each one maps onto a column of its type, replaces the pairs
-     * with one per input column, in input order; returns whether it did.
-     */
-    private boolean mapSharedColumns(AggregatePlan aggregate, JoinInput source) {
-        final OutputSchema sourceOutput = source.getSourceOutput();
-        final OutputSchema input = aggregate.getChild().getOutput();
-        final IntList inputIds = aggregate.getSharedInputIds();
-        final IntList sourceIds = aggregate.getSharedSourceIds();
-        final IntList mappedIds = readIds;
-        mappedIds.clear();
-        for (int i = 0, n = input.getColumnCount(); i < n; i++) {
-            final int pair = inputIds.indexOf(input.getColumnId(i), 0, inputIds.size());
-            final int index = pair < 0 ? sourceOutput.getColumnIndexQuiet(input.getColumnName(i))
-                    : sourceOutput.getColumnIndexById(sourceIds.getQuick(pair));
-            if (index < 0 || sourceOutput.getColumnType(index) != input.getColumnType(i)) {
-                return false;
-            }
-            mappedIds.add(sourceOutput.getColumnId(index));
-        }
-        inputIds.clear();
-        for (int i = 0, n = input.getColumnCount(); i < n; i++) {
-            inputIds.add(input.getColumnId(i));
-        }
-        sourceIds.clear();
-        sourceIds.addAll(mappedIds);
-        return true;
-    }
-
-    /**
      * The predicate over {@code output}, the output of the master or of the slave, that the columns of the keys it holds
      * all hold the values a NULL record reads for them, one check per column, see {@link JoinInput#getNullKeyCheck} and
      * {@link JoinInput#getSlaveNullKeyCheck}.
@@ -987,13 +958,13 @@ final class OperatorPlanning implements Mutable {
     /**
      * The index of the grouping expression a stream GROUP BY can finish its groups by, -1 for none: one that never
      * decreases along the input rows, see {@link PhysicalProperties#isAscendingKey}, of a serial or parallel GROUP BY
-     * without grouping sets or shared reads that may stream at all, see {@link #isStreamable}. Adds to {@code proof}
+     * without grouping sets or shared consumers that may stream at all, see {@link #isStreamable}. Adds to {@code proof}
      * the steps the order of that key relies on.
      */
     private int streamKeyIndex(AggregatePlan aggregate, LogicalPlan base, OrderProof proof) throws SqlException {
         final AggregatePlan.Algorithm algorithm = aggregate.getAlgorithm();
         final boolean isParallel = algorithm == AggregatePlan.Algorithm.PARALLEL || algorithm == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER;
-        if (aggregate.getGroupingExpressions().size() == 0 || aggregate.hasGroupingSets() || aggregate.getSharedSource() != null
+        if (aggregate.getGroupingExpressions().size() == 0 || aggregate.hasGroupingSets()
                 || aggregate.hasSharedConsumers() || !isParallel && algorithm != AggregatePlan.Algorithm.SERIAL || !isStreamable(aggregate, base)) {
             return -1;
         }
@@ -1497,58 +1468,6 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Records the head of the set operation under the column projections of the shared source's input, a set operation
-     * serving no shared cursor itself, as the source of the leading branch of the decorrelation domain's input, see
-     * {@link LogicalPlans#leadingBranch}: when the head serves shared cursors and the domain's input is a set operation too, whose
-     * leading branch lays out the head's column types. Returns whether it did.
-     */
-    private boolean planSharedHead(AggregatePlan aggregate, JoinInput source) {
-        if (!(LogicalPlans.unwrapColumnProjections(source.getInput()) instanceof SetOperationPlan operation)
-                || PhysicalProperties.supportsSharedCursors(LogicalPlans.leadingBranch(operation)) != PhysicalProperties.Capability.YES
-                || !(LogicalPlans.unwrapColumnProjections(aggregate.getChild()) instanceof SetOperationPlan)) {
-            return false;
-        }
-        final OutputSchema head = LogicalPlans.leadingBranch(operation).getOutput();
-        final LogicalPlan branch = LogicalPlans.leadingBranch(aggregate.getChild());
-        final OutputSchema output = branch.getOutput();
-        if (output.getColumnCount() != head.getColumnCount()) {
-            return false;
-        }
-        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-            if (output.getColumnType(i) != head.getColumnType(i)) {
-                return false;
-            }
-        }
-        aggregate.setSharedHead(operation, branch);
-        return true;
-    }
-
-    /**
-     * Decides how the generator reads the input of a decorrelation domain that re-reads its shared source: through
-     * the factory the generator builds for the source when that factory serves shared cursors and every input column
-     * maps onto a source column, see {@link #mapSharedColumns}; else through the head of the source's set operation,
-     * see {@link #planSharedHead}. The domain generates its input when the generator builds the source after it or in
-     * another frame, see {@link #isGenerated}, or when it builds no GROUP BY or count over its input, or steals its
-     * input's filter.
-     */
-    private void planSharedRead(AggregatePlan aggregate) {
-        final JoinInput source = aggregate.getSharedSource();
-        if (source == null) {
-            return;
-        }
-        final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
-        if (factory != PlanToFactoryRules.AggregateFactory.GROUP_BY && factory != PlanToFactoryRules.AggregateFactory.COUNT
-                || aggregate.getAlgorithm() == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER || !isGenerated(source)) {
-            aggregate.setSharedRead(AggregatePlan.SharedRead.NONE);
-        } else if (PhysicalProperties.supportsSharedCursors(source.getInput()) == PhysicalProperties.Capability.YES
-                && mapSharedColumns(aggregate, source)) {
-            aggregate.setSharedRead(AggregatePlan.SharedRead.SOURCE);
-        } else if (!planSharedHead(aggregate, source)) {
-            aggregate.setSharedRead(AggregatePlan.SharedRead.NONE);
-        }
-    }
-
-    /**
      * Decides how the generator implements a sort without a LIMIT over it, and the copy a light sort reads its input
      * from by row id, see {@link #copyInput}; the LIMIT over a bounded sort decides again, over that copy. A sort that
      * keeps the order its input delivers pins the steps that order relies on, see {@link OrderProof#pin}.
@@ -1559,6 +1478,35 @@ final class OperatorPlanning implements Mutable {
         proof.pinIf(deliveredAlgorithm != null);
         sort.setAlgorithm(deliveredAlgorithm != null ? deliveredAlgorithm : sortAlgorithm(sort.getChild()));
         copyInput(sort, 0);
+    }
+
+    /**
+     * Decides how the generator reads the rows of the source of the read, the master input that defines the outer
+     * columns of a decorrelation domain: through a shared cursor of the factory it builds for the source when that
+     * factory serves them and the generator builds it before the read in the same frame, see {@link #isGenerated};
+     * else from a factory it builds for the source's plan again when every evaluation of the plan yields the same rows
+     * and the plan holds nothing the generator builds once, see {@link LogicalPlans#isRereadable}; else through a
+     * shared cursor of a copy of the source's rows, which the join then reads too, see {@link RowCopy#SHARED}. Rejects
+     * a source the generator neither builds before the read nor builds again, and one whose rows no copy holds.
+     */
+    private void planSourceRead(SourceReadPlan read) throws SqlException {
+        final JoinInput source = read.getSource();
+        final LogicalPlan input = source.getInput();
+        final boolean isGenerated = isGenerated(source);
+        if (isGenerated && PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES) {
+            read.setAlgorithm(SourceReadPlan.Algorithm.SHARED);
+        } else if (LogicalPlans.isRereadable(input, context.getExecutionContext().isParallelGroupByEnabled())) {
+            read.setAlgorithm(SourceReadPlan.Algorithm.REGENERATED);
+        } else if (!isGenerated) {
+            throw new IllegalStateException("source read precedes its source");
+        } else {
+            final int rejectedIndex = PlanToFactoryRules.copyRejectedColumn(input);
+            if (rejectedIndex >= 0) {
+                throw copyRejection(input, rejectedIndex, "share");
+            }
+            input.setOutputCopy(RowCopy.SHARED);
+            read.setAlgorithm(SourceReadPlan.Algorithm.SHARED);
+        }
     }
 
     /**
@@ -2270,18 +2218,20 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Records that the generator has built the factory of the join input once access path planning planned the input,
-     * which a decorrelation domain the generator builds later in the same frame may then share, see
-     * {@link #planSharedRead}.
+     * which a source read the generator builds later in the same frame may then share, see {@link #planSourceRead}.
      */
     void addGeneratedInput(JoinInput input) {
         generatedInputs.add(input);
     }
 
     /**
-     * Records on every aggregate of the query level how many decorrelation domains of the level re-read it through
-     * their shared source, to which {@link #planDomainRead} adds the domain reads that read it through a shared
-     * cursor; the generator builds the consumers of each one and the aggregate shares its rows with them. A statement
-     * without such a domain leaves every count at zero.
+     * Records on every aggregate of the query level how many source reads of the level read it, under column
+     * projections, as their source or as the head of their source's set operations, see
+     * {@link PhysicalProperties#sharedHead}, before access path planning plans it: whether other consumers read a serial GROUP BY decides
+     * whether it serves shared cursors, see {@link PhysicalProperties#supportsSharedCursors}, which the reads then use,
+     * see {@link #planSourceRead}. {@link #planDomainRead} adds the domain reads that read it through a shared cursor.
+     * The generator builds the consumers of each one and the aggregate shares its rows with them. A statement without
+     * such a read leaves every count at zero.
      */
     void countSharedConsumers(LogicalPlan root) {
         if (context.hasSharedSources()) {
@@ -2337,11 +2287,9 @@ final class OperatorPlanning implements Mutable {
             }
             case WindowJoinPlan windowJoin -> planWindowJoin(windowJoin);
             case HorizonJoinPlan horizon -> planHorizon(horizon);
-            case AggregatePlan aggregate -> {
-                planAggregate(aggregate);
-                planSharedRead(aggregate);
-            }
+            case AggregatePlan aggregate -> planAggregate(aggregate);
             case DomainReadPlan read -> planDomainRead(read);
+            case SourceReadPlan read -> planSourceRead(read);
             case SampleByPlan sample -> planSampleBy(sample);
             case FillPlan fill -> planFill(fill);
             case LatestByPlan latest -> planLatestBy(latest);

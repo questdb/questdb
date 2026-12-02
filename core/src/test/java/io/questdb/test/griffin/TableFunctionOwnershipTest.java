@@ -276,6 +276,26 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralJoinOpensItsTableFunctionSourceOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<ProjectedCursorFactory> factories = new ObjList<>();
+            try {
+                registerProjectedCursor(RETYPED_FUNCTION_NAME, true, factories);
+                // the domain of the LATERAL join reads the rows of the function through a shared copy, so the
+                // function opens once and keeps the type of ts that the statement bound
+                final String sql = "SELECT t.ts FROM " + RETYPED_FUNCTION_NAME + "() t"
+                        + " JOIN LATERAL (SELECT count() c FROM long_sequence(3) l WHERE l.x::TIMESTAMP = t.ts) q";
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertEquals(ColumnType.TIMESTAMP, factory.getMetadata().getColumnType(0));
+                }
+                assertEquals(1, factories.size());
+            } finally {
+                TableFunctionTestUtils.unregister(engine, RETYPED_FUNCTION_NAME);
+            }
+        });
+    }
+
+    @Test
     public void testPivotInSubQueryCloseFailureIsSuppressedOnceWhenCompileFails() throws Exception {
         assertWithCloseFailures(fixture -> {
             // The plan of the IN sub-query takes failing_cursor() over, and binding's close of
@@ -551,7 +571,9 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
     public void testPivotInSubQueryProjectionFailureClosesReinstantiatedTableFunctionFactory() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE src (g VARCHAR, k LONG, v LONG)");
+            execute("CREATE TABLE z (k LONG)");
             execute("INSERT INTO src VALUES ('a', 1, 10), ('b', 2, 20)");
+            execute("INSERT INTO z VALUES (1)");
 
             final ObjList<ProjectedCursorFactory> factories = new ObjList<>();
             try {
@@ -561,8 +583,8 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                 // statement binds. The compiler binds the statement again: the third and fourth
                 // factories agree.
                 assertQuery("SELECT * FROM src PIVOT (sum(v) FOR g IN ("
-                        + "SELECT 'a'::VARCHAR FROM " + RETYPED_FUNCTION_NAME + "() t"
-                        + " JOIN LATERAL (SELECT count() c FROM long_sequence(3) l WHERE l.x::TIMESTAMP = t.ts) q"
+                        + "SELECT 'a'::VARCHAR FROM " + RETYPED_FUNCTION_NAME + "() t CROSS JOIN z"
+                        + " JOIN LATERAL (SELECT count() c FROM long_sequence(3) l WHERE l.x::TIMESTAMP = t.ts AND l.x >= z.k) q"
                         + " UNION ALL SELECT 'a'::VARCHAR FROM long_sequence(1)) GROUP BY k)")
                         .noLeakCheck()
                         .expectSize()
@@ -696,13 +718,16 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
             final ObjList<ProjectedCursorFactory> factories = new ObjList<>();
             try {
                 registerProjectedCursor(RETYPED_FUNCTION_NAME, true, factories);
-                // Decorrelation reads the outer source of the LATERAL join a second time, and
-                // generation opens the function again for that read. The second factory types ts
-                // as LONG, as a file rewritten in between would, so generation refuses it once it
-                // has taken over and projected the first one. Both factories have to close, and
-                // the compiler binds the statement again: the third and fourth factories agree.
-                final String sql = "SELECT t.ts FROM " + RETYPED_FUNCTION_NAME + "() t"
-                        + " JOIN LATERAL (SELECT count() c FROM long_sequence(3) l WHERE l.x::TIMESTAMP = t.ts) q";
+                // The LATERAL join reads columns of the function and of z, so decorrelation copies
+                // both for its domain, and generation opens the function again for the copy. The
+                // second factory types ts as LONG, as a file rewritten in between would, so
+                // generation refuses it once it has taken over and projected the first one. Both
+                // factories have to close, and the compiler binds the statement again: the third
+                // and fourth factories agree.
+                execute("CREATE TABLE z (k LONG)");
+                execute("INSERT INTO z VALUES (1)");
+                final String sql = "SELECT t.ts FROM " + RETYPED_FUNCTION_NAME + "() t CROSS JOIN z"
+                        + " JOIN LATERAL (SELECT count() c FROM long_sequence(3) l WHERE l.x::TIMESTAMP = t.ts AND l.x >= z.k) q";
                 try (RecordCursorFactory factory = select(sql)) {
                     assertEquals(ColumnType.LONG, factory.getMetadata().getColumnType(0));
                 }

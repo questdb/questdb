@@ -690,6 +690,27 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralSourceReadRejectsRecordColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String source = "(SELECT x, pg_catalog.pg_class() r FROM t) o JOIN LATERAL (SELECT count() c FROM u WHERE u.x > o.x) l";
+            assertQuery("SELECT DISTINCT o.x, l.c FROM " + source + " ORDER BY o.x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("source: o\n")
+                    .returns("""
+                            x\tc
+                            1\t9
+                            2\t6
+                            3\t3
+                            4\t0
+                            """);
+            final String sql = "SELECT o.x, o.r, l.c FROM " + source;
+            assertException(sql, sql.indexOf("pg_catalog"), "cannot share rows with a RECORD column [column=r]");
+        });
+    }
+
+    @Test
     public void testLatestByAlgorithm() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

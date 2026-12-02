@@ -68,6 +68,7 @@ import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
@@ -83,6 +84,10 @@ import org.junit.Test;
 
 public class PlanVerifierTest extends AbstractCairoTest {
     private static final String BINDING = "SqlBinder.bind";
+    private static final String LATERAL_OVER_GROUP_BY = "SELECT t.k, l.v FROM (SELECT k, count() n FROM x GROUP BY k) t CROSS JOIN LATERAL (SELECT c + t.k v FROM y LIMIT 1) l";
+    private static final String LATERAL_OVER_SCAN = "SELECT t.k, l.v FROM (SELECT k, a FROM x) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l";
+    private static final String LATERAL_OVER_UNION = "SELECT t.k, l.v FROM (SELECT k, count() n FROM x GROUP BY k UNION ALL SELECT k, count() n FROM x GROUP BY k) t"
+            + " CROSS JOIN LATERAL (SELECT c + t.k v FROM y LIMIT 1) l";
     private static final String PASS = "TestPass.rewrite";
     private final DecorrelationCarriers carriers = new DecorrelationCarriers();
     private final PlanVerifier verifier = PlanVerifier.newStandalone();
@@ -551,7 +556,9 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final DomainReadPlan read = find(plan, DomainReadPlan.class);
                 Assert.assertNotNull(read);
                 final AggregatePlan producer = read.getProducer();
-                Assert.assertEquals(AggregatePlan.SharedRead.SOURCE, producer.getSharedRead());
+                final SourceReadPlan sourceRead = find(producer, SourceReadPlan.class);
+                Assert.assertNotNull(sourceRead);
+                Assert.assertEquals(SourceReadPlan.Algorithm.SHARED, sourceRead.getAlgorithm());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
 
                 final AggregatePlan.Algorithm algorithm = producer.getAlgorithm();
@@ -1696,7 +1703,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     Assert.fail("expected " + PlanVerifier.SHARED_SOURCE_UNRECORDED);
                 } catch (AssertionError e) {
                     TestUtils.assertContains(e.getMessage(), PlanVerifier.SHARED_SOURCE_UNRECORDED);
-                    TestUtils.assertContains(e.getMessage(), " at AggregatePlan position ");
+                    TestUtils.assertContains(e.getMessage(), " at SourceReadPlan position ");
                 }
             }
         });
@@ -1829,6 +1836,141 @@ public class PlanVerifierTest extends AbstractCairoTest {
         assertFails(sort, PlanVerifier.SORT_TIMESTAMP, "SortPlan");
         sort.deriveOutput();
         verifier.verify(sort, PlanStage.REWRITTEN, PASS);
+    }
+
+    @Test
+    public void testSourceReadAlgorithm() throws Exception {
+        assertMemoryLeak(() -> {
+            createLateralTables();
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(LATERAL_OVER_UNION, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SourceReadPlan read = find(plan, SourceReadPlan.class);
+                Assert.assertNotNull(read);
+                Assert.assertEquals(SourceReadPlan.Algorithm.REGENERATED, read.getAlgorithm());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                read.setAlgorithm(SourceReadPlan.Algorithm.SHARED);
+                assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
+                read.setAlgorithm(SourceReadPlan.Algorithm.REGENERATED);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+            assertAlgorithmUnplanned(LATERAL_OVER_UNION, SourceReadPlan.class, read -> read.setAlgorithm(null));
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(
+                            "SELECT t.k, l.v FROM (SELECT t.k, l.v FROM (" + LATERAL_OVER_SCAN + ") t CROSS JOIN LATERAL (SELECT c + t.k v FROM y LIMIT 1) l) t"
+                                    + " CROSS JOIN LATERAL (SELECT c + t.v v FROM y LIMIT 1) l",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SourceReadPlan read = PlanShape.find(plan, SourceReadPlan.class,
+                        sourceRead -> find(sourceRead.getSource().getInput(), SourceReadPlan.class) != null);
+                Assert.assertNotNull(read);
+                Assert.assertEquals(SourceReadPlan.Algorithm.SHARED, read.getAlgorithm());
+                Assert.assertEquals(RowCopy.SHARED, read.getSource().getInput().getOutputCopy());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                read.setAlgorithm(SourceReadPlan.Algorithm.REGENERATED);
+                assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
+                read.setAlgorithm(SourceReadPlan.Algorithm.SHARED);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+        });
+    }
+
+    @Test
+    public void testSourceReadColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            createLateralTables();
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(LATERAL_OVER_GROUP_BY, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SourceReadPlan read = find(plan, SourceReadPlan.class);
+                Assert.assertNotNull(read);
+                Assert.assertEquals(SourceReadPlan.Algorithm.SHARED, read.getAlgorithm());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                final IntList sourceIds = read.getSourceColumnIds();
+                final int sourceId = sourceIds.getQuick(0);
+                sourceIds.setQuick(0, read.getOutput().getColumnId(0));
+                assertFails(plan, PlanVerifier.SOURCE_READ_COLUMNS, "SourceReadPlan");
+                sourceIds.setQuick(0, sourceId);
+                sourceIds.add(sourceId);
+                assertFails(plan, PlanVerifier.SOURCE_READ_COLUMNS, "SourceReadPlan");
+                sourceIds.setPos(1);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+        });
+    }
+
+    @Test
+    public void testSourceReadSharedCopyOfSharedSource() throws Exception {
+        assertMemoryLeak(() -> {
+            createLateralTables();
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(LATERAL_OVER_GROUP_BY, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SourceReadPlan read = find(plan, SourceReadPlan.class);
+                Assert.assertNotNull(read);
+                final LogicalPlan source = read.getSource().getInput();
+                Assert.assertNull(source.getOutputCopy());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                source.setOutputCopy(RowCopy.SHARED);
+                assertFails(plan, PlanVerifier.OUTPUT_COPY, source.getClass().getSimpleName());
+                source.setOutputCopy(null);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+        });
+    }
+
+    @Test
+    public void testSourceReadSource() throws Exception {
+        assertMemoryLeak(() -> {
+            createLateralTables();
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(LATERAL_OVER_GROUP_BY, sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SourceReadPlan read = find(plan, SourceReadPlan.class);
+                Assert.assertNotNull(read);
+                final JoinInput source = read.getSource();
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                forgetStage(plan);
+                read.setSource(JoinInput.FACTORY.newInstance().of(source.getInput(), JoinKind.CROSS, null, source.getPosition()));
+                assertFails(plan, PlanVerifier.SOURCE_READ_SOURCE, "SourceReadPlan");
+                read.setSource(source);
+
+                JoinPlan join = null;
+                for (LogicalPlan node = plan; join == null; ) {
+                    final JoinPlan found = find(node, JoinPlan.class);
+                    Assert.assertNotNull(found);
+                    if (found.getInputs().indexOf(source) > -1) {
+                        join = found;
+                    } else {
+                        node = found.getOrderedInputs().getQuick(1).getInput();
+                    }
+                }
+                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                final JoinInput step = ordered.getQuick(1);
+                ordered.setQuick(1, ordered.getQuick(0));
+                ordered.setQuick(0, step);
+                assertFails(plan, PlanVerifier.SOURCE_READ_SOURCE, "SourceReadPlan");
+                ordered.setQuick(0, ordered.getQuick(1));
+                ordered.setQuick(1, step);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+        });
     }
 
     @Test
@@ -2121,6 +2263,11 @@ public class PlanVerifierTest extends AbstractCairoTest {
      * Forgets the stage the optimiser recorded on every node of a compiled plan, so that the test may rewrite the plan
      * into a violation.
      */
+    private static void createLateralTables() throws Exception {
+        execute("CREATE TABLE x (k INT, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE y (k INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+    }
+
     private static void forgetStage(LogicalPlan plan) {
         plan.walkTopDown(node -> {
             node.setStage(null);

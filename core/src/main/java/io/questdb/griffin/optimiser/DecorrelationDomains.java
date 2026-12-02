@@ -36,16 +36,22 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
+import io.questdb.griffin.plan.logical.PlanRewriter;
+import io.questdb.griffin.plan.logical.PlanVisitor;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnnestSpec;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 
 /**
- * Builds decorrelation domains: the distinct values of outer columns, read from a copy of the master input or
- * prefix and shared with the master where the generator can re-read it. A step builds each domain once; its further
+ * Builds decorrelation domains: the distinct values of outer columns, read from the master input that defines them,
+ * see {@link SourceReadPlan}, or from a copy of the master prefix when several inputs or a decorrelated step define
+ * them. Once decorrelation ends, replaces the source reads it can with copies of their sources, see
+ * {@link #inlineSourceReads}. A step builds each domain once; its further
  * consumers read it, see {@link DomainReadPlan}, until the step retires it, see {@link #retireProducers}. Crosses them
  * into the inputs of block sources and joins them to set-operation branches, see {@link #joinMissing}. Records the steps
  * decorrelation rewrote, whose columns a domain then reads from the master prefix.
@@ -55,14 +61,24 @@ final class DecorrelationDomains implements Mutable {
     private final DecorrelationContext ctx;
     private final ObjList<JoinInput> decorrelatedSteps;
     private final IntList domainOuterIds = new IntList();
+    private final ObjList<SourceReadPlan> inlinedReads = new ObjList<>();
     private final OuterColumnMapping mapping;
     private final IntList operationOuterIds = new IntList();
     private final PlanNodePools planNodes;
     private final ObjList<Producer> producers = new ObjList<>();
     private JoinInput domainStep;
+    private boolean isParallelGroupByEnabled;
     private int operationOuterBase;
     private int producerCount;
     private final ConjunctTest nonDomainConjuncts = this::keepsNonDomainConjunct;
+    private final PlanVisitor readsToInline = plan -> {
+        if (plan instanceof SourceReadPlan read && isInlinable(read)) {
+            inlinedReads.add(read);
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final PlanRewriter readInlining = plan -> plan instanceof SourceReadPlan read && inlinedReads.indexOf(read) > -1
+            ? inline(read) : plan;
 
     /**
      * {@code decorrelatedSteps} is the optimiser's temporary step list, which the owner empties before decorrelation starts.
@@ -84,6 +100,7 @@ final class DecorrelationDomains implements Mutable {
     @Override
     public void clear() {
         domainOuterIds.clear();
+        inlinedReads.clear();
         operationOuterIds.clear();
         operationOuterBase = 0;
         domainStep = null;
@@ -91,7 +108,7 @@ final class DecorrelationDomains implements Mutable {
     }
 
     /**
-     * The first domain the step built and did not retire that copies the master input or prefix {@code source}, see
+     * The first domain the step built and did not retire that reads the master input or prefix {@code source}, see
      * {@link #sourceKey}, and covers the outer columns {@link #domainOuterIds} holds, in any order; null when none does.
      */
     private Producer findProducer(int source) {
@@ -102,6 +119,33 @@ final class DecorrelationDomains implements Mutable {
             }
         }
         return null;
+    }
+
+    /**
+     * A projection of the source read's columns from a copy of its source, under the read's own column ids.
+     */
+    private ProjectPlan inline(SourceReadPlan read) {
+        final OutputSchema sourceOutput = read.getSource().getInput().getOutput();
+        final LogicalPlan copy = ctx.copy(read.getSource().getInput());
+        final ProjectPlan project = planNodes.projects.next().of(copy, read.getPosition());
+        final OutputSchema output = read.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int index = sourceOutput.getColumnIndexById(read.getSourceColumnIds().getQuick(i));
+            final int type = output.getColumnType(i);
+            project.getExpressions().add(planNodes.columns.next().of(copy.getOutput().getColumnId(index), type, read.getPosition()));
+            project.getOutput().add(output.getColumnId(i), output.getColumnName(i), type, false);
+        }
+        return project;
+    }
+
+    /**
+     * Whether the generator would build the read's source again for the read, see
+     * {@link LogicalPlans#isRereadable}, and no GROUP BY of the source serves the read a shared cursor, see
+     * {@link LogicalPlans#sharedReadTarget}.
+     */
+    private boolean isInlinable(SourceReadPlan read) {
+        final LogicalPlan source = read.getSource().getInput();
+        return LogicalPlans.sharedReadTarget(source) == null && LogicalPlans.isRereadable(source, isParallelGroupByEnabled);
     }
 
     private boolean keepsNonDomainConjunct(BoundExpression conjunct) throws SqlException {
@@ -142,27 +186,23 @@ final class DecorrelationDomains implements Mutable {
     }
 
     /**
-     * A new domain of the outer columns {@link #outerIds} holds over a copy of the master input or prefix
-     * {@code source}, see {@link #buildProducer}, which later domains of the step may read.
+     * A new domain of the outer columns {@link #outerIds} holds over the master input or prefix {@code source}, see
+     * {@link #buildProducer}, which later domains of the step may read.
      */
     private AggregatePlan produce(int source, int position) {
-        final JoinInput last = source < 0 ? null : ctx.master().getInputs().getQuick(source);
-        final LogicalPlan original = last == null ? prefix(-source, position) : last.getInput();
-        final LogicalPlan copy = ctx.copy(original);
-        final AggregatePlan domain = planNodes.aggregates.next().of(copy, position);
+        final JoinPlan prefix = source < 0 ? prefix(-source, position) : null;
+        final LogicalPlan input = prefix != null ? ctx.copy(prefix) : readSource(ctx.master().getInputs().getQuick(source), position);
+        final AggregatePlan domain = planNodes.aggregates.next().of(input, position);
         domain.setExplicitGrouping(true);
+        final OutputSchema inputOutput = input.getOutput();
         for (int i = 0, n = domainOuterIds.size(); i < n; i++) {
             final int outerId = domainOuterIds.getQuick(i);
-            final int index = original.getOutput().getColumnIndexById(ctx.masterColumn(outerId));
-            final int sourceId = copy.getOutput().getColumnId(index);
-            final int type = copy.getOutput().getColumnType(index);
-            domain.getGroupingExpressions().add(planNodes.columns.next().of(sourceId, type, position));
+            final int index = prefix != null ? prefix.getOutput().getColumnIndexById(ctx.masterColumn(outerId)) : i;
+            final int type = inputOutput.getColumnType(index);
+            domain.getGroupingExpressions().add(planNodes.columns.next().of(inputOutput.getColumnId(index), type, position));
             final int columnId = context.newColumnId();
             domain.getOutput().add(columnId, ctx.outerRefName(outerId), type, false);
             mapping.push(outerId, columnId);
-        }
-        if (last != null) {
-            shareMasterSource(domain, last);
         }
         Producer producer = producers.getQuiet(producerCount);
         if (producer == null) {
@@ -194,28 +234,26 @@ final class DecorrelationDomains implements Mutable {
         return read;
     }
 
-    private void shareMasterSource(AggregatePlan domain, JoinInput source) {
-        final OutputSchema sourceOutput = source.getSourceOutput();
-        final OutputSchema output = domain.getChild().getOutput();
-        if (source.getUnnest() != null || sourceOutput.getColumnCount() != output.getColumnCount()) {
-            return;
+    /**
+     * A read of the rows of the master input {@code source} through a column of its own for each outer column
+     * {@link #outerIds} holds, in that order, each paired with the source column it reads.
+     */
+    private SourceReadPlan readSource(JoinInput source, int position) {
+        final SourceReadPlan read = planNodes.sourceReads.next().of(source, position);
+        final OutputSchema sourceOutput = source.getInput().getOutput();
+        for (int i = 0, n = domainOuterIds.size(); i < n; i++) {
+            final int outerId = domainOuterIds.getQuick(i);
+            final int sourceColumnId = ctx.masterColumn(outerId);
+            final int index = sourceOutput.getColumnIndexById(sourceColumnId);
+            read.getOutput().add(context.newColumnId(), sourceOutput.getColumnName(index), sourceOutput.getColumnType(index), false);
+            read.getSourceColumnIds().add(sourceColumnId);
         }
-        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-            if (sourceOutput.getColumnType(i) != output.getColumnType(i)
-                    || !Chars.equalsIgnoreCase(sourceOutput.getColumnName(i), output.getColumnName(i))) {
-                domain.getSharedInputIds().clear();
-                domain.getSharedSourceIds().clear();
-                return;
-            }
-            domain.getSharedInputIds().add(output.getColumnId(i));
-            domain.getSharedSourceIds().add(sourceOutput.getColumnId(i));
-        }
-        domain.setSharedSource(source);
         planNodes.recordSharedSource();
+        return read;
     }
 
     /**
-     * The master input a domain of the outer columns {@link #outerIds} holds copies when one input defines them all,
+     * The master input a domain of the outer columns {@link #outerIds} holds reads when one input defines them all,
      * else minus the input count of the master prefix it copies: when they come from several inputs or from a
      * decorrelated step, or when a step of the prefix can NULL-extend them. The prefix then reaches the last such step.
      */
@@ -277,8 +315,8 @@ final class DecorrelationDomains implements Mutable {
     }
 
     /**
-     * A new domain: the distinct values of the outer columns {@link #outerIds} holds, read from a copy of the master
-     * input that defines them, or of the master prefix when they come from several inputs or from a decorrelated step,
+     * A new domain: the distinct values of the outer columns {@link #outerIds} holds, read from the master input that
+     * defines them, or from a copy of the master prefix when they come from several inputs or from a decorrelated step,
      * or when a step of the prefix can NULL-extend them, see {@link #sourceKey}. Maps each outer column to its domain
      * column. Later domains of the step over the same input and outer columns read it, see {@link #buildDomain}.
      */
@@ -360,6 +398,19 @@ final class DecorrelationDomains implements Mutable {
 
     boolean hasDecorrelatedSteps() {
         return decorrelatedSteps.size() > 0;
+    }
+
+    /**
+     * Replaces each source read of the plan whose source the generator would build again for it with a copy of the
+     * source, which the later passes plan like any other plan: a filter the domain's GROUP BY runs, an index that
+     * yields the distinct keys. Decides every read before it replaces any: a read whose source holds a source read
+     * stays, since a copy of a source copies the copies in it, which would double the plan at each nested LATERAL join.
+     */
+    LogicalPlan inlineSourceReads(LogicalPlan plan, boolean isParallelGroupByEnabled) throws SqlException {
+        this.isParallelGroupByEnabled = isParallelGroupByEnabled;
+        inlinedReads.clear();
+        plan.walkTopDown(readsToInline);
+        return inlinedReads.size() > 0 ? plan.rewriteBottomUp(readInlining) : plan;
     }
 
     /**

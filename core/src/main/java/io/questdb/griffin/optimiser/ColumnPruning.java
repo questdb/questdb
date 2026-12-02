@@ -52,6 +52,7 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -345,6 +346,10 @@ final class ColumnPruning implements OptimiserPass {
             case DomainReadPlan _ -> {
                 return;
             }
+            case SourceReadPlan read -> {
+                columnReads.collectInputReads(read);
+                return;
+            }
             case SampleByPlan sample -> {
                 // FILL values follow the aggregates by position.
                 if (sample.getFillModes().size() == 0) {
@@ -412,13 +417,18 @@ final class ColumnPruning implements OptimiserPass {
             case JoinPlan join -> {
                 final ObjList<JoinInput> ordered = join.getOrderedInputs();
                 columnReads.collectInputReads(join);
-                plan.getOutput().clear();
-                for (int i = 0, n = ordered.size(); i < n; i++) {
+                // A step reads the rows of an input ordered before it through a source read, whose reads the walk
+                // collects before it prunes that input.
+                for (int i = ordered.size() - 1; i >= 0; i--) {
                     final JoinInput step = ordered.getQuick(i);
                     if (step.getInput() != null) {
                         joinInputPlan = step.getInput();
                         pruneColumns(step.getInput());
                     }
+                }
+                plan.getOutput().clear();
+                for (int i = 0, n = ordered.size(); i < n; i++) {
+                    final JoinInput step = ordered.getQuick(i);
                     final OutputSchema input = step.getSourceOutput();
                     final UnnestSpec unnest = step.getUnnest();
                     if (unnest != null && unnest.isStandalone()) {

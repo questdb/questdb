@@ -198,8 +198,8 @@ public class LateralOuterSourceRegenerationTest extends AbstractCairoTest {
             createTables();
             String query = lateral("(SELECT ts, max(x) AS x FROM t WHERE x IN (1, 101, 200) GROUP BY ts)");
             assertQuery(query + " ORDER BY o.x").returns(SELECTED_RESULT);
-            assertQuery(query).assertsPlanContaining("(Shared)");
-            assertSourceSelection(query, "x in [1,101,200]", 2);
+            assertQuery(query).assertsPlanContaining("(Shared)", "source: o");
+            assertSourceSelection(query, "x in [1,101,200]", 1);
         });
     }
 

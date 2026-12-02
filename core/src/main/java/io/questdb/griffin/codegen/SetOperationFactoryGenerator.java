@@ -121,8 +121,7 @@ import io.questdb.griffin.engine.union.SetRecordCursorFactoryConstructor;
 import io.questdb.griffin.engine.union.UnionAllRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionSymbolCastRecordCursorFactory;
-import io.questdb.griffin.plan.logical.AggregatePlan;
-import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
@@ -707,14 +706,14 @@ final class SetOperationFactoryGenerator {
     }
 
     /**
-     * Builds the set operation, recording in the frame the factory of its leading branch, the head a decorrelation
-     * domain may read the leading branch of its own input from, see {@link AggregatePlan.SharedRead#SET_OPERATION_HEAD}.
+     * Builds the set operation, recording in the frame the factory of its head when a build of the set operation again
+     * for a source read reads the head through a shared cursor, see {@link PhysicalProperties#sharedHead}.
      */
     RecordCursorFactory generate(GenerationFrame frame, SetOperationPlan operation, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory left = codeGenerator.generate(frame, operation.getLeft(), executionContext);
         RecordCursorFactory right;
         try {
-            if (!(LogicalPlans.unwrapColumnProjections(operation.getLeft()) instanceof SetOperationPlan)) {
+            if (PhysicalProperties.sharedHead(operation) == operation.getLeft()) {
                 frame.addShared(operation.getLeft(), left);
             }
             right = codeGenerator.generate(frame, operation.getRight(), executionContext);

@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.join.DomainKeepingEmptyRecordCursorFactory;
 import io.questdb.griffin.engine.join.SharedRecordCursorFactory;
+import io.questdb.griffin.engine.join.SourceReadRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowMapSpec;
@@ -51,6 +52,7 @@ import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.std.BitSet;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
@@ -133,7 +135,9 @@ final class GenerationFrame implements Closeable, Mutable {
     private final ObjList<RecordCursorFactory> sharedFactories = new ObjList<>();
     /**
      * The plans whose factories the frame built and other consumers may share, one entry each: the input of each join
-     * input, the head of each set operation and each decorrelation domain with readers.
+     * input, which source reads share, the head of each set operation that a build of a source read's source again
+     * reads, see {@link io.questdb.griffin.plan.logical.PhysicalProperties#sharedHead}, and each decorrelation domain
+     * with readers.
      */
     private final ObjList<LogicalPlan> sharedPlans = new ObjList<>();
     /**
@@ -146,13 +150,14 @@ final class GenerationFrame implements Closeable, Mutable {
      */
     ScanPlan masterSuffixScan;
     /**
-     * The entry of the set operation head whose shared cursor the generator builds in place of {@link #sharedHeadTarget}.
+     * The entry of the factory of the set operation head whose shared cursor the generator builds in place of
+     * {@link #sharedHeadTarget}.
      */
     int sharedHeadEntry;
     /**
-     * The leading branch of a decorrelation domain's input that the generator reads through a shared cursor of the
-     * head of the domain's shared source's set operation instead of generating it, see
-     * {@link AggregatePlan.SharedRead#SET_OPERATION_HEAD}.
+     * The head of the set operations of a source read's source, which a build of the source again for the read reads
+     * through a shared cursor of the factory the generator built for the head, see
+     * {@link io.questdb.griffin.plan.logical.PhysicalProperties#sharedHead}; null outside that build.
      */
     LogicalPlan sharedHeadTarget;
     private int preparedFilterCount;
@@ -430,12 +435,16 @@ final class GenerationFrame implements Closeable, Mutable {
      * Hands out the next shared cursor of the factory the frame built for the shared plan at {@code entry}.
      */
     RecordCursorFactory shareCursor(int entry) {
-        final int sharedId = sharedConsumerCounts.getQuick(entry);
-        final SharedRecordCursorFactory consumer = new SharedRecordCursorFactory(sharedFactory(entry), sharedId);
-        sharedConsumerCounts.setQuick(entry, sharedId + 1);
-        sharedConsumers.add(consumer);
-        sharedConsumerEntries.add(entry);
-        return consumer;
+        return addSharedConsumer(entry, new SharedRecordCursorFactory(sharedFactory(entry), sharedConsumerCounts.getQuick(entry)));
+    }
+
+    /**
+     * Hands out the next shared cursor of the factory the frame built for the join input at {@code entry} to a source
+     * read, whose plan names the input, {@code sourceName}, instead of repeating its factory.
+     */
+    RecordCursorFactory shareSourceCursor(int entry, @Nullable CharSequence sourceName) {
+        return addSharedConsumer(entry, new SourceReadRecordCursorFactory(sharedFactory(entry), sharedConsumerCounts.getQuick(entry),
+                Chars.toString(sourceName)));
     }
 
     /**
@@ -459,6 +468,13 @@ final class GenerationFrame implements Closeable, Mutable {
 
     private static boolean isFreed(RecordCursorFactory factory) {
         return factory instanceof AbstractRecordCursorFactory abstractFactory && abstractFactory.isClosed();
+    }
+
+    private RecordCursorFactory addSharedConsumer(int entry, SharedRecordCursorFactory consumer) {
+        sharedConsumerCounts.setQuick(entry, sharedConsumerCounts.getQuick(entry) + 1);
+        sharedConsumers.add(consumer);
+        sharedConsumerEntries.add(entry);
+        return consumer;
     }
 
     private Throwable freePendingProducers(Throwable failure) {

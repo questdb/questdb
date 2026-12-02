@@ -724,6 +724,25 @@ public final class PhysicalProperties {
     }
 
     /**
+     * The head of the set operations under the column projections of a source read's source, see
+     * {@link LogicalPlans#leadingBranch}, when its factory serves shared cursors: the generator builds the head once and
+     * a build of the set operations again for the read, see {@link SourceReadPlan.Algorithm#REGENERATED}, reads it
+     * through a shared cursor. Null when the source is no set operation or its head serves no shared cursor.
+     */
+    public static @Nullable LogicalPlan sharedHead(LogicalPlan source) {
+        final LogicalPlan head = LogicalPlans.leadingBranch(source);
+        return head != source && supportsSharedCursors(head) == Capability.YES ? head : null;
+    }
+
+    /**
+     * Whether the factory of the plan's own operator, without the copy its consumer may read, see
+     * {@link LogicalPlan#getOutputCopy()}, serves shared cursors.
+     */
+    public static Capability supportsSharedCursorsWithoutCopy(LogicalPlan plan) {
+        return operatorSharedCursors(plan, null);
+    }
+
+    /**
      * Whether the factory of the plan serves the time frames that parallel WINDOW and HORIZON JOINs read from its page
      * frames, see {@link RecordCursorFactory#supportsConcurrentTimeFrameCursor()}: its time frames, unless a window join
      * pads them with empty values, which only its records hold.
@@ -916,6 +935,7 @@ public final class PhysicalProperties {
             case SortPlan sort -> sort.getChild();
             case WindowPlan window -> window.getChild();
             case DomainReadPlan read -> read.getProducer();
+            case SourceReadPlan read -> read.getSource().getInput();
             case LimitPlan limit -> limit.getChild();
             default -> null;
         };
@@ -1496,6 +1516,7 @@ public final class PhysicalProperties {
             case DistinctPlan distinct -> distinct(distinct, derive(distinct.getChild(), null));
             case AggregatePlan aggregate -> aggregate(aggregate);
             case DomainReadPlan read -> domainRead(read);
+            case SourceReadPlan read -> sourceRead(read);
             case SampleByPlan sample -> computed(sampleByRandomAccess(sample), ScanDirection.FORWARD);
             case FillPlan _ -> computed(Capability.NO, ScanDirection.FORWARD);
             case LatestByPlan latest -> latestBy(latest);
@@ -1504,6 +1525,41 @@ public final class PhysicalProperties {
             case WindowJoinPlan windowJoin -> windowJoin(windowJoin);
             case SetOperationPlan operation -> setOperation(operation);
             case HorizonJoinPlan horizon -> computed(Capability.NO, scanDirection(horizon.getMaster()));
+        };
+    }
+
+    private static Capability operatorSharedCursors(LogicalPlan plan, @Nullable LimitPlan sortedLimit) {
+        return switch (plan) {
+            case AggregatePlan aggregate -> aggregateSharedCursors(aggregate);
+            case DomainReadPlan read -> switch (read.getAlgorithm()) {
+                case SHARED -> Capability.NO;
+                case REGENERATED -> aggregateSharedCursors(read.getProducer());
+                case null -> Capability.UNKNOWN;
+            };
+            case SourceReadPlan read -> switch (read.getAlgorithm()) {
+                case SHARED -> Capability.NO;
+                case REGENERATED -> supportsSharedCursors(read.getSource().getInput(), null);
+                case null -> Capability.UNKNOWN;
+            };
+            case FilterPlan filter -> PlanToFactoryRules.isFusedFilter(filter) ? Capability.NO
+                    : wrapped(filter.getAlgorithm(), supportsSharedCursors(filter.getChild(), null));
+            case ProjectPlan project ->
+                    PlanToFactoryRules.projectionFactory(project) != PlanToFactoryRules.ProjectionFactory.SELECTION
+                            ? Capability.NO : supportsSharedCursors(project.getChild(), sortedLimit);
+            case SortPlan sort -> {
+                final Capability isPassedThrough = isSortPassedThrough(sort, sortedLimit);
+                yield isPassedThrough == Capability.YES ? supportsSharedCursors(sort.getChild(), null) : isPassedThrough;
+            }
+            case LimitPlan limit -> {
+                if (LogicalPlans.hasSortUnderStableProjects(limit.getChild())) {
+                    yield supportsSharedCursors(limit.getChild(), limit);
+                }
+                final Capability isPassedThrough = isLimitPassedThrough(limit);
+                yield isPassedThrough == Capability.YES ? supportsSharedCursors(limit.getChild(), null) : isPassedThrough;
+            }
+            case JoinPlan join -> join.getOrderedInputs().size() == 1
+                    ? supportsSharedCursors(join.getOrderedInputs().getQuick(0).getInput(), null) : Capability.NO;
+            default -> Capability.NO;
         };
     }
 
@@ -1676,6 +1732,20 @@ public final class PhysicalProperties {
     }
 
     /**
+     * A source read through a shared cursor has the random access of the factory it reads, the source's or that of a
+     * copy of the source's rows, see {@link RowCopy#SHARED}, and scans forward, as a cursor that names no order does.
+     * One that builds the source's plan again reads it through a selection, which keeps the source's properties, those
+     * of the copy its consumer reads included.
+     */
+    private static int sourceRead(SourceReadPlan read) {
+        return switch (read.getAlgorithm()) {
+            case SHARED -> computed(supportsRandomAccess(read.getSource().getInput()), ScanDirection.FORWARD);
+            case REGENERATED -> derive(read.getSource().getInput(), null);
+            case null -> unknown(ScanDirection.UNKNOWN);
+        };
+    }
+
+    /**
      * The direction of the factory under the filter a parallel GROUP BY or window join steals from the plan: the
      * frames of a self-filtering pattern scan, else the direction of {@code properties}, the properties of the plan.
      */
@@ -1742,6 +1812,11 @@ public final class PhysicalProperties {
                 case REGENERATED -> streamInput(domainRead.getProducer(), read);
                 case null -> Capability.UNKNOWN;
             };
+            case SourceReadPlan sourceRead -> switch (sourceRead.getAlgorithm()) {
+                case SHARED -> Capability.NO;
+                case REGENERATED -> streamInput(sourceRead.getSource().getInput(), read);
+                case null -> Capability.UNKNOWN;
+            };
             default -> {
                 if (read == StreamRead.RANDOM_ACCESS) {
                     final LogicalPlan input = randomAccessInput(plan);
@@ -1788,6 +1863,12 @@ public final class PhysicalProperties {
                 case SHARED -> Capability.NO;
                 case REGENERATED -> supportsLongTopK(read.getProducer(), null,
                         read.getProducer().getOutput().getColumnIndexById(read.getProducerColumnIds().getQuick(columnIndex)));
+                case null -> Capability.UNKNOWN;
+            };
+            case SourceReadPlan read -> switch (read.getAlgorithm()) {
+                case SHARED -> Capability.NO;
+                case REGENERATED -> supportsLongTopK(read.getSource().getInput(), null,
+                        read.getSource().getInput().getOutput().getColumnIndexById(read.getSourceColumnIds().getQuick(columnIndex)));
                 case null -> Capability.UNKNOWN;
             };
             case AggregatePlan aggregate -> {
@@ -1841,36 +1922,8 @@ public final class PhysicalProperties {
     }
 
     private static Capability supportsSharedCursors(LogicalPlan plan, @Nullable LimitPlan sortedLimit) {
-        if (plan.getOutputCopy() != null) {
-            return Capability.NO;
-        }
-        return switch (plan) {
-            case AggregatePlan aggregate -> aggregateSharedCursors(aggregate);
-            case DomainReadPlan read -> switch (read.getAlgorithm()) {
-                case SHARED -> Capability.NO;
-                case REGENERATED -> aggregateSharedCursors(read.getProducer());
-                case null -> Capability.UNKNOWN;
-            };
-            case FilterPlan filter -> PlanToFactoryRules.isFusedFilter(filter) ? Capability.NO
-                    : wrapped(filter.getAlgorithm(), supportsSharedCursors(filter.getChild(), null));
-            case ProjectPlan project ->
-                    PlanToFactoryRules.projectionFactory(project) != PlanToFactoryRules.ProjectionFactory.SELECTION
-                            ? Capability.NO : supportsSharedCursors(project.getChild(), sortedLimit);
-            case SortPlan sort -> {
-                final Capability isPassedThrough = isSortPassedThrough(sort, sortedLimit);
-                yield isPassedThrough == Capability.YES ? supportsSharedCursors(sort.getChild(), null) : isPassedThrough;
-            }
-            case LimitPlan limit -> {
-                if (LogicalPlans.hasSortUnderStableProjects(limit.getChild())) {
-                    yield supportsSharedCursors(limit.getChild(), limit);
-                }
-                final Capability isPassedThrough = isLimitPassedThrough(limit);
-                yield isPassedThrough == Capability.YES ? supportsSharedCursors(limit.getChild(), null) : isPassedThrough;
-            }
-            case JoinPlan join -> join.getOrderedInputs().size() == 1
-                    ? supportsSharedCursors(join.getOrderedInputs().getQuick(0).getInput(), null) : Capability.NO;
-            default -> Capability.NO;
-        };
+        final RowCopy copy = plan.getOutputCopy();
+        return copy != null ? Capability.of(copy.isShared()) : operatorSharedCursors(plan, sortedLimit);
     }
 
     private static Capability supportsTimeFrameCursor(LogicalPlan plan, @Nullable LimitPlan sortedLimit, boolean isConcurrent) {
@@ -1901,6 +1954,11 @@ public final class PhysicalProperties {
             case JoinPlan join -> join.getOrderedInputs().size() == 1
                     ? supportsTimeFrameCursor(join.getOrderedInputs().getQuick(0).getInput(), null, isConcurrent) : Capability.NO;
             case WindowJoinPlan windowJoin -> windowJoinTimeFrame(windowJoin, isConcurrent);
+            case SourceReadPlan read -> switch (read.getAlgorithm()) {
+                case SHARED -> Capability.NO;
+                case REGENERATED -> supportsTimeFrameCursor(read.getSource().getInput(), null, isConcurrent);
+                case null -> Capability.UNKNOWN;
+            };
             default -> Capability.NO;
         };
     }
@@ -1972,7 +2030,7 @@ public final class PhysicalProperties {
             case WindowJoinPlan windowJoin -> forwarded(timestamp(windowJoin.getMaster(), null, false), isSource);
             case JoinPlan join -> forwarded(joinTimestamp(join, join.getOrderedInputs().size()), isSource);
             case AggregatePlan aggregate -> isSource ? -1 : aggregateTimestampIndex(aggregate);
-            case DomainReadPlan _ -> -1;
+            case DomainReadPlan _, SourceReadPlan _ -> -1;
             case ScanPlan scan -> isSource ? -1 : scanTimestampIndex(scan);
             case DistinctPlan _, FillPlan _ -> forwarded(plan.getOutput().getTimestampIndex(), isSource);
             case HorizonJoinPlan horizon -> forwarded(timestamp(horizon.getMaster(), null, false), isSource);

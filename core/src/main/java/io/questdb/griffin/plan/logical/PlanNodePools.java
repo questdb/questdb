@@ -77,6 +77,7 @@ public final class PlanNodePools implements Mutable {
     public final ObjectPool<ScanPlan> scans;
     public final ObjectPool<SetOperationPlan> setOperations;
     public final ObjectPool<SortPlan> sorts;
+    public final ObjectPool<SourceReadPlan> sourceReads;
     public final ObjectPool<StaticTypeFunction> staticTypes;
     public final ObjectPool<Subquery> subqueries;
     public final ObjectPool<TypeExpression> types;
@@ -127,6 +128,7 @@ public final class PlanNodePools implements Mutable {
         this.scans = new ObjectPool<>(ScanPlan.FACTORY, 4, planCapacity);
         this.setOperations = new ObjectPool<>(SetOperationPlan.FACTORY, 4, planCapacity);
         this.sorts = new ObjectPool<>(SortPlan.FACTORY, 4, planCapacity);
+        this.sourceReads = new ObjectPool<>(SourceReadPlan.FACTORY, 2, planCapacity);
         this.staticTypes = new ObjectPool<>(StaticTypeFunction::new, 8, expressionCapacity);
         this.subqueries = new ObjectPool<>(Subquery.FACTORY, 4, planCapacity);
         this.types = new ObjectPool<>(TypeExpression.FACTORY, 8, expressionCapacity);
@@ -153,6 +155,7 @@ public final class PlanNodePools implements Mutable {
             addFactPool(scans, ScanPlan.FACTORY);
             addFactPool(setOperations, SetOperationPlan.FACTORY);
             addFactPool(sorts, SortPlan.FACTORY);
+            addFactPool(sourceReads, SourceReadPlan.FACTORY);
             addFactPool(unnestSpecs, UnnestSpec.FACTORY);
             addFactPool(windowJoinPlans, WindowJoinPlan.FACTORY);
             addFactPool(windowJoinSteps, WindowJoinStep.FACTORY);
@@ -191,6 +194,7 @@ public final class PlanNodePools implements Mutable {
         scans.clear();
         setOperations.clear();
         sorts.clear();
+        sourceReads.clear();
         staticTypes.clear();
         unnestSpecs.clear();
         windowJoinPlans.clear();
@@ -229,8 +233,7 @@ public final class PlanNodePools implements Mutable {
     }
 
     /**
-     * Whether a decorrelation domain of the statement re-reads a join input it shares with its master, see
-     * {@link #recordSharedSource()}.
+     * Whether the statement reads the rows of a node from another place in its plan, see {@link #recordSharedSource()}.
      */
     public boolean hasSharedSources() {
         return hasSharedSources;
@@ -244,8 +247,8 @@ public final class PlanNodePools implements Mutable {
     }
 
     /**
-     * Records that a decorrelation domain of the statement re-reads a join input it shares with its master, see
-     * {@link AggregatePlan#getSharedSource()}.
+     * Records that the statement reads the rows of a node from another place in its plan: a decorrelation domain reads
+     * its master input, see {@link SourceReadPlan}, or another consumer reads a domain, see {@link DomainReadPlan}.
      */
     public void recordSharedSource() {
         hasSharedSources = true;

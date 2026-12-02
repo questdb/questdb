@@ -63,6 +63,6 @@ final class RowCopies {
             throw th;
         }
         return new MaterializedRecordCursorFactory(configuration, base, sink, copy.isStrict(), copy.isJoinBudgeted(),
-                copy.isCopiedInBatches());
+                copy.isCopiedInBatches(), copy.isShared());
     }
 }

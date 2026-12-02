@@ -52,10 +52,15 @@ public final class LogicalPlans {
     private static final ExpressionVisitor CURSORS = expression -> expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final PlanVisitor EXTERNAL_SOURCES = plan -> plan instanceof FunctionSourcePlan source && source.hasExternalDataSource()
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private static final PlanVisitor ONCE_BUILT = plan -> plan instanceof DomainReadPlan
+            || plan instanceof SourceReadPlan read && (read.getAlgorithm() != SourceReadPlan.Algorithm.REGENERATED
+            || PhysicalProperties.sharedHead(read.getSource().getInput()) != null)
+            || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final int ORDER_STABLE = 2;
     private static final ExpressionVisitor OUTER_COLUMN_READS = expression -> expression instanceof OuterColumnExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final int RESULT_STABLE = 1;
     private static final int SEQUENCE_STABLE = RESULT_STABLE | ORDER_STABLE;
+    private static final PlanVisitor SOURCE_READS = plan -> plan instanceof SourceReadPlan ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final PlanVisitor UPDATE_SCANS = plan -> plan instanceof ScanPlan scan && scan.isUpdate() ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor VOLATILE_NODES = expression -> !isStableWithinExecution(expression)
             || !(expression instanceof FunctionExpression || expression instanceof ColumnExpression || expression instanceof ConstantExpression
@@ -823,6 +828,35 @@ public final class LogicalPlans {
     }
 
     /**
+     * Whether the plan holds a node the generator builds once: a decorrelation domain that domain reads read, a domain
+     * read, or a source read that takes a shared cursor of its source's factory, see
+     * {@link SourceReadPlan.Algorithm#SHARED}, or of the head of its source's set operations, see
+     * {@link PhysicalProperties#sharedHead}, or that operator planning has not planned yet.
+     */
+    public static boolean holdsOnceBuiltNode(LogicalPlan plan) {
+        return !plan.walkTopDown(ONCE_BUILT);
+    }
+
+    /**
+     * Whether the generator may build the plan again for a source read of its rows, see
+     * {@link SourceReadPlan.Algorithm#REGENERATED}: the plan holds no node the generator builds once, see
+     * {@link #holdsOnceBuiltNode}, and no source read. A source read that builds its source again would build the
+     * source reads of the source again too, so the builds would double with each LATERAL join nested in the source.
+     */
+    public static boolean isRebuildableForSourceRead(LogicalPlan plan) {
+        return plan.walkTopDown(SOURCE_READS) && !holdsOnceBuiltNode(plan);
+    }
+
+    /**
+     * Whether a source read may read the plan's rows from a factory the generator builds for the plan again: every
+     * evaluation yields the same multiset of rows, see {@link #isResultStable}, and the generator may build the plan
+     * again for it, see {@link #isRebuildableForSourceRead}.
+     */
+    public static boolean isRereadable(LogicalPlan plan, boolean isParallelGroupByEnabled) {
+        return isRebuildableForSourceRead(plan) && isResultStable(plan, isParallelGroupByEnabled, null);
+    }
+
+    /**
      * Whether every evaluation of the plan within one execution yields the same multiset of rows, which is all the
      * value of a sub-query depends on: its consumers read a set or a single row. Unless {@code readColumnIds} is null,
      * only the computations of the columns it holds count, since column pruning removes the others.
@@ -1266,6 +1300,16 @@ public final class LogicalPlans {
         return -1;
     }
 
+    /**
+     * The GROUP BY that serves a source read of the plan a shared cursor, see {@link SourceReadPlan}: the plan's own
+     * under column projections, or the head of its set operations, see {@link #leadingBranch}, unless it groups by
+     * grouping sets; null for any other plan.
+     */
+    public static @Nullable AggregatePlan sharedReadTarget(LogicalPlan plan) {
+        return unwrapColumnProjections(leadingBranch(plan)) instanceof AggregatePlan aggregate && !aggregate.hasGroupingSets()
+                ? aggregate : null;
+    }
+
     public static LogicalPlan skipFilters(LogicalPlan plan) {
         while (plan instanceof FilterPlan) {
             plan = plan.inputAt(0);
@@ -1478,7 +1522,7 @@ public final class LogicalPlans {
     }
 
     private static int groupingStability(AggregatePlan aggregate, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
-        if (aggregate.getSharedSource() != null || stability(aggregate.getChild(), isParallelGroupByEnabled, readColumnIds) != SEQUENCE_STABLE
+        if (stability(aggregate.getChild(), isParallelGroupByEnabled, readColumnIds) != SEQUENCE_STABLE
                 || !areStable(aggregate.getGroupingExpressions())
                 || !areStable(aggregate.getAggregates(), aggregate.getOutput(), aggregate.getGroupingExpressions().size(), readColumnIds)) {
             return 0;

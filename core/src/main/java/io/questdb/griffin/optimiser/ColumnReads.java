@@ -50,6 +50,7 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
@@ -69,7 +70,6 @@ import io.questdb.std.ObjList;
  * finds unread is one that pruning removes.
  */
 final class ColumnReads implements Mutable {
-    private final ObjList<LogicalPlan> sharedSetOperations = new ObjList<>();
     private IntHashSet readColumnIds;
     private final ExpressionVisitor expressionReads = expression -> {
         if (expression instanceof ColumnExpression column) {
@@ -118,7 +118,6 @@ final class ColumnReads implements Mutable {
 
     @Override
     public void clear() {
-        sharedSetOperations.clear();
         readColumnIds = null;
     }
 
@@ -130,6 +129,8 @@ final class ColumnReads implements Mutable {
         switch (plan) {
             case ScanPlan _, FunctionSourcePlan _, DomainReadPlan _, LimitPlan _ -> {
             }
+            // A source read reads every column it pairs: a decorrelation domain groups by all of them.
+            case SourceReadPlan read -> readColumnIds.addAll(read.getSourceColumnIds());
             case SampleByPlan sample -> sample.visitReads(planReads);
             case AggregatePlan aggregate -> {
                 // A count reads no column: the rows it counts are those of its input, whatever the input computes.
@@ -255,12 +256,10 @@ final class ColumnReads implements Mutable {
     }
 
     /**
-     * True when column pruning narrows the set operation to the columns its consumers read: a chain of UNION ALL
-     * whose rows no shared relation re-reads.
+     * True when column pruning narrows the set operation to the columns its consumers read: a chain of UNION ALL.
      */
     boolean isNarrowedUnionAll(SetOperationPlan operation) {
-        return operation.getOperation() == SetOperationKind.UNION_ALL && sharedSetOperations.indexOf(operation) < 0
-                && isUnionAllChain(operation);
+        return operation.getOperation() == SetOperationKind.UNION_ALL && isUnionAllChain(operation);
     }
 
     /**
@@ -286,15 +285,6 @@ final class ColumnReads implements Mutable {
      */
     void retainOutputs(LogicalPlan plan) {
         if (plan instanceof GroupingPlan grouping) {
-            if (grouping instanceof AggregatePlan aggregate && aggregate.getSharedSource() != null) {
-                LogicalPlan input = aggregate.getChild();
-                while (input instanceof ProjectPlan project && LogicalPlans.isColumnProjection(project)) {
-                    input = input.inputAt(0);
-                }
-                if (input instanceof SetOperationPlan) {
-                    sharedSetOperations.add(input);
-                }
-            }
             final OutputSchema output = grouping.getOutput();
             for (int i = 0, n = grouping.getGroupingExpressions().size(); i < n; i++) {
                 readColumnIds.add(output.getColumnId(i));

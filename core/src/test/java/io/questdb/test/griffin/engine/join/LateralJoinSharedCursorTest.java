@@ -153,13 +153,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                           keys: [__qdb_outer_ref__0_total]
                                                             SelectedRecord
                                                                 (Shared)
-                                                                    Async Group By workers: 1
-                                                                      keys: [category,region]
-                                                                      values: [sum(amount)]
-                                                                      filter: null
-                                                                        PageFrame
-                                                                            Row forward scan
-                                                                            Frame forward scan on: orders
+                                                                  source: o
                             """ : """
                             Encode sort
                               keys: [category, region, rate]
@@ -183,12 +177,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                           keys: [__qdb_outer_ref__0_total]
                                                             SelectedRecord
                                                                 (Shared)
-                                                                    GroupBy vectorized: false
-                                                                      keys: [category,region]
-                                                                      values: [sum(amount)]
-                                                                        PageFrame
-                                                                            Row forward scan
-                                                                            Frame forward scan on: orders
+                                                                  source: o
                             """)
                     .expectSize()
                     .returns("""
@@ -1457,28 +1446,34 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createSharedDomainTables();
             execute("CREATE TABLE c (id INT, x INT)");
+            execute("CREATE TABLE z (k INT)");
             execute("INSERT INTO c VALUES (30, 1), (31, 2)");
-            assertQuery("""
-                    SELECT m.id, m.v, l2.w FROM (
+            execute("INSERT INTO z VALUES (0)");
+            final String m = """
+                    (
                         SELECT o.id, o.x, l.v FROM o JOIN LATERAL (
                             SELECT a.id v FROM a WHERE a.x = o.x AND a.id > o.id
                             UNION ALL
                             SELECT b.id v FROM b WHERE b.x = o.x AND b.id > o.id
                         ) l
-                    ) m JOIN LATERAL (SELECT count() w FROM c WHERE c.x = m.x AND c.id > m.v) l2
-                    ORDER BY 1, 2, 3
-                    """)
+                    ) m""";
+            final String rows = """
+                    id\tv\tw
+                    1\t10\t1
+                    1\t21\t1
+                    1\t23\t1
+                    2\t12\t1
+                    3\t11\t0
+                    3\t24\t0
+                    """;
+            assertQuery("SELECT m.id, m.v, l2.w FROM " + m + " JOIN LATERAL (SELECT count() w FROM c WHERE c.x = m.x AND c.id > m.v) l2 ORDER BY 1, 2, 3")
                     .noLeakCheck()
-                    .withPlanContaining(" ".repeat(72) + "SelectedRecord\n" + " ".repeat(76) + "(Shared)")
-                    .returns("""
-                            id\tv\tw
-                            1\t10\t1
-                            1\t21\t1
-                            1\t23\t1
-                            2\t12\t1
-                            3\t11\t0
-                            3\t24\t0
-                            """);
+                    .withPlanContaining(" ".repeat(8) + "Materialize\n", " ".repeat(44) + "(Shared)\n" + " ".repeat(46) + "source: m\n")
+                    .returns(rows);
+            assertQuery("SELECT m.id, m.v, l2.w FROM " + m + " CROSS JOIN z JOIN LATERAL (SELECT count() w FROM c WHERE c.x = m.x AND c.id > m.v + z.k) l2 ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlanContaining(" ".repeat(76) + "SelectedRecord\n" + " ".repeat(80) + "(Shared)")
+                    .returns(rows);
         });
     }
 
@@ -1781,13 +1776,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                                       keys: [__qdb_outer_ref__0_s,__qdb_outer_ref__0_c]
                                                                         SelectedRecord
                                                                             (Shared)
-                                                                                SelectedRecord
-                                                                                    %1$s
-                                                                                      keys: [sym]
-                                                                                      values: [count(*)]
-                                                                                        PageFrame
-                                                                                            Row forward scan
-                                                                                            Frame forward scan on: trades
+                                                                              source: g
                                                         Hash
                                                             Empty table
                                                 SelectedRecord
@@ -1805,13 +1794,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                                           keys: [__qdb_outer_ref__0_s,__qdb_outer_ref__0_c]
                                                                             SelectedRecord
                                                                                 (Shared)
-                                                                                    SelectedRecord
-                                                                                        %1$s
-                                                                                          keys: [sym]
-                                                                                          values: [count(*)]
-                                                                                            PageFrame
-                                                                                                Row forward scan
-                                                                                                Frame forward scan on: trades
+                                                                                  source: g
                             """.formatted(outerGroupBy))
                     .returns("""
                             s\tid

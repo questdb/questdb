@@ -80,7 +80,11 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t VALUES ('2024-01-01', 1), ('2024-01-02', 2)");
-            final String sql = "SELECT s.x, l.c FROM information_schema._pg_expandarray(ARRAY[1.0]) s JOIN LATERAL (SELECT count() c FROM t WHERE t.x = s.x) l";
+            execute("CREATE TABLE z (k LONG)");
+            execute("INSERT INTO z VALUES (1)");
+            // the LATERAL join reads columns of both inputs, so decorrelation copies both for its domain
+            final String sql = "SELECT s.x, l.c FROM information_schema._pg_expandarray(ARRAY[1.0]) s CROSS JOIN z"
+                    + " JOIN LATERAL (SELECT count() c FROM t WHERE t.x = s.x AND t.x >= z.k) l";
             try (
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                     RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()

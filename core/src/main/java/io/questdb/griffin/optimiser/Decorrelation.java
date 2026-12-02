@@ -59,6 +59,7 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
@@ -186,7 +187,7 @@ final class Decorrelation implements OptimiserPass {
         mapping.clear();
         ctx.endStep(0);
         tmpColumnIds.clear();
-        return decorrelate(plan);
+        return domains.inlineSourceReads(decorrelate(plan), context.getExecutionContext().isParallelGroupByEnabled());
     }
 
     @Override
@@ -512,7 +513,7 @@ final class Decorrelation implements OptimiserPass {
             case UnaryPlan block -> {
                 return decorrelateBlock(block, false, base);
             }
-            case ScanPlan _, FunctionSourcePlan _, DomainReadPlan _ ->
+            case ScanPlan _, FunctionSourcePlan _, DomainReadPlan _, SourceReadPlan _ ->
                     throw SqlException.$(source.getPosition(), SOURCE_CORRELATION);
         }
     }

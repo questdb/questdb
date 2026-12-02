@@ -8346,6 +8346,54 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNestedLateralJoinsGrowLinearly() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE y (c INT)");
+            execute("INSERT INTO x VALUES (1, 1, '2024-01-01'), (2, 3, '2024-01-02')");
+            execute("INSERT INTO y VALUES (10), (20)");
+            // each LATERAL join keeps the rows of its left side, so every nesting level returns the rows of x, and
+            // the sum over y of c + a is 30 + 2a
+            final String[][] shapes = {
+                    {"SELECT t.k, t.a, count() n FROM (%s) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l", "k\ta\tn\n1\t1\t1\n2\t3\t1\n"},
+                    {"SELECT t.k, t.a FROM (%s) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l", "k\ta\n1\t1\n2\t3\n"},
+                    {"SELECT t.k, t.a FROM (%s) t LEFT JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l ON true", "k\ta\n1\t1\n2\t3\n"},
+                    {"SELECT t.k, t.a, l.s FROM (%s) t CROSS JOIN LATERAL (SELECT sum(c + t.a) s FROM y) l", "k\ta\ts\n1\t1\t32\n2\t3\t36\n"}
+            };
+            for (String[] shape : shapes) {
+                String sql = "SELECT k, a FROM x WHERE test_timestamp_counter(ts) IS NOT NULL";
+                int firstGrowth = -1;
+                int lineCount = 0;
+                for (int n = 1; n <= 8; n++) {
+                    sql = String.format(shape[0], sql);
+                    printSql("EXPLAIN " + sql);
+                    final int nextLineCount = sink.toString().split("\n").length;
+                    if (n == 2) {
+                        firstGrowth = nextLineCount - lineCount;
+                    } else if (n > 2) {
+                        Assert.assertEquals(sql, firstGrowth, nextLineCount - lineCount);
+                    }
+                    lineCount = nextLineCount;
+                    assertQuery(sql + " ORDER BY 1").noLeakCheck().sizeMayVary().returns(shape[1]);
+                    // the innermost LATERAL join reads x again through a copy of its scan, and each join above it
+                    // reads the rows of the join below it through a shared copy, so an execution scans the two rows
+                    // of x twice at any depth
+                    try (RecordCursorFactory factory = select(sql)) {
+                        TestTimestampCounterFactory.COUNTER.set(0);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                Assert.assertTrue(cursor.getRecord().getInt(0) > 0);
+                            }
+                        }
+                        Assert.assertEquals(sql, 4, TestTimestampCounterFactory.COUNTER.get());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNestedLateralLeftCountAliasLessCollision() throws Exception {
         assertMemoryLeak(() -> {
             createT0("(1), (2)");

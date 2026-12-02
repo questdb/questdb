@@ -715,20 +715,19 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         assertMemoryLeak(() -> {
             createTables();
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                // The optimiser shares the left side of a LATERAL join with the sub-query that decorrelates its
-                // right side, so the walk of the columns the plan reads reaches the models of the inner joins
-                // along a number of paths that doubles with each join. Nothing reads the column the right sides
-                // select, so the plan reads no column of y.
+                // The domain that decorrelates the right side of a LATERAL join over another LATERAL join reads
+                // the left side through a source read, a leaf that names the left side without holding its plan,
+                // so the walk of the columns the plan reads visits each inner join once. Nothing reads the column
+                // the right sides select, so the plan reads no column of y.
                 assertLateralJoinDependencies(compiler, count -> lateralJoins("SELECT k, a FROM x", count), "{x=[a, k], y=[]}");
-                // the optimiser keeps every column of the left side of a LATERAL join
-                assertLateralJoinDependencies(compiler, count -> lateralJoins("SELECT * FROM x", count), "{x=[*], y=[]}");
-                // It also keeps every column of a sub-query whose columns the query above it names none of. The
-                // search for the scan of x under the sub-query of the wildcard goes through the LATERAL joins
-                // before it reaches the scan.
+                // the plan prunes the columns of the left side the joins above it read none of
+                assertLateralJoinDependencies(compiler, count -> lateralJoins("SELECT * FROM x", count), "{x=[a, k], y=[]}");
+                // A count over a wildcard of the joins reads only the columns the joins read themselves. The walk
+                // reaches the scan of x under the wildcard through the LATERAL joins.
                 assertLateralJoinDependencies(
                         compiler,
                         count -> "SELECT count() FROM (SELECT * FROM (SELECT * FROM x) w CROSS JOIN (" + lateralJoins("SELECT k, a FROM x", count) + ") c)",
-                        "{x=[*], y=[]}"
+                        "{x=[a, k], y=[]}"
                 );
             }
         });

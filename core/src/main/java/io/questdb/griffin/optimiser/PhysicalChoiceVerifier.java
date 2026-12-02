@@ -47,15 +47,13 @@ import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
-import io.questdb.griffin.plan.logical.PlanVisitor;
-import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
-import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
@@ -73,14 +71,6 @@ import org.jetbrains.annotations.Nullable;
  * every choice the generator builds the node by is recorded.
  */
 final class PhysicalChoiceVerifier {
-    /**
-     * Stops at a node the generator must build once: a domain read, a decorrelation domain with reads and a
-     * decorrelation domain that reads its input through a shared cursor.
-     */
-    private static final PlanVisitor ONCE_GENERATED = plan -> plan instanceof DomainReadPlan
-            || plan instanceof AggregatePlan aggregate && (aggregate.getReaderCount() > 0 || isSharedReader(aggregate))
-            ? TreeWalk.STOP : TreeWalk.CONTINUE;
-
     private PhysicalChoiceVerifier() {
     }
 
@@ -280,12 +270,12 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether the generator may build the producer's plan again for a domain read: the producer reads no shared cursor
-     * and nothing under it must be built once, see {@link #ONCE_GENERATED}, so building it again consumes no shared id
-     * and registers no decorrelation domain twice.
+     * Whether the generator may build the plan again for a further reader of its rows: nothing in it must be built
+     * once, see {@link LogicalPlans#holdsOnceBuiltNode}, so building it again consumes no shared id and registers no
+     * decorrelation domain twice.
      */
-    private static boolean isRegenerable(AggregatePlan producer) {
-        return !isSharedReader(producer) && producer.getChild().walkTopDown(ONCE_GENERATED);
+    private static boolean isRegenerable(LogicalPlan plan) {
+        return !LogicalPlans.holdsOnceBuiltNode(plan);
     }
 
     /**
@@ -323,64 +313,6 @@ final class PhysicalChoiceVerifier {
     private static boolean isScanLimited(LogicalPlan plan, LimitPlan limit) {
         final ScanPlan scan = (ScanPlan) LogicalPlans.skipProjects(plan).inputAt(0);
         return scan.getLimitLo() == limit.getLo() && scan.getLimitHi() == limit.getHi();
-    }
-
-    /**
-     * Whether the head of the shared source's set operation serves the leading branch of the domain's input the
-     * domain records: the operation is the source's input under column projections, its head serves shared cursors,
-     * and the branch, which leads the domain's set operation, lays out the head's column types.
-     */
-    private static boolean isSharedHeadServed(AggregatePlan aggregate, JoinInput source) {
-        final SetOperationPlan operation = aggregate.getSharedOperation();
-        final LogicalPlan branch = aggregate.getSharedHead();
-        if (operation == null || operation != LogicalPlans.unwrapColumnProjections(source.getInput())
-                || !(LogicalPlans.unwrapColumnProjections(aggregate.getChild()) instanceof SetOperationPlan)
-                || branch != LogicalPlans.leadingBranch(aggregate.getChild())) {
-            return false;
-        }
-        final LogicalPlan head = LogicalPlans.leadingBranch(operation);
-        final OutputSchema output = branch.getOutput();
-        final OutputSchema headOutput = head.getOutput();
-        if (PhysicalProperties.supportsSharedCursors(head) != PhysicalProperties.Capability.YES || output.getColumnCount() != headOutput.getColumnCount()) {
-            return false;
-        }
-        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-            if (output.getColumnType(i) != headOutput.getColumnType(i)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Whether the decorrelation domain reads its input through a shared cursor: of the factory of its shared source or
-     * of the head of the source's set operation.
-     */
-    private static boolean isSharedReader(AggregatePlan aggregate) {
-        final AggregatePlan.SharedRead read = aggregate.getSharedRead();
-        return read == AggregatePlan.SharedRead.SOURCE || read == AggregatePlan.SharedRead.SET_OPERATION_HEAD;
-    }
-
-    /**
-     * Whether the factory of the shared source serves the domain's input: it serves shared cursors and the pairs map
-     * every input column, in input order, onto a source column of its type.
-     */
-    private static boolean isSharedSourceServed(AggregatePlan aggregate, JoinInput source) {
-        final OutputSchema input = aggregate.getChild().getOutput();
-        final OutputSchema sourceOutput = source.getSourceOutput();
-        final IntList inputIds = aggregate.getSharedInputIds();
-        final IntList sourceIds = aggregate.getSharedSourceIds();
-        if (PhysicalProperties.supportsSharedCursors(source.getInput()) != PhysicalProperties.Capability.YES
-                || inputIds.size() != input.getColumnCount() || sourceIds.size() != inputIds.size()) {
-            return false;
-        }
-        for (int i = 0, n = input.getColumnCount(); i < n; i++) {
-            final int index = sourceOutput.getColumnIndexById(sourceIds.getQuick(i));
-            if (inputIds.getQuick(i) != input.getColumnId(i) || index < 0 || sourceOutput.getColumnType(index) != input.getColumnType(i)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /**
@@ -482,7 +414,8 @@ final class PhysicalChoiceVerifier {
      * hash GROUP BY: it gives row ids to a node that lacks random access because a stream GROUP BY under it does, or
      * replays the rows of a node whose rewind computes them again, with row ids for a consumer that reads them again
      * for each row of another input or passes their row ids on; one within it caches the rows of a slave join a
-     * nested loop reads again, or gives row ids to a node without random access.
+     * nested loop reads again, or gives row ids to a node without random access. A shared copy serves shared cursors
+     * to the source reads of a node that serves none, see {@link #sourceRead}.
      */
     private static String outputCopy(LogicalPlan plan) {
         final RowCopy copy = plan.getOutputCopy();
@@ -500,38 +433,15 @@ final class PhysicalChoiceVerifier {
             case JOIN_CACHE -> plan instanceof JoinPlan;
             case JOIN_RANDOM_ACCESS ->
                     PhysicalProperties.supportsRandomAccessWithoutCopy(plan) == PhysicalProperties.Capability.NO;
+            case SHARED ->
+                    PhysicalProperties.supportsSharedCursorsWithoutCopy(plan) == PhysicalProperties.Capability.NO;
         };
         return isNeeded && PlanToFactoryRules.copyRejectedColumn(plan) < 0 ? null : PlanVerifier.OUTPUT_COPY;
-    }
-
-    /**
-     * Checks how a decorrelation domain reads its input: only a domain with a shared source records a read, which the
-     * source's factory or the head of the source's set operation must serve.
-     */
-    private static String sharedRead(AggregatePlan aggregate, boolean isPlanned) {
-        final JoinInput source = aggregate.getSharedSource();
-        final AggregatePlan.SharedRead read = aggregate.getSharedRead();
-        if (read == null) {
-            return isPlanned && source != null ? PlanVerifier.CHOICE_UNPLANNED : null;
-        }
-        if (source == null) {
-            return PlanVerifier.SHARED_READ;
-        }
-        final boolean isServed = switch (read) {
-            case SOURCE -> isSharedSourceServed(aggregate, source);
-            case SET_OPERATION_HEAD -> isSharedHeadServed(aggregate, source);
-            case NONE -> true;
-        };
-        return isServed ? null : PlanVerifier.SHARED_READ;
     }
 
     static String aggregate(AggregatePlan aggregate, boolean isPlanned) {
         if (aggregate.hasGroupingSets() && aggregate.getSharedConsumerCount() > 0) {
             return PlanVerifier.GROUPING_SET_SHARED;
-        }
-        final String sharedRead = sharedRead(aggregate, isPlanned);
-        if (sharedRead != null) {
-            return sharedRead;
         }
         final AggregatePlan.Algorithm algorithm = aggregate.getAlgorithm();
         final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.aggregateFactory(aggregate);
@@ -575,6 +485,7 @@ final class PhysicalChoiceVerifier {
             case ScanPlan scan -> scan(scan, isPlanned);
             case SetOperationPlan operation -> setOperation(operation, isPlanned);
             case SortPlan sort -> sort(sort, isPlanned);
+            case SourceReadPlan read -> sourceRead(read, isPlanned);
             case WindowJoinPlan windowJoin -> windowJoinSteps(windowJoin, isPlanned);
             case WindowPlan window -> window(window, isPlanned);
             default -> null;
@@ -628,7 +539,7 @@ final class PhysicalChoiceVerifier {
         final boolean isServed = PhysicalProperties.supportsSharedCursors(producer) == PhysicalProperties.Capability.YES;
         final boolean isValid = switch (algorithm) {
             case SHARED -> isServed;
-            case REGENERATED -> !isServed && isRegenerable(producer);
+            case REGENERATED -> !isServed && isRegenerable(producer.getChild());
         };
         return isValid ? null : PlanVerifier.DOMAIN_READ_ALGORITHM;
     }
@@ -935,6 +846,24 @@ final class PhysicalChoiceVerifier {
                 || algorithm.isBounded() && !sort.isLimited()
                 || algorithm == SortPlan.Algorithm.PARALLEL_FILTERED_TOP_K && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null
                 ? PlanVerifier.SORT_ALGORITHM : null;
+    }
+
+    /**
+     * Checks how a source read reads its source: through a shared cursor exactly when the source's factory serves them,
+     * its own or that of a copy of its rows, see {@link RowCopy#SHARED}; else by building the source's plan again,
+     * which only a plan the generator may build again for it allows, see {@link LogicalPlans#isRebuildableForSourceRead}.
+     */
+    static String sourceRead(SourceReadPlan read, boolean isPlanned) {
+        final SourceReadPlan.Algorithm algorithm = read.getAlgorithm();
+        if (algorithm == null) {
+            return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        }
+        final LogicalPlan input = read.getSource().getInput();
+        final boolean isValid = switch (algorithm) {
+            case SHARED -> PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES;
+            case REGENERATED -> LogicalPlans.isRebuildableForSourceRead(input);
+        };
+        return isValid ? null : PlanVerifier.SOURCE_READ_ALGORITHM;
     }
 
     /**
