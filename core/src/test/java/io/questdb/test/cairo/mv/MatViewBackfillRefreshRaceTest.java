@@ -509,6 +509,20 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBootSeedOnTimeZoneGrid() throws Exception {
+        // The boot load seeds the frontier on the view's local-day grid: the backfill's Berlin day ends at
+        // 09-10T22:00Z, not at the UTC midnight 09-11T00:00Z, and the frontier is that end plus 24h.
+        assertTimeZoneGridAcceptedFrontier(
+                "('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-12T10:00')",
+                "2024-09-12T12:00:00",
+                "2024-09-10T05:00",
+                "2024-09-12",
+                "2024-09-11T22:00:00",
+                true
+        );
+    }
+
+    @Test
     public void testBootSeedReadsUserRowsAbovePendingDefinitionOnly() throws Exception {
         // The view's WAL holds, oldest first, unapplied: a backfill at 11:20 (frontier 13:00), a definition event, a
         // backfill at 09:20 (frontier 11:00), a refresh commit and a range replace commit. The boot load reads newest
@@ -609,6 +623,13 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
                 logCapture.stop();
             }
         });
+    }
+
+    @Test
+    public void testBootSeedUnderMonthsLimit() throws Exception {
+        // The boot load seeds the frontier under the 2-month limit, a negative limitHoursOrMonths: the month-end
+        // bucket's anchor 10-01, as the check records it.
+        assertMonthsLimitAcceptedFrontierKeepsMonthEndBucket(true);
     }
 
     @Test
@@ -856,33 +877,7 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
 
     @Test
     public void testMonthsLimitAcceptedFrontierKeepsMonthEndBucket() throws Exception {
-        assertMemoryLeak(() -> {
-            createBase("('a', 1.0, '2024-07-01T10:00'), ('a', 2.0, '2024-09-15T10:00'), ('a', 3.0, '2024-10-05T10:00')");
-            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1d) PARTITION BY MONTH");
-            drainWalQueue();
-            execute("ALTER MATERIALIZED VIEW price_1d SET REFRESH LIMIT 2 MONTHS");
-            drainWalQueue();
-            // floor: addMonths(min(10-05T10:00, 10-05T12:00), -2) = 08-05T10:00 -> 08-05
-            setClock("2024-10-05T12:00:00");
-            execute("ALTER MATERIALIZED VIEW price_1d SUSPEND WAL");
-            // bucket [07-30, 07-31) ends at 07-31; addMonths(07-31, 2) clamps to 09-30, whose inverse 07-30 falls
-            // short of 07-31, so the anchor moves one day on to 10-01, whose inverse is 08-01
-            execute("INSERT INTO price_1d VALUES ('b', 99.0, '2024-07-30T05:00')");
-            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1d"));
-            Assert.assertEquals(ts("2024-10-01T00:00:00"), state.getAcceptedBackfillFrontier());
-            execute("ALTER TABLE base_price DROP PARTITION LIST '2024-10-05'");
-            drainWalQueue();
-            // The FULL anchors on 09-15T10:00: boundary 07-15T10:00, floor 07-15. The frontier lifts it to 08-01.
-            execute("REFRESH MATERIALIZED VIEW price_1d FULL");
-            drainMatViewQueue(engine);
-            execute("ALTER MATERIALIZED VIEW price_1d RESUME WAL");
-            drainWalQueue();
-            assertQuery("price_1d ORDER BY ts, sym").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
-                    sym\tprice\tts
-                    b\t99.0\t2024-07-30T05:00:00.000000Z
-                    a\t2.0\t2024-09-15T00:00:00.000000Z
-                    """));
-        });
+        assertMonthsLimitAcceptedFrontierKeepsMonthEndBucket(false);
     }
 
     @Test
@@ -1196,6 +1191,41 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRunningFloorPublishedForSinglePointRange() throws Exception {
+        // The first build's range is the base's only row: max(minTs 11:00, boundary min(11:00, 11:30) - 1h = 10:00)
+        // equals maxTs 11:00, so the run replaces the 11:00 bucket and publishes its floor 10:00. While it holds the
+        // latch, the check refuses 11:20 at that floor, though its own floor is min(14:00, 14:30) - 1h = 13:00, and
+        // accepts 09:20, whose frontier 11:00 folds to 10:00, the run's own boundary.
+        assertMemoryLeak(() -> {
+            createBase("('a', 2.0, '2024-09-10T11:00')");
+            createView();
+            setRefreshLimit("1 HOUR");
+            setClock("2024-09-10T11:30:00");
+            final MatViewState state = viewState();
+            final LongList publishedFloors = new LongList();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", job -> job.setOnRunningRefreshFloorPublishedForTesting(guarded(seamFailure, () -> {
+                publishedFloors.add(state.getRunningRefreshFrozenBoundaryFloor());
+                advanceBaseAndClockDuringRun();
+                assertBackfillRefused("b", "2024-09-10T11:20:00", "2024-09-10T11:00:00", "2024-09-10T12:00:00", "2024-09-10T10:00:00");
+                insertBackfill("c", "2024-09-10T09:20:00");
+                Assert.assertEquals(ts("2024-09-10T11:00:00"), state.getAcceptedBackfillFrontier());
+            })));
+            rethrow(seamFailure);
+            Assert.assertEquals(1, publishedFloors.size());
+            Assert.assertEquals(ts("2024-09-10T10:00:00"), publishedFloors.getQuick(0));
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(ts("2024-09-10T10:00:00"), state.getLastRefreshFrozenBoundaryFloor());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    c\t99.0\t2024-09-10T09:20:00.000000Z
+                    a\t2.0\t2024-09-10T11:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testShrinkAppliedAfterFullReadItsDefinitionKeepsBackfill() throws Exception {
         // the shrink applies at the FULL's snapshot seam, after the FULL read its 3h definition
         assertShrinkAppliedAfterRunReadItsDefinitionKeepsBackfill("FULL");
@@ -1216,7 +1246,8 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
                 "2024-09-12T12:00:00",
                 "2024-09-10T05:00",
                 "2024-09-12",
-                "2024-09-11T22:00:00"
+                "2024-09-11T22:00:00",
+                false
         );
     }
 
@@ -1230,7 +1261,8 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
                 "2024-10-29T12:00:00",
                 "2024-10-27T05:00",
                 "2024-10-29",
-                "2024-10-28T23:00:00"
+                "2024-10-28T23:00:00",
+                false
         );
     }
 
@@ -1481,7 +1513,11 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     private static MatViewState restartedViewState(CairoEngine restarted) {
-        final MatViewState state = restarted.getMatViewStateStore().getViewState(restarted.verifyTableName("price_1h"));
+        return restartedViewState(restarted, "price_1h");
+    }
+
+    private static MatViewState restartedViewState(CairoEngine restarted, String viewName) {
+        final MatViewState state = restarted.getMatViewStateStore().getViewState(restarted.verifyTableName(viewName));
         Assert.assertNotNull(state);
         return state;
     }
@@ -1598,6 +1634,46 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
         );
     }
 
+    // REFRESH LIMIT 2 MONTHS on a day view. The backfill is accepted against the base's newest row; after the newest
+    // partition is dropped, the FULL anchors on 09-15T10:00, two months below which lies the month-end bucket, and the
+    // frontier keeps that bucket out of its range. With isRestartedBeforeFull, the engine restarts between the drop and
+    // the FULL, and the boot load seeds the frontier from the unapplied backfill.
+    private void assertMonthsLimitAcceptedFrontierKeepsMonthEndBucket(boolean isRestartedBeforeFull) throws Exception {
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-07-01T10:00'), ('a', 2.0, '2024-09-15T10:00'), ('a', 3.0, '2024-10-05T10:00')");
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1d) PARTITION BY MONTH");
+            drainWalQueue();
+            execute("ALTER MATERIALIZED VIEW price_1d SET REFRESH LIMIT 2 MONTHS");
+            drainWalQueue();
+            // floor: addMonths(min(10-05T10:00, 10-05T12:00), -2) = 08-05T10:00 -> 08-05
+            setClock("2024-10-05T12:00:00");
+            execute("ALTER MATERIALIZED VIEW price_1d SUSPEND WAL");
+            // bucket [07-30, 07-31) ends at 07-31; addMonths(07-31, 2) clamps to 09-30, whose inverse 07-30 falls
+            // short of 07-31, so the anchor moves one day on to 10-01, whose inverse is 08-01
+            execute("INSERT INTO price_1d VALUES ('b', 99.0, '2024-07-30T05:00')");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1d"));
+            Assert.assertEquals(ts("2024-10-01T00:00:00"), state.getAcceptedBackfillFrontier());
+            execute("ALTER TABLE base_price DROP PARTITION LIST '2024-10-05'");
+            drainWalQueue();
+            // The FULL anchors on 09-15T10:00: boundary 07-15T10:00, floor 07-15. The frontier lifts it to 08-01.
+            final String expectedRows = """
+                    sym\tprice\tts
+                    b\t99.0\t2024-07-30T05:00:00.000000Z
+                    a\t2.0\t2024-09-15T00:00:00.000000Z
+                    """;
+            if (isRestartedBeforeFull) {
+                restartEngine((restarted, context) -> {
+                    final MatViewState restartedState = restartedViewState(restarted, "price_1d");
+                    Assert.assertEquals(ts("2024-10-01T00:00:00"), restartedState.getAcceptedBackfillFrontier());
+                    Assert.assertEquals(Long.MIN_VALUE, restartedState.getBackfillFrontier());
+                    assertRowsAfterFullThenResume(restarted, context, "price_1d", expectedRows);
+                });
+            } else {
+                assertRowsAfterFullThenResume(engine, sqlExecutionContext, "price_1d", expectedRows);
+            }
+        });
+    }
+
     // The check runs after the refresh took its snapshot, base max 11:00, and before it published its floor 10:00: it
     // accepts 11:20 under its own floor min(14:00, 14:30) - 1h = 13:00 and records 13:00. The refresh publishes and then
     // reads the frontier: its boundary rises to 12:00, past the snapshot's newest row, and it replaces nothing. The next
@@ -1673,6 +1749,16 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
                 a\t1.0\t2024-09-10T10:00:00.000000Z
                 a\t2.0\t2024-09-10T11:00:00.000000Z
                 """);
+    }
+
+    // Runs REFRESH FULL on the view while its WAL holds the backfill unapplied, then RESUME WAL, and asserts the view's
+    // rows.
+    private void assertRowsAfterFullThenResume(CairoEngine engine, SqlExecutionContext context, String viewName, String expectedRows) throws Exception {
+        engine.execute("REFRESH MATERIALIZED VIEW " + viewName + " FULL", context);
+        drainMatViewQueue(engine);
+        engine.execute("ALTER MATERIALIZED VIEW " + viewName + " RESUME WAL", context);
+        drainWalQueue(engine);
+        assertQuery(viewName + " ORDER BY ts, sym").withEngine(engine).withContext(context).timestamp("ts").noLeakCheck().expectSize().returns(replaceTs(expectedRows));
     }
 
     // A run that published its floor and then fails leaves no floor behind: after the unlock the check judges 11:20 by
@@ -1757,13 +1843,15 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     // ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' with REFRESH LIMIT 1 DAY: the day buckets start at local midnight,
     // 22:00Z in summer time and 23:00Z in winter time. The backfill is accepted against the base's newest row; after the
     // newest partition is dropped, the FULL anchors on the base's remaining row, a day below, and the frontier keeps the
-    // backfill's bucket out of its range.
+    // backfill's bucket out of its range. With isRestartedBeforeFull, the engine restarts between the drop and the FULL,
+    // and the boot load seeds the frontier from the unapplied backfill.
     private void assertTimeZoneGridAcceptedFrontier(
             String baseRows,
             String clock,
             String backfillTs,
             String droppedPartition,
-            String expectedFrontier
+            String expectedFrontier,
+            boolean isRestartedBeforeFull
     ) throws Exception {
         assertMemoryLeak(() -> {
             createBase(baseRows);
@@ -1778,13 +1866,17 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
             Assert.assertEquals(ts(expectedFrontier), state.getAcceptedBackfillFrontier());
             execute("ALTER TABLE base_price DROP PARTITION LIST '" + droppedPartition + "'");
             drainWalQueue();
-            execute("REFRESH MATERIALIZED VIEW price_1d FULL");
-            drainMatViewQueue(engine);
-            execute("ALTER MATERIALIZED VIEW price_1d RESUME WAL");
-            drainWalQueue();
-            assertQuery("price_1d ORDER BY ts, sym").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs(
-                    "sym\tprice\tts\nb\t99.0\t" + backfillTs + ":00.000000Z\n"
-            ));
+            final String expectedRows = "sym\tprice\tts\nb\t99.0\t" + backfillTs + ":00.000000Z\n";
+            if (isRestartedBeforeFull) {
+                restartEngine((restarted, context) -> {
+                    final MatViewState restartedState = restartedViewState(restarted, "price_1d");
+                    Assert.assertEquals(ts(expectedFrontier), restartedState.getAcceptedBackfillFrontier());
+                    Assert.assertEquals(Long.MIN_VALUE, restartedState.getBackfillFrontier());
+                    assertRowsAfterFullThenResume(restarted, context, "price_1d", expectedRows);
+                });
+            } else {
+                assertRowsAfterFullThenResume(engine, sqlExecutionContext, "price_1d", expectedRows);
+            }
         });
     }
 

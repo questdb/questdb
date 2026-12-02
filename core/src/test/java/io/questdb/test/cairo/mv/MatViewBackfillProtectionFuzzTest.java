@@ -27,7 +27,7 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.Record;
@@ -62,12 +62,20 @@ import java.util.Set;
  * its base snapshot, before and after it publishes its running floor, and between its batch commits. Each backfill
  * carries a symbol of its own, so the model knows every accepted and refused row.
  * <p>
+ * The round's model follows what bounds a refresh's range under REFRESH LIMIT L, in hours: an accepted backfill
+ * records its bucket end plus the limit of its check in the accepted-backfill frontier, and the view's WAL apply
+ * records the same in the backfill frontier; a refresh stages the floor of
+ * {@code max(min(max(base_ts, the view's newest row), now) - L, backfill frontier - L, the floor committed under L)},
+ * commits it once it writes rows, and replaces from that boundary raised by the accepted-backfill frontier minus L.
+ * After each refresh, the floor it committed, if any, is the one the model staged for it.
+ * <p>
  * Oracle, at the end of a round, after the view's WAL applied and a last REFRESH FULL:
  * <ul>
  * <li>every accepted backfill is in the view exactly once, at its timestamp, and no refused one is; an ALTER that
  * extends the limit may overwrite the backfills accepted before it, as documented, so those count at most once;</li>
- * <li>the buckets that the last FULL replaced, from the larger of its published floor and the accepted-backfill
- * frontier's boundary, equal the view's SQL on the base.</li>
+ * <li>the view's accepted-backfill frontier, its backfill frontier and the last FULL's published floor are the
+ * model's;</li>
+ * <li>the buckets from the lower bound of the last FULL's range, by the model, equal the view's SQL on the base.</li>
  * </ul>
  * The budget: {@code questdb.fuzz.matview.backfill.rounds} rounds per test. The restart test ends each round with a
  * restart and the last FULL before the view's WAL applies, so the boot load has to seed the frontier.
@@ -156,6 +164,72 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         }
     }
 
+    // Applies the view's WAL, which is not suspended. The WAL apply advances the backfill frontier by the frontier
+    // each unapplied backfill recorded at its check: setLimit() applies the view's WAL with each limit change, after
+    // the backfills checked before it, so the apply sees the limit of the check.
+    private static void applyViewWal(Round r) {
+        drainWalQueue();
+        for (String sym : r.unappliedAnchors.keySet()) {
+            r.backfillFrontier = Math.max(r.backfillFrontier, r.acceptedBackfillFrontiers.get(sym));
+        }
+        r.unappliedAnchors.clear();
+    }
+
+    // The floor that a refresh under the given limit committed, if it committed one, is the one the model staged for
+    // it, and becomes the model's committed floor.
+    private static void assertCommittedFloor(Round r, MatViewState state, long stagedBoundary, int limitHours) {
+        final long floor = state.getLastRefreshFrozenBoundaryFloor();
+        final int floorLimitHours = state.getLastRefreshFrozenBoundaryLimitHoursOrMonths();
+        if (floor != r.committedFloor || floorLimitHours != r.committedFloorLimitHours) {
+            assertTimestamp("committed floor", hourFloor(stagedBoundary), floor);
+            Assert.assertEquals("committed floor's limit", limitHours, floorLimitHours);
+            r.committedFloor = floor;
+            r.committedFloorLimitHours = floorLimitHours;
+            r.committedFloors.add(floorKey(floor, floorLimitHours));
+        }
+    }
+
+    private static void assertTimestamp(String what, long expected, long actual) {
+        Assert.assertEquals(what + ": expected " + ts(expected) + ", actual " + ts(actual), expected, actual);
+    }
+
+    private static long bucketEnd(long ts) {
+        return hourFloor(ts) + HOUR_MICROS;
+    }
+
+    // The boundary that a refresh under the given limit stages its floor from, before it folds the accepted-backfill
+    // frontier: the anchor min(max(base_ts, the view's newest row), now) minus the limit, raised by the backfill
+    // frontier minus the limit and by the floor committed under the same limit. It reads the newest rows from the
+    // tables' readers, as the refresh does.
+    private static long computeStagedBoundary(Round r, CairoEngine engine, int limitHours) {
+        final long baseMax;
+        try (TableReader reader = engine.getReader("base_price")) {
+            baseMax = reader.getMaxTimestamp();
+        }
+        final long viewMax;
+        try (TableReader reader = engine.getReader("price_1h")) {
+            viewMax = reader.getMaxTimestamp();
+        }
+        final long dataFrontier = viewMax != Long.MIN_VALUE && (baseMax == Long.MIN_VALUE || viewMax > baseMax) ? viewMax : baseMax;
+        final long limit = limitHours * HOUR_MICROS;
+        long boundary = anchor(dataFrontier, r.clock) - limit;
+        if (r.backfillFrontier != Long.MIN_VALUE) {
+            boundary = Math.max(boundary, r.backfillFrontier - limit);
+        }
+        if (r.committedFloor != Numbers.LONG_NULL && r.committedFloorLimitHours == limitHours) {
+            boundary = Math.max(boundary, r.committedFloor);
+        }
+        return boundary;
+    }
+
+    private static String floorKey(long floor, int limitHours) {
+        return ts(floor) + " under " + limitHours + "h";
+    }
+
+    private static long hourFloor(long ts) {
+        return ts - ts % HOUR_MICROS;
+    }
+
     private static long readLong(CairoEngine engine, SqlExecutionContext context, String sql) throws Exception {
         try (
                 RecordCursorFactory factory = engine.select(sql, context);
@@ -178,13 +252,23 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     }
 
     private static String ts(long micros) {
+        if (micros == Numbers.LONG_NULL) {
+            return "none";
+        }
         final StringSink sink = new StringSink();
         MicrosFormatUtils.appendDateTimeUSec(sink, micros);
         return sink.toString();
     }
 
-    // Asserts the oracle on the view of the given engine, after its WAL applied and a last FULL ran.
-    private void assertOracle(Round r, CairoEngine engine, SqlExecutionContext context, long floor, long frontier) throws Exception {
+    private static MatViewState viewState(CairoEngine engine) {
+        final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+        Assert.assertNotNull(state);
+        return state;
+    }
+
+    // Asserts the oracle on the view of the given engine, after its WAL applied and a last FULL ran, which replaced the
+    // buckets from replacedLo by the model, or none for LONG_NULL.
+    private void assertOracle(Round r, CairoEngine engine, SqlExecutionContext context, long replacedLo) throws Exception {
         // every accepted backfill once at its timestamp, no refused one
         final Map<String, Integer> counts = new HashMap<>();
         try (
@@ -208,28 +292,17 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                 Assert.assertEquals("accepted backfill lost or duplicated: " + e.getKey() + " at " + ts(e.getValue()), 1, count);
             }
         }
-        // the buckets the last FULL replaced equal the view's SQL on the base
-        if (floor != Numbers.LONG_NULL) {
-            long lo = floor;
-            if (frontier != Long.MIN_VALUE) {
-                // REFRESH LIMIT in hours: the frontier's boundary is the frontier minus the limit
-                lo = Math.max(lo, frontier - r.limitHours * HOUR_MICROS);
-            }
-            final long baseMin = readTimestamp(engine, context, "SELECT min(ts) FROM base_price");
+        // the buckets the last FULL replaced, by the model, equal the view's SQL on the base
+        if (replacedLo != Numbers.LONG_NULL) {
             final long baseMax = readTimestamp(engine, context, "SELECT max(ts) FROM base_price");
-            lo = Math.max(lo, baseMin - baseMin % HOUR_MICROS);
-            lo = lo - lo % HOUR_MICROS;
-            final long hi = baseMax - baseMax % HOUR_MICROS + HOUR_MICROS;
-            if (lo < hi) {
-                final String range = "ts >= '" + ts(lo) + "' AND ts < '" + ts(hi) + "'";
-                TestUtils.assertSqlCursors(
-                        engine,
-                        context,
-                        "SELECT sym, last(price) AS price, ts FROM base_price WHERE " + range + " SAMPLE BY 1h",
-                        "SELECT sym, price, ts FROM price_1h WHERE " + range,
-                        LOG
-                );
-            }
+            final String range = "ts >= '" + ts(replacedLo) + "' AND ts < '" + ts(bucketEnd(baseMax)) + "'";
+            TestUtils.assertSqlCursors(
+                    engine,
+                    context,
+                    "SELECT sym, last(price) AS price, ts FROM base_price WHERE " + range + " SAMPLE BY 1h",
+                    "SELECT sym, price, ts FROM price_1h WHERE " + range,
+                    LOG
+            );
         }
     }
 
@@ -246,6 +319,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         try {
             execute("INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
             r.accepted.put(sym, ts);
+            r.acceptedBackfillFrontiers.put(sym, bucketEnd(ts) + r.limitHours * HOUR_MICROS);
             r.unappliedAnchors.put(sym, anchorAtCheck);
             if (isDuringRun) {
                 counts.acceptedDuringRun++;
@@ -270,6 +344,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         final long anchorAtCheck = anchor(readTimestamp(engine, sqlExecutionContext, "SELECT max(ts) FROM base_price"), r.clock);
         execute("INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
         r.accepted.put(sym, ts);
+        r.acceptedBackfillFrontiers.put(sym, bucketEnd(ts) + r.limitHours * HOUR_MICROS);
         r.unappliedAnchors.put(sym, anchorAtCheck);
     }
 
@@ -296,21 +371,55 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         applyBaseWal(engine);
     }
 
-    // The last FULL of a round, on the given engine: returns the floor it published, or LONG_NULL, and the
-    // accepted-backfill frontier its fold read.
-    private long[] lastFull(CairoEngine engine, SqlExecutionContext context) throws Exception {
-        final TableToken viewToken = engine.verifyTableName("price_1h");
-        final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
-        final long[] floorAndFrontier = {Numbers.LONG_NULL, Long.MIN_VALUE};
+    // The last FULL of a round, on the given engine; a restart round runs it on the restarted engine, before the view's
+    // WAL applies the backfills that the restart found. Checks the view's frontiers and the FULL's floors against the
+    // model, and returns the lower bound of the buckets the FULL replaced by the model, or LONG_NULL for none.
+    private long lastFull(Round r, CairoEngine engine, SqlExecutionContext context, boolean isRestarted) throws Exception {
+        final MatViewState state = viewState(engine);
+        // every accepted backfill's frontier; after a restart, the boot load's seed from the unapplied ones
+        long acceptedBackfillFrontier = Long.MIN_VALUE;
+        for (Map.Entry<String, Long> e : r.acceptedBackfillFrontiers.entrySet()) {
+            if (!isRestarted || r.unappliedAnchors.containsKey(e.getKey())) {
+                acceptedBackfillFrontier = Math.max(acceptedBackfillFrontier, e.getValue());
+            }
+        }
+        assertTimestamp("accepted-backfill frontier", acceptedBackfillFrontier, state.getAcceptedBackfillFrontier());
+        assertTimestamp("backfill frontier", r.backfillFrontier, state.getBackfillFrontier());
+        if (isRestarted) {
+            // The boot load reads the committed floor from the view's state file, which holds the floor that the view's
+            // state held when the WAL apply last wrote the file: one that a refresh of the round committed, or none.
+            final long floor = state.getLastRefreshFrozenBoundaryFloor();
+            final int floorLimitHours = state.getLastRefreshFrozenBoundaryLimitHoursOrMonths();
+            Assert.assertTrue(
+                    "restarted floor " + floorKey(floor, floorLimitHours) + " not among " + r.committedFloors,
+                    r.committedFloors.contains(floorKey(floor, floorLimitHours))
+            );
+            r.committedFloor = floor;
+            r.committedFloorLimitHours = floorLimitHours;
+        }
+        final long baseMin;
+        final long baseMax;
+        try (TableReader reader = engine.getReader("base_price")) {
+            baseMin = reader.getMinTimestamp();
+            baseMax = reader.getMaxTimestamp();
+        }
+        final long stagedBoundary = computeStagedBoundary(r, engine, r.limitHours);
+        final long[] publishedFloor = {Numbers.LONG_NULL};
         engine.execute("REFRESH MATERIALIZED VIEW price_1h FULL", context);
         try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
-            job.setOnRunningRefreshFloorPublishedForTesting(() -> {
-                floorAndFrontier[0] = state.getRunningRefreshFrozenBoundaryFloor();
-                floorAndFrontier[1] = state.getAcceptedBackfillFrontier();
-            });
+            job.setOnRunningRefreshFloorPublishedForTesting(() -> publishedFloor[0] = state.getRunningRefreshFrozenBoundaryFloor());
             drainMatViewQueue(job);
         }
-        return floorAndFrontier;
+        // the FULL publishes the floor it staged when a base row lies at or past its staged boundary
+        assertTimestamp("published floor", Math.max(baseMin, stagedBoundary) <= baseMax ? hourFloor(stagedBoundary) : Numbers.LONG_NULL, publishedFloor[0]);
+        assertCommittedFloor(r, state, stagedBoundary, r.limitHours);
+        // and replaces the buckets from its staged boundary raised by the accepted-backfill frontier minus the limit
+        long boundary = stagedBoundary;
+        if (acceptedBackfillFrontier != Long.MIN_VALUE) {
+            boundary = Math.max(boundary, acceptedBackfillFrontier - r.limitHours * HOUR_MICROS);
+        }
+        final long lo = Math.max(baseMin, boundary);
+        return lo <= baseMax ? hourFloor(lo) : Numbers.LONG_NULL;
     }
 
     private void refresh(Rnd rnd, Round r, ShapeCounts counts) throws Exception {
@@ -322,6 +431,9 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             }
         }
         final boolean isFull = rnd.nextBoolean();
+        // the limit the refresh runs with, and the boundary it stages its floor from
+        final int runLimitHours = r.limitHours;
+        final long[] runStagedBoundary = {computeStagedBoundary(r, engine, runLimitHours)};
         execute("REFRESH MATERIALIZED VIEW price_1h " + (isFull ? "FULL" : "INCREMENTAL"));
         final Throwable[] seamFailure = new Throwable[1];
         try (MatViewRefreshJob job = createMatViewRefreshJob()) {
@@ -334,6 +446,8 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                         limitHours = LIMIT_HOURS[rnd.nextInt(LIMIT_HOURS.length)];
                     }
                     setLimit(r, limitHours);
+                    // the view's WAL applied before the FULL reads the view's newest row and the backfill frontier
+                    runStagedBoundary[0] = computeStagedBoundary(r, engine, runLimitHours);
                     counts.shrinkDuringRun++;
                     backfill(rnd, r, true, counts);
                 }));
@@ -369,10 +483,12 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         if (seamFailure[0] != null) {
             throw new AssertionError(seamFailure[0]);
         }
+        assertCommittedFloor(r, viewState(engine), runStagedBoundary[0], runLimitHours);
     }
 
     private void runRound(Rnd rnd, ShapeCounts counts, boolean isRestartRound) throws Exception {
         final Round r = new Round();
+        r.committedFloors.add(floorKey(r.committedFloor, r.committedFloorLimitHours));
         r.clock = START_MICROS + rnd.nextInt(48) * HOUR_MICROS;
         setClock(r);
         execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -410,8 +526,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                         execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
                         r.isViewWalSuspended = true;
                     } else {
-                        drainWalQueue();
-                        r.unappliedAnchors.clear();
+                        applyViewWal(r);
                     }
                 }
                 default -> {
@@ -446,12 +561,12 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                 restarted.load();
                 restarted.buildViewGraphs();
                 // the last FULL before the view's WAL applies the backfills the restart found unapplied
-                final long[] floorAndFrontier = lastFull(restarted, context);
+                final long replacedLo = lastFull(r, restarted, context, true);
                 if (r.isViewWalSuspended) {
                     restarted.execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL", context);
                 }
                 drainWalQueue(restarted);
-                assertOracle(r, restarted, context, floorAndFrontier[0], floorAndFrontier[1]);
+                assertOracle(r, restarted, context, replacedLo);
             }
             // the first engine keeps the table registry's lock, so it drops the tables
             execute("DROP MATERIALIZED VIEW price_1h");
@@ -461,10 +576,10 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             if (r.isViewWalSuspended) {
                 execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
             }
+            applyViewWal(r);
+            final long replacedLo = lastFull(r, engine, sqlExecutionContext, false);
             drainWalQueue();
-            final long[] floorAndFrontier = lastFull(engine, sqlExecutionContext);
-            drainWalQueue();
-            assertOracle(r, engine, sqlExecutionContext, floorAndFrontier[0], floorAndFrontier[1]);
+            assertOracle(r, engine, sqlExecutionContext, replacedLo);
             execute("DROP MATERIALIZED VIEW price_1h");
             execute("DROP TABLE base_price");
             drainWalAndMatViewQueues();
@@ -481,8 +596,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         }
         r.limitHours = limitHours;
         execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + limitHours + " HOURS");
-        drainWalQueue();
-        r.unappliedAnchors.clear();
+        applyViewWal(r);
     }
 
     private static Runnable guarded(Throwable[] failure, TestUtils.CheckedRunnable body) {
@@ -503,11 +617,20 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
 
     private static class Round {
         final Map<String, Long> accepted = new HashMap<>();
+        // the accepted-backfill frontier each accepted backfill records at its check: its bucket end plus the limit
+        final Map<String, Long> acceptedBackfillFrontiers = new HashMap<>();
+        // the committed floors and their limits that the view's state held, the initial none included
+        final Set<String> committedFloors = new HashSet<>();
         final Set<String> mayBeOverwritten = new HashSet<>();
         final Set<String> refused = new HashSet<>();
         // the anchor min(max(base_ts), now) each accepted backfill was checked against, while its WAL has not applied
         final Map<String, Long> unappliedAnchors = new HashMap<>();
+        // the model's backfill frontier: the largest frontier of the accepted backfills that the view's WAL applied
+        long backfillFrontier = Long.MIN_VALUE;
         long clock;
+        // the model's committed floor and the limit of the refresh that committed it
+        long committedFloor = Numbers.LONG_NULL;
+        int committedFloorLimitHours;
         boolean isViewWalSuspended;
         int limitHours;
         int nextPrice = 1;
