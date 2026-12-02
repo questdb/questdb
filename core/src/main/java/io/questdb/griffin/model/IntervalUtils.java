@@ -87,7 +87,9 @@ public final class IntervalUtils {
     // Day of week constants (Monday=1, Sunday=7, matching TimestampDriver.getDayOfWeek())
     private static final int MONDAY = 1;
     // Bitmask flags returned by expandDateVariableRange()
+    private static final int RANGE_EMPTY_DAY_RANGE = 8;
     private static final int RANGE_GLOBAL_TZ_USED = 1;
+    private static final int RANGE_SUFFIX_DURATION_USED = 4;
     private static final int RANGE_SUFFIX_TIME_USED = 2;
     private static final int SATURDAY = 6;
     private static final int SUNDAY = 7;
@@ -405,7 +407,8 @@ public final class IntervalUtils {
             elemCount = compileElements(
                     timestampDriver, configuration, effectiveSeq,
                     elemListLo, elemListHi, isBareVar, isBoundOnlyTimeList,
-                    timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
+                    timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationPartCount,
+                    tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                     dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
                     position, irList, parseSink, tmp, !isOwnExtentCalendarList
             );
@@ -2644,6 +2647,7 @@ public final class IntervalUtils {
             int timeHi,
             int irTimeOverridesLo,
             int timeOverrideCount,
+            int durationPartCount,
             int tzMarkerPos,
             int durationSemicolon,
             int durationHi,
@@ -2664,44 +2668,73 @@ public final class IntervalUtils {
                 return -1;
             }
             if (!isBoundOnlyTimeList && timeOverrideCount > configuration.getSqlIntervalMaxIntervalsAfterMerge()) {
-                // A point-in-time element or range ignores the time overrides when its IR runs,
-                // while parseTickExpr() still enforces the interval cap on the time suffix. Check
-                // the merged override count here so bare literals match bind variables and
-                // bracketed lists without rejecting >cap overlapping duplicates that merge below it.
+                // A point-in-time element ignores the time overrides when its IR runs, and a day-level
+                // range or day-filtered variable can emit zero intervals at compile time (e.g. a weekend
+                // 0bd range, a reversed mixed range, or an excluded weekday), while parseTickExpr() and
+                // active-day evaluations enforce the interval cap on the time suffix. Check the merged
+                // override count here so bare literals match bind variables and fail consistently on
+                // every day/hour without rejecting >cap overlapping or duration-merged slots.
                 final long firstWord = irList.getQuick(elementLo);
                 final boolean isRange = irList.size() - elementLo > 1;
                 final boolean isPointInTime = !DateVariableExpr.isDayLevel(firstWord)
                         && (!isRange || !DateVariableExpr.isDayLevel(irList.getQuick(elementLo + 1)));
-                if (isPointInTime) {
-                    // Only merge in local/fixed-offset coordinates when all slots share the same
-                    // simple zone representation and there is no named list timezone (DST rules).
-                    // Otherwise fall back to parseTickExpr(), where validateTimeSuffix() evaluates
-                    // exact timezone conversions on the date and enforces the cap.
-                    if (tzRules != null) {
+                // Only merge in local/fixed-offset coordinates when all slots share the same
+                // simple zone representation and there is no named list timezone (DST rules).
+                // Otherwise fall back to parseTickExpr(), where validateTimeSuffix() evaluates
+                // exact timezone conversions on the date and enforces the cap.
+                if (tzRules != null) {
+                    return -1;
+                }
+                final long firstZoneMatch = irList.getQuick(irTimeOverridesLo + 2);
+                if (firstZoneMatch != Long.MIN_VALUE && firstZoneMatch != Long.MAX_VALUE) {
+                    return -1;
+                }
+                for (int j = 1; j < timeOverrideCount; j++) {
+                    if (irList.getQuick(irTimeOverridesLo + j * 3 + 2) != firstZoneMatch) {
                         return -1;
                     }
-                    final long firstZoneMatch = irList.getQuick(irTimeOverridesLo + 2);
-                    if (firstZoneMatch != Long.MIN_VALUE && firstZoneMatch != Long.MAX_VALUE) {
+                }
+                final boolean applyDuration = !isPointInTime && durationPartCount != 0 && exchangeSchedule == null;
+                long fixedDurationDelta = 0;
+                if (applyDuration) {
+                    if (durationPartCount < 0) {
                         return -1;
                     }
-                    for (int j = 1; j < timeOverrideCount; j++) {
-                        if (irList.getQuick(irTimeOverridesLo + j * 3 + 2) != firstZoneMatch) {
+                    for (int d = CompiledTickExpression.IR_PREFIX_SIZE; d < irTimeOverridesLo; d++) {
+                        final long encoded = irList.getQuick(d);
+                        final char unit = (char) ((encoded >>> 32) & 0xFFFF);
+                        if (unit == 'M' || unit == 'y') {
                             return -1;
                         }
+                        final int value = (int) encoded;
+                        final long next = DateExpressionEvaluator.safeAdd(timestampDriver, fixedDurationDelta, unit, value);
+                        if (next == Numbers.LONG_NULL) {
+                            return -1;
+                        }
+                        fixedDurationDelta = next;
                     }
-                    tmp.clear();
-                    try {
-                        for (int j = 0; j < timeOverrideCount; j++) {
-                            final int slot = irTimeOverridesLo + j * 3;
-                            final long offset = irList.getQuick(slot);
+                }
+                tmp.clear();
+                try {
+                    for (int j = 0; j < timeOverrideCount; j++) {
+                        final int slot = irTimeOverridesLo + j * 3;
+                        final long offset = irList.getQuick(slot);
+                        if (applyDuration) {
+                            if ((fixedDurationDelta > 0 && offset > Long.MAX_VALUE - fixedDurationDelta)
+                                    || (fixedDurationDelta < 0 && offset < Long.MIN_VALUE + 1 - fixedDurationDelta)) {
+                                return -1;
+                            }
+                            final long endExclusive = offset + fixedDurationDelta;
+                            tmp.add(resolveDurationLo(offset, endExclusive), resolveDurationHi(offset, endExclusive));
+                        } else {
                             tmp.add(offset, offset + irList.getQuick(slot + 1));
                         }
-                        mergeAndValidateIntervals(configuration, TICK_CHECK_INTERVAL_LIMIT, tmp, 0, position);
-                    } finally {
-                        tmp.clear();
-                        if (tmp.capacity() > MAX_RETAINED_TIME_SUFFIX_CAPACITY) {
-                            tlCompileTmp.removeAndFree();
-                        }
+                    }
+                    mergeAndValidateIntervals(configuration, TICK_CHECK_INTERVAL_LIMIT, tmp, 0, position);
+                } finally {
+                    tmp.clear();
+                    if (tmp.capacity() > MAX_RETAINED_TIME_SUFFIX_CAPACITY) {
+                        tlCompileTmp.removeAndFree();
                     }
                 }
             }
@@ -3819,12 +3852,13 @@ public final class IntervalUtils {
         // The time part of the suffix, as in T10:00, T10:00;1h, T10:00@TZ;1h or T[10:00@TZ,11:00],
         // ends where a day reads its time to: at the first ';', or at the timezone of the list,
         // which leaves the slots of a time list their own timezones
+        int suffixHeadEnd = globalDurationSemicolon >= 0 ? globalDurationSemicolon : lim;
+        if (globalTzMarker >= 0 && globalTzMarker < suffixHeadEnd) {
+            suffixHeadEnd = globalTzMarker;
+        }
         int suffixTimeEnd = suffixStart;
         if (suffixStart < lim && seq.charAt(suffixStart) == 'T') {
-            suffixTimeEnd = globalDurationSemicolon >= 0 ? globalDurationSemicolon : lim;
-            if (globalTzMarker >= 0 && globalTzMarker < suffixTimeEnd) {
-                suffixTimeEnd = globalTzMarker;
-            }
+            suffixTimeEnd = suffixHeadEnd;
         }
 
         // Parse comma-separated date elements, respecting nested brackets
@@ -3836,9 +3870,11 @@ public final class IntervalUtils {
         // out empty, e.g., a weekend business-day range).
         int listHasDayElement = -1;
         boolean suffixTimeUsed = false;
+        boolean suffixDurationUsed = false;
+        boolean hasEmptyDayRange = false;
         // Pooled sink lazily acquired either to deduplicate inline validateTimeSuffix() calls on
-        // repeated dates (listHasDayElement == 0) or to record the first point-in-time element's
-        // date for deferred validation if all day elements add no days (listHasDayElement == 1).
+        // repeated dates (listHasDayElement == 0) or to record the first element's fallback date
+        // for deferred validation if all day elements add no days (listHasDayElement == 1).
         StringSink timeSuffixDateSink = null;
 
         try {
@@ -3923,6 +3959,18 @@ public final class IntervalUtils {
                             );
                             globalTzUsed |= (rangeFlags & RANGE_GLOBAL_TZ_USED) != 0;
                             suffixTimeUsed |= (rangeFlags & RANGE_SUFFIX_TIME_USED) != 0;
+                            suffixDurationUsed |= (rangeFlags & RANGE_SUFFIX_DURATION_USED) != 0;
+                            if ((rangeFlags & RANGE_EMPTY_DAY_RANGE) != 0) {
+                                hasEmptyDayRange = true;
+                                if (suffixStart < suffixHeadEnd && !suffixTimeUsed) {
+                                    if (timeSuffixDateSink == null) {
+                                        timeSuffixDateSink = tlExpansionSinks.get().next();
+                                    }
+                                    if (timeSuffixDateSink.isEmpty()) {
+                                        timeSuffixDateSink.put(sink);
+                                    }
+                                }
+                            }
                             elementStart = i + 1;
                             continue;
                         }
@@ -4070,10 +4118,12 @@ public final class IntervalUtils {
                                     }
                                     timeSuffixDateSink.put(elementSeq, resolvedElementStart, elementTimeStart);
                                 }
-                            } else if (timeSuffixDateSink == null) {
+                            } else if (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty()) {
                                 // A day element exists in the list and is expected to consume the time
                                 // suffix; record this date in case every day element turns out empty.
-                                timeSuffixDateSink = tlExpansionSinks.get().next();
+                                if (timeSuffixDateSink == null) {
+                                    timeSuffixDateSink = tlExpansionSinks.get().next();
+                                }
                                 timeSuffixDateSink.put(elementSeq, resolvedElementStart, elementTimeStart);
                             }
                         }
@@ -4280,6 +4330,7 @@ public final class IntervalUtils {
                     } finally {
                         stepsPool.release(elementSteps);
                     }
+                    suffixDurationUsed = true;
 
                     // An element with a merge range of its own unions only its own intervals, and any
                     // element may end below the threshold since the last union of the list, so this check
@@ -4293,22 +4344,56 @@ public final class IntervalUtils {
                     elementStart = i + 1;
                 }
             }
-            if (suffixStart < suffixTimeEnd && !suffixTimeUsed && listHasDayElement == 1
+            if (suffixStart < suffixHeadEnd && !suffixTimeUsed && (listHasDayElement == 1 || hasEmptyDayRange)
                     && timeSuffixDateSink != null && !timeSuffixDateSink.isEmpty()) {
                 // Every day element in the list turned out empty, so nothing consumed the list's time
-                // suffix; validate it now against the deferred point-in-time element's date.
-                validateTimeSuffix(
-                        timestampDriver,
-                        configuration,
-                        checks,
-                        timeSuffixDateSink,
-                        0,
-                        timeSuffixDateSink.length(),
-                        seq,
-                        suffixStart,
-                        suffixTimeEnd,
-                        errorPos
-                );
+                // (or non-T head) suffix; validate it now against the deferred fallback date.
+                final boolean hasSingleDayDuration = hasEmptyDayRange
+                        && globalDurationSemicolon >= 0
+                        && (globalTzMarker < 0 || globalTzMarker < globalDurationSemicolon)
+                        && !isDurationAfterCalendar
+                        && findDurationSemicolon(seq, globalDurationSemicolon + 1, lim) < 0;
+                if (hasSingleDayDuration) {
+                    // Validate date + time/head + single ';duration' together so overlapping durations
+                    // (e.g. T[00..23]:[00..59]:00;1h) merge as on an active day, while bad units and
+                    // disjoint >cap slots fail identically.
+                    validateTimeSuffix(
+                            timestampDriver,
+                            configuration,
+                            checks,
+                            timeSuffixDateSink,
+                            0,
+                            timeSuffixDateSink.length(),
+                            seq,
+                            suffixStart,
+                            suffixHeadEnd,
+                            globalDurationSemicolon,
+                            lim,
+                            errorPos
+                    );
+                    suffixDurationUsed = true;
+                } else {
+                    validateTimeSuffix(
+                            timestampDriver,
+                            configuration,
+                            checks,
+                            timeSuffixDateSink,
+                            0,
+                            timeSuffixDateSink.length(),
+                            seq,
+                            suffixStart,
+                            suffixHeadEnd,
+                            -1,
+                            -1,
+                            errorPos
+                    );
+                }
+            }
+            if (globalDurationSemicolon >= 0 && !suffixDurationUsed) {
+                // Every element in the list was an empty day-level range (with no time suffix,
+                // a repeating ';' suffix, or a calendar duration); validate the list duration
+                // suffix in O(len) without expanding repeat counts.
+                validateDurationSuffix(timestampDriver, seq, globalDurationSemicolon, lim, errorPos);
             }
             if (globalTzMarker >= 0 && !globalTzUsed) {
                 // Every element or time-list slot overrode the list timezone (or no element produced
@@ -4475,7 +4560,19 @@ public final class IntervalUtils {
             final long firstDay = isPointInTimeRange ? Numbers.LONG_NULL
                     : (isStartDay ? startDay : DateExpressionEvaluator.safeStartOfDay(timestampDriver, startTimestamp, 0));
             validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, isPointInTimeRange, firstDay, errorPos, out, sink);
-            return 0;
+            if (isPointInTimeRange) {
+                return RANGE_SUFFIX_DURATION_USED;
+            }
+            int suffixHeadEnd = durationSemicolon >= 0 ? durationSemicolon : lim;
+            if (globalTzMarker >= 0 && globalTzMarker < suffixHeadEnd) {
+                suffixHeadEnd = globalTzMarker;
+            }
+            if (suffixStart < suffixHeadEnd && (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty())) {
+                final long fallbackDay = DateExpressionEvaluator.isFullDayInRange(timestampDriver, firstDay) ? firstDay : endDay;
+                sink.clear();
+                appendDate(timestampDriver, fallbackDay, sink);
+            }
+            return RANGE_EMPTY_DAY_RANGE;
         }
 
         if (isPointInTimeRange) {
@@ -4537,7 +4634,7 @@ public final class IntervalUtils {
                 applyExchangeFilterAndDuration(timestampDriver, elemExchangeSchedule, out, outSizeBeforeInterval, seq,
                         durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos);
             }
-            return elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0;
+            return (elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0) | RANGE_SUFFIX_DURATION_USED;
         }
 
         // Day-based range: iterate from start to end by days. When one endpoint is a point in time,
@@ -4822,11 +4919,18 @@ public final class IntervalUtils {
             // a range of business days within a weekend adds no day, and still fails on a
             // timezone or day filter of its element that does not parse, as a day of it would
             validateRangeElementSuffix(timestampDriver, configuration, seq, rangeEnd, elementEnd, false, startTimestamp, errorPos, out, sink);
+            int suffixHeadEnd = durationSemicolon >= 0 ? durationSemicolon : lim;
+            if (globalTzMarker >= 0 && globalTzMarker < suffixHeadEnd) {
+                suffixHeadEnd = globalTzMarker;
+            }
+            if (suffixStart < suffixHeadEnd && (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty())) {
+                sink.clear();
+                appendDate(timestampDriver, startTimestamp, sink);
+            }
+            return RANGE_EMPTY_DAY_RANGE;
         }
         int flags = rangeGlobalTzUsed ? RANGE_GLOBAL_TZ_USED : 0;
-        if (hasDay) {
-            flags |= RANGE_SUFFIX_TIME_USED;
-        }
+        flags |= RANGE_SUFFIX_TIME_USED | RANGE_SUFFIX_DURATION_USED;
         return flags;
     }
 
@@ -6534,13 +6638,34 @@ public final class IntervalUtils {
             int timeHi,
             int errorPos
     ) throws SqlException {
+        validateTimeSuffix(timestampDriver, configuration, checks, date, dateLo, dateHi, seq, timeLo, timeHi, -1, -1, errorPos);
+    }
+
+    private static void validateTimeSuffix(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            int checks,
+            CharSequence date,
+            int dateLo,
+            int dateHi,
+            CharSequence seq,
+            int timeLo,
+            int timeHi,
+            int durationLo,
+            int durationLim,
+            int errorPos
+    ) throws SqlException {
         final ObjectStackPool<StringSink> sinks = tlExpansionSinks.get();
         final StringSink timeSink = sinks.next();
         final LongList intervals = tlTimeSuffixIntervals.get();
         try {
             timeSink.put(date, dateLo, dateHi).put(seq, timeLo, timeHi);
+            final int dateLim = timeSink.length();
+            if (durationLo >= 0) {
+                timeSink.put(seq, durationLo, durationLim);
+            }
             intervals.clear();
-            if (Chars.indexOf(timeSink, '[') < 0) {
+            if (Chars.indexOf(timeSink, 0, dateLim, '[') < 0) {
                 parseExpandedInterval(timestampDriver, timeSink, errorPos, intervals, false);
                 return;
             }
@@ -6555,7 +6680,7 @@ public final class IntervalUtils {
                         checks,
                         timeSink,
                         0,
-                        timeSink.length(),
+                        dateLim,
                         timeSink.length(),
                         errorPos,
                         intervals,

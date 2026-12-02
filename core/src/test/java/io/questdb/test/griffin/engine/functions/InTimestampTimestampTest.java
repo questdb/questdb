@@ -3237,6 +3237,61 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptyDayLevelRangeTimeAndDurationValidation() throws Exception {
+        // Zero-day weekend business-day ranges and reversed day-level ranges must reject malformed
+        // time/duration suffixes and >1,024 disjoint slots at compile time for literals (and at
+        // evaluation time for bind variables on weekend 0bd ranges) across every SQL context.
+        assertMemoryLeak(() -> {
+            createContextTables();
+            final long saturday = MicrosFormatUtils.parseTimestamp("2024-01-06T12:00:00.000000Z");
+            final long earlyMorning = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
+            final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+            final StringBuilder disjoint1100 = new StringBuilder("T[");
+            for (int i = 0; i < 1_100; i++) {
+                if (i > 0) {
+                    disjoint1100.append(',');
+                }
+                final int sec = i * 2;
+                disjoint1100.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+            }
+            disjoint1100.append(']');
+
+            try {
+                setCurrentMicros(saturday);
+                final String[][] weekendCases = {
+                        {"$today..$today + 0bd;1h;bad;1", "Period not a number"},
+                        {"[$today..$today + 0bd]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
+                        {"$today..$today + 0bdT[00..23]:[00..59]:00", limitError},
+                        {"$today..$today + 0bd" + disjoint1100, limitError}
+                };
+                for (String[] c : weekendCases) {
+                    assertTickExprFailsInEveryContext(c[0], c[1], c[0], c[1]);
+                    Assert.assertTrue(c[0], IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+                }
+
+                // Reversed mixed ranges at 03:00 fail at compile time on literals (where
+                // validate() omits TICK_CHECK_RANGE_ORDER), and on range order for bind variables.
+                setCurrentMicros(earlyMorning);
+                final String[][] reversedCases = {
+                        {"[$today..$now - 6h]T[99:99@UTC]", "Invalid date: 2024-01-02T99:99"},
+                        {"[$today..$now - 6h]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
+                        {"$today..$now - 6h;1H", "Invalid duration unit: H"},
+                        {"$today..$now - 6h" + disjoint1100, limitError}
+                };
+                for (String[] c : reversedCases) {
+                    final String sql = "SELECT count() FROM t WHERE ts IN '" + c[0] + "'";
+                    assertExceptionNoLeakCheck(sql, sql.indexOf('\''), c[1]);
+                    final String sql2 = "SELECT 0::TIMESTAMP IN '" + c[0] + "'";
+                    assertExceptionNoLeakCheck(sql2, sql2.indexOf('\''), c[1]);
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testRowValueDateVariableResolvesAgainstQueryClock() throws Exception {
         // a date variable in a value of a row resolves against the time the query started, as one in
         // a literal does, even when the clock moves on to the next day while the query runs

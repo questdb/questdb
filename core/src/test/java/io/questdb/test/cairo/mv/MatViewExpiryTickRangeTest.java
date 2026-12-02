@@ -914,6 +914,76 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testEmptyAndReversedDayRangePolicyRejectedAtDdlTime() throws Exception {
+        // Zero-day weekend business-day ranges and reversed day-level ranges in EXPIRE ROWS
+        // policies must still validate list-level time/duration suffixes and bare >1,024 caps at
+        // CREATE MATERIALIZED VIEW DDL time, rather than succeeding during off-hours/weekends and
+        // breaking every SELECT once the range becomes active.
+        assertMemoryLeak(() -> {
+            final long saturday = MicrosFormatUtils.parseTimestamp("2024-01-06T12:00:00.000000Z");
+            final long monday = MicrosFormatUtils.parseTimestamp("2024-01-08T12:00:00.000000Z");
+            setCurrentMicros(saturday);
+            execute("CREATE TABLE ebase (ts " + timestampType.getTypeName() + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO ebase VALUES " +
+                    "('2024-01-02T03:00:00.000000Z', 1)," +
+                    "('2024-01-06T09:00:00.000000Z', 2)," +
+                    "('2024-01-08T00:00:00.000000Z', 3)," +
+                    "('2024-01-08T09:00:00.000000Z', 4)");
+            drainWalQueue();
+
+            final StringBuilder disjoint1100 = new StringBuilder("T[");
+            final StringBuilder duplicate1100 = new StringBuilder("T[");
+            for (int i = 0; i < 1_100; i++) {
+                if (i > 0) {
+                    disjoint1100.append(',');
+                    duplicate1100.append(',');
+                }
+                final int sec = i * 2;
+                disjoint1100.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+                duplicate1100.append("00:00:00");
+            }
+            disjoint1100.append(']');
+            duplicate1100.append(']');
+
+            final Object[][] rejectedPolicies = {
+                    {saturday, "$today..$today + 0bd;1h;bad;1", "Period not a number"},
+                    {saturday, "[$today..$today + 0bd]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
+                    {saturday, "$today..$today + 0bdT[00..23]:[00..59]:00", "Bracket expansion produces too many intervals (max 1024)"},
+                    {saturday, "$today..$today + 0bd" + disjoint1100, "Bracket expansion produces too many intervals (max 1024)"},
+                    {saturday, "$today" + disjoint1100 + "#Mon", "Bracket expansion produces too many intervals (max 1024)"},
+                    {NOW_0300, "[$today..$now - 6h]T[99:99@UTC]", "Invalid date: 2024-01-02T99:99"},
+                    {NOW_0300, "[$today..$now - 6h]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
+                    {NOW_0300, "$today..$now - 6h;1H", "Invalid duration unit: H"},
+                    {NOW_0300, "$today..$now - 6h" + disjoint1100, "Bracket expansion produces too many intervals (max 1024)"}
+            };
+            for (int i = 0; i < rejectedPolicies.length; i++) {
+                setCurrentMicros((Long) rejectedPolicies[i][0]);
+                final String expr = (String) rejectedPolicies[i][1];
+                final String expectedError = "invalid EXPIRE ROWS predicate: " + rejectedPolicies[i][2];
+                final String mvName = "mv_bad_" + i;
+                final String ddl = "CREATE MATERIALIZED VIEW " + mvName + " AS (SELECT * FROM ebase) EXPIRE ROWS WHEN ts IN '" + expr + "'";
+                assertExceptionNoLeakCheck(ddl, ddl.indexOf(mvName), expectedError);
+            }
+
+            // Valid duration-merged and duplicate-merged policies on empty weekend ranges still
+            // succeed at DDL time and evaluate cleanly on both Saturday and Monday.
+            setCurrentMicros(saturday);
+            execute("CREATE MATERIALIZED VIEW mv_ok_dur AS (SELECT * FROM ebase) EXPIRE ROWS WHEN ts IN '$today..$today + 0bdT[00..23]:[00..59]:00;1h'");
+            execute("CREATE MATERIALIZED VIEW mv_ok_dup AS (SELECT * FROM ebase) EXPIRE ROWS WHEN ts IN '$today..$today + 0bd" + duplicate1100 + "'");
+            execute("CREATE MATERIALIZED VIEW mv_ok_bare_dur AS (SELECT * FROM ebase) EXPIRE ROWS WHEN ts IN '$today..$today + 0bd" + disjoint1100 + ";1h'");
+            drainWalAndMatViewQueues();
+
+            for (String mv : new String[]{"mv_ok_dur", "mv_ok_dup", "mv_ok_bare_dur"}) {
+                assertQuery("SELECT v FROM " + mv).noLeakCheck().returns("v\n1\n2\n3\n4\n");
+            }
+            setCurrentMicros(monday);
+            assertQuery("SELECT v FROM mv_ok_dur").noLeakCheck().returns("v\n1\n2\n");
+            assertQuery("SELECT v FROM mv_ok_dup").noLeakCheck().returns("v\n1\n2\n4\n");
+            assertQuery("SELECT v FROM mv_ok_bare_dur").noLeakCheck().returns("v\n1\n2\n4\n");
+        });
+    }
+
     private static void assertPlanContains(String sql, String expected) throws SqlException {
         final StringSink plan = new StringSink();
         TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + sql, plan);

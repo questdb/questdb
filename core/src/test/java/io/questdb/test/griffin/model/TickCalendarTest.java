@@ -329,10 +329,15 @@ public class TickCalendarTest {
             Assert.assertEquals("error: Invalid date: 2025-01-24T25:00", parseTickExpr(driver, "$todayT[25:00,15:00]#XNYS;1x", friday));
             // the day parses with the duration before its timezone converts it
             Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, "$today@Bogus/Zone#XNYS;1x", friday));
-            // a range of business days within a weekend has no day to parse with the duration
-            Assert.assertEquals("[]", parseTickExpr(driver, "$today..$today+0bd#XNYS;1x", saturday));
+            // a range of business days within a weekend still validates the list duration suffix
+            // and the time suffix own extents
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, "$today..$today+0bd#XNYS;1x", saturday));
+            Assert.assertEquals(
+                    "error: Bracket expansion produces too many intervals (max 1024)",
+                    parseTickExpr(driver, "$today..$today+0bdT[00..23]:[00..59]:00#XNYS;1h", saturday)
+            );
             // a range that starts after it ends fails at its '..', or, without the range order check,
-            // adds no day
+            // still validates its duration suffix
             final String inverted = "$tomorrow..$today#XNYS;1x";
             try {
                 IntervalUtils.parseTickExpr(driver, configuration, inverted, 0, inverted.length(), 0, new LongList(), sink, friday, IntervalUtils.TICK_CHECK_ALL);
@@ -341,8 +346,8 @@ public class TickCalendarTest {
                 Assert.assertEquals("Invalid date range: start is after end", e.getFlyweightMessage().toString());
                 Assert.assertEquals(inverted.indexOf(".."), e.getPosition());
             }
-            Assert.assertEquals("[]", parseTickExpr(driver, inverted, friday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT));
-            Assert.assertEquals("[]", parseTickExpr(driver, inverted, friday, 0));
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, inverted, friday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT));
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, inverted, friday, 0));
             Assert.assertEquals("error: Unknown date variable: $tody", parseTickExpr(driver, "$tody#XNYS;1h", friday));
             // a ';' in a bracket leaves the bracket unclosed before the time part
             Assert.assertEquals("error: Unclosed '[' in interval", parseTickExpr(driver, "$todayT[15:00;1h,16:00]#XNYS", friday));

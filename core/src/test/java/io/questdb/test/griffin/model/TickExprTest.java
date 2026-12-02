@@ -5073,10 +5073,8 @@ public class TickExprTest {
         // A literal with a duration unit that the timestamp drivers do not add evaluates to what a
         // bind variable with the same expression parses to, at every hour of a week with a weekend:
         // the same intervals, or the same error. The parser reports the unit where it applies the
-        // duration, and checks it after a range between two points in time, which ignores the
-        // duration. It skips the duration of a business day range that holds no weekday, where both
-        // return no interval: this asserts that the two agree there, not those intervals. A range
-        // that starts after it ends fails on both before its duration.
+        // duration, and also checks it on ranges between two points in time and empty business-day
+        // ranges. A range that starts after it ends fails on both before its duration.
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long monday = timestampDriver.parseFloorLiteral("2024-01-01T00:00:00.000000Z");
         for (String expression : new String[]{
@@ -8125,6 +8123,196 @@ public class TickExprTest {
                 limitError
         );
         Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testEmptyDayLevelRangeValidatesTimeAndDurationSuffixes() throws SqlException {
+        // Zero-day weekend business-day ranges and reversed day-level ranges (below
+        // TICK_CHECK_RANGE_ORDER) must still validate list-level time/head suffixes, duration
+        // suffixes, and bare >1,024 plain time-list caps, matching active-day evaluation without
+        // rejecting valid overlapping or duration-merged slots or expanding huge repeating counts.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long saturday = timestampDriver.parseFloorLiteral("2024-01-06T12:00:00.000000Z");
+        final long monday = timestampDriver.parseFloorLiteral("2024-01-08T12:00:00.000000Z");
+        final long earlyMorning = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+        final long noon = timestampDriver.parseFloorLiteral("2024-01-02T12:00:00.000000Z");
+        final long lateEvening = timestampDriver.parseFloorLiteral("2024-01-02T23:59:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // Build 1,440-slot even-minute/even-second numeric expansion and 1,100-slot plain time lists.
+        final StringBuilder evenMinSec = new StringBuilder("$today..$today + 0bdT[00..23]:[");
+        for (int m = 0; m < 60; m += 2) {
+            if (m > 0) {
+                evenMinSec.append(',');
+            }
+            evenMinSec.append(String.format("%02d", m));
+        }
+        evenMinSec.append("]:[00,02]");
+
+        final StringBuilder disjoint1100 = new StringBuilder("T[");
+        final StringBuilder duplicate1100 = new StringBuilder("T[");
+        for (int i = 0; i < 1_100; i++) {
+            if (i > 0) {
+                disjoint1100.append(',');
+                duplicate1100.append(',');
+            }
+            final int sec = i * 2;
+            disjoint1100.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+            duplicate1100.append("00:00:00");
+        }
+        disjoint1100.append(']');
+        duplicate1100.append(']');
+        final String slotsDisjoint = disjoint1100.toString();
+        final String slotsDuplicate = duplicate1100.toString();
+
+        // 1. Weekend 0bd ranges: malformed duration, invalid time/zone, trailing garbage, and >cap
+        // fail on Saturday (all check levels for syntax, limit check levels for cap) and match Monday.
+        final String[][] weekendSyntaxFailures = {
+                {"$today..$today + 0bd;1h;bad;1", "Period not a number"},
+                {"$today..$today + 0bd;1h;1d", "Invalid interval format: ;1h;1d"},
+                {"$today..$today + 0bd;1h;1d;0", "Count must be positive"},
+                {"$today..$today + 0bd;1h;1d;1;2", "Invalid interval format (too many semicolons): ;1h;1d;1;2"},
+                {"$today..$today + 0bd;1H", "Invalid duration unit: H"},
+                {"$today..$today + 0bdT09:00;1H", "Invalid duration unit: H"},
+                {"$today..$today + 0bdT09:00;1h;bad;1", "Period not a number"},
+                {"[$today..$today + 0bd]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
+                {"[$today..$today + 0bd]T[09:00@UTC,10:00];1H", "Invalid duration unit: H"},
+                {"[$today..$today + 0bd]T[99:99@UTC];1h;bad;1", "Invalid date: 2024-01-06T99:99"},
+                {"[$today..$today + 0bd@UTC] foo", "Invalid date: 2024-01-06 foo"},
+                {"[$today..$today + 0bd]T[09:00;1h]@Europe/London;1h", "Unclosed '[' in interval"}
+        };
+        for (String[] c : weekendSyntaxFailures) {
+            assertParseFailsAtEveryCheckLevel(c[0], saturday, c[1]);
+            assertValidateFailsWith(c[0], saturday, c[1]);
+        }
+        // Single ';' inside a time-list bracket before @TZ fails parse with unclosed '[' and
+        // compileTickExpr with Expected number before unit ']'.
+        assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T[09:00;1h]@Europe/London", saturday, "Unclosed '[' in interval");
+        assertCompileError("[$today..$today + 0bd]T[09:00;1h]@Europe/London", "Expected number before unit ']'");
+
+        final String[] weekendValidateCapFailures = {
+                evenMinSec.toString(),
+                "$today..$today + 0bdT[00..23]:[00..59]:00",
+                "$today..$today + 0bdT[00..23]:[00..59]:00;1s"
+        };
+        for (String expr : weekendValidateCapFailures) {
+            assertParseFails(expr, saturday, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+            assertParseFails(expr, saturday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            assertValidateFailsWith(expr, saturday, limitError);
+            assertValidateFailsWith(expr, monday, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+        final String weekendZonedDisjoint = "$today..$today + 0bd" + slotsDisjoint + "@Europe/London";
+        assertParseFails(weekendZonedDisjoint, saturday, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails(weekendZonedDisjoint, saturday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+        assertValidateFailsWith(weekendZonedDisjoint, saturday, limitError);
+        assertValidateFailsWith(weekendZonedDisjoint, monday, "Date range expansion produces too many intervals (max 1024)");
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        final String[] weekendCompileCapFailures = {
+                "$today..$today + 0bd" + slotsDisjoint,
+                "$today..$today + 0bd" + slotsDisjoint + ";1s",
+                "$today" + slotsDisjoint + "#Mon",
+                "$today" + slotsDisjoint + "#Mon;1s"
+        };
+        for (String expr : weekendCompileCapFailures) {
+            if (!expr.contains("#Mon")) {
+                assertParseFails(expr, saturday, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+                assertParseFails(expr, saturday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            }
+            assertCompileError(expr, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 2. Reversed day-level ranges at 03:00: TICK_CHECK_ALL still fails on range order first,
+        // while TICK_CHECK_INTERVAL_LIMIT and validate() reject the malformed time/duration or cap.
+        final String[][] reversedSyntaxFailures = {
+                {"[$today..$now - 6h]T[99:99@UTC]", "Invalid date: 2024-01-02T99:99"},
+                {"[$today..$now - 6h]T[09:00@InvalidTz,10:00]", "invalid timezone: InvalidTz"},
+                {"$today..$now - 6h;1H", "Invalid duration unit: H"},
+                {"$today..$now - 6h;1h;bad;1", "Period not a number"},
+                {"[$tomorrow..$today]T[99:99@UTC]", "Invalid date: 2024-01-03T99:99"},
+                {"$tomorrow..$today;1H", "Invalid duration unit: H"},
+                {"[$tomorrow..$today@UTC] foo", "Invalid date: 2024-01-03 foo"}
+        };
+        for (String[] c : reversedSyntaxFailures) {
+            final int rangePos = 7 + c[0].indexOf("..") - (c[0].charAt(0) == '[' ? 1 : 0);
+            assertParseFails(c[0], earlyMorning, IntervalUtils.TICK_CHECK_ALL, rangePos, RANGE_ORDER_ERROR);
+            assertParseFails(c[0], earlyMorning, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, c[1]);
+            assertParseFails(c[0], earlyMorning, 0, 7, c[1]);
+            assertValidateFailsWith(c[0], earlyMorning, c[1]);
+        }
+
+        final String reversedNumericCap = "$today..$now - 6hT[00..23]:[00..59]:00";
+        assertParseFails(reversedNumericCap, earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7 + reversedNumericCap.indexOf(".."), RANGE_ORDER_ERROR);
+        assertParseFails(reversedNumericCap, earlyMorning, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+        assertValidateFailsWith(reversedNumericCap, earlyMorning, limitError);
+        assertValidateFailsWith(reversedNumericCap, lateEvening, limitError);
+        // At noon, [$today..$now - 6h] clips to [00:00..06:00] (361 slots <= 1024), so active clipping still succeeds.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, reversedNumericCap, 0, reversedNumericCap.length(), 7)) {
+            compiled.validate(noon);
+        }
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        for (String expr : new String[]{"$today..$now - 6h" + slotsDisjoint, "$today..$now - 6h" + slotsDisjoint + ";1s"}) {
+            assertParseFails(expr, earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7 + expr.indexOf(".."), RANGE_ORDER_ERROR);
+            assertParseFails(expr, earlyMorning, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
+            assertCompileError(expr, limitError);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Bare >cap time list with an unknown duration unit must still report the unknown unit, not cap.
+        assertValidateFailsWith("$today..$today + 0bd" + slotsDisjoint + ";1H", saturday, "Invalid duration unit: H");
+        assertValidateFailsWith("$today..$today + 0bd" + slotsDisjoint + ";1H", monday, "Invalid duration unit: H");
+
+        // 3. Valid merging expressions must NOT regress on empty clocks:
+        //    - >cap overlapping duplicates merge to 1 interval
+        //    - >cap 1m/2s-spaced slots with ';1h' merge to 1 interval (both numeric-bracket & bare IR)
+        //    - repeating suffix with huge count validates in O(len) without expanding or retaining scratch
+        final String[] validEmptyOnSaturday = {
+                "$today..$today + 0bd" + slotsDuplicate,
+                "$today..$today + 0bd" + slotsDisjoint + ";1h",
+                "$today..$today + 0bd" + slotsDisjoint + ";1M",
+                "$today..$today + 0bd" + slotsDisjoint + "@Europe/London;1h",
+                "$today..$today + 0bdT[00..23]:[00..59]:00;1h",
+                "$today..$today + 0bd;1h;1d;1000000"
+        };
+        for (String expr : validEmptyOnSaturday) {
+            assertParsedAtEveryCheckLevel("[]", expr, saturday);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 7)) {
+                compiled.validate(saturday);
+                if (!expr.endsWith(";1000000")) {
+                    compiled.validate(monday);
+                }
+            }
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // Mixed point-in-time + empty day-range list with a single merging duration validates identically on Sat and Mon.
+        final String mixedMergingList = "[$now..$now + 1h, $today..$today + 0bd]T[00..23]:[00..59]:00;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, mixedMergingList, 0, mixedMergingList.length(), 7)) {
+            compiled.validate(saturday);
+            compiled.validate(monday);
+        }
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // 4. Boundary-day safety: on TIMESTAMP_NANO max partial day (2262-04-11T23:40Z, where
+        // Long.MAX_VALUE is 23:47:16.854775807Z), a reversed mixed range [$now..$yesterday]T23:55
+        // must fall back to full day $yesterday (2262-04-10) so valid T23:55 does not spuriously overflow.
+        if (timestampType == TestTimestampType.NANO) {
+            final long nanoBoundaryNow = timestampDriver.parseFloorLiteral("2262-04-11T23:40:00.000000000Z");
+            assertParsed("[]", "[$now..$yesterday]T23:55", nanoBoundaryNow, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, "[$now..$yesterday]T23:55", 0, "[$now..$yesterday]T23:55".length(), 7)) {
+                compiled.validate(nanoBoundaryNow);
+            }
+        }
 
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
@@ -14149,16 +14337,6 @@ public class TickExprTest {
     }
 
     /**
-     * Returns whether a generated expression has a range of business days, which ends at
-     * {@link #FUZZ_BUSINESS_DAY_RANGE_END}. The parser reads the time part and the text after the
-     * first ';' of the list for each day of a range, and such a range holds no day when it starts
-     * on a weekend.
-     */
-    static boolean hasBusinessDayRange(String expression) {
-        return expression.contains(".." + FUZZ_BUSINESS_DAY_RANGE_END);
-    }
-
-    /**
      * Returns whether a generated expression has an element with a timezone of
      * {@link #FUZZ_MALFORMED_ELEMENT_ZONES}, which no other part of a generated expression holds.
      */
@@ -15743,11 +15921,9 @@ public class TickExprTest {
      * parse counts as well-formed: the compiled form parses an expression with an element with a
      * timezone of its own on every evaluation, and so does a day filter of an element that does not
      * parse. The repeating interval of the parser, a duration, a period and a count, also counts as
-     * well-formed: the compiled form parses it on every evaluation. A range of business days that
-     * holds no day at a "now" reads neither the time part
-     * nor the text after the first ';' of the list there, see {@link #hasBusinessDayRange}, so the
-     * parser may return no interval at that "now" for an expression that the compiled form rejects
-     * as it compiles.
+     * well-formed: the compiled form parses it on every evaluation. Empty day-level ranges (such as
+     * a business-day range starting on a weekend) still validate the list's time and duration
+     * suffixes, so the parser and compiled form agree at every "now".
      */
     private static class DateVariableDetectionChecker {
         private static final String ERROR = "error";
@@ -15855,7 +16031,7 @@ public class TickExprTest {
                 compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, expression, 0, expression.length(), 0);
             } catch (SqlException | CairoException e) {
                 for (int i = 0; i < nows.length; i++) {
-                    if (!ERROR.equals(parsed[i]) && !("[]".equals(parsed[i]) && hasBusinessDayRange(expression))) {
+                    if (!ERROR.equals(parsed[i])) {
                         fail(expression, "does not compile [error=" + e.getFlyweightMessage() + "], but parses to "
                                 + parsed[i] + " at " + FUZZ_NOWS[i]);
                         return;
