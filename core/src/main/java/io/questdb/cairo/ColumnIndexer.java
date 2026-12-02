@@ -33,6 +33,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 
 public interface ColumnIndexer extends QuietCloseable {
@@ -111,7 +112,17 @@ public interface ColumnIndexer extends QuietCloseable {
         close();
     }
 
-    void distress();
+    /**
+     * Marks the indexer broken by the failure that stopped it. The writer rethrows the failure once
+     * the parallel indexing of a commit finishes.
+     */
+    void distress(CairoException cause);
+
+    /**
+     * The failure that broke the indexer, or null while it works.
+     */
+    @Nullable
+    CairoException getDistressCause();
 
     long getFd();
 
@@ -120,8 +131,6 @@ public interface ColumnIndexer extends QuietCloseable {
     IndexWriter getWriter();
 
     void index(FilesFacade ff, long dataColumnFd, long loRow, long hiRow);
-
-    boolean isDistressed();
 
     /**
      * See {@link IndexWriter#mergeTentativeIntoActiveIfAny()}.

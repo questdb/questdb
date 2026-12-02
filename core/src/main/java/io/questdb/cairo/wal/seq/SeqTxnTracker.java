@@ -31,7 +31,6 @@ import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TxnScoreboard;
 import io.questdb.cairo.pool.RecentWriteTracker;
-import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.mp.continuation.FiberWalWaitQueue;
 import io.questdb.mp.continuation.FiberWalWaitRegistration;
 import io.questdb.mp.continuation.SourceRegistrationResult;
@@ -239,7 +238,7 @@ public class SeqTxnTracker {
         return Math.max(0, this.dirtyWriterTxn - this.writerTxn);
     }
 
-    public TableWriterPressureControl getMemPressureControl() {
+    public TableWriterPressureControlImpl getMemPressureControl() {
         return pressureControl;
     }
 

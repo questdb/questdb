@@ -76,6 +76,17 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
         return getTicks() > walBackoffUntilEpochMs;
     }
 
+    /**
+     * ApplyWal2TableJob calls it before each attempt to apply the table's WAL transactions. The
+     * attempt starts with nothing in flight, so an out-of-memory error before it reaches a transaction
+     * block, such as in an ALTER, finds nothing to reduce and backs off instead of counting an earlier
+     * block.
+     */
+    public void onApplyStart() {
+        inflightTxnCount = 0;
+        maxRecordedInflightPartitions = 1;
+    }
+
     @Override
     public void onBlockApplyError() {
         maxBlockRowCount = Math.max(1, inflightBlockRowCount / TXN_COUNT_SCALE_DOWN_FACTOR);

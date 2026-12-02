@@ -1694,7 +1694,7 @@ public class DedupSkipTest extends AbstractCairoTest {
             } finally {
                 Unsafe.setRssMemLimit(savedLimit);
             }
-            // the commit fails as a whole, the decode error shows in the log of O3PartitionJob
+            // the commit fails as a whole, and wal_tables() shows the decode error of O3PartitionJob
             assertQuery("SELECT suspended, errorTag, errorMessage LIKE '%memory limit exceeded%' AS memoryLimit FROM wal_tables() WHERE name = 't'")
                     .noLeakCheck()
                     .noRandomAccess()

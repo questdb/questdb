@@ -46,6 +46,7 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableMetadataChange;
 import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.cairo.wal.seq.TableWriterPressureControlImpl;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.ops.UpdateOperation;
@@ -807,7 +808,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             return;
         }
 
-        if (throwable instanceof CairoException cairoException) {
+        // A distressed writer wraps the failure that distressed it in a CairoError; report that failure
+        CairoException cairoException = null;
+        for (Throwable t = throwable; t != null; t = t.getCause()) {
+            if (t instanceof CairoException e) {
+                cairoException = e;
+                break;
+            }
+        }
+        if (cairoException != null) {
             if (cairoException.isOutOfMemory()) {
                 if (txnTracker != null) {
                     txnTracker.getMemPressureControl().onOutOfMemory();
@@ -1333,7 +1342,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // A run for the idle save point alone has nothing to apply, so any holder of the writer is a
                 // normal one: the request is asked again at a later purge pass.
                 final boolean idleRunOnly = txnTracker.isIdleEpochRequested() && txnTracker.getSeqTxn() <= txnTracker.getWriterTxn();
-                TableWriterPressureControl pressureControl = txnTracker.getMemPressureControl();
+                TableWriterPressureControlImpl pressureControl = txnTracker.getMemPressureControl();
                 TableWriter writer = null;
                 try {
                     writer = engine.getWriterUnsafe(updatedToken, WAL_2_TABLE_WRITE_REASON);
@@ -1342,6 +1351,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         // rely on CheckWalTransactionsJob to notify us when to apply transactions
                         return;
                     }
+                    pressureControl.onApplyStart();
                     applyOutstandingWalTransactions(tableToken, writer, engine, operationExecutor, tempPath, runStatus, pressureControl);
                     // A role switch during the batch is reconciled before the writer goes back to the pool: the
                     // table may get no next batch, and a notification dropped while the writer was busy is not

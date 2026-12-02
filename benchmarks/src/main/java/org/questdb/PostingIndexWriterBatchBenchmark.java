@@ -22,6 +22,7 @@
  *
  ******************************************************************************/
 
+
 package org.questdb;
 
 import io.questdb.cairo.CairoConfiguration;
@@ -59,12 +60,16 @@ import java.util.stream.Stream;
 import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
 
 /**
- * Measures what a posting index writer spends to index one batch of rows into a new index and flush it, the work WAL
- * apply does for each partition it writes. {@code commit()} flushes the batch as an in-order commit does, and
- * {@code commitDense()} as the index rebuild after an O3 merge does. {@code keyOrder} picks the key of each row from
- * {@code keyCount} symbol keys: {@code ASCENDING} cycles through them in order, {@code RANDOM} draws each row's key
- * from all of them, and {@code SPARSE} draws it from one key in sixteen, as a partition does that holds few of the
- * symbols of a large table. The score is the cost of one row.
+ * Measures what a posting index writer spends to index one batch of rows and flush it, the work WAL apply does for
+ * each partition it writes. {@code commit()} and {@code commitDense()} index the batch into a new index and flush it
+ * as an in-order commit and as the index rebuild after an O3 merge do. {@code commitToOpenIndex()} commits batch after
+ * batch to a writer that stays open, as in-order commits to the last partition do.
+ * <p>
+ * {@code keyOrder} picks the key of each row from {@code keyCount} symbol keys: {@code ASCENDING} cycles through them
+ * in order, {@code RANDOM} draws it from all of them, {@code EVERY_16TH} from every sixteenth key, as a partition does
+ * that holds few of the symbols of a large table, and {@code EVERY_5TH} from every fifth key, which leaves a batch
+ * just too sparse to index by key. Below {@code PostingIndexWriter.DIRECT_KEY_FLOOR} keys the writer indexes either
+ * sparse order by key anyway. The score is the cost of one row.
  * <p>
  * Build and run (note {@code -am} so the benchmark links the in-tree core):
  * <pre>
@@ -74,7 +79,6 @@ import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
  *      org.questdb.PostingIndexWriterBatchBenchmark
  * </pre>
  */
-@State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 3, time = 2)
@@ -86,16 +90,9 @@ import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
 })
 public class PostingIndexWriterBatchBenchmark {
     private static final String NAME = "x";
+    // The open index takes a new index after this many commits, before the 128th generation seals it.
+    private static final int OPEN_INDEX_COMMIT_LIMIT = 20;
     private static final int ROW_COUNT = 5_000_000;
-    private static final int SPARSE_KEY_STEP = 16;
-    @Param({"100000", "1000000"})
-    public int keyCount;
-    @Param({"ASCENDING", "RANDOM", "SPARSE"})
-    public KeyOrder keyOrder;
-    private int[] keys;
-    private Path path;
-    private String root;
-    private PostingIndexWriter writer;
 
     public static void main(String[] args) throws RunnerException {
         Options opt = new OptionsBuilder()
@@ -106,64 +103,149 @@ public class PostingIndexWriterBatchBenchmark {
 
     @Benchmark
     @OperationsPerInvocation(ROW_COUNT)
-    public void commit() {
-        addRows();
-        writer.commit();
+    public void commit(Batch batch, NewIndex index) {
+        batch.addRows(index.writer, 0);
+        index.writer.commit();
     }
 
     @Benchmark
     @OperationsPerInvocation(ROW_COUNT)
-    public void commitDense() {
-        addRows();
-        writer.commitDense();
+    public void commitDense(Batch batch, NewIndex index) {
+        batch.addRows(index.writer, 0);
+        index.writer.commitDense();
     }
 
-    @TearDown(Level.Invocation)
-    public void closeIndex() {
-        writer.close();
+    @Benchmark
+    @OperationsPerInvocation(ROW_COUNT)
+    public void commitToOpenIndex(Batch batch, OpenIndex index) {
+        index.commitBatch(batch);
     }
 
-    @Setup(Level.Invocation)
-    public void openIndex() {
-        writer.of(path, NAME, COLUMN_NAME_TXN_NONE, true);
-        writer.setNextTxnAtSeal(1);
-    }
+    @State(Scope.Thread)
+    public static class Batch {
+        @Param({"100000", "1000000", "10000000"})
+        public int keyCount;
+        @Param({"ASCENDING", "RANDOM", "EVERY_16TH", "EVERY_5TH"})
+        public KeyOrder keyOrder;
+        private CairoConfiguration configuration;
+        private int[] keys;
+        private Path path;
+        private String root;
 
-    @Setup(Level.Trial)
-    public void setUp() throws IOException {
-        keys = new int[ROW_COUNT];
-        final Rnd rnd = new Rnd();
-        for (int row = 0; row < ROW_COUNT; row++) {
-            keys[row] = switch (keyOrder) {
-                case ASCENDING -> row % keyCount;
-                case RANDOM -> rnd.nextInt(keyCount);
-                case SPARSE -> SPARSE_KEY_STEP * rnd.nextInt(keyCount / SPARSE_KEY_STEP);
-            };
+        @Setup(Level.Trial)
+        public void setUp() throws IOException {
+            keys = new int[ROW_COUNT];
+            final Rnd rnd = new Rnd();
+            for (int row = 0; row < ROW_COUNT; row++) {
+                keys[row] = switch (keyOrder) {
+                    case ASCENDING -> row % keyCount;
+                    case RANDOM -> rnd.nextInt(keyCount);
+                    case EVERY_16TH -> 16 * rnd.nextInt(keyCount / 16);
+                    case EVERY_5TH -> 5 * rnd.nextInt(keyCount / 5);
+                };
+            }
+            root = Files.createTempDirectory("posting-index-writer-bench").toString();
+            configuration = new DefaultCairoConfiguration(root);
+            path = new Path().of(root);
         }
-        root = Files.createTempDirectory("posting-index-writer-bench").toString();
-        final CairoConfiguration configuration = new DefaultCairoConfiguration(root);
-        path = new Path().of(root);
-        writer = new PostingIndexWriter(configuration);
-    }
 
-    @TearDown(Level.Trial)
-    public void tearDown() throws IOException {
-        writer = Misc.free(writer);
-        path = Misc.free(path);
-        try (Stream<java.nio.file.Path> files = Files.walk(new File(root).toPath())) {
-            files.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+        @TearDown(Level.Trial)
+        public void tearDown() throws IOException {
+            path = Misc.free(path);
+            try (Stream<java.nio.file.Path> files = Files.walk(new File(root).toPath())) {
+                files.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+            }
         }
-    }
 
-    private void addRows() {
-        final int[] keys = this.keys;
-        for (int row = 0; row < ROW_COUNT; row++) {
-            writer.add(keys[row], row);
+        private void addRows(PostingIndexWriter writer, long firstRow) {
+            final int[] keys = this.keys;
+            for (int row = 0; row < ROW_COUNT; row++) {
+                writer.add(keys[row], firstRow + row);
+            }
+            writer.setMaxValue(firstRow + ROW_COUNT - 1);
         }
-        writer.setMaxValue(ROW_COUNT - 1);
+
+        private void openNewIndex(PostingIndexWriter writer) {
+            writer.of(path, NAME, COLUMN_NAME_TXN_NONE, true);
+            writer.setNextTxnAtSeal(1);
+        }
     }
 
     public enum KeyOrder {
-        ASCENDING, RANDOM, SPARSE
+        ASCENDING, RANDOM, EVERY_16TH, EVERY_5TH
+    }
+
+    @State(Scope.Thread)
+    public static class NewIndex {
+        private PostingIndexWriter writer;
+
+        @TearDown(Level.Invocation)
+        public void close() {
+            writer.close();
+        }
+
+        @Setup(Level.Invocation)
+        public void open(Batch batch) {
+            batch.openNewIndex(writer);
+        }
+
+        @Setup(Level.Trial)
+        public void setUp(Batch batch) {
+            writer = new PostingIndexWriter(batch.configuration);
+        }
+
+        @TearDown(Level.Trial)
+        public void tearDown() {
+            writer = Misc.free(writer);
+        }
+    }
+
+    @State(Scope.Thread)
+    public static class OpenIndex {
+        private int commitCount;
+        private long nextRow;
+        private PostingIndexWriter writer;
+
+        @TearDown(Level.Iteration)
+        public void close() {
+            writer.close();
+        }
+
+        @Setup(Level.Iteration)
+        public void open(Batch batch) {
+            openWithBatch(batch);
+        }
+
+        @TearDown(Level.Invocation)
+        public void reopenAtCommitLimit(Batch batch) {
+            if (++commitCount == OPEN_INDEX_COMMIT_LIMIT) {
+                writer.close();
+                openWithBatch(batch);
+            }
+        }
+
+        @Setup(Level.Trial)
+        public void setUp(Batch batch) {
+            writer = new PostingIndexWriter(batch.configuration);
+        }
+
+        @TearDown(Level.Trial)
+        public void tearDown() {
+            writer = Misc.free(writer);
+        }
+
+        private void commitBatch(Batch batch) {
+            batch.addRows(writer, nextRow);
+            nextRow += ROW_COUNT;
+            writer.commit();
+        }
+
+        // The timed commits find the writer holding the buffers of an earlier batch, as a writer does that stays open.
+        private void openWithBatch(Batch batch) {
+            batch.openNewIndex(writer);
+            nextRow = 0;
+            commitBatch(batch);
+            commitCount = 0;
+        }
     }
 }

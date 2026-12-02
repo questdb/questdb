@@ -81,6 +81,11 @@ import static io.questdb.cairo.idx.PostingIndexUtils.*;
  * No symbol table needed — encoding is purely arithmetic.
  */
 public class PostingIndexWriter implements IndexWriter {
+    // add() indexes a batch by key while its highest key is below DIRECT_KEY_FLOOR, however few of
+    // those IDs it uses. Below it, slots indexed by key are faster than compact slots, which add a hash
+    // lookup to every row; above it, the smaller compact slots are (PostingIndexWriterBatchBenchmark).
+    // The direct range of such a batch grows to DIRECT_KEY_FLOOR slots, 17 MiB, at most.
+    public static final int DIRECT_KEY_FLOOR = 1 << 18;
     // Safety ceiling for the batch output buffer when fsst_compress reports
     // produced=0 (a single value didn't fit, grow and retry). 64 MiB is
     // ~four orders of magnitude over the typical batch peak.
@@ -103,7 +108,8 @@ public class PostingIndexWriter implements IndexWriter {
     // add() indexes the pending buffers by key once the batch's distinct keys fill at least
     // 1/DIRECT_KEY_DENSITY of the IDs up to its highest key, whatever order they arrive in.
     // Until then the keys above the direct range take compact slots, so a partition that
-    // uses a few IDs of a large symbol table holds no buffers for the IDs it does not use.
+    // uses a few IDs of a large symbol table holds no buffers for the IDs above
+    // DIRECT_KEY_FLOOR it does not use.
     private static final int DIRECT_KEY_DENSITY = 4;
     private static final int INITIAL_KEY_CAPACITY = 64;
     private static final Log LOG = LogFactory.getLog(PostingIndexWriter.class);
@@ -171,6 +177,9 @@ public class PostingIndexWriter implements IndexWriter {
     @TestOnly
     public static final java.util.concurrent.atomic.AtomicLong COVERING_COW_MIGRATE_COUNT = new java.util.concurrent.atomic.AtomicLong();
     private static final int MAX_GEN_COUNT = PostingIndexUtils.MAX_GEN_COUNT;
+    // sparseKeySlots doubles when half of it fills, so the batch that grew it has a key per four
+    // entries or more. Clearing a map with more entries per key than this returns it to its initial size.
+    private static final int MAX_SPARSE_KEY_SLOT_ENTRIES_PER_KEY = 16;
     // Index keys are never negative, so -1 marks a free entry of sparseKeySlots.
     private static final int NO_SPARSE_KEY = -1;
     private static final int PENDING_SLOT_CAPACITY = 8;
@@ -272,6 +281,8 @@ public class PostingIndexWriter implements IndexWriter {
     // Keys below directKeyLimit use their own ID as their pending slot. Every other key of the
     // batch has a compact slot from directKeyLimit up, in sparseKeySlots; the on-disk index
     // keeps its original ID.
+    // DIRECT_KEY_FLOOR, unless a test lowers it
+    private int directKeyFloor = DIRECT_KEY_FLOOR;
     private int directKeyLimit;
     private long flushHeaderBuf;
     private int flushHeaderBufCapacity;
@@ -1298,6 +1309,14 @@ public class PostingIndexWriter implements IndexWriter {
         return IndexType.POSTING;
     }
 
+    /**
+     * Number of keys the pending buffers have slots for. Tests use it to check how far add() grows them.
+     */
+    @TestOnly
+    public int getKeyCapacityForTesting() {
+        return keyCapacity;
+    }
+
     @Override
     public int getKeyCount() {
         return keyCount;
@@ -1348,6 +1367,14 @@ public class PostingIndexWriter implements IndexWriter {
     @TestOnly
     public int getSparseKeyCountForTesting() {
         return sparseKeySlots.size();
+    }
+
+    /**
+     * Number of entries the map of compact slots holds, used or not. A flush walks all of them.
+     */
+    @TestOnly
+    public int getSparseKeySlotCapacityForTesting() {
+        return sparseKeySlots.capacity();
     }
 
     @TestOnly
@@ -2198,6 +2225,15 @@ public class PostingIndexWriter implements IndexWriter {
         this.currentTableTxn = currentTableTxn;
     }
 
+    /**
+     * Replaces {@link #DIRECT_KEY_FLOOR} for this writer. Tests of the compact slots set 0, so that
+     * small key IDs take them.
+     */
+    @TestOnly
+    public void setDirectKeyFloorForTesting(int directKeyFloor) {
+        this.directKeyFloor = directKeyFloor;
+    }
+
     @Override
     public void setMaxValue(long maxValue) {
         checkNotPoisoned();
@@ -2797,11 +2833,21 @@ public class PostingIndexWriter implements IndexWriter {
             }
         }
         if (sparseKeySlots.size() > 0) {
-            sparseKeySlots.clear();
-            maxSparseKey = -1;
+            clearSparseKeySlots();
         }
         activeKeyCount = 0;
         hasPendingData = false;
+    }
+
+    // clear() walks every entry of the map. A map that an earlier, larger batch grew goes back to its
+    // initial size instead, so a small batch after a large one does not pay for the large one's entries.
+    private void clearSparseKeySlots() {
+        if (sparseKeySlots.capacity() > MAX_SPARSE_KEY_SLOT_ENTRIES_PER_KEY * (long) sparseKeySlots.size()) {
+            sparseKeySlots.restoreInitialCapacity();
+        } else {
+            sparseKeySlots.clear();
+        }
+        maxSparseKey = -1;
     }
 
     private void closeSidecarMems() {
@@ -3462,8 +3508,7 @@ public class PostingIndexWriter implements IndexWriter {
         }
         if (sparseKeySlots.size() > 0) {
             moveSparseKeysToDirectSlots(limit);
-            sparseKeySlots.clear();
-            maxSparseKey = -1;
+            clearSparseKeySlots();
         }
         directKeyLimit = keyCapacity;
     }
@@ -4163,10 +4208,10 @@ public class PostingIndexWriter implements IndexWriter {
         if (index < 0) {
             return sparseKeySlots.valueAt(index);
         }
-        // The key is new to the batch. Index the batch directly once its keys, this one included,
-        // fill enough of the IDs up to the highest of them.
+        // The key is new to the batch. Index the batch directly while its keys stay below the floor,
+        // or once they, this one included, fill enough of the IDs up to the highest of them.
         final int maxKey = Math.max(key, maxSparseKey);
-        if (maxKey < (long) DIRECT_KEY_DENSITY * (activeKeyCount + 1)) {
+        if (maxKey < directKeyFloor || maxKey < (long) DIRECT_KEY_DENSITY * (activeKeyCount + 1)) {
             extendDirectRange(maxKey + 1);
             return key;
         }
@@ -4190,6 +4235,15 @@ public class PostingIndexWriter implements IndexWriter {
         // Long-arithmetic doubling, see spillKey for rationale.
         long doubled = (long) keyCapacity * 2L;
         long want = Math.max(minCapacity, doubled);
+        if (minCapacity <= keyCount) {
+            // The index has no key at or above keyCount yet, so a batch that does not add one needs
+            // no slot past it. The slot of the first new key doubles the buffers again.
+            want = Math.min(want, keyCount);
+        }
+        if (minCapacity <= directKeyFloor) {
+            // Doubling must not take a sparse batch below the floor past it
+            want = Math.min(want, directKeyFloor);
+        }
         if (want > Integer.MAX_VALUE) {
             throw CairoException.critical(0)
                     .put("posting index key capacity exceeds 2^31 [minCapacity=").put(minCapacity)

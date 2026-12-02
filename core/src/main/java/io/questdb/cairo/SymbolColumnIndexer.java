@@ -37,6 +37,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
 
@@ -45,7 +46,7 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
     private final IndexWriter writer;
     private long buffer;
     private long columnTop;
-    private volatile boolean distressed = false;
+    private volatile CairoException distressCause;
     private long fd = -1;
     private FilesFacade ff;
     @SuppressWarnings({"FieldCanBeLocal", "FieldMayBeFinal"})
@@ -178,8 +179,13 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
     }
 
     @Override
-    public void distress() {
-        distressed = true;
+    public void distress(CairoException cause) {
+        distressCause = cause;
+    }
+
+    @Override
+    public @Nullable CairoException getDistressCause() {
+        return distressCause;
     }
 
     @Override
@@ -229,11 +235,6 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
             }
         }
         writer.setMaxValue(hiRow - 1);
-    }
-
-    @Override
-    public boolean isDistressed() {
-        return distressed;
     }
 
     @Override
