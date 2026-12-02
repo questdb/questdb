@@ -23004,6 +23004,277 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimeSeriesJoinAfterKeyMoveFiltersMixedTimestampKeyOnSameTwoTables() throws Exception {
+        // As testTimeSeriesJoinAfterKeyMoveFiltersKeyOnSameTwoTables(), but on mixed TIMESTAMP and
+        // TIMESTAMP_NS columns. runFromModelFirst places a0, a4, a3, a1, a2: a2 derives a1.t = a3.tn
+        // onto a1, where it conflicts with a1.t = a3.t on the same two tables and falls into the
+        // filter branch of resolveConflictingKeys(). Using makeJoinKeyEquality() emits
+        // __timestamp_key_eq(a1.t, a3.tn), so out-of-range TIMESTAMPs ('1500-01-01', '9999-12-31')
+        // return false instead of throwing ImplicitCastException, NULL matches NULL, 1970-01-01 does
+        // not match NULL, and sub-microsecond differences do not match.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes (bid DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE accts (k INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE routes (s SYMBOL, k INT, t TIMESTAMP, tn TIMESTAMP_NS, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE routes_us (s SYMBOL, k INT, t TIMESTAMP, tn TIMESTAMP, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE books (t TIMESTAMP, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE desks (t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                    (1, '2024-01-01T00:00:10.000000Z'),
+                    (2, '2024-01-01T00:00:20.000000Z'),
+                    (3, '2024-01-01T00:00:30.000000Z'),
+                    (4, '2024-01-01T00:00:40.000000Z'),
+                    (5, '2024-01-01T00:00:50.000000Z'),
+                    (6, '2024-01-01T00:01:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO quotes VALUES
+                    (9.0, '2024-01-01T00:00:00.000000Z'),
+                    (9.5, '2024-01-01T00:00:09.000000Z'),
+                    (19.5, '2024-01-01T00:00:19.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO accts VALUES
+                    (1, 'S1', '2023-12-01T00:00:00.000000Z'),
+                    (2, 'S2', '2023-12-01T00:00:01.000000Z'),
+                    (3, 'S3', '2023-12-01T00:00:02.000000Z'),
+                    (4, 'S4', '2023-12-01T00:00:03.000000Z'),
+                    (5, 'S5', '2023-12-01T00:00:04.000000Z'),
+                    (6, 'S6', '2023-12-01T00:00:05.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO routes VALUES
+                    ('S1', 1, '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000000Z', 1, '2023-12-01T00:00:00.000000Z'),
+                    ('S2', 2, '1500-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000000Z', 2, '2023-12-01T00:00:01.000000Z'),
+                    ('S3', 3, '9999-12-31T23:59:59.999999Z', '2020-01-01T00:00:00.000000000Z', 3, '2023-12-01T00:00:02.000000Z'),
+                    ('S4', 4, NULL, NULL, 4, '2023-12-01T00:00:03.000000Z'),
+                    ('S5', 5, '2020-01-02T00:00:00.000000Z', '2020-01-02T00:00:00.000000500Z', 5, '2023-12-01T00:00:04.000000Z'),
+                    ('S6', 6, '1970-01-01T00:00:00.000000Z', NULL, 6, '2023-12-01T00:00:05.000000Z')
+                    """);
+            execute("INSERT INTO routes_us VALUES ('S9', 9, '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000Z', 9, '2023-12-01T00:00:00.000000Z')");
+            execute("""
+                    INSERT INTO books VALUES
+                    ('2020-01-01T00:00:00.000000Z', 1, '2023-12-01T00:00:00.000000Z'),
+                    ('1500-01-01T00:00:00.000000Z', 2, '2023-12-01T00:00:01.000000Z'),
+                    ('9999-12-31T23:59:59.999999Z', 3, '2023-12-01T00:00:02.000000Z'),
+                    (NULL, 4, '2023-12-01T00:00:03.000000Z'),
+                    ('2020-01-02T00:00:00.000000Z', 5, '2023-12-01T00:00:04.000000Z'),
+                    ('1970-01-01T00:00:00.000000Z', 6, '2023-12-01T00:00:05.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO desks VALUES
+                    ('2020-01-01T00:00:00.000000Z', '2023-12-01T00:00:00.000000Z'),
+                    ('1500-01-01T00:00:00.000000Z', '2023-12-01T00:00:01.000000Z'),
+                    ('9999-12-31T23:59:59.999999Z', '2023-12-01T00:00:02.000000Z'),
+                    (NULL, '2023-12-01T00:00:03.000000Z'),
+                    ('2020-01-02T00:00:00.000000Z', '2023-12-01T00:00:04.000000Z'),
+                    ('1970-01-01T00:00:00.000000Z', '2023-12-01T00:00:05.000000Z')
+                    """);
+            final String joins = """
+                    FROM trades a0
+                    CROSS JOIN books a1
+                    JOIN desks a2 ON a2.t = a1.t
+                    JOIN routes a3 ON a3.l = a1.l AND a3.tn = a2.t AND a3.t = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    """;
+            final String flat = "SELECT a0.k, a0.ts, a1.t, a2.t, q.bid " + joins;
+            final String expected = """
+                    k\tts\tt\tt1\tbid
+                    1\t2024-01-01T00:00:10.000000Z\t2020-01-01T00:00:00.000000Z\t2020-01-01T00:00:00.000000Z\t9.5
+                    4\t2024-01-01T00:00:40.000000Z\t\t\t19.5
+                    """;
+            for (String timeSeriesJoin : new String[]{"LT JOIN quotes q", "ASOF JOIN quotes q"}) {
+                assertQuery(flat + timeSeriesJoin)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Filter filter: __timestamp_key_eq(a1.t,a3.tn)", "condition: a1.t=a3.t and a1.l=a3.l", "condition: a2.t=a3.tn")
+                        .returns(expected);
+            }
+            assertQuery(flat + "ASOF JOIN quotes q")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .expectSize()
+                    .fullFatJoins()
+                    .withPlanContaining("Filter filter: __timestamp_key_eq(a1.t,a3.tn)")
+                    .returns(expected);
+            // Out-of-range-only probes ('1500-01-01' and '9999-12-31') return 0 rows cleanly.
+            for (int k : new int[]{2, 3}) {
+                assertQuery(flat + "ASOF JOIN quotes q WHERE a0.k = " + k)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Filter filter: __timestamp_key_eq(a1.t,a3.tn)")
+                        .returns("k\tts\tt\tt1\tbid\n");
+            }
+            // 5-table comma-join shape
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a2.t, q.bid
+                    FROM trades a0, books a1, desks a2, routes a3 ASOF JOIN quotes q
+                    WHERE a2.t = a1.t AND a3.tn = a2.t AND a3.t = a1.t AND a3.k = a0.k
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: __timestamp_key_eq(a1.t,a3.tn)")
+                    .returns(expected);
+            // Unresolved column type via subquery expression (isJoinKeyEquality -> FunctionParser dispatch)
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a2.t, q.bid
+                    FROM trades a0
+                    CROSS JOIN (SELECT dateadd('s', 0, t) t, l, ts FROM books) a1
+                    JOIN desks a2 ON a2.t = a1.t
+                    JOIN routes a3 ON a3.l = a1.l AND a3.tn = a2.t AND a3.t = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: __timestamp_key_eq(a1.t,a3.tn)")
+                    .returns(expected);
+            // UNION ALL subquery widening TIMESTAMP (branch 1) + TIMESTAMP_NS (branch 2) -> TIMESTAMP_NS
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a2.t, q.bid
+                    FROM trades a0
+                    CROSS JOIN books a1
+                    JOIN desks a2 ON a2.t = a1.t
+                    JOIN (SELECT s, t, tn, l, ts FROM routes_us UNION ALL SELECT s, t, tn, l, ts FROM routes) a3
+                        ON a3.l = a1.l AND a3.tn = a2.t AND a3.t = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: __timestamp_key_eq(a1.t,a3.tn)")
+                    .returns(expected);
+            // Reference: runs the joins before the ASOF JOIN in a sub-query ordered by a0.ts
+            assertQuery("SELECT x.k, x.ts, x.t, x.t1, q.bid FROM (SELECT a0.k, a0.ts, a1.t, a2.t t1 " + joins + "ORDER BY ts) x ASOF JOIN quotes q")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testTimeSeriesJoinAfterKeyMoveFiltersMixedTimestampKeyOnSharedPartnerColumn() throws Exception {
+        // As testTimeSeriesJoinAfterKeyMoveFiltersKeyOnSharedPartnerColumn(), but on mixed TIMESTAMP
+        // and TIMESTAMP_NS columns. a2 derives a1.tn = a3.t onto a1, which shares partner column a3.t
+        // with a1.t = a3.T. resolveConflictingKeys() emits __timestamp_key_eq(a1.tn, a3.t), which
+        // moveSlaveConditionsIntoHashJoin() rewrites onto a1 as filter: __timestamp_key_eq(a1.tn,a1.t).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes (bid DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE accts (k INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE routes (t TIMESTAMP, tn TIMESTAMP_NS, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE books (s SYMBOL, t TIMESTAMP, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE desks (t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                    (1, '2024-01-01T00:00:10.000000Z'),
+                    (2, '2024-01-01T00:00:20.000000Z'),
+                    (3, '2024-01-01T00:00:30.000000Z'),
+                    (4, '2024-01-01T00:00:40.000000Z'),
+                    (5, '2024-01-01T00:00:50.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO quotes VALUES
+                    (9.0, '2024-01-01T00:00:00.000000Z'),
+                    (9.5, '2024-01-01T00:00:09.000000Z'),
+                    (19.5, '2024-01-01T00:00:19.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO accts VALUES
+                    (1, 'S1', '2023-12-01T00:00:00.000000Z'),
+                    (2, 'S2', '2023-12-01T00:00:01.000000Z'),
+                    (3, 'S3', '2023-12-01T00:00:02.000000Z'),
+                    (4, 'S4', '2023-12-01T00:00:03.000000Z'),
+                    (5, 'S5', '2023-12-01T00:00:04.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO routes VALUES
+                    ('2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000000Z', 1, '2023-12-01T00:00:00.000000Z'),
+                    ('1500-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000000Z', 2, '2023-12-01T00:00:01.000000Z'),
+                    ('9999-12-31T23:59:59.999999Z', '2020-01-01T00:00:00.000000000Z', 3, '2023-12-01T00:00:02.000000Z'),
+                    (NULL, NULL, 4, '2023-12-01T00:00:03.000000Z'),
+                    ('2020-01-02T00:00:00.000000Z', '2020-01-02T00:00:00.000000500Z', 5, '2023-12-01T00:00:04.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO books VALUES
+                    ('S1', '2020-01-01T00:00:00.000000Z', 1, '2023-12-01T00:00:00.000000Z'),
+                    ('S2', '1500-01-01T00:00:00.000000Z', 2, '2023-12-01T00:00:01.000000Z'),
+                    ('S3', '9999-12-31T23:59:59.999999Z', 3, '2023-12-01T00:00:02.000000Z'),
+                    ('S4', NULL, 4, '2023-12-01T00:00:03.000000Z'),
+                    ('S5', '2020-01-02T00:00:00.000000Z', 5, '2023-12-01T00:00:04.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO desks VALUES
+                    ('2020-01-01T00:00:00.000000Z', '2023-12-01T00:00:00.000000Z'),
+                    ('1500-01-01T00:00:00.000000Z', '2023-12-01T00:00:01.000000Z'),
+                    ('9999-12-31T23:59:59.999999Z', '2023-12-01T00:00:02.000000Z'),
+                    (NULL, '2023-12-01T00:00:03.000000Z'),
+                    ('2020-01-02T00:00:00.000000Z', '2023-12-01T00:00:04.000000Z')
+                    """);
+            final String joins = """
+                    FROM trades a0
+                    CROSS JOIN routes a1
+                    JOIN desks a2 ON a2.t = a1.tn
+                    JOIN books a3 ON a3.l = a1.l AND a3.t = a2.t AND a3.T = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    """;
+            final String expected = """
+                    k\tts\tt\ttn\tbid
+                    1\t2024-01-01T00:00:10.000000Z\t2020-01-01T00:00:00.000000Z\t2020-01-01T00:00:00.000000000Z\t9.5
+                    4\t2024-01-01T00:00:40.000000Z\t\t\t19.5
+                    """;
+            for (String timeSeriesJoin : new String[]{"LT JOIN quotes q", "ASOF JOIN quotes q"}) {
+                assertQuery("SELECT a0.k, a0.ts, a1.t, a1.tn, q.bid " + joins + timeSeriesJoin)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("filter: __timestamp_key_eq(a1.tn,a1.t)", "condition: a1.t=a3.T and a1.l=a3.l", "condition: a2.t=a3.t")
+                        .withPlanNotContaining("Filter filter")
+                        .returns(expected);
+            }
+            assertQuery("SELECT a0.k, a0.ts, a1.t, a1.tn, q.bid " + joins + "ASOF JOIN quotes q")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .expectSize()
+                    .fullFatJoins()
+                    .withPlanContaining("__timestamp_key_eq(")
+                    .returns(expected);
+            // Unresolved column type via subquery expression (isJoinKeyEquality survives master->slave rewrite)
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a1.tn, q.bid
+                    FROM trades a0
+                    CROSS JOIN (SELECT dateadd('s', 0, t) t, tn, l, ts FROM routes) a1
+                    JOIN desks a2 ON a2.t = a1.tn
+                    JOIN books a3 ON a3.l = a1.l AND a3.t = a2.t AND a3.T = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("filter: __timestamp_key_eq(a1.tn,a1.t)")
+                    .withPlanNotContaining("Filter filter")
+                    .returns(expected);
+            // Reference: runs the joins before the LT JOIN in a sub-query ordered by a0.ts
+            assertQuery("SELECT x.k, x.ts, x.t, x.tn, q.bid FROM (SELECT a0.k, a0.ts, a1.t, a1.tn " + joins + "ORDER BY ts) x LT JOIN quotes q")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns(expected);
+        });
+    }
+
+    @Test
     public void testTimeSeriesJoinAfterKeyMoveFromSubQuery() throws Exception {
         // the sub-query keeps the designated timestamp of trades without selecting it
         assertMemoryLeak(() -> {

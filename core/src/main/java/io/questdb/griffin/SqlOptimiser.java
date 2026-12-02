@@ -10625,12 +10625,13 @@ public class SqlOptimiser implements Mutable {
         return nextLiteral(characterStoreEntry.toImmutable());
     }
 
-    // Builds the filter for an equality derived from two merged join keys. Known mixed
-    // TIMESTAMP/TIMESTAMP_NS pairs emit __timestamp_key_eq() directly. When either column type is
-    // unresolved here (virtual expression, GROUP BY aggregate, window function, nested sub-query,
-    // etc.) and the other is not a known non-timestamp, marks `=` with isJoinKeyEquality so
-    // FunctionParser dispatches mixed TIMESTAMP/TIMESTAMP_NS pairs to EqTimestampKeyFunctionFactory
-    // once RecordMetadata types are resolved, while keeping plain `=` (and JIT) for all other types.
+    // Builds the filter for an equality derived from two merged join keys or demoted from a
+    // conflicting join key. Known mixed TIMESTAMP/TIMESTAMP_NS pairs emit __timestamp_key_eq()
+    // directly. When either column type is unresolved here (virtual expression, GROUP BY
+    // aggregate, window function, nested sub-query, etc.) and the other is not a known
+    // non-timestamp, marks `=` with isJoinKeyEquality so FunctionParser dispatches mixed
+    // TIMESTAMP/TIMESTAMP_NS pairs to EqTimestampKeyFunctionFactory once RecordMetadata types are
+    // resolved, while keeping plain `=` (and JIT) for all other types.
     private ExpressionNode makeJoinKeyEquality(
             IQueryModel aModel,
             CharSequence aName,
@@ -14720,7 +14721,8 @@ public class SqlOptimiser implements Mutable {
     // last placed to the first, so a derived key, which goes to an earlier model, is resolved in turn,
     // and the resolution ends at the model placed after model 0, which can only filter.
     private void resolveConflictingKeys(IQueryModel parent, int index, IntList rank) {
-        final IQueryModel model = parent.getJoinModels().getQuick(index);
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IQueryModel model = joinModels.getQuick(index);
         final JoinContext jc = model.getJoinContext();
         if (jc == null || jc.aIndexes.size() < 2) {
             return;
@@ -14803,10 +14805,13 @@ public class SqlOptimiser implements Mutable {
                 }
             } else {
                 parent.addParsedWhereNode(
-                        makeOperation(
-                                "=",
-                                ExpressionNode.deepClone(expressionNodePool, jc.aNodes.getQuick(k)),
-                                ExpressionNode.deepClone(expressionNodePool, jc.bNodes.getQuick(k))
+                        makeJoinKeyEquality(
+                                joinModels.getQuick(jc.aIndexes.getQuick(k)),
+                                jc.aNames.getQuick(k),
+                                jc.aNodes.getQuick(k),
+                                joinModels.getQuick(jc.bIndexes.getQuick(k)),
+                                jc.bNames.getQuick(k),
+                                jc.bNodes.getQuick(k)
                         ),
                         true
                 );

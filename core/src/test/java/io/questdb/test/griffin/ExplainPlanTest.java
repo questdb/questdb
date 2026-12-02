@@ -13194,6 +13194,297 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimeSeriesJoinAfterKeyMoveFiltersMixedTimestampKeyPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes (bid DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE accts (k INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE routes (s SYMBOL, v VARCHAR, k INT, t TIMESTAMP, tn TIMESTAMP_NS, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE books (s SYMBOL, t TIMESTAMP, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE desks (s SYMBOL, t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+
+            final String sameTwoTablesQuery = """
+                    SELECT a0.k, a0.ts, a1.t, a2.t, q.bid
+                    FROM trades a0
+                    CROSS JOIN books a1
+                    JOIN desks a2 ON a2.t = a1.t
+                    JOIN routes a3 ON a3.l = a1.l AND a3.tn = a2.t AND a3.t = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """;
+
+            // Same-two-tables cascading conflict (light join): emits __timestamp_key_eq filter
+            assertQuery(sameTwoTablesQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.t=a3.tn
+                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                            Hash Join Light
+                                              condition: a1.t=a3.t and a1.l=a3.l
+                                                Hash Join Light
+                                                  condition: a3.s=a4.s
+                                                  symbolKeyJoin: true
+                                                    Hash Join Light
+                                                      condition: a4.k=a0.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: accts
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+
+            // Same-two-tables cascading conflict (full-fat join): emits __timestamp_key_eq filter
+            try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
+                fullFatCompiler.setFullFatJoins(true);
+                assertQuery(sameTwoTablesQuery)
+                        .noLeakCheck()
+                        .withCompiler(fullFatCompiler)
+                        .assertsPlan("""
+                                SelectedRecord
+                                    AsOf Join
+                                      condition:\s
+                                        Hash Join
+                                          condition: a2.t=a3.tn
+                                            Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                                Hash Join
+                                                  condition: a1.t=a3.t and a1.l=a3.l
+                                                    Hash Join
+                                                      condition: a3.s=a4.s
+                                                      symbolKeyJoin: true
+                                                        Hash Join
+                                                          condition: a4.k=a0.k
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: trades
+                                                            Hash
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: accts
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: routes
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: books
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: desks
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: quotes
+                                """);
+            }
+
+            // 5-table comma-join: emits __timestamp_key_eq filter
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a2.t, q.bid
+                    FROM trades a0, books a1, desks a2, routes a3 ASOF JOIN quotes q
+                    WHERE a2.t = a1.t AND a3.tn = a2.t AND a3.t = a1.t AND a3.k = a0.k
+                    """)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.t=a3.tn
+                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                            Hash Join Light
+                                              condition: a1.t=a3.t
+                                                Hash Join Light
+                                                  condition: a3.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+
+            // Unresolved subquery column type: isJoinKeyEquality dispatches to __timestamp_key_eq
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a2.t, q.bid
+                    FROM trades a0
+                    CROSS JOIN (SELECT dateadd('s', 0, t) t, l, ts FROM books) a1
+                    JOIN desks a2 ON a2.t = a1.t
+                    JOIN routes a3 ON a3.l = a1.l AND a3.tn = a2.t AND a3.t = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.t=a3.tn
+                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                            Hash Join Light
+                                              condition: a1.t=a3.t and a1.l=a3.l
+                                                Hash Join Light
+                                                  condition: a3.s=a4.s
+                                                  symbolKeyJoin: true
+                                                    Hash Join Light
+                                                      condition: a4.k=a0.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: accts
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                                Hash
+                                                    VirtualRecord
+                                                      functions: [dateadd('s',0,t),l]
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: books
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+
+            // Shared-partner conflict: moveSlaveConditionsIntoHashJoin pushes __timestamp_key_eq into HashJoinLight
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a1.tn, q.bid
+                    FROM trades a0
+                    CROSS JOIN routes a1
+                    JOIN desks a2 ON a2.t = a1.tn
+                    JOIN books a3 ON a3.l = a1.l AND a3.t = a2.t AND a3.T = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.t=a3.t
+                                        Hash Join Light
+                                          condition: a1.t=a3.T and a1.l=a3.l
+                                          filter: __timestamp_key_eq(a1.tn,a1.t)
+                                            Hash Join Light
+                                              condition: a3.s=a4.s
+                                              symbolKeyJoin: true
+                                                Hash Join Light
+                                                  condition: a4.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: accts
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: routes
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+
+            // Non-timestamp conflict control (SYMBOL/VARCHAR): keeps plain `=` filter
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.s, a2.s, q.bid
+                    FROM trades a0
+                    CROSS JOIN books a1
+                    JOIN desks a2 ON a2.s = a1.s
+                    JOIN routes a3 ON a3.l = a1.l AND a3.v = a2.s AND a3.s = a1.s
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.s=a3.v
+                                        Filter filter: a1.s=a3.v
+                                            Hash Join Light
+                                              condition: a1.s=a3.s and a1.l=a3.l
+                                              symbolKeyJoin: true
+                                                Hash Join Light
+                                                  condition: a3.s=a4.s
+                                                  symbolKeyJoin: true
+                                                    Hash Join Light
+                                                      condition: a4.k=a0.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: accts
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+        });
+    }
+
+    @Test
     public void testTimestampEqSubQueryFilter1() throws Exception {
         assertQuery("select * from x where ts = (select min(ts) from x)")
                 .ddl("create table x (l long, ts timestamp)")
