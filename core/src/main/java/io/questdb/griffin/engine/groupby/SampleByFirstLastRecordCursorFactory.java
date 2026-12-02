@@ -586,16 +586,22 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                         frameMemory = frameMemoryPool.navigateTo(frameCount++);
                         record.switchFrame();
 
-                        // Switch to new page frame.
+                        // Switch to new page frame. Index rows are file rows (see PageFrame#getIndexRowLo()); the frame
+                        // holds the rows it decoded, which a frame that resolves duplicates on read has fewer of than
+                        // its index span.
                         frameNextRowId = frameLo = frame.getIndexRowLo();
-                        frameHi = frame.getIndexRowHi();
+                        frameHi = frameLo + frameMemory.getRowCount();
+                        if (frameHi == frameLo) {
+                            // The frame decoded no rows: nothing to search, and its pages hold nothing to read.
+                            return STATE_FETCH_NEXT_DATA_FRAME;
+                        }
 
                         // Re-fetch index cursor to correctly position it to frameNextRowId
                         IndexReader symbolIndexReader = frame.getIndexReader(groupBySymbolColIndex, IndexReader.DIR_FORWARD);
                         indexCursor = symbolIndexReader.getFrameCursor(
                                 groupBySymbolKey,
                                 frameLo,
-                                frameHi - 1,
+                                frame.getIndexRowHi() - 1,
                                 frameMemory.getSourceRowResolver(),
                                 indexFrameRows
                         );
