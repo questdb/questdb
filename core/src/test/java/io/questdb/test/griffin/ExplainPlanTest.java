@@ -13622,6 +13622,298 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTailWindowNegativeLimitJoinPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE w (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE q (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 10, 5, '2024-01-05T01:00:00.000000Z'),
+                    (2, 11, 0, '2024-01-05T02:00:00.000000Z'),
+                    (3, 10, 8, '2024-01-06T01:00:00.000000Z'),
+                    (4, 12, 9, '2024-01-06T02:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO w VALUES
+                    (10, '2024-01-01T00:00:00.000000Z'),
+                    (12, '2024-01-01T00:00:01.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO q VALUES
+                    (0, '2024-01-01T00:00:00.000000Z'),
+                    (5, '2024-01-05T01:30:00.000000Z'),
+                    (6, '2024-01-06T00:30:00.000000Z')
+                    """);
+
+            // Unfiltered INNER JOIN at the maxNegativeLimit boundary (-10_000 vs -10_001) and positive LIMIT.
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_000")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                              tail-window: true
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_001")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT 5")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: 5 skip-rows-max: 0 take-rows-max: 5
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            // Negative range LIMIT -lo, -hi at the maxNegativeLimit boundary.
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_000, -2")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit left: -10000 right: -2 skip-rows: baseRows-10000 take-rows-max: 9998
+                              tail-window: true
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_001, -2")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit left: -10001 right: -2 skip-rows: baseRows-10001 take-rows-max: 9999
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            // ASOF JOIN + post-join WHERE at -10_000 vs -10_001.
+            assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                              tail-window: true
+                                SelectedRecord
+                                    Filter filter: 0<q.v
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: q
+                            """);
+
+            assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_001")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                SelectedRecord
+                                    Filter filter: 0<q.v
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: q
+                            """);
+
+            // Filtered INNER JOIN across Java and JIT async filter modes.
+            final int callerJitMode = sqlExecutionContext.getJitMode();
+            final int[] jitModes = JitUtil.isJitSupported()
+                    ? new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}
+                    : new int[]{SqlJitMode.JIT_MODE_DISABLED};
+            try {
+                for (int jitMode : jitModes) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    final String filterNode = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
+                    assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -10_000")
+                            .noLeakCheck()
+                            .assertsPlan(String.format("""
+                                    Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                      tail-window: true
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: w.k=t.k
+                                                %s workers: 1
+                                                  filter: 1<x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: w
+                                    """, filterNode));
+
+                    assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -10_001")
+                            .noLeakCheck()
+                            .assertsPlan(String.format("""
+                                    Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: w.k=t.k
+                                                %s workers: 1
+                                                  filter: 1<x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: w
+                                    """, filterNode));
+                }
+
+                // Bind-variable LIMIT :n toggles tail-window: true dynamically at the maxNegativeLimit boundary.
+                final String bindSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT :n";
+                bindVariableService.clear();
+                bindVariableService.setLong("n", -10_000);
+                assertQuery(bindSql)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: :n::long[-10000] skip-rows: baseRows-10000 take-rows-max: 10000
+                                  tail-window: true
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """);
+
+                bindVariableService.setLong("n", -10_001);
+                assertQuery(bindSql)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: :n::long[-10001] skip-rows: baseRows-10001 take-rows-max: 10001
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """);
+
+                bindVariableService.setLong("n", 3);
+                assertQuery(bindSql)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: :n::long[3] skip-rows-max: 0 take-rows-max: 3
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """);
+                bindVariableService.clear();
+
+                // RIGHT JOIN is excluded from tail-windowing.
+                assertQuery("SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k LIMIT -10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: -10 skip-rows: baseRows-10 take-rows-max: 10
+                                    SelectedRecord
+                                        Hash Right Outer Join Light
+                                          condition: w.k=t.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: w
+                                """);
+
+                // Tight per-query memory limit (200 KiB < 240_016 B at LIMIT -10_000) preserves tail-window: true.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 200 * 1024L);
+                assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                  tail-window: true
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """)
+                        .returns("""
+                                id\tv
+                                2\t5
+                                3\t6
+                                4\t6
+                                """);
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(callerJitMode);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+        });
+    }
+
+    @Test
     public void testTimestampEqSubQueryFilter1() throws Exception {
         assertQuery("select * from x where ts = (select min(ts) from x)")
                 .ddl("create table x (l long, ts timestamp)")

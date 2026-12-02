@@ -31,7 +31,6 @@ import io.questdb.cairo.sql.TailWindowCursor;
 import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.QuietCloseable;
@@ -56,25 +55,30 @@ import org.jetbrains.annotations.Nullable;
  * and {@code baseRowsToTake} via its standard negative-limit bounds logic.
  */
 final class TailWindowDriver implements QuietCloseable {
-    private final int maxNegativeLimit;
-    private final TailWindowSource source;
-    private TailWindowCursor anchorCursor;
     // Per-frame circular buffer storing pairs of (masterRowId, emittedJoinCount).
     // Capacity is 2 * (need + 1) so inserting the (remaining + 1)-th entry never
     // overwrites ringHead before eviction runs.
-    private DirectLongList frameRing;
+    private final DirectLongList frameRing;
     // Contributing master row IDs written right-to-left in natural scan order.
-    private DirectLongList keptRowIds;
+    private final DirectLongList keptRowIds;
+    private final int maxNegativeLimit;
+    private final TailWindowSource source;
+    private TailWindowCursor anchorCursor;
     private long need;
 
     TailWindowDriver(@NotNull TailWindowSource source, int maxNegativeLimit) {
         this.source = source;
         this.maxNegativeLimit = maxNegativeLimit;
+        this.keptRowIds = new DirectLongList(0, MemoryTag.NATIVE_OFFLOAD, true);
+        this.frameRing = new DirectLongList(0, MemoryTag.NATIVE_OFFLOAD, true);
     }
 
     @Override
     public void close() {
-        releaseBuffers();
+        reset();
+        Throwable failure = Misc.freeBestEffort(null, keptRowIds);
+        failure = Misc.freeBestEffort(failure, frameRing);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     void armSource(long need) {
@@ -102,11 +106,12 @@ final class TailWindowDriver implements QuietCloseable {
      * @return exact number of joined output rows that phase 2 will emit
      */
     long discoverTail(RecordCursor base, SqlExecutionCircuitBreaker circuitBreaker) {
-        assert anchorCursor != null;
-        assert keptRowIds != null;
-        assert frameRing != null;
-
         final long need = this.need;
+        assert anchorCursor != null;
+        assert need > 0 && need <= maxNegativeLimit;
+        assert keptRowIds.getCapacity() >= need;
+        assert frameRing.getCapacity() >= ((need + 1) << 1);
+
         final long ringCap = need + 1;
         long keptWritePos = need;
         long totalCollected = 0;
@@ -193,37 +198,26 @@ final class TailWindowDriver implements QuietCloseable {
     }
 
     /**
-     * Allocates native buffers for {@code need} row IDs charged to
-     * {@code memoryTracker}. Must run before opening the base cursor so an OOM
-     * throws cleanly without leaving child cursors open.
+     * Ensures native buffers can hold {@code need} row IDs on the global
+     * {@link MemoryTag#NATIVE_OFFLOAD} counter, growing lazily up to
+     * {@code maxNegativeLimit} and retaining backing across executions until
+     * {@link #close()}. Must run before opening the base cursor so a global
+     * RSS OOM throws cleanly without leaving child cursors open.
      */
-    void prepareBuffers(long need, @Nullable MemoryTracker memoryTracker) {
-        releaseBuffers();
-        final DirectLongList kept = new DirectLongList(0, MemoryTag.NATIVE_OFFLOAD, true);
-        final DirectLongList ring = new DirectLongList(0, MemoryTag.NATIVE_OFFLOAD, true);
-        try {
-            kept.setMemoryTracker(memoryTracker);
-            kept.setCapacity(need);
-            ring.setMemoryTracker(memoryTracker);
-            ring.setCapacity((need + 1) << 1);
-        } catch (Throwable th) {
-            Misc.free(kept, th);
-            Misc.free(ring, th);
-            throw th;
+    void prepareBuffers(long need) {
+        assert need > 0 && need <= maxNegativeLimit;
+        if (keptRowIds.getCapacity() < need) {
+            keptRowIds.setCapacity(need);
         }
-        this.keptRowIds = kept;
-        this.frameRing = ring;
+        final long ringCapacity = (need + 1) << 1;
+        if (frameRing.getCapacity() < ringCapacity) {
+            frameRing.setCapacity(ringCapacity);
+        }
     }
 
-    void releaseBuffers() {
+    void reset() {
         anchorCursor = null;
-        final DirectLongList kept = this.keptRowIds;
-        this.keptRowIds = null;
-        final DirectLongList ring = this.frameRing;
-        this.frameRing = null;
-        Throwable failure = Misc.freeBestEffort(null, kept);
-        failure = Misc.freeBestEffort(failure, ring);
-        CairoException.rethrowCleanupFailure(failure);
+        need = 0;
     }
 
     boolean shouldUseTailWindow(long lo, long hi) {

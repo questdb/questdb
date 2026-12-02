@@ -108,7 +108,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         final boolean useTailWindow = tailWindowDriver.shouldUseTailWindow(cursor.lo, cursor.hi);
         final long need = useTailWindow ? -cursor.lo : 0;
         if (useTailWindow) {
-            tailWindowDriver.prepareBuffers(need, executionContext.getMemoryTracker());
+            tailWindowDriver.prepareBuffers(need);
         }
 
         RecordCursor baseCursor = null;
@@ -124,8 +124,9 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 }
                 anchorCursor = tailWindowDriver.consumeOpenedAnchor();
                 if (anchorCursor == null) {
-                    // A false gate above the anchor returned an empty cursor without opening it.
-                    tailWindowDriver.releaseBuffers();
+                    // A false gate above the anchor returned an empty cursor without opening it,
+                    // or HashJoinLight swapped sides and cancelled tail-windowing.
+                    tailWindowDriver.reset();
                 }
             } else {
                 baseCursor = base.getCursor(executionContext);
@@ -138,7 +139,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 Misc.free(cursor, th);
             } else {
                 Misc.free(baseCursor, th);
-                Misc.free(tailWindowDriver, th);
+                tailWindowDriver.reset();
             }
             throw th;
         }
@@ -308,9 +309,13 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             this.base = null;
             final TailWindowDriver driver = this.activeTailWindowDriver;
             this.activeTailWindowDriver = null;
-            Throwable failure = Misc.freeBestEffort(null, baseToClose);
-            failure = Misc.freeBestEffort(failure, driver);
-            CairoException.rethrowCleanupFailure(failure);
+            try {
+                Misc.free(baseToClose);
+            } finally {
+                if (driver != null) {
+                    driver.reset();
+                }
+            }
         }
 
         @Override

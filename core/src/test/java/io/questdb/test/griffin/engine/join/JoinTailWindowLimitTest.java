@@ -45,6 +45,7 @@ import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
@@ -998,22 +999,26 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             }
 
             final String sql = "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -1000";
+            final long offloadBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
             try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 2)) {
                 ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
                 try (RecordCursorFactory factory = engine.select(sql, ctx)) {
                     final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
 
-                    // 1. Per-query MemoryTracker breach in TailWindowDriver.prepareBuffers() before base opens.
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024L);
+                    // 1. Global RSS OOM during TailWindowDriver.prepareBuffers() before base opens.
+                    // At LIMIT -1000, keptRowIds takes 8_000 B and frameRing takes 16_016 B (24_016 B total).
+                    // A +12 KiB headroom lets keptRowIds succeed and forces frameRing to hit OOM, exercising
+                    // partial-buffer failure without leaking child readers or native memory.
+                    final long rssBeforePrepare = Unsafe.getRssMemUsed();
+                    Unsafe.setRssMemLimit(rssBeforePrepare + 12 * 1024L);
                     try {
-                        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
-                            Assert.fail("Expected OOM in prepareBuffers");
+                        try (RecordCursor ignore = factory.getCursor(ctx)) {
+                            Assert.fail("Expected global RSS OOM in prepareBuffers");
                         }
                     } catch (CairoException e) {
                         Assert.assertTrue(e.isOutOfMemory());
-                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                     } finally {
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                        Unsafe.setRssMemLimit(0);
                     }
                     Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
                     Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -1033,12 +1038,355 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
                     Assert.assertEquals(0, engine.getBusyReaderCount());
 
-                    // Factory remains reusable after restoring memory limits.
+                    // Factory remains reusable after restoring memory limits and retains its buffers until close().
                     try (RecordCursor cursor = factory.getCursor(ctx)) {
                         assertCursor("id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n", cursor, factory.getMetadata(), true);
                     }
+                    Assert.assertEquals(24_016L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
                 }
+                Assert.assertEquals(offloadBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
             }
+        });
+    }
+
+    @Test
+    public void testTailWindowDoesNotChargePerQueryMemoryTrackerAndStaysMonotonic() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String expectedAsofUnfiltered = """
+                    id\tv
+                    4\t5
+                    5\t5
+                    6\t6
+                    7\t6
+                    8\t6
+                    """;
+            final String expectedAsofFiltered = """
+                    id\tv
+                    4\t5
+                    6\t6
+                    7\t6
+                    8\t6
+                    """;
+            final String expectedInner = """
+                    id\tk
+                    4\t10
+                    5\t11
+                    6\t11
+                    7\t10
+                    8\t12
+                    """;
+            final String expectedInnerFiltered = """
+                    id\tk
+                    4\t10
+                    6\t11
+                    7\t10
+                    8\t12
+                    """;
+
+            final int callerJitMode = sqlExecutionContext.getJitMode();
+            final int[] jitModes = JitUtil.isJitSupported()
+                    ? new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}
+                    : new int[]{SqlJitMode.JIT_MODE_DISABLED};
+
+            // 200 KiB (204_800 B) is strictly below the 240_016 B TailWindowDriver buffers at LIMIT -10_000.
+            // Because TailWindowDriver is structurally bounded by maxNegativeLimit and stays on the global
+            // counter, LIMIT -10_000 (tail-window) and LIMIT -10_001 (non-tail-window) must both succeed.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 200 * 1024L);
+            try {
+                // Unfiltered ASOF JOIN + post-join WHERE: PageFrame anchor.
+                assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                  tail-window: true
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """)
+                        .returns(expectedAsofUnfiltered);
+                assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_001")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """)
+                        .returns(expectedAsofUnfiltered);
+
+                // Unfiltered INNER JOIN: PageFrame anchor.
+                assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                  tail-window: true
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: w.k=t.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: w
+                                """)
+                        .returns(expectedInner);
+                assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_001")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: w.k=t.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: w
+                                """)
+                        .returns(expectedInner);
+
+                // Filtered ASOF JOIN and INNER JOIN across Java and JIT async filters.
+                for (int jitMode : jitModes) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    final String filterNode = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
+
+                    assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE t.x > 1 AND q.v > 0 LIMIT -10_000")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(String.format("""
+                                    Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                      tail-window: true
+                                        SelectedRecord
+                                            Filter filter: 0<q.v
+                                                AsOf Join Fast
+                                                    %s workers: 1
+                                                      filter: 1<x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: q
+                                    """, filterNode))
+                            .returns(expectedAsofFiltered);
+                    assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE t.x > 1 AND q.v > 0 LIMIT -10_001")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(String.format("""
+                                    Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                        SelectedRecord
+                                            Filter filter: 0<q.v
+                                                AsOf Join Fast
+                                                    %s workers: 1
+                                                      filter: 1<x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: q
+                                    """, filterNode))
+                            .returns(expectedAsofFiltered);
+
+                    assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -10_000")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(String.format("""
+                                    Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                      tail-window: true
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: w.k=t.k
+                                                %s workers: 1
+                                                  filter: 1<x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: w
+                                    """, filterNode))
+                            .returns(expectedInnerFiltered);
+                    assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -10_001")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(String.format("""
+                                    Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: w.k=t.k
+                                                %s workers: 1
+                                                  filter: 1<x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: w
+                                    """, filterNode))
+                            .returns(expectedInnerFiltered);
+                }
+
+                // Even under a 1 KiB per-query limit, unfiltered ASOF tail-window at LIMIT -10_000 succeeds
+                // because neither TailWindowDriver nor the PageFrame ASOF join charges MemoryTracker.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024L);
+                assertTailWindowQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000", expectedAsofUnfiltered);
+            } finally {
+                sqlExecutionContext.setJitMode(callerJitMode);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+        });
+    }
+
+    @Test
+    public void testTailWindowReusesNativeBuffersAcrossExecutionsAndBindCycling() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String expectedAll = "id\tv\n4\t5\n5\t5\n6\t6\n7\t6\n8\t6\n";
+            final long offloadBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+
+            // 1. Constant LIMIT -10 allocates 10 * 8 + 22 * 8 = 256 B on first open, retains it across
+            // repeated getCursor()/close() cycles with zero extra realloc/free pairs vs non-tail-window,
+            // and releases it only on factory close.
+            final String twSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10";
+            final String controlSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_001";
+            final long twReallocs;
+            final long twFrees;
+            try (RecordCursorFactory factory = select(twSql)) {
+                Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(256L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                final int iters = 20;
+                final long reallocBefore = Unsafe.getReallocCount();
+                final long freeBefore = Unsafe.getFreeCount();
+                for (int i = 0; i < iters; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                    }
+                    Assert.assertEquals(256L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+                twReallocs = Unsafe.getReallocCount() - reallocBefore;
+                twFrees = Unsafe.getFreeCount() - freeBefore;
+            }
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+
+            final long ctrlReallocs;
+            final long ctrlFrees;
+            try (RecordCursorFactory controlFactory = select(controlSql)) {
+                try (RecordCursor cursor = controlFactory.getCursor(sqlExecutionContext)) {
+                    assertCursor(expectedAll, cursor, controlFactory.getMetadata(), true);
+                }
+                final int iters = 20;
+                final long reallocBefore = Unsafe.getReallocCount();
+                final long freeBefore = Unsafe.getFreeCount();
+                for (int i = 0; i < iters; i++) {
+                    try (RecordCursor cursor = controlFactory.getCursor(sqlExecutionContext)) {
+                        assertCursor(expectedAll, cursor, controlFactory.getMetadata(), true);
+                    }
+                }
+                ctrlReallocs = Unsafe.getReallocCount() - reallocBefore;
+                ctrlFrees = Unsafe.getFreeCount() - freeBefore;
+            }
+            Assert.assertEquals(ctrlReallocs, twReallocs);
+            Assert.assertEquals(ctrlFrees, twFrees);
+
+            // 2. Bind-variable factory allocates nothing on positive LIMIT, grows to high-water mark
+            // lazily, never shrinks/churns on smaller or non-tail-window runs, and frees on factory close.
+            final String bindSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT $1";
+            try (RecordCursorFactory factory = select(bindSql)) {
+                Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+                assertBindSingle(factory, 2, "id\tv\n4\t5\n5\t5\n", false);
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -2, "id\tv\n7\t6\n8\t6\n", true);
+                Assert.assertEquals(64L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -100, expectedAll, true);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -3, "id\tv\n6\t6\n7\t6\n8\t6\n", true);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, 3, "id\tv\n4\t5\n5\t5\n6\t6\n", false);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -10_001, expectedAll, false);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -100, expectedAll, true);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -1, "id\tv\n8\t6\n", true);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+
+            // 3. False RuntimeConstGate calls reset() without freeing buffers, and subsequent true runs reuse them.
+            final String gateSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE $1 = 1 AND q.v > 0 LIMIT -5";
+            try (RecordCursorFactory factory = select(gateSql)) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(136L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                bindVariableService.setInt(0, 0);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("id\tv\n", cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(136L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                bindVariableService.setInt(0, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(136L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            bindVariableService.clear();
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
         });
     }
 
