@@ -600,6 +600,7 @@ public class ReplaceCommitIdenticalDataTest extends AbstractCairoTest {
     /**
      * A REPLACE RANGE commit of the rows that commitSql selects over [lo, hi), on dayCount days of its own.
      */
-    private record Scenario(String name, int dayCount, String lo, String hi, String commitSql, boolean isFirstDayIdentical) {
+    private record Scenario(String name, int dayCount, String lo, String hi, String commitSql,
+                            boolean isFirstDayIdentical) {
     }
 }
