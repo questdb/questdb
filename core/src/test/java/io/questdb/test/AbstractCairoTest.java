@@ -730,10 +730,11 @@ public abstract class AbstractCairoTest extends AbstractTest {
         // facade flushes through that one: a crash model then never sees the flush and rolls the file back, and a
         // compiler writes a view definition past the failure the test injects. The same the other way round once
         // the facade is taken away, so no later test writes through this one. The compilers go outside the leak
-        // check, which expects the pooled compilers it starts with to stay.
+        // check, which expects the pooled compilers it starts with to stay. Under the tests' negative inactive TTL
+        // every idle compiler expires, and one a test class holds stays with it.
         final boolean swapsFilesFacade = ff2 != ffBefore;
         if (swapsFilesFacade) {
-            forEachNode(node -> node.getEngine().getSqlCompilerPool().releaseAll());
+            forEachNode(node -> node.getEngine().releaseInactiveCompilers());
         }
         try {
             TestUtils.assertMemoryLeak(() -> {
@@ -797,7 +798,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
             });
         } finally {
             if (swapsFilesFacade) {
-                forEachNode(node -> node.getEngine().getSqlCompilerPool().releaseAll());
+                forEachNode(node -> node.getEngine().releaseInactiveCompilers());
             }
         }
     }
