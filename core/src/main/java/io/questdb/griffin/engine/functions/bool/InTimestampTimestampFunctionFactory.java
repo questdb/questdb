@@ -276,9 +276,29 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             }
         }
 
+        // Override required: UnaryFunction.isConstant() delegates to left.isConstant(),
+        // which would fold constant-LHS date-variable TICK expressions at compile time
+        // before init() populates intervals.
+        @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        // Override required: UnaryFunction.isEquivalentTo() compares only left, which
+        // would merge distinct TICK expressions over the same LHS in batch WINDOW JOINs.
+        @Override
+        public boolean isEquivalentTo(Function other) {
+            return this == other;
+        }
+
         @Override
         public boolean isNonDeterministic() {
             return true;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return left.isConstantOrRuntimeConstant();
         }
 
         @Override

@@ -738,6 +738,219 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantLhsDateVariableTickExprEvaluatesAtRuntime() throws Exception {
+        // Constant-LHS date-variable TICK IN must not fold at compile time before init() populates
+        // intervals: it is a runtime constant that evaluates against the query clock on each run.
+        final long jan01Noon = MicrosFormatUtils.parseTimestamp("2026-01-01T12:00:00.000000Z");
+        final long jan02Noon = MicrosFormatUtils.parseTimestamp("2026-01-02T12:00:00.000000Z");
+        final int jitMode = sqlExecutionContext.getJitMode();
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x::INT x,
+                               timestamp_sequence('2026-01-01T00:00:00.000000Z', 3_600_000_000L) ts
+                        FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            setCurrentMicros(jan01Noon);
+            try {
+                // Direct SELECT projections across constant temporal LHS shapes
+                assertQuery("SELECT '2026-01-01'::timestamp IN '$today'").noLeakCheck().expectSize().returns("column\ntrue\n");
+                assertQuery("SELECT '2026-01-01'::timestamp NOT IN '$today'").noLeakCheck().expectSize().returns("column\nfalse\n");
+                assertQuery("SELECT NOT ('2026-01-01'::timestamp IN '$today')").noLeakCheck().expectSize().returns("column\nfalse\n");
+                assertQuery("SELECT '2026-01-02'::timestamp IN '$today'").noLeakCheck().expectSize().returns("column\nfalse\n");
+                assertQuery("SELECT '2026-01-01'::timestamp_ns IN '$today'").noLeakCheck().expectSize().returns("column\ntrue\n");
+                assertQuery("SELECT '2026-01-01'::date IN '$today'").noLeakCheck().expectSize().returns("column\ntrue\n");
+                assertQuery("SELECT '2026-01-01'::timestamp IN '$today'::varchar").noLeakCheck().expectSize().returns("column\ntrue\n");
+                assertQuery("SELECT '2026-01-01T12:00:00.000000Z'::timestamp IN '$now-1h..$now+1h'").noLeakCheck().expectSize().returns("column\ntrue\n");
+                assertQuery("SELECT dateadd('d', 1, '2025-12-31'::timestamp) IN '$today'").noLeakCheck().expectSize().returns("column\ntrue\n");
+                assertQuery("SELECT NULL::timestamp IN '$today'").noLeakCheck().expectSize().returns("column\nfalse\n");
+                assertQuery("SELECT NULL::timestamp NOT IN '$today'").noLeakCheck().expectSize().returns("column\ntrue\n");
+
+                // Plans must keep the runtime predicate rather than folding to constant false / Empty table
+                assertQuery("SELECT '2026-01-01'::timestamp IN '$today'")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("2026-01-01T00:00:00.000000Z in [")
+                        .returns("column\ntrue\n");
+                assertQuery("SELECT count() FROM t WHERE '2026-01-01'::timestamp IN '$today'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("Filter filter: 2026-01-01T00:00:00.000000Z in [")
+                        .returns("count\n3\n");
+
+                // WHERE, boolean combinators, CASE, ASOF JOIN, GROUP BY, and subquery with JIT on and off
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    assertQuery("SELECT count() FROM t WHERE '2026-01-01'::timestamp IN '$today'").noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+                    assertQuery("SELECT count() FROM t WHERE '2026-01-01'::timestamp NOT IN '$today'").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+                    assertQuery("SELECT count() FROM t WHERE x > 1 AND '2026-01-01'::timestamp IN '$today'").noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+                    assertQuery("SELECT count() FROM t WHERE '2026-01-01'::timestamp IN '$today' OR x = 1").noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+                    assertQuery("SELECT count() FROM t WHERE x > 1 AND '2026-01-01'::timestamp NOT IN '$today'").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+                    assertQuery("SELECT count() FROM t WHERE '2026-01-01'::timestamp IN '$today' AND '2026-01-01'::timestamp NOT IN '$yesterday'").noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+                    assertQuery("SELECT CASE WHEN '2026-01-01'::timestamp IN '$today' THEN x ELSE -1 END FROM t").noLeakCheck().expectSize().returns("case\n1\n2\n3\n");
+                    assertQuery("SELECT count() FROM t a ASOF JOIN (SELECT * FROM t WHERE '2026-01-01'::timestamp IN '$today') b").noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+                    assertQuery("SELECT x, count() FROM t WHERE '2026-01-01'::timestamp IN '$today' GROUP BY x ORDER BY x").noLeakCheck().expectSize().returns("x\tcount\n1\t1\n2\t1\n3\t1\n");
+                    assertQuery("SELECT * FROM (SELECT x, count() FROM t GROUP BY x) WHERE '2026-01-01'::timestamp IN '$today' ORDER BY x").noLeakCheck().expectSize().returns("x\tcount\n1\t1\n2\t1\n3\t1\n");
+                }
+
+                // Re-evaluation across day changes on a cached SELECT factory
+                try (RecordCursorFactory factory = select("SELECT '2026-01-01'::timestamp IN '$today'")) {
+                    setCurrentMicros(jan01Noon);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertTrue(cursor.getRecord().getBool(0));
+                    }
+                    setCurrentMicros(jan02Noon);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertFalse(cursor.getRecord().getBool(0));
+                    }
+                    setCurrentMicros(jan01Noon);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertTrue(cursor.getRecord().getBool(0));
+                    }
+                }
+
+                // Re-evaluation across day changes on a cached WHERE runtime-const gate factory
+                try (RecordCursorFactory factory = select("SELECT count() FROM t WHERE '2026-01-01'::timestamp IN '$today'")) {
+                    setCurrentMicros(jan01Noon);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(3L, cursor.getRecord().getLong(0));
+                    }
+                    setCurrentMicros(jan02Noon);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(0L, cursor.getRecord().getLong(0));
+                    }
+                    setCurrentMicros(jan01Noon);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(3L, cursor.getRecord().getLong(0));
+                    }
+                }
+
+                // Runtime date-range order error must not be swallowed by compile-time folding
+                setCurrentMicros(jan01Noon);
+                final String invertedSql = "SELECT '2026-01-01'::timestamp IN '$today+1d..$today'";
+                try (RecordCursorFactory factory = select(invertedSql)) {
+                    assertRunFails(factory, invertedSql, invertedSql.indexOf("'$today"), RANGE_ORDER_ERROR);
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testConstantLhsDateVariableTickExprParallelAndWindowJoin() throws Exception {
+        // Parallel filters/aggregates (including offerStateTo across cloned worker filters with a
+        // non-thread-safe sibling) and WINDOW JOIN batch deduplication must keep distinct
+        // date-variable TICK expressions independent on both constant and column LHS.
+        final long jan01Noon = MicrosFormatUtils.parseTimestamp("2026-01-01T12:00:00.000000Z");
+        final long jan02Noon = MicrosFormatUtils.parseTimestamp("2026-01-02T12:00:00.000000Z");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 16);
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(
+                    pool,
+                    (engine, compiler, context) -> {
+                        engine.execute("""
+                                CREATE TABLE t AS (
+                                    SELECT (x % 4)::INT k,
+                                           x::INT x,
+                                           CASE WHEN x % 2 = 0 THEN 'alpha' ELSE 'beta' END::STRING s,
+                                           timestamp_sequence('2026-01-01T00:00:00.000000Z', 60_000_000L) ts
+                                    FROM long_sequence(1000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY
+                                """, context);
+                        engine.execute("""
+                                CREATE TABLE a AS (
+                                    SELECT timestamp_sequence('2026-01-01T00:00:00.000000Z', 3_600_000_000L) ts
+                                    FROM long_sequence(2)
+                                ) TIMESTAMP(ts) PARTITION BY DAY
+                                """, context);
+                        engine.execute("""
+                                CREATE TABLE b AS (
+                                    SELECT timestamp_sequence('2026-01-01T00:00:00.000000Z', 3_600_000_000L) ts
+                                    FROM long_sequence(2)
+                                ) TIMESTAMP(ts) PARTITION BY DAY
+                                """, context);
+                        setCurrentMicros(jan01Noon);
+                        try {
+                            context.initNow();
+                            assertQuery("SELECT count() FROM t WHERE '2026-01-01'::timestamp IN '$today'")
+                                    .withEngine(engine).withContext(context).noLeakCheck().noRandomAccess().expectSize().returns("count\n1000\n");
+                            assertQuery("SELECT count() FROM t WHERE x > 100 AND '2026-01-01'::timestamp IN '$today'")
+                                    .withEngine(engine).withContext(context).noLeakCheck().noRandomAccess().expectSize().returns("count\n900\n");
+                            assertQuery("SELECT k, sum(CASE WHEN '2026-01-01'::timestamp IN '$today' THEN 1 ELSE 0 END) s FROM t GROUP BY k ORDER BY k")
+                                    .withEngine(engine).withContext(context).noLeakCheck().expectSize().returns("k\ts\n0\t250\n1\t250\n2\t250\n3\t250\n");
+                            assertQuery("SELECT k, mode('2026-01-01'::timestamp IN '$today') m FROM t GROUP BY k ORDER BY k")
+                                    .withEngine(engine).withContext(context).noLeakCheck().expectSize().returns("k\tm\n0\ttrue\n1\ttrue\n2\ttrue\n3\ttrue\n");
+                            assertQuery("SELECT a.k, count() FROM t a JOIN t b ON a.k = b.k WHERE '2026-01-01'::timestamp IN '$today' GROUP BY a.k ORDER BY a.k")
+                                    .withEngine(engine).withContext(context).noLeakCheck().expectSize().returns("k\tcount\n0\t62500\n1\t62500\n2\t62500\n3\t62500\n");
+
+                            // Compound parallel filter with non-thread-safe regex sibling + offerStateTo across day changes
+                            try (RecordCursorFactory factory = compiler.compile(
+                                    "SELECT count() FROM t WHERE s ~ '^a.*' AND '2026-01-01'::timestamp IN '$today'",
+                                    context
+                            ).getRecordCursorFactory()) {
+                                setCurrentMicros(jan01Noon);
+                                context.initNow();
+                                long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                try (RecordCursor cursor = factory.getCursor(context)) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertEquals(500L, cursor.getRecord().getLong(0));
+                                }
+                                Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+
+                                setCurrentMicros(jan02Noon);
+                                context.initNow();
+                                evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                try (RecordCursor cursor = factory.getCursor(context)) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertEquals(0L, cursor.getRecord().getLong(0));
+                                }
+                                Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+
+                                setCurrentMicros(jan01Noon);
+                                context.initNow();
+                                evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                                try (RecordCursor cursor = factory.getCursor(context)) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertEquals(500L, cursor.getRecord().getLong(0));
+                                }
+                                Assert.assertEquals(1, CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore);
+                            }
+
+                            // Distinct TICK expressions over the same LHS must not be deduplicated in WINDOW JOIN
+                            final String expectedWj = """
+                                    ts\tf1\tf2
+                                    2026-01-01T00:00:00.000000Z\ttrue\tfalse
+                                    2026-01-01T01:00:00.000000Z\ttrue\tfalse
+                                    """;
+                            assertQuery("SELECT a.ts, first('2026-01-01'::timestamp IN '$today') f1, first('2026-01-01'::timestamp IN '$yesterday') f2 "
+                                    + "FROM a WINDOW JOIN b RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING")
+                                    .withEngine(engine).withContext(context).noLeakCheck().timestamp("ts").noRandomAccess().returns(expectedWj);
+                            assertQuery("SELECT a.ts, first(b.ts IN '$today') f1, first(b.ts IN '$yesterday') f2 "
+                                    + "FROM a WINDOW JOIN b RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING")
+                                    .withEngine(engine).withContext(context).noLeakCheck().timestamp("ts").noRandomAccess().returns(expectedWj);
+                        } finally {
+                            setCurrentMicros(-1);
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
+        });
+    }
+
+    @Test
     public void testDateListElementWithTimeListAndListTimeFailsAsLiteralAndAsBindVariable() throws Exception {
         // a month element with a time list of its own, in a date list with a time part: the literal
         // selected 10:00 of every day in January
