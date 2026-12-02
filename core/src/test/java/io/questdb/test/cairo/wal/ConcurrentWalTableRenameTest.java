@@ -37,6 +37,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
@@ -253,6 +254,47 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRenameAwayBetweenBindAndGenerationReportsMissingTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            for (boolean isView : new boolean[]{false, true}) {
+                final String sql = isView ? "CREATE VIEW v AS (" + QUERY + ')' : QUERY;
+                final int[] steps = {0};
+                try (
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        GenerationStepContext context = new GenerationStepContext(engine)
+                ) {
+                    context.setStep(() -> {
+                        if (steps[0]++ == 0) {
+                            try {
+                                execute("RENAME TABLE t1 TO t1_moved");
+                            } catch (SqlException e) {
+                                throw new RuntimeException(e);
+                            }
+                        }
+                    });
+                    try {
+                        if (isView) {
+                            execute(sql, context);
+                        } else {
+                            Misc.free(compiler.compile(sql, context).getRecordCursorFactory());
+                        }
+                        Assert.fail("expected the statement to find no table t1: " + sql);
+                    } catch (SqlException e) {
+                        Assert.assertEquals(sql, sql.indexOf("FROM t1") + "FROM ".length(), e.getPosition());
+                        TestUtils.assertEquals("table does not exist [table=t1]", e.getFlyweightMessage());
+                    }
+                    Assert.assertTrue(steps[0] > 0);
+                }
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                Assert.assertNull(engine.getTableTokenIfExists("v"));
+                execute("RENAME TABLE t1_moved TO t1");
+                assertSelect(QUERY, sqlExecutionContext);
+            }
+        });
+    }
+
+    @Test
     public void testSelectRecoversAfterSingleRename() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -372,6 +414,7 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
     }
 
     private static final class RenamingExecutionContext extends SqlExecutionContextImpl {
+        private boolean isBindingResolved;
         private int remainingRenames;
         private int renameCount;
         private int tableResolutionCount;
@@ -383,10 +426,14 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
         }
 
         @Override
-        public TableToken getTableToken(CharSequence tableName) {
-            // Optimisation uses getTableTokenIfExists; generation resolves getTableToken.
-            // Swap real tables at that boundary rather than depending on thread scheduling.
+        public TableToken getTableTokenIfExists(CharSequence tableName) {
+            // Binding, then generation, resolve t1 once each per compile. Swap real tables at generation's
+            // resolution rather than depending on thread scheduling, and count generation's resolutions.
             if (Chars.equals("t1", tableName)) {
+                isBindingResolved = !isBindingResolved;
+                if (isBindingResolved) {
+                    return super.getTableTokenIfExists(tableName);
+                }
                 tableResolutionCount++;
                 if (remainingRenames > 0) {
                     remainingRenames--;
@@ -400,7 +447,7 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
                     renameCount++;
                 }
             }
-            return super.getTableToken(tableName);
+            return super.getTableTokenIfExists(tableName);
         }
     }
 }

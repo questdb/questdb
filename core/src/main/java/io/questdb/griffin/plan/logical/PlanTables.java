@@ -106,9 +106,9 @@ public final class PlanTables implements Mutable {
     /**
      * Re-reads the access facts of every table the plan reads at its latest transaction, or at the one the execution
      * context pins, before the plan is generated, and rejects the plan when a table's metadata changed since binding
-     * read it, or when another table took its name, so the compiler binds it again. A table only a sub-query whose
-     * values binding keeps read, such as a PIVOT IN sub-query, is read no more: the sub-query ran, and the plan holds
-     * its values.
+     * read it, or when another table or no table holds its name, so the compiler binds it again. A table only a
+     * sub-query whose values binding keeps read, such as a PIVOT IN sub-query, is read no more: the sub-query ran, and
+     * the plan holds its values.
      */
     public void refresh(SqlExecutionContext executionContext) throws SqlException {
         for (int i = 0; i < tableCount; i++) {
@@ -118,15 +118,18 @@ public final class PlanTables implements Mutable {
             }
             final TableToken boundToken = table.getTableToken();
             // A table that took the name of the bound one, even at the same metadata version, has columns the plan
-            // does not know of. A table renamed later stays the bound table: its factories keep the bound token, so
-            // the cursor rejects the moved name.
-            final TableToken nameToken = executionContext.getTableToken(boundToken.getTableName());
+            // does not know of, and a name no table holds any more names nothing the plan can read: binding again
+            // finds what the name names now, and reports a missing table at its position in the statement. A table
+            // renamed later stays the bound table: its factories keep the bound token, so the cursor rejects the
+            // moved name.
+            final TableToken nameToken = executionContext.getTableTokenIfExists(boundToken.getTableName());
+            if (nameToken == null) {
+                throw TableReferenceOutOfDateException.of(boundToken);
+            }
             if (nameToken.getTableId() != boundToken.getTableId()) {
                 throw TableReferenceOutOfDateException.ofReplacedTable(nameToken, boundToken.getTableId(), nameToken.getTableId());
             }
-            final TableToken currentToken = executionContext.getCairoEngine().getUpdatedTableToken(boundToken);
-            try (TableReader reader = getReader(currentToken != null ? currentToken : boundToken, table.getMetadataVersion(),
-                    table.getPosition(), executionContext)) {
+            try (TableReader reader = getReader(nameToken, table.getMetadataVersion(), table.getPosition(), executionContext)) {
                 table.readFacts(reader);
             }
         }
