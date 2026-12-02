@@ -283,6 +283,16 @@ final class ColumnReads implements Mutable {
      * input columns each plan reads to compute the columns it holds that are read: whether the source yields the same
      * rows for the read when the generator builds it again depends on those alone, see {@link LogicalPlans#isRereadable}.
      */
+    /**
+     * Collects into {@code readColumnIds} every column the plan reads: its output columns and, under them, the input
+     * columns each plan reads to compute the columns it holds that are read.
+     */
+    void ofPlan(LogicalPlan root, IntHashSet readColumnIds) {
+        of(root, readColumnIds);
+        root.walkTopDown(inputReads);
+        this.readColumnIds = null;
+    }
+
     void ofSourceRead(SourceReadPlan read, IntHashSet readColumnIds) {
         clear();
         this.readColumnIds = readColumnIds;

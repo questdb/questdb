@@ -46,7 +46,9 @@ import io.questdb.std.IntIntHashMap;
  * after filter placement, so the copy holds the filters placement moved into the source, and places the filter
  * placement left over a read into the copy, see {@link FilterPushdown#pushIntoInlinedRead}. It decides every read
  * before it replaces any: a read whose source holds a source read stays, since a copy of a source copies the copies in
- * it, which would double the plan at each nested LATERAL join.
+ * it, which would double the plan at each nested LATERAL join, unless no copy of the source's rows can hold a column
+ * the query reads, see {@link PlanToFactoryRules#copyRejectedColumn}: the generator could neither build the source
+ * again for the read nor share a copy of its rows, so the read takes a copy of the source's plan.
  */
 final class SourceReadInlining implements OptimiserPass {
     private final OptimiserContext context;
@@ -54,6 +56,8 @@ final class SourceReadInlining implements OptimiserPass {
     private final FilterPushdown filterPushdown;
     private final ColumnReads columnReads = new ColumnReads();
     private final BoolList inlinedReads = new BoolList();
+    private final IntHashSet queryReadColumnIds = new IntHashSet();
+    private final ColumnReads queryReads = new ColumnReads();
     private final IntHashSet readColumnIds = new IntHashSet();
     private final PlanNodePools planNodes;
     private boolean isParallelGroupByEnabled;
@@ -74,6 +78,7 @@ final class SourceReadInlining implements OptimiserPass {
         }
         isParallelGroupByEnabled = context.getExecutionContext().isParallelGroupByEnabled();
         inlinedReads.clear();
+        queryReads.ofPlan(plan, queryReadColumnIds);
         decideReads(plan);
         readIndex = 0;
         inlineReads(plan);
@@ -84,6 +89,7 @@ final class SourceReadInlining implements OptimiserPass {
     public void clear() {
         copier.clear();
         inlinedReads.clear();
+        queryReadColumnIds.clear();
         lastInlined = null;
         readIndex = 0;
     }
@@ -150,13 +156,17 @@ final class SourceReadInlining implements OptimiserPass {
      * Whether no GROUP BY of the read's source may serve the read a shared cursor, see
      * {@link LogicalPlans#sharedReadTarget} and {@link PlanToFactoryRules#mayServeSharedCursors}, and the generator
      * would build the source again for the read, judged by the columns the read reads, see
-     * {@link LogicalPlans#isRereadable}.
+     * {@link LogicalPlans#isRereadable}; or the generator may not build the source again, see
+     * {@link LogicalPlans#isRebuildableForSourceRead}, and no copy of its rows holds a column the query reads.
      */
     private boolean isInlinable(SourceReadPlan read) {
         final LogicalPlan source = read.getTarget();
         final AggregatePlan target = LogicalPlans.sharedReadTarget(source);
         if (target != null && PlanToFactoryRules.mayServeSharedCursors(target)) {
             return false;
+        }
+        if (!LogicalPlans.isRebuildableForSourceRead(source)) {
+            return PlanToFactoryRules.copyRejectedColumn(source, queryReadColumnIds) >= 0;
         }
         columnReads.ofSourceRead(read, readColumnIds);
         return LogicalPlans.isRereadable(source, isParallelGroupByEnabled, readColumnIds);

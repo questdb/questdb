@@ -727,11 +727,29 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("RecordAsAField")
                     .returns(expected.toString());
-            // the domain of l0 shares the rows of the GROUP BY g, so the generator builds o only once, and no copy of
-            // its rows holds r
-            final String nested = "SELECT o.x, o.r, o.c0, l.c FROM (SELECT g.x, pg_catalog.pg_class() r, l0.c c0 FROM (SELECT x, count() n FROM t GROUP BY x) g"
-                    + " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > g.x) l0) o JOIN LATERAL (SELECT count() c FROM u WHERE u.x > o.x) l";
-            assertException(nested, nested.indexOf("pg_catalog"), "cannot share rows with a RECORD column [column=r]");
+            // the domain of l0 shares the rows of the GROUP BY g, or of a copy of the rows of g, which the random call
+            // keeps from being computed again, so the generator builds o only once; no copy of its rows holds r, so the
+            // domain of l copies the plan of o, and l0 counts the same rows of u as l; o keeps the order of g
+            final String lateral = " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > g.x) l0) o JOIN LATERAL (SELECT count() c FROM u WHERE u.x > o.x) l";
+            for (String g : new String[]{"(SELECT x, count() n FROM t GROUP BY x)", "(SELECT x + rnd_int(0, 1, 0) * 0 x FROM t)"}) {
+                final StringBuilder nestedExpected = new StringBuilder("x\tr\tc0\tc\n");
+                try (
+                        RecordCursorFactory factory = select("SELECT x FROM " + g, sqlExecutionContext);
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    while (cursor.hasNext()) {
+                        final long x = cursor.getRecord().getLong(0);
+                        for (long i = 0; i < classCount; i++) {
+                            nestedExpected.append(x).append("\t\t").append(counts[(int) x - 1]).append('\t').append(counts[(int) x - 1]).append('\n');
+                        }
+                    }
+                }
+                assertQuery("SELECT o.x, o.r, o.c0, l.c FROM (SELECT g.x, pg_catalog.pg_class() r, l0.c c0 FROM " + g + " g" + lateral)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("RecordAsAField")
+                        .returns(nestedExpected.toString());
+            }
         });
     }
 

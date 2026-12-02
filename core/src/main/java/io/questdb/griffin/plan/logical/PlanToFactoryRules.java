@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunctionConstructor;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.NumericException;
@@ -101,10 +102,18 @@ public final class PlanToFactoryRules {
      * {@link #isInputRowCopied}, reads only an input whose columns a copy carries.
      */
     public static int copyRejectedColumn(LogicalPlan plan) {
+        return copyRejectedColumn(plan, null);
+    }
+
+    /**
+     * As {@link #copyRejectedColumn(LogicalPlan)}, among the columns {@code readColumnIds} holds; every column when it
+     * is null.
+     */
+    public static int copyRejectedColumn(LogicalPlan plan, @Nullable IntHashSet readColumnIds) {
         final OutputSchema schema = plan.getOutput();
         final boolean isEmpty = PhysicalProperties.isKnownEmpty(plan);
         for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
-            if (!isCopyCarried(schema.getColumnType(i), isEmpty)) {
+            if ((readColumnIds == null || readColumnIds.contains(schema.getColumnId(i))) && !isCopyCarried(schema.getColumnType(i), isEmpty)) {
                 return i;
             }
         }
