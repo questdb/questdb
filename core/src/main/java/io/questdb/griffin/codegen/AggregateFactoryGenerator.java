@@ -891,7 +891,8 @@ public final class AggregateFactoryGenerator {
             if (entry < 0) {
                 throw new IllegalStateException("source read precedes its source");
             }
-            base = frame.shareSourceCursor(entry, read.getSource().getBindingAlias());
+            final RecordCursorFactory emptied = frame.emptiedSource(entry);
+            base = emptied != null ? emptied : frame.shareSourceCursor(entry, read.getSource().getBindingAlias());
         }
         return selectPaired(base, source.getOutput(), read.getOutput(), read.getSourceColumnIds());
     }

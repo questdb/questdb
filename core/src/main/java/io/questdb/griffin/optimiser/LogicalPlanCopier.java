@@ -42,6 +42,7 @@ import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanFactRecorder;
@@ -481,6 +482,67 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             PlanVerifier.verifyCopy(plan, copy, sourceFacts, copiedFacts);
         }
         return copy;
+    }
+
+    /**
+     * Copies the join as {@link #copy} does, but reads the rows of each input {@code readInputs} holds through a source
+     * read of the input, which pairs a column of its own with each output column of the input, instead of copying the
+     * input's plan, see {@link SourceReadPlan}.
+     */
+    JoinPlan copyReadingInputs(JoinPlan join, ObjList<JoinInput> readInputs) {
+        columnIds.clear();
+        clearCopies();
+        if (sourceFacts != null) {
+            sourceFacts.rename(columnIds);
+        }
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final LogicalPlan input = inputs.getQuick(i).getInput();
+            if (input != null) {
+                if (readInputs.indexOf(inputs.getQuick(i)) > -1) {
+                    assignColumnIds(input.getOutput());
+                } else {
+                    input.walkBottomUp(nodeColumnIds);
+                }
+            }
+        }
+        assignNodeColumnIds(join);
+        final JoinPlan copy = (JoinPlan) cloneNode(join);
+        remap(copy, columnIds);
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final JoinInput input = inputs.getQuick(i);
+            final LogicalPlan plan = input.getInput();
+            if (plan == null) {
+                continue;
+            }
+            copy.getInputs().getQuick(i).setInput(readInputs.indexOf(input) > -1 ? readInput(input) : copyTree(plan));
+        }
+        copy.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(copy, copy.getOrderedInputs().size()));
+        shareCopiedSources();
+        if (sourceFacts != null) {
+            for (int i = 0, n = inputs.size(); i < n; i++) {
+                final JoinInput input = inputs.getQuick(i);
+                if (input.getInput() != null && readInputs.indexOf(input) < 0) {
+                    PlanVerifier.verifyCopy(input.getInput(), copy.getInputs().getQuick(i).getInput(), sourceFacts, copiedFacts);
+                }
+            }
+        }
+        return copy;
+    }
+
+    /**
+     * A source read of every output column of the input, under the ids {@link #copyReadingInputs} gave them.
+     */
+    private SourceReadPlan readInput(JoinInput input) {
+        final SourceReadPlan read = planNodes.sourceReads.next().of(input, input.getPosition());
+        final OutputSchema output = input.getInput().getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int columnId = output.getColumnId(i);
+            read.getOutput().add(remapColumnId(columnId, columnIds), output.getColumnName(i), output.getColumnType(i), output.isVisible(i));
+            read.getSourceColumnIds().add(columnId);
+        }
+        planNodes.recordSharedSource();
+        return read;
     }
 
     /**

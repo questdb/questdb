@@ -1470,9 +1470,30 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining(" ".repeat(8) + "Materialize\n", " ".repeat(44) + "(Shared)\n" + " ".repeat(46) + "source: m\n")
                     .returns(rows);
+            // the domain reads columns of m and z, so it reads the join of both, and it reads m, which holds a
+            // LATERAL join, through a shared read instead of a copy
             assertQuery("SELECT m.id, m.v, l2.w FROM " + m + " CROSS JOIN z JOIN LATERAL (SELECT count() w FROM c WHERE c.x = m.x AND c.id > m.v + z.k) l2 ORDER BY 1, 2, 3")
                     .noLeakCheck()
+                    .withPlanContaining(" ".repeat(48) + "(Shared)\n" + " ".repeat(50) + "source: m\n")
+                    .returns(rows);
+            // an ASOF step keeps the domain from reading the inputs of the join, so it copies m, the shared domain
+            // read of m included
+            execute("CREATE TABLE ot (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE zt (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ot VALUES (1, 1, '2024-01-01'), (2, 2, '2024-01-02'), (3, 3, '2024-01-03')");
+            execute("INSERT INTO zt VALUES (0, '2024-01-01')");
+            final String mt = """
+                    (
+                        SELECT ot.id, ot.x, ot.ts, l.v FROM ot JOIN LATERAL (
+                            SELECT a.id v FROM a WHERE a.x = ot.x AND a.id > ot.id
+                            UNION ALL
+                            SELECT b.id v FROM b WHERE b.x = ot.x AND b.id > ot.id
+                        ) l
+                    ) m""";
+            assertQuery("SELECT m.id, m.v, l2.w FROM " + mt + " ASOF JOIN zt JOIN LATERAL (SELECT count() w FROM c WHERE c.x = m.x AND c.id > m.v + zt.k) l2 ORDER BY 1, 2, 3")
+                    .noLeakCheck()
                     .withPlanContaining(" ".repeat(76) + "SelectedRecord\n" + " ".repeat(80) + "(Shared)")
+                    .withPlanNotContaining("source: m")
                     .returns(rows);
         });
     }

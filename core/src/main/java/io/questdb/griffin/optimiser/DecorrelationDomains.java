@@ -36,8 +36,10 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
+import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -60,6 +62,8 @@ final class DecorrelationDomains implements Mutable {
     private final IntList operationOuterIds = new IntList();
     private final PlanNodePools planNodes;
     private final ObjList<Producer> producers = new ObjList<>();
+    private final ObjList<JoinInput> readInputs = new ObjList<>();
+    private final PlanVisitor nestedLaterals = plan -> plan instanceof JoinPlan join && holdsDecorrelatedStep(join) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private JoinInput domainStep;
     private int operationOuterBase;
     private int producerCount;
@@ -86,6 +90,7 @@ final class DecorrelationDomains implements Mutable {
     public void clear() {
         domainOuterIds.clear();
         operationOuterIds.clear();
+        readInputs.clear();
         operationOuterBase = 0;
         domainStep = null;
         beginStep();
@@ -112,6 +117,32 @@ final class DecorrelationDomains implements Mutable {
         final BoundExpression moved = domainStep.getPostJoinFilter();
         domainStep.setPostJoinFilter(moved == null ? conjunct : context.getRewriter().combineConjunction(moved, conjunct, conjunct.getPosition()));
         return false;
+    }
+
+    /**
+     * A copy of the master prefix that reads through a source read, see {@link SourceReadPlan}, each input that is a
+     * decorrelated step or holds one, as an input with a nested LATERAL join does: a copy of such an input would copy
+     * the domains and copies in it, which doubles the plan at each nesting level. A source read needs its source
+     * ordered before the step that holds the read; an input that is not copies. A prefix with a step that matches rows
+     * by designated timestamp copies every input, since a source read keeps no timestamp order.
+     */
+    private JoinPlan copyPrefix(JoinPlan prefix) {
+        readInputs.clear();
+        final ObjList<JoinInput> inputs = prefix.getInputs();
+        final ObjList<JoinInput> ordered = ctx.master().getOrderedInputs();
+        final int stepOrder = ordered.indexOf(ctx.step());
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final JoinInput input = inputs.getQuick(i);
+            if (input.getJoinType().isTemporal()) {
+                readInputs.clear();
+                break;
+            }
+            if (input.getInput() != null && ordered.indexOf(input) < stepOrder
+                    && (isDecorrelated(input) || !input.getInput().walkTopDown(nestedLaterals))) {
+                readInputs.add(input);
+            }
+        }
+        return ctx.copyReadingInputs(prefix, readInputs);
     }
 
     /**
@@ -148,7 +179,7 @@ final class DecorrelationDomains implements Mutable {
      */
     private AggregatePlan produce(int source, int position) {
         final JoinPlan prefix = source < 0 ? prefix(-source, position) : null;
-        final LogicalPlan input = prefix != null ? ctx.copy(prefix) : readSource(ctx.master().getInputs().getQuick(source), position);
+        final LogicalPlan input = prefix != null ? copyPrefix(prefix) : readSource(ctx.master().getInputs().getQuick(source), position);
         final AggregatePlan domain = planNodes.aggregates.next().of(input, position);
         domain.setExplicitGrouping(true);
         final OutputSchema inputOutput = input.getOutput();
@@ -367,6 +398,16 @@ final class DecorrelationDomains implements Mutable {
         join.getOrderedInputs().insert(orderedIndex, 1, step);
         join.addMissingInputColumns();
         return step;
+    }
+
+    private boolean holdsDecorrelatedStep(JoinPlan join) {
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            if (isDecorrelated(inputs.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     boolean isDecorrelated(JoinInput step) {
