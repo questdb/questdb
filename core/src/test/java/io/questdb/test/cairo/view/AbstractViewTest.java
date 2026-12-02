@@ -417,6 +417,7 @@ class AbstractViewTest extends AbstractCairoTest {
     }
 
     static final class DenyBaseTableAndViewSelectSecurityContext extends DenyBaseTableSelectSecurityContext {
+        private final ObjList<String> probedViewNames = new ObjList<>();
         private final ObjList<String> viewNames = new ObjList<>();
         private Runnable onNextViewDenial;
 
@@ -439,9 +440,22 @@ class AbstractViewTest extends AbstractCairoTest {
             }
         }
 
+        @Override
+        public boolean isSelectAuthorized(ViewDefinition viewDefinition) {
+            probedViewNames.add(viewDefinition.getViewToken().getTableName());
+            return super.isSelectAuthorized(viewDefinition);
+        }
+
         // runs the action once, at the next denial of a view, to change the engine while a statement asks for one
         void runOnNextViewDenial(Runnable action) {
             onNextViewDenial = action;
+        }
+
+        // the names of the views isSelectAuthorized() was asked about since the last call, in the order of the asks
+        String takeProbedViewNames() {
+            final String names = probedViewNames.toString();
+            probedViewNames.clear();
+            return names;
         }
     }
 

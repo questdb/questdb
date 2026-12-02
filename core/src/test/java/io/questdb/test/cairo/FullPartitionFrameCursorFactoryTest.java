@@ -119,7 +119,7 @@ public class FullPartitionFrameCursorFactoryTest extends AbstractCairoTest {
                 execute("alter table x convert partition to parquet where timestamp >= 0;");
             }
 
-            try (FullPartitionFrameCursorFactory factory = new FullPartitionFrameCursorFactory(tableToken, 0, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false, false)) {
+            try (FullPartitionFrameCursorFactory factory = new FullPartitionFrameCursorFactory(tableToken, 0, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, false)) {
                 long count = 0;
                 try (PartitionFrameCursor cursor = factory.getCursor(new SqlExecutionContextStub(engine), new IntList(), ORDER_ASC)) {
                     PartitionFrame frame;
@@ -159,7 +159,7 @@ public class FullPartitionFrameCursorFactoryTest extends AbstractCairoTest {
                 metadata = GenericRecordMetadata.copyOf(reader.getMetadata());
             }
             final TableRowCountProbe probe = new TableRowCountProbe();
-            try (FullPartitionFrameCursorFactory factory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false, false)) {
+            try (FullPartitionFrameCursorFactory factory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, false)) {
                 // the view a symbol pattern scan reads the frames through hands the probe on to them
                 new AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory(factory).setRowCountProbe(probe);
                 Assert.assertEquals(-1, probe.getRowCount());

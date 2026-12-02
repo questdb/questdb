@@ -70,6 +70,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
+import io.questdb.cairo.view.ViewRead;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.DecimalUtil;
@@ -2086,14 +2087,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return keyTypeA;
     }
 
-    private static @Nullable String getViewName(ExpressionNode viewExpr) {
-        return Chars.toString(viewExpr != null ? viewExpr.token : null);
-    }
-
-    private static int getViewPosition(ExpressionNode viewExpr) {
-        return viewExpr != null ? viewExpr.position : 0;
-    }
-
     private static boolean hasColumnAlias(ObjList<QueryColumn> columns, CharSequence alias) {
         for (int i = 0, n = columns.size(); i < n; i++) {
             if (Chars.equalsIgnoreCaseNc(alias, columns.getQuick(i).getAlias())) {
@@ -2361,14 +2354,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return that;
     }
 
-    // whether the statement sets an OVERRIDABLE variable of the view a scan reads through, see SqlParser
-    private static boolean isViewReadOverridden(ExpressionNode viewExpr) {
+    // the view a scan reads through, and whether the statement sets an OVERRIDABLE variable of it, see SqlParser
+    private static @Nullable ViewRead viewRead(@Nullable ExpressionNode viewExpr) {
         if (viewExpr == null) {
-            return false;
+            return null;
         }
         // SqlParser.compileViewQuery() stamps the name of every view it expands, and only it names a view of a model
         assert viewExpr.tableFunctionView != null;
-        return viewExpr.tableFunctionView.isReadOverridden();
+        return new ViewRead(Chars.toString(viewExpr.token), viewExpr.position, null, viewExpr.tableFunctionView.isReadOverridden(), null);
     }
 
     /**
@@ -9106,9 +9099,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     intervalModel,
                     LegacyRuntimeArguments.tableDescriptor(reader.getMetadata()),
                     ORDER_DESC,
-                    getViewName(viewExpr),
-                    getViewPosition(viewExpr),
-                    isViewReadOverridden(viewExpr),
+                    viewRead(viewExpr),
                     model.isUpdate()
             );
         } else {
@@ -9117,9 +9108,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     model.getMetadataVersion(),
                     LegacyRuntimeArguments.tableDescriptor(reader.getMetadata()),
                     ORDER_DESC,
-                    getViewName(viewExpr),
-                    getViewPosition(viewExpr),
-                    isViewReadOverridden(viewExpr),
+                    viewRead(viewExpr),
                     model.isUpdate()
             );
         }
@@ -12161,9 +12150,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 intervalModel,
                                                 LegacyRuntimeArguments.tableDescriptor(dfcMeta),
                                                 ORDER_ASC,
-                                                getViewName(viewExpr),
-                                                getViewPosition(viewExpr),
-                                                isViewReadOverridden(viewExpr),
+                                                viewRead(viewExpr),
                                                 tableModel.isUpdate()
                                         );
                                     } else {
@@ -12172,9 +12159,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 tableModel.getMetadataVersion(),
                                                 LegacyRuntimeArguments.tableDescriptor(dfcMeta),
                                                 ORDER_ASC,
-                                                getViewName(viewExpr),
-                                                getViewPosition(viewExpr),
-                                                isViewReadOverridden(viewExpr),
+                                                viewRead(viewExpr),
                                                 tableModel.isUpdate()
                                         );
                                     }
@@ -14663,9 +14648,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         intervalModel,
                         LegacyRuntimeArguments.tableDescriptor(dfcFactoryMeta),
                         order,
-                        getViewName(viewExpr),
-                        getViewPosition(viewExpr),
-                        isViewReadOverridden(viewExpr),
+                        viewRead(viewExpr),
                         model.isUpdate()
                 );
                 intervalHitsOnlyOnePartition = intervalModel.allIntervalsHitOnePartition();
@@ -14675,9 +14658,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         model.getMetadataVersion(),
                         LegacyRuntimeArguments.tableDescriptor(dfcFactoryMeta),
                         order,
-                        getViewName(viewExpr),
-                        getViewPosition(viewExpr),
-                        isViewReadOverridden(viewExpr),
+                        viewRead(viewExpr),
                         model.isUpdate()
                 );
                 intervalHitsOnlyOnePartition = reader.getPartitionedBy() == PartitionBy.NONE;
@@ -15166,9 +15147,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     model.getMetadataVersion(),
                     LegacyRuntimeArguments.tableDescriptor(dfcFactoryMeta),
                     order,
-                    getViewName(viewExpr),
-                    getViewPosition(viewExpr),
-                    isViewReadOverridden(viewExpr),
+                    viewRead(viewExpr),
                     model.isUpdate()
             );
             RowCursorFactory rowCursorFactory = new PageFrameRowCursorFactory(order);
@@ -15206,9 +15185,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 model.getMetadataVersion(),
                                 LegacyRuntimeArguments.tableDescriptor(dfcFactoryMeta),
                                 ORDER_DESC,
-                                getViewName(viewExpr),
-                                getViewPosition(viewExpr),
-                                isViewReadOverridden(viewExpr),
+                                viewRead(viewExpr),
                                 model.isUpdate()
                         ),
                         listColumnFilterA.getColumnIndexFactored(0),
@@ -15228,9 +15205,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 model.getMetadataVersion(),
                                 LegacyRuntimeArguments.tableDescriptor(dfcFactoryMeta),
                                 ORDER_DESC,
-                                getViewName(viewExpr),
-                                getViewPosition(viewExpr),
-                                isViewReadOverridden(viewExpr),
+                                viewRead(viewExpr),
                                 model.isUpdate()
                         ),
                         latestByColumnIndex,
@@ -15258,9 +15233,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             model.getMetadataVersion(),
                             LegacyRuntimeArguments.tableDescriptor(dfcFactoryMeta),
                             ORDER_DESC,
-                            getViewName(viewExpr),
-                            getViewPosition(viewExpr),
-                            isViewReadOverridden(viewExpr),
+                            viewRead(viewExpr),
                             model.isUpdate()
                     ),
                     partitionByColumnIndexes,
@@ -15279,9 +15252,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         model.getMetadataVersion(),
                         LegacyRuntimeArguments.tableDescriptor(dfcFactoryMeta),
                         ORDER_DESC,
-                        getViewName(viewExpr),
-                        getViewPosition(viewExpr),
-                        isViewReadOverridden(viewExpr),
+                        viewRead(viewExpr),
                         model.isUpdate()
                 ),
                 RecordSinkFactory.getInstance(configuration, asm, queryMeta, listColumnFilterA),

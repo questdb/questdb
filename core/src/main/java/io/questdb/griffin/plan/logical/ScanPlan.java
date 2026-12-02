@@ -27,7 +27,7 @@ package io.questdb.griffin.plan.logical;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.TableRowCountProbe;
-import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.view.ViewRead;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -58,8 +58,6 @@ public final class ScanPlan extends LogicalPlan {
     private final IntList indexedColumnIds = new IntList();
     private final ObjList<BoundExpression> indexKeys = new ObjList<>();
     private final LongList joinIntervals = new LongList();
-    // the views below the scan's own view whose columns a read that sets a variable may take, see getOverriddenReadLenders()
-    private final ObjList<String> overriddenReadLenders = new ObjList<>();
     private final IntList referencedColumnIndexes = new IntList();
     private final ObjList<CharSequence> referencedColumnNames = new ObjList<>();
     private final IntList referencedColumnPositions = new IntList();
@@ -80,7 +78,6 @@ public final class ScanPlan extends LogicalPlan {
     private boolean isRewound;
     private boolean isTimestampDropped;
     private boolean isUpdate;
-    private boolean isViewReadOverridden;
     private WindowJoinStep joinIntervalStep;
     private FunctionExpression keyPattern;
     private CursorExpression keySubquery;
@@ -97,9 +94,7 @@ public final class ScanPlan extends LogicalPlan {
     private RowOrder rowOrder = RowOrder.REQUIRED;
     private SortDirection scanDirection = SortDirection.ASCENDING;
     private TableToken tableToken;
-    private ViewDefinition viewDefinition;
-    private String viewName;
-    private int viewPosition = -1;
+    private ViewRead viewRead;
     private FunctionExpression within;
 
     @Override
@@ -120,11 +115,7 @@ public final class ScanPlan extends LogicalPlan {
         nativeTimestampColumnId = -1;
         nativeTimestampType = ColumnType.UNDEFINED;
         tableToken = null;
-        viewDefinition = null;
-        viewName = null;
-        viewPosition = -1;
-        isViewReadOverridden = false;
-        overriddenReadLenders.clear();
+        viewRead = null;
         isExpiringRead = false;
         isUpdate = false;
         isSequencedUpdate = false;
@@ -452,19 +443,11 @@ public final class ScanPlan extends LogicalPlan {
     }
 
     /**
-     * The definition of the view the scan reads its table through, as the parser expanded it, or null for a scan that
-     * reads its table directly.
+     * The read of the table through the view the scan reads it through, or null for a scan that reads its table
+     * directly, see {@link #setViewRead}.
      */
-    public ViewDefinition getViewDefinition() {
-        return viewDefinition;
-    }
-
-    public String getViewName() {
-        return viewName;
-    }
-
-    public int getViewPosition() {
-        return viewPosition;
+    public ViewRead getViewRead() {
+        return viewRead;
     }
 
     /**
@@ -598,25 +581,6 @@ public final class ScanPlan extends LogicalPlan {
      */
     public boolean isUpdate() {
         return isUpdate;
-    }
-
-    /**
-     * Whether a value reaches an OVERRIDABLE variable of the view the scan reads its table through, or of a view it
-     * reads, see {@link #setView}.
-     */
-    public boolean isViewReadOverridden() {
-        return isViewReadOverridden;
-    }
-
-    /**
-     * The views between the view the scan reads its table through and the table, outermost first, whose columns a read
-     * that sets an OVERRIDABLE variable takes besides those of the scan's own view: each lends such a read the columns
-     * it lends every read when the principal may read that view, see {@code ViewGraph.removeLentColumns()}, unless the
-     * read sets a variable that the body of a view around it reads, whose value can read any column of it. Empty for a
-     * read that sets none.
-     */
-    public ObjList<String> getOverriddenReadLenders() {
-        return overriddenReadLenders;
     }
 
     /**
@@ -790,16 +754,11 @@ public final class ScanPlan extends LogicalPlan {
     }
 
     /**
-     * Records the view the scan reads its table through: its name and position in the statement, the definition the
-     * parser expanded it from, and whether a value reaches an OVERRIDABLE variable of the view or of a view it reads,
-     * see {@link io.questdb.griffin.SqlExecutionContext.TableFunctionView#isReadOverridden()}, which leaves the scan
-     * only the columns the view lends to every read, see {@link io.questdb.cairo.view.ViewGraph#collectLentColumns}.
+     * Records the read of the table through the view the scan reads it through, which the binder builds once for the
+     * scan, and the copies of the scan and the frames of its cursor share, see {@link ViewRead}.
      */
-    public void setView(String viewName, int viewPosition, ViewDefinition viewDefinition, boolean isViewReadOverridden) {
-        this.viewName = viewName;
-        this.viewPosition = viewPosition;
-        this.viewDefinition = viewDefinition;
-        this.isViewReadOverridden = isViewReadOverridden;
+    public void setViewRead(ViewRead viewRead) {
+        this.viewRead = viewRead;
     }
 
     public void setWithin(FunctionExpression within) {
@@ -842,10 +801,7 @@ public final class ScanPlan extends LogicalPlan {
         visitor.facts("staticIntervals", staticIntervals);
         visitor.fact("tableToken", tableToken);
         visitor.fact("isExpiringRead", isExpiringRead);
-        visitor.fact("viewName", viewName);
-        visitor.fact("viewPosition", viewPosition);
-        visitor.fact("isViewReadOverridden", isViewReadOverridden);
-        visitor.fact("overriddenReadLenders", overriddenReadLenders.toString());
+        visitor.fact("viewRead", viewRead);
     }
 
     @Override

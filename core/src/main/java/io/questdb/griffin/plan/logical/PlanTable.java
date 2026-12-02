@@ -53,7 +53,6 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     private boolean hasConvertedColumns;
     private boolean hasParquetConvertedColumns;
     private boolean hasParquetPartitions;
-    private boolean isEveryColumnRead;
     private boolean isReadByPlan;
     private long metadataVersion;
     private int partitionBy;
@@ -69,7 +68,6 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         columnCount = 0;
         columnIndexes.clear();
         descriptor = null;
-        isEveryColumnRead = false;
         isReadByPlan = false;
         tableToken = null;
     }
@@ -188,28 +186,11 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     }
 
     /**
-     * Whether the statement reads every column of the table, whatever columns it has, see
-     * {@link #markEveryColumnRead()}.
-     */
-    public boolean isEveryColumnRead() {
-        return isEveryColumnRead;
-    }
-
-    /**
      * Whether a scan of the statement's plan reads the table, rather than only a sub-query whose values binding keeps,
      * such as a PIVOT IN sub-query, which ran before the plan was optimised, see {@link #markReadByPlan()}.
      */
     public boolean isReadByPlan() {
         return isReadByPlan;
-    }
-
-    /**
-     * Records that a wildcard of the statement selects every column of the table, and that the statement keeps every
-     * column it selects, so a view lends every column of the table to its readers, a column the table gains later
-     * included.
-     */
-    public void markEveryColumnRead() {
-        isEveryColumnRead = true;
     }
 
     /**
@@ -230,7 +211,6 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     void of(TableToken tableToken, int position, TableReader reader) {
         this.tableToken = tableToken;
         this.position = position;
-        isEveryColumnRead = false;
         isReadByPlan = false;
         descriptor = null;
         final TableReaderMetadata readerMetadata = reader.getMetadata();

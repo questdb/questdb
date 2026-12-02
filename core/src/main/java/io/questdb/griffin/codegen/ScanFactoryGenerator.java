@@ -750,20 +750,11 @@ final class ScanFactoryGenerator {
 
     static PartitionFrameCursorFactory newFrames(ScanPlan scan, RuntimeIntrinsicIntervalModel intervalModel,
                                                  TableDescriptor descriptor, int order) {
-        final PartitionFrameCursorFactory frames;
-        if (intervalModel == null) {
-            final FullPartitionFrameCursorFactory fullFrames = new FullPartitionFrameCursorFactory(scan.getTableToken(),
-                    scan.getMetadataVersion(), descriptor, order, scan.getViewName(), scan.getViewPosition(),
-                    scan.isViewReadOverridden(), scan.isUpdate());
-            fullFrames.setOverriddenReadLenders(scan.getOverriddenReadLenders());
-            frames = fullFrames;
-        } else {
-            final IntervalPartitionFrameCursorFactory intervalFrames = new IntervalPartitionFrameCursorFactory(scan.getTableToken(),
-                    scan.getMetadataVersion(), intervalModel, descriptor, order, scan.getViewName(), scan.getViewPosition(),
-                    scan.isViewReadOverridden(), scan.isUpdate());
-            intervalFrames.setOverriddenReadLenders(scan.getOverriddenReadLenders());
-            frames = intervalFrames;
-        }
+        final PartitionFrameCursorFactory frames = intervalModel == null
+                ? new FullPartitionFrameCursorFactory(scan.getTableToken(), scan.getMetadataVersion(), descriptor, order,
+                scan.getViewRead(), scan.isUpdate())
+                : new IntervalPartitionFrameCursorFactory(scan.getTableToken(), scan.getMetadataVersion(), intervalModel,
+                descriptor, order, scan.getViewRead(), scan.isUpdate());
         try {
             frames.setAuthorizedColumnIndexes(scan.getAuthorizedColumnIndexes());
             frames.setRowCountProbe(scan.getRowCountProbe());

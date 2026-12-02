@@ -503,9 +503,9 @@ public final class LogicalPlanPrinter {
         sink.put("Scan\n");
         attribute(depth, "table");
         sink.put(scan.getTableToken().getTableName()).put('\n');
-        if (scan.getViewName() != null) {
+        if (scan.getViewRead() != null) {
             attribute(depth, "view");
-            sink.put(scan.getViewName()).put('\n');
+            sink.put(scan.getViewRead().getName()).put('\n');
         }
         attribute(depth, "columns");
         outputNames(scan.getOutput());

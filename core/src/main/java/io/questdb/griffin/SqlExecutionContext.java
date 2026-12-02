@@ -796,9 +796,10 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      *                            its table through the view then takes only the columns the view lends to every read,
      *                            those its dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX},
      *                            and those the views below it that the value reaches lend every read, of the views the
-     *                            principal may read, see {@link io.questdb.cairo.view.ViewGraph#removeLentColumns}
+     *                            principal may read, see {@link io.questdb.cairo.TableReadAuthorizer}
      * @param isOwnReadOverridden whether such a value reaches a variable the body of the view itself reads, so no view
-     *                            below it lends its columns to the read, see {@code ScanPlan.getOverriddenReadLenders()}
+     *                            below it lends its columns to the read, see
+     *                            {@link io.questdb.cairo.view.ViewRead#getLenders()}
      */
     record TableFunctionView(ViewDefinition definition, boolean isReadOverridden, boolean isOwnReadOverridden) {
 

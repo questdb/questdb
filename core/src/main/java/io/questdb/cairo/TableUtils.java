@@ -1593,7 +1593,7 @@ public final class TableUtils {
         if (viewDefinition == null) {
             throw SqlException.viewDoesNotExist(viewNameExpr.position, viewNameExpr.token);
         }
-        // no scan reads through a view name the parser did not stamp, see SqlCodeGenerator.isViewReadOverridden()
+        // no scan reads through a view name the parser did not stamp, see SqlBinder.bindScan()
         return new SqlExecutionContext.TableFunctionView(viewDefinition, false);
     }
 

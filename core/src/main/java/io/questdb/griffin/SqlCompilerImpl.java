@@ -49,6 +49,7 @@ import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableNameRegistry;
+import io.questdb.cairo.TableReadAuthorizer;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -127,10 +128,12 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
+import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
+import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.Subquery;
-import io.questdb.griffin.plan.logical.ViewReads;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -264,14 +267,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private final PostOrderTreeTraversalAlgo traversalAlgo = new PostOrderTreeTraversalAlgo();
     private final UpdateTarget updateTarget;
     private final VacuumColumnVersions vacuumColumnVersions;
-    // the dependencies of a view, from the plan of its SELECT, see collectViewDependencies()
-    private final ViewReads viewReads = new ViewReads();
+    // the names of the columns of a scan of the SELECT of a view definition, see authorizeViewDefinitionReads()
+    private final ObjList<CharSequence> viewDefinitionColumnNames = new ObjList<>();
+    // the scans of a query level of the SELECT of a view definition, see authorizeViewDefinitionReads()
+    private final ObjList<ScanPlan> viewDefinitionScans = new ObjList<>();
+    private final PlanVisitor viewDefinitionScanCollector = plan -> {
+        if (plan instanceof ScanPlan scan) {
+            viewDefinitionScans.add(scan);
+        }
+        return TreeWalk.CONTINUE;
+    };
     protected CharSequence sqlText;
     private boolean closed = false;
     private boolean isCompiledByLegacyPlanner;
-    // whether the statement compiles the SELECT of a view, whose bound plan binding reads for the tables the view
-    // reads every column of, see bindQuery()
-    private boolean isViewDefinitionCompile;
     // True when the wildcard of the last materialized view query parsed by compileMatViewQuery() is one the
     // parser added to a query written without SELECT, such as `base WHERE v > 0`.
     private boolean isMatViewWildcardArtificial;
@@ -823,11 +831,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     /**
      * Returns how many nodes of optimised plans the walks that record the columns a view reads have visited over the
      * life of this compiler. Tests check with it that the walks visit each node a bounded number of times, see
-     * {@link ViewReads}.
+     * {@link SqlBinder#getViewDependencyVisitCount()}.
      */
     @TestOnly
     public long getViewDependencyVisitCountForTesting() {
-        return viewReads.getVisitCount();
+        return binder.getViewDependencyVisitCount();
     }
 
     @TestOnly
@@ -1678,6 +1686,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     .put("UPDATE statements that reference another table are not supported for WAL tables [table=")
                     .put(unquote(foreignSource.token))
                     .put("]; the statement is replicated as SQL and re-executed on every node, and the referenced table is not synchronised with this one, so nodes could write different data");
+        }
+    }
+
+    // runs the barrier the tests set, if any, as a view statement is about to generate the plan of its SELECT
+    private static void runViewFactoryGenerationBarrier() {
+        final Runnable barrier = viewFactoryGenerationBarrier;
+        if (barrier != null) {
+            barrier.run();
         }
     }
 
@@ -3229,6 +3245,37 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    /**
+     * Checks that the principal that records a view may read what each scan of a query level of the view's SELECT
+     * reads, as the open of the scan's cursor would, see {@link TableReadAuthorizer}: the view statements open no
+     * cursor of their SELECT, whose open does work in proportion to the data. {@link #optimise} runs it for every
+     * level, the statement and each of its sub-queries, after {@link #authorizeColumnAccess}, which an edition may
+     * override; does nothing for any other statement. A sub-query whose rows binding consumes, see
+     * {@link #compileSubqueryFactory}, needs none: binding opens its cursor.
+     */
+    private void authorizeViewDefinitionReads(SqlExecutionContext executionContext, LogicalPlan root) throws SqlException {
+        if (!binder.isViewDefinitionCompile()) {
+            return;
+        }
+        viewDefinitionScans.clear();
+        try {
+            root.walkTopDown(viewDefinitionScanCollector);
+            for (int i = 0, n = viewDefinitionScans.size(); i < n; i++) {
+                final ScanPlan scan = viewDefinitionScans.getQuick(i);
+                final PlanTable table = planTables.of(scan);
+                final IntList columnIndexes = scan.getAuthorizedColumnIndexes();
+                viewDefinitionColumnNames.clear();
+                for (int j = 0, m = columnIndexes.size(); j < m; j++) {
+                    viewDefinitionColumnNames.add(table.getColumnName(columnIndexes.getQuick(j)));
+                }
+                TableReadAuthorizer.authorizeSelect(executionContext, scan.getTableToken(), scan.getViewRead(), viewDefinitionColumnNames, scan.isUpdate());
+            }
+        } finally {
+            viewDefinitionScans.clear();
+            viewDefinitionColumnNames.clear();
+        }
+    }
+
     private void bindInsertAsSelect(SqlExecutionContext executionContext, InsertModel model) throws SqlException {
         compileQuery(model.getQueryModel(), executionContext);
         final int columnNameListSize = model.getColumnNameList().size();
@@ -3254,9 +3301,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         try {
             root = binder.bind(model, this, executionContext);
             binder.validateKeys(0);
-            if (isViewDefinitionCompile) {
-                binder.markWildcardReads(root);
-            }
+            binder.markWildcardReads(root);
         } catch (SqlException e) {
             nonDeterministicCalls.rejectCreated(functionResolver, executionContext);
             throw e;
@@ -4425,6 +4470,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Armed through generateSelectWithRetries() too: a retry binds the query again, and the calls
                 // recorded have to come from the pass that builds the factory.
                 binder.setBareNoArgCallSink(matViewBareNoArgCallNames, matViewBareNoArgCallPositions);
+            } else {
+                binder.setViewDefinitionCompile(true);
             }
             final QueryModel queryModel;
             final boolean cacheable;
@@ -4445,12 +4492,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         }
                         functionResolver.checkDeferred(executionContext);
                     } else {
-                        isViewDefinitionCompile = true;
-                        try {
-                            bindQuery(queryModel, executionContext);
-                        } finally {
-                            isViewDefinitionCompile = false;
-                        }
+                        bindQuery(queryModel, executionContext);
                     }
                 } catch (SqlException e) {
                     e.setPosition(e.getPosition() + selectTextPosition);
@@ -4468,11 +4510,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 if (createMatViewOp == null) {
                     final CreateViewOperation createViewOp = (CreateViewOperation) op;
                     createViewOp.validateAndUpdateMetadataFromColumns(root.getOutput(), binder.getOutputColumnPositions(root));
-                    collectViewDependencies(createViewOp.getViewDefinition().getDependencies(), executionContext);
-                    final Runnable barrier = viewFactoryGenerationBarrier;
-                    if (barrier != null) {
-                        barrier.run();
-                    }
+                    collectViewDependencies(createViewOp.getViewDefinition().getDependencies());
+                    runViewFactoryGenerationBarrier();
                 }
                 // See compileUsingModel(): read before generation, so a throw here cannot orphan the generated
                 // factory tree, and the read cannot land on a model the retry path has already recycled. Inside
@@ -4518,27 +4557,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 binder.setBareNoArgCallSink(null, null);
                 executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
                 executionContext.popTimestampRequiredFlag();
+            } else {
+                binder.setViewDefinitionCompile(false);
             }
         }
     }
 
     /**
      * Collects into {@code dependencies}, replacing what the map held, the set a view definition records, from the
-     * bound and optimised plan of the view's SELECT, see {@link ViewReads}. The view statements open no cursor of the
-     * plan, whose open would check the principal's permission on what the plan reads, so this checks it by name, see
-     * {@link ViewReads#authorizeOwnReads}.
+     * bound and optimised plan of the view's SELECT, see {@link SqlBinder#collectViewDependencies}.
      */
-    private void collectViewDependencies(
-            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
-            SqlExecutionContext executionContext
-    ) {
+    private void collectViewDependencies(LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies) {
         dependencies.clear();
-        try {
-            viewReads.collect(engine, executionContext.getSecurityContext(), root, planTables, binder.getNamedObjects(), dependencies);
-            viewReads.authorizeOwnReads();
-        } finally {
-            viewReads.clear();
-        }
+        binder.collectViewDependencies(engine, root, dependencies);
     }
 
     private void compileDeallocate(SqlExecutionContext executionContext, @Transient CharSequence sqlText) throws SqlException {
@@ -4851,17 +4882,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 }
             }
             if (model.getModelType() != ExecutionModel.EXPLAIN) {
-                isViewDefinitionCompile = viewDependencies != null;
+                binder.setViewDefinitionCompile(viewDependencies != null);
                 try {
                     compileExecutionModel0(executionContext, model);
+                    if (viewDependencies != null && model.getModelType() == ExecutionModel.QUERY) {
+                        collectViewDependencies(viewDependencies);
+                    }
                 } finally {
-                    isViewDefinitionCompile = false;
+                    binder.setViewDefinitionCompile(false);
                 }
             } else {
                 compileExplainExecutionModel0(executionContext, ((ExplainModel) model).getInnerExecutionModel());
-            }
-            if (viewDependencies != null && model.getModelType() == ExecutionModel.QUERY) {
-                collectViewDependencies(viewDependencies, executionContext);
             }
             return model;
         } catch (ExpiryPolicyVersionChangedException e) {
@@ -7130,7 +7161,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // finds it as it opens, see StaleViewCheckFactory, so the statement compiles the SELECT again, the dependencies of
     // the view included. The view statements open no cursor of the plan, whose open would do work in proportion to the
     // data, such as running the sub-query of an IN filter. The compile of the SELECT has checked the principal's reads of
-    // what the plan scans by name, see ViewReads.authorizeOwnReads(). A source that checks the reader as its cursor
+    // what each scan of the plan reads, see authorizeViewDefinitionReads(). A source that checks the reader as its cursor
     // opens, such as an admin-only function, checks every reader of the view.
     private void verifyViews(ObjList<ViewDefinition> views) {
         for (int i = 0, n = views.size(); i < n; i++) {
@@ -7327,12 +7358,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         optimiseSubqueries(executionContext);
         root = optimiser.optimise(root, executionContext);
         authorizeColumnAccess(executionContext, root);
+        authorizeViewDefinitionReads(executionContext, root);
         nonDeterministicCalls.reject(root, executionContext);
     }
 
     private void optimiseSubqueries(SqlExecutionContext executionContext) throws SqlException {
         for (int i = 0, n = subqueries.size(); i < n; i++) {
-            optimiseSubquery(subqueries.getQuick(i), executionContext);
+            final Subquery subquery = subqueries.getQuick(i);
+            optimiseSubquery(subquery, executionContext);
+            authorizeViewDefinitionReads(executionContext, subquery.getRoot());
         }
     }
 

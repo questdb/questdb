@@ -28,7 +28,7 @@ import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.TableRowCountProbe;
-import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.view.ViewRead;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -47,17 +47,12 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     private final IntHashSet authorizedColumns = new IntHashSet();
     private final IntList checkedColumnIndexes = new IntList();
     private final ObjList<CharSequence> columnNames = new ObjList<>();
-    // whether a value reaches an OVERRIDABLE variable of the view the scan reads through, or of a view it reads, see
-    // ViewGraph.collectLentColumns()
-    private final boolean isViewReadOverridden;
     private final long metadataVersion;
-    // the views below the scan's view whose columns a read that sets a variable may take, see setOverriddenReadLenders()
-    private final ObjList<String> overriddenReadLenders = new ObjList<>();
     private final TableDescriptor table;
     private final TableToken tableToken;
     private final boolean updateQuery;
-    private final String viewName;
-    private final int viewPosition;
+    // the view the scan reads its table through, or null for a read of the table itself
+    private final @Nullable ViewRead viewRead;
     private long maxRowCount = Long.MAX_VALUE;
     private long minRowCount;
     private @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
@@ -68,17 +63,13 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
             TableToken tableToken,
             long metadataVersion,
             TableDescriptor table,
-            @Nullable String viewName,
-            int viewPosition,
-            boolean isViewReadOverridden,
+            @Nullable ViewRead viewRead,
             boolean updateQuery
     ) {
         this.tableToken = tableToken;
         this.metadataVersion = metadataVersion;
         this.table = table;
-        this.viewName = viewName;
-        this.viewPosition = viewPosition;
-        this.isViewReadOverridden = isViewReadOverridden;
+        this.viewRead = viewRead;
         this.updateQuery = updateQuery;
     }
 
@@ -115,16 +106,6 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
         for (int i = 0, n = columnIndexes.size(); i < n; i++) {
             authorizedColumns.add(columnIndexes.getQuick(i));
         }
-    }
-
-    /**
-     * Sets the views below the view the scan reads its table through whose columns a read that sets an OVERRIDABLE
-     * variable takes when the principal may read them, see {@code ScanPlan.getOverriddenReadLenders()} and
-     * {@link #authorizeSelect}.
-     */
-    public void setOverriddenReadLenders(ObjList<String> viewNames) {
-        overriddenReadLenders.clear();
-        overriddenReadLenders.addAll(viewNames);
     }
 
     @Override
@@ -167,7 +148,6 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     }
 
     void authorizeSelect(SqlExecutionContext executionContext, @NotNull IntList readColumnIndexes) throws SqlException {
-        final SecurityContext securityContext = executionContext.getSecurityContext();
         final IntList columnIndexes = checkedColumnIndexes;
         columnIndexes.clear();
         columnIndexes.addAll(authorizedColumnIndexes);
@@ -181,38 +161,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
         for (int i = 0, n = columnIndexes.size(); i < n; i++) {
             columnNames.add(table.getColumnName(columnIndexes.getQuick(i)));
         }
-        if (viewName != null) {
-            // reading table via view, check access to view
-            final CairoEngine engine = executionContext.getCairoEngine();
-            final TableToken viewToken = engine.verifyTableName(viewName);
-            final ViewDefinition viewDefinition = engine.getViewGraph().getViewDefinition(viewToken);
-            if (viewDefinition == null) {
-                throw SqlException.viewDoesNotExist(viewPosition, viewName);
-            }
-            securityContext.authorizeSelect(viewDefinition);
-
-            // Columns the view does not lend require explicit permission. That includes every column of a table the
-            // dependency maps do not record, which a dependency-collector gap or a rename of the table after the
-            // view was created can cause, see ViewGraph.removeLentColumns().
-            engine.getViewGraph().removeLentColumns(
-                    engine,
-                    securityContext,
-                    viewDefinition,
-                    overriddenReadLenders,
-                    tableToken.getTableName(),
-                    isViewReadOverridden,
-                    columnNames
-            );
-            if (columnNames.size() > 0) {
-                securityContext.authorizeSelect(tableToken, columnNames);
-            }
-        } else if (columnNames.size() > 0) {
-            securityContext.authorizeSelect(tableToken, columnNames);
-        } else {
-            if (!updateQuery) {
-                securityContext.authorizeSelectOnAnyColumn(tableToken);
-            }
-        }
+        TableReadAuthorizer.authorizeSelect(executionContext, tableToken, viewRead, columnNames, updateQuery);
     }
 
     TableReader getReader(SqlExecutionContext executionContext) {

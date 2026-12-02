@@ -25,11 +25,13 @@
 package io.questdb.griffin.bind;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.MetadataCache;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.view.ViewRead;
 import io.questdb.griffin.CallBinder;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
@@ -84,6 +86,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
@@ -91,6 +94,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.bind.BindContext.*;
 import static io.questdb.griffin.bind.OrderBinder.*;
@@ -100,8 +104,6 @@ public final class SqlBinder implements Mutable {
     final BindContext ctx;
     private final AggregateBinder aggregateBinder;
     private final CairoConfiguration configuration;
-    // the names of the views whose bodies the binder is binding, outermost first, see bindQuery()
-    private final ObjList<ExpressionNode> expandedViews = new ObjList<>();
     private final ExpiryPolicyBinder expiryPolicyBinder;
     private final ExpiryReadBinder expiryReadBinder;
     private final FunctionParser functionParser;
@@ -117,6 +119,8 @@ public final class SqlBinder implements Mutable {
     private final IntHashSet tmpIds;
     private final IntList tmpOutputColumns;
     private final UpdateBinder updateBinder;
+    // the dependencies of a view, from the plan of its SELECT, see collectViewDependencies()
+    private final ViewReads viewReads = new ViewReads();
     private final WildcardReads wildcardReads = new WildcardReads();
     private final WindowBinder windowBinder;
     private int consumedSubqueryDepth;
@@ -212,11 +216,55 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
-     * Marks on the plan's tables the ones the bound statement reads every column of, whatever columns they have, see
-     * {@link WildcardReads}. Reads the bound plan, before any pass prunes its columns.
+     * Finds the tables the bound SELECT of a view definition reads every column of, whatever columns they have, see
+     * {@link WildcardReads}, for {@link #collectViewDependencies}. Reads the bound plan, before any pass prunes its
+     * columns. Does nothing for any other statement.
      */
     public void markWildcardReads(LogicalPlan root) {
-        wildcardReads.mark(root, ctx.wildcardColumnIds, ctx.planTables);
+        if (ctx.isViewDefinitionCompile) {
+            wildcardReads.mark(root, ctx.wildcardColumnIds);
+        }
+    }
+
+    /**
+     * Adds to {@code dependencies} the dependencies of the view whose SELECT the binder bound, see {@link ViewReads},
+     * from the optimised plan of the SELECT.
+     */
+    public void collectViewDependencies(
+            CairoEngine engine,
+            LogicalPlan root,
+            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+    ) {
+        assert ctx.isViewDefinitionCompile;
+        viewReads.collect(engine, root, ctx.planTables, ctx.namedObjects, wildcardReads.getEveryColumnReadTables(), dependencies);
+    }
+
+    /**
+     * Returns how many nodes of optimised plans the walks that record the columns a view reads have visited over the
+     * life of this binder. Tests check with it that the walks visit each node a bounded number of times, see
+     * {@link ViewReads}.
+     */
+    @TestOnly
+    public long getViewDependencyVisitCount() {
+        return viewReads.getVisitCount();
+    }
+
+    /**
+     * Whether the statement binding is the SELECT of a view definition, see {@link #setViewDefinitionCompile}.
+     */
+    public boolean isViewDefinitionCompile() {
+        return ctx.isViewDefinitionCompile;
+    }
+
+    /**
+     * Marks the statements the binder binds, until the caller resets it, as the SELECT of a view definition, which
+     * CREATE VIEW, ALTER VIEW and CREATE OR REPLACE VIEW record with the dependencies of its plan: the binder records
+     * the objects the statement names and the columns its wildcards expand to only for such a statement, see
+     * {@link #collectViewDependencies}, and the compiler checks that the principal may read what its plan reads.
+     * {@link #clear()} leaves it as it is.
+     */
+    public void setViewDefinitionCompile(boolean isViewDefinitionCompile) {
+        ctx.isViewDefinitionCompile = isViewDefinitionCompile;
     }
 
     public void setBareNoArgCallSink(@Nullable ObjList<String> names, @Nullable IntList positions) {
@@ -235,7 +283,6 @@ public final class SqlBinder implements Mutable {
         temporalJoinBinder.clear();
         lateralBinder.clear();
         hintScopes.clear();
-        expandedViews.clear();
         updateBinder.clear();
         consumedSubqueryDepth = 0;
         predicateSource = null;
@@ -266,15 +313,6 @@ public final class SqlBinder implements Mutable {
      */
     public CallBinder getCallBinder() {
         return ctx.functionBinder;
-    }
-
-    /**
-     * The objects the bound statement names besides the tables it binds: the views it expands, the objects its
-     * table-name functions and SHOW statements name, and a name in a FROM clause that a function rather than a table
-     * answers. A view records them as dependencies with no columns.
-     */
-    public ObjList<String> getNamedObjects() {
-        return ctx.namedObjects;
     }
 
     public IntList getOutputColumnPositions(LogicalPlan root) {
@@ -505,9 +543,10 @@ public final class SqlBinder implements Mutable {
         final int previousRequirementPosition = originatingView == null ? -1
                 : functionParser.getFunctionResolver().enterExecutionRequirementPosition(originatingView.position);
         if (originatingView != null) {
-            ctx.viewTextDepth++;
-            ctx.namedObjects.add(Chars.toString(GenericLexer.unquote(originatingView.token)));
-            expandedViews.add(originatingView);
+            // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
+            assert originatingView.tableFunctionView != null;
+            ctx.addNamedObject(GenericLexer.unquote(originatingView.token));
+            ctx.expandedViews.add(originatingView.tableFunctionView);
         }
         final ExpressionNode view = model.getViewNameExpr();
         final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
@@ -522,8 +561,7 @@ public final class SqlBinder implements Mutable {
             scope.currentHints = previousHints;
             executionContext.setTableFunctionView(previousView);
             if (originatingView != null) {
-                expandedViews.setPos(expandedViews.size() - 1);
-                ctx.viewTextDepth--;
+                ctx.expandedViews.setPos(ctx.expandedViews.size() - 1);
                 functionParser.getFunctionResolver().restoreExecutionRequirementPosition(previousRequirementPosition);
             }
         }
@@ -846,7 +884,7 @@ public final class SqlBinder implements Mutable {
         }
         final ExpressionNode object = model.getTableNameExpr();
         if (object != null && object.type == ExpressionNode.LITERAL) {
-            ctx.namedObjects.add(Chars.toString(GenericLexer.unquote(object.token)));
+            ctx.addNamedObject(GenericLexer.unquote(object.token));
         }
         return ctx.functionSources.bindShow(model, executionContext, parserCallback);
     }
@@ -878,7 +916,7 @@ public final class SqlBinder implements Mutable {
                 final ExpressionNode call = ctx.bindingExpressions.next().of(ExpressionNode.FUNCTION, name,
                         tableName.precedence, tableName.position);
                 // the name stays a dependency of a view: a table that takes it later replaces the function
-                ctx.namedObjects.add(Chars.toString(name));
+                ctx.addNamedObject(name);
                 final LogicalPlan functionSource;
                 try {
                     functionSource = bindFunctionSource(call, executionContext);
@@ -1418,36 +1456,41 @@ public final class SqlBinder implements Mutable {
             // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
             final SqlExecutionContext.TableFunctionView expanded = view.tableFunctionView;
             assert expanded != null;
-            scan.setView(Chars.toString(view.token), view.position, expanded.definition(), expanded.isReadOverridden());
-            if (expanded.isReadOverridden()) {
-                collectOverriddenReadLenders(view, scan.getOverriddenReadLenders());
-            }
+            scan.setViewRead(new ViewRead(
+                    Chars.toString(view.token),
+                    view.position,
+                    expanded.definition(),
+                    expanded.isReadOverridden(),
+                    expanded.isReadOverridden() ? overriddenReadLenders(expanded) : null
+            ));
         }
         return scan;
     }
 
     /**
-     * Adds to {@code sink} the views, below the view {@code view} names, whose bodies the binder is binding and whose
-     * columns a read that sets an OVERRIDABLE variable takes, see {@link ScanPlan#getOverriddenReadLenders()}: down to
-     * the first view whose body itself reads a value the statement sets, that view included, and none below the scan's
-     * own view when its body reads one.
+     * The views, below the view {@code view} stamps, whose bodies the binder is binding and whose columns a read that
+     * sets an OVERRIDABLE variable takes, see {@link ViewRead#getLenders()}: down to the first view whose body itself
+     * reads a value the statement sets, that view included, and none below the scan's own view when its body reads one.
      */
-    private void collectOverriddenReadLenders(ExpressionNode view, ObjList<String> sink) {
+    private ObjList<String> overriddenReadLenders(SqlExecutionContext.TableFunctionView view) {
+        final ObjList<String> lenders = new ObjList<>();
+        final ObjList<SqlExecutionContext.TableFunctionView> expandedViews = ctx.expandedViews;
         boolean isBelowView = false;
         for (int i = 0, n = expandedViews.size(); i < n; i++) {
-            final ExpressionNode expandedView = expandedViews.getQuick(i);
+            final SqlExecutionContext.TableFunctionView expandedView = expandedViews.getQuick(i);
             if (isBelowView) {
-                sink.add(Chars.toString(GenericLexer.unquote(expandedView.token)));
-            } else if (expandedView.tableFunctionView != view.tableFunctionView) {
+                lenders.add(expandedView.definition().getViewToken().getTableName());
+            } else if (expandedView != view) {
                 // a copy of a model, such as that of a CTE a view reads, copies the name of the view, which keeps the
                 // view
                 continue;
             }
-            if (expandedView.tableFunctionView.isOwnReadOverridden()) {
-                return;
+            if (expandedView.isOwnReadOverridden()) {
+                break;
             }
             isBelowView = true;
         }
+        return lenders;
     }
 
     /**

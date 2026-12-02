@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.TableDescriptor;
+import io.questdb.cairo.view.ViewRead;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -34,6 +35,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCursorFactory {
     private final int baseOrder;
@@ -51,12 +53,10 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
             long metadataVersion,
             TableDescriptor table,
             int order,
-            String viewName,
-            int viewPosition,
-            boolean isViewReadOverridden,
+            @Nullable ViewRead viewRead,
             boolean updateQuery
     ) {
-        super(tableToken, metadataVersion, table, viewName, viewPosition, isViewReadOverridden, updateQuery);
+        super(tableToken, metadataVersion, table, viewRead, updateQuery);
         this.baseOrder = order;
     }
 

@@ -648,8 +648,6 @@ public class IntervalFwdPartitionFrameCursorTest extends AbstractCairoTest {
                             TestUtils.tableDescriptor(metadata),
                             ORDER_ASC,
                             null,
-                            0,
-                            false,
                             false
                     );
                     final PartitionFrameCursor cursor = factory.getCursor(executionContext, columnIndexes, ORDER_ASC)
@@ -930,8 +928,6 @@ public class IntervalFwdPartitionFrameCursorTest extends AbstractCairoTest {
                     TestUtils.tableDescriptor(metadata),
                     order,
                     null,
-                    0,
-                    false,
                     false
             )) {
                 for (int open = 0; open < 2; open++) {
@@ -1116,8 +1112,6 @@ public class IntervalFwdPartitionFrameCursorTest extends AbstractCairoTest {
                             TestUtils.tableDescriptor(metadata),
                             ORDER_ASC,
                             null,
-                            0,
-                            false,
                             false
                     );
                     final PartitionFrameCursor cursor = factory.getCursor(executionContext, columnIndexes, ORDER_ASC)

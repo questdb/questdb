@@ -89,7 +89,7 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
     }
 
     private int markScan(LogicalPlan plan) {
-        if (plan instanceof ScanPlan scan && scan.getViewName() == null) {
+        if (plan instanceof ScanPlan scan && scan.getViewRead() == null) {
             scan.markReferencedColumns(positions);
         }
         return TreeWalk.CONTINUE;

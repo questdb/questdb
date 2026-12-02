@@ -715,8 +715,6 @@ public class PageFrameTimestampRangeCursorTest extends AbstractCairoTest {
                 TestUtils.tableDescriptor(metadata),
                 ORDER_ASC,
                 null,
-                0,
-                false,
                 false
         );
     }
@@ -766,8 +764,6 @@ public class PageFrameTimestampRangeCursorTest extends AbstractCairoTest {
                         TestUtils.tableDescriptor(metadata),
                         ORDER_ASC,
                         null,
-                        0,
-                        false,
                         false
                 ),
                 new PageFrameRowCursorFactory(ORDER_ASC),

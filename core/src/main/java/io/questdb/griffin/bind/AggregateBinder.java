@@ -265,7 +265,7 @@ final class AggregateBinder implements Mutable {
                     final int columnId = ctx.planNodes.nextColumnId();
                     aggregate.getOutput().add(columnId, ctx.createOutputName(input.getColumnName(i)), input.getColumnType(i), input.getMetadata(i), false);
                     aggregate.getOutput().setSymbolTableStatic(aggregate.getOutput().getColumnCount() - 1, input.isSymbolTableStatic(i));
-                    ctx.wildcardColumnIds.add(columnId);
+                    ctx.addWildcardColumn(columnId);
                 }
             }
             return;
@@ -1923,7 +1923,7 @@ final class AggregateBinder implements Mutable {
                     final OutputSchema output = aggregate.getOutput();
                     ctx.addProjection(project, ctx.planNodes.columns.next().of(output.getColumnId(index), output.getColumnType(index), expression.position),
                             output.getMetadata(index), schema.getColumnName(k), true);
-                    ctx.wildcardColumnIds.add(project.getOutput().getColumnId(project.getOutput().getColumnCount() - 1));
+                    ctx.addWildcardColumn(project.getOutput().getColumnId(project.getOutput().getColumnCount() - 1));
                 }
             } else {
                 BoundExpression bound = bindAggregateOutput(expression, source, aggregate, executionContext);

@@ -92,8 +92,12 @@ final class BindContext implements Mutable {
     // that it reads as a call. clear() leaves the sink as it is: the caller that arms it disarms it.
     ObjList<String> bareNoArgCallNames;
     IntList bareNoArgCallPositions;
-    // The models binding now that a regular view inlined into the query, see promoteNoArgFunctions().
-    int viewTextDepth;
+    // The views whose bodies the binder is binding, outermost first, see SqlBinder.bindQuery(): a model binding with
+    // none is of the query's own text, see promoteNoArgFunctions().
+    final ObjList<SqlExecutionContext.TableFunctionView> expandedViews = new ObjList<>();
+    // Whether the statement binding is the SELECT of a view definition, whose dependencies the binder collects, see
+    // SqlBinder.setViewDefinitionCompile(). clear() leaves it as it is: the caller that sets it resets it.
+    boolean isViewDefinitionCompile;
     // The sub-queries binding now whose rows binding reads and keeps only the values of, such as a PIVOT IN sub-query:
     // the plan reads none of their tables, see PlanTable.isReadByPlan().
     int valueSubqueryDepth;
@@ -105,15 +109,16 @@ final class BindContext implements Mutable {
     final PreparedFunctions preparedFunctions;
     final ObjectPool<ExpressionNode> syntheticNodes;
     /**
-     * The objects the statement names besides the tables it binds, each as the statement writes it, see
-     * {@link SqlBinder#getNamedObjects()}: the views it expands, the objects its table-name functions and SHOW
-     * statements name, and a name in a FROM clause that a function rather than a table answers. Each is a string of
-     * its own, which outlives the tokens of the parsed text.
+     * The objects the statement names besides the tables it binds, each as the statement writes it: the views it
+     * expands, the objects its table-name functions and SHOW statements name, and a name in a FROM clause that a
+     * function rather than a table answers. A view records them as dependencies with no columns, see
+     * {@link ViewReads}. Each is a string of its own, which outlives the tokens of the parsed text. Only the SELECT of
+     * a view definition records them, see {@link #addNamedObject}.
      */
     final ObjList<String> namedObjects = new ObjList<>();
     /**
      * The ids of the output columns the binder creates by expanding a wildcard of a SELECT list, see
-     * {@link WildcardReads}.
+     * {@link WildcardReads}. Only the SELECT of a view definition records them, see {@link #addWildcardColumn}.
      */
     final IntHashSet wildcardColumnIds = new IntHashSet();
     final ObjList<BoundExpression> tmpArguments;
@@ -180,7 +185,7 @@ final class BindContext implements Mutable {
 
     @Override
     public void clear() {
-        viewTextDepth = 0;
+        expandedViews.clear();
         valueSubqueryDepth = 0;
         functionBinder.clear();
         namedObjects.clear();
@@ -384,7 +389,26 @@ final class BindContext implements Mutable {
      */
     void addTableNameFunctionObject(ExpressionNode call) {
         if (functionFactoryCache.isTableNameFunction(call.token) && call.paramCount == 1 && call.rhs.type == ExpressionNode.CONSTANT) {
-            namedObjects.add(Chars.toString(GenericLexer.unquote(call.rhs.token)));
+            addNamedObject(GenericLexer.unquote(call.rhs.token));
+        }
+    }
+
+    /**
+     * Records an object the statement names besides the tables it binds, see {@link #namedObjects}.
+     */
+    void addNamedObject(CharSequence name) {
+        if (isViewDefinitionCompile) {
+            namedObjects.add(Chars.toString(name));
+        }
+    }
+
+    /**
+     * Records the id of an output column the binder creates by expanding a wildcard of a SELECT list, see
+     * {@link #wildcardColumnIds}.
+     */
+    void addWildcardColumn(int columnId) {
+        if (isViewDefinitionCompile) {
+            wildcardColumnIds.add(columnId);
         }
     }
 
@@ -394,7 +418,7 @@ final class BindContext implements Mutable {
      */
     void addWildcardProjection(ProjectPlan project, OutputSchema input, int index, int position) {
         addProjection(project, input, index, input.getColumnName(index), position, true);
-        wildcardColumnIds.add(project.getOutput().getColumnId(project.getOutput().getColumnCount() - 1));
+        addWildcardColumn(project.getOutput().getColumnId(project.getOutput().getColumnCount() - 1));
     }
 
     void addProjection(ProjectPlan project, OutputSchema input, int index, CharSequence requestedName, int position, boolean isSourceAliasReusable) {
@@ -643,7 +667,7 @@ final class BindContext implements Mutable {
      * resolve. The sink records each bare name of the query's own text that reads as a call.
      */
     void promoteNoArgFunctions(QueryModel model, OutputSchema scope, CharSequence alias, SqlExecutionContext executionContext) {
-        final boolean isOwnText = viewTextDepth == 0;
+        final boolean isOwnText = expandedViews.size() == 0;
         if (isOwnText && !executionContext.allowBareNoArgFunctionCalls()) {
             return;
         }

@@ -704,6 +704,9 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertRecordedDependencies("DECLARE @c := 1 SELECT k, a, c FROM v_in", "{v_in=[], x=[a, k]}");
             // the read of x the SELECT makes itself lends a to every read
             assertRecordedDependencies("SELECT i.a, x.a a2 FROM v_in i CROSS JOIN x", "{v_in=[], x=[a]}");
+            assertRecordedDependencies("SELECT x.a, i.a a2 FROM x CROSS JOIN v_in i", "{v_in=[], x=[a]}");
+            // two reads of x through v_in lend a, marked, once
+            assertRecordedDependencies("SELECT i.a, j.a a2 FROM v_in i CROSS JOIN v_in j", "{v_in=[], x=[?a]}");
             // A read that sets @c of v_in through a view that reads only k through it takes the columns each of the two
             // views, which the principal may read, lends every read: k, and not a, which v_in lends only to the reads
             // that set none of its variables.
@@ -1504,6 +1507,27 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), kDenied);
                 }
             }
+        });
+    }
+
+    @Test
+    public void testOverridableVariableSetThroughOuterViewAsksOnlyAboutViewsThatLendColumnsTheReadNeeds() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE VIEW v_set AS (DECLARE OVERRIDABLE @c := 0 SELECT ts, k, @c AS c FROM x)");
+            execute("CREATE VIEW v_mid AS (SELECT ts, k, c FROM v_set)");
+            execute("CREATE VIEW v_top AS (SELECT ts, c FROM v_mid)");
+            drainWalAndViewQueues();
+            // v_mid and v_set each lend k and ts every read, and v_top lends ts. A read of v_top that sets @c of v_set
+            // asks whether the principal may read a view below v_top only while it needs a column that view lends,
+            // outermost first, and asks no view below the one that lends it the last such column.
+            assertLenderProbes("DECLARE @c := k SELECT * FROM v_top", new String[]{"v_set"}, "[v_mid]", null);
+            assertLenderProbes("DECLARE @c := k SELECT * FROM v_top", new String[]{"v_mid"}, "[v_mid,v_set]", null);
+            assertLenderProbes("DECLARE @c := k SELECT * FROM v_top", new String[]{"v_mid", "v_set"}, "[v_mid,v_set]", "permission denied [table=x, columns=k]");
+            // neither view lends a, so the read asks about none of them
+            assertLenderProbes("DECLARE @c := a SELECT * FROM v_top", new String[]{}, "[]", "permission denied [table=x, columns=a]");
+            // nor a read that sets no OVERRIDABLE variable, which takes only what v_top lends
+            assertLenderProbes("SELECT * FROM v_top", new String[]{"v_mid", "v_set"}, "[]", null);
         });
     }
 
@@ -3001,6 +3025,41 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testViewCreatorNeedsColumnsOfSubQueryInExpression() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, v LONG)");
+            execute("CREATE TABLE s (k SYMBOL, secret SYMBOL)");
+            execute("INSERT INTO t VALUES ('k1', 7), ('k2', 8)");
+            execute("INSERT INTO s VALUES ('a', 'k1')");
+            execute("CREATE VIEW v_secret AS (SELECT secret FROM s)");
+            drainWalAndViewQueues();
+            // A sub-query of an expression reads its tables as the reader, so the principal that records the view
+            // needs the permission on what each level of it reads, as a read of the SELECT itself does.
+            final String[] viewSqls = {
+                    "SELECT * FROM t WHERE k IN (SELECT secret FROM s)",
+                    "WITH c AS (SELECT * FROM t WHERE k IN (SELECT secret FROM s)) SELECT * FROM c",
+                    "SELECT * FROM t WHERE k IN (SELECT k FROM s WHERE k IN (SELECT secret FROM s))"
+            };
+            final String accessDenied = "permission denied [table=s, column=secret]";
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(new ColumnDenyingSecurityContext("s", "secret"), bindVariableService, null, -1, null)) {
+                for (String viewSql : viewSqls) {
+                    assertQuery(viewSql).withContext(context).noLeakCheck().failsWith(accessDenied);
+                    assertViewStatementsDenied(viewSql, context, accessDenied);
+                }
+            }
+            final String viewReadSql = "SELECT * FROM t WHERE k IN (SELECT secret FROM v_secret)";
+            try (SqlExecutionContext context = denyViewSelectContext("v_secret")) {
+                assertQuery(viewReadSql).withContext(context).noLeakCheck().failsWith("permission denied [view=v_secret]");
+                assertViewStatementsDenied(viewReadSql, context, "permission denied [view=v_secret]");
+            }
+            // A principal that may read s records the view, which lends no column of s: its readers read s as
+            // themselves, or through v_secret.
+            assertDependencies(viewSqls[0], "{s=[], t=[*]}", "permission denied [table=s, columns=secret]");
+            assertReads(false, viewReadSql, "{s=[], t=[*], v_secret=[]}", "SELECT * FROM v");
+        });
+    }
+
+    @Test
     public void testViewCreatorNeedsColumnsOfPlanThatScansNothing() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -3468,6 +3527,25 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
 
     // Asserts the dependencies CREATE VIEW, ALTER VIEW and CREATE OR REPLACE VIEW record for the SELECT.
     // opens a cursor of the factory in the context and asserts its rows
+    // Opens a cursor of the read once, for a principal denied SELECT on the base tables and the views of deniedViews,
+    // and asserts the views the open asked the principal about without a throw, and the error, null for none.
+    private static void assertLenderProbes(String readSql, String[] deniedViews, String expectedProbes, @Nullable String expectedError) throws Exception {
+        try (
+                SqlExecutionContext context = denyBaseTableAndViewSelectContext(deniedViews);
+                RecordCursorFactory factory = select(readSql, context)
+        ) {
+            final DenyBaseTableAndViewSelectSecurityContext securityContext = (DenyBaseTableAndViewSelectSecurityContext) context.getSecurityContext();
+            securityContext.takeProbedViewNames();
+            try (RecordCursor ignore = factory.getCursor(context)) {
+                Assert.assertNull(readSql, expectedError);
+            } catch (CairoException e) {
+                Assert.assertNotNull(readSql + ": " + e.getFlyweightMessage(), expectedError);
+                TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
+            }
+            Assert.assertEquals(readSql, expectedProbes, securityContext.takeProbedViewNames());
+        }
+    }
+
     private static void assertOverrideCursor(String expected, RecordCursorFactory factory, SqlExecutionContext context) throws Exception {
         try (RecordCursor cursor = factory.getCursor(context)) {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
