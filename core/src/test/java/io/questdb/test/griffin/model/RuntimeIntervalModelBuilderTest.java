@@ -24,13 +24,18 @@
 
 package io.questdb.test.griffin.model;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
@@ -48,10 +53,14 @@ import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -1140,7 +1149,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
                 final IntrinsicModel multiModel = new IntrinsicModel();
                 multiModel.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
                 multiModel.intersectRuntimeIntervals(new RuntimeStrFunction("$today + 570m..$now"), 77, true);
-                multiModel.intersectIntervals("2024-01-02", 0, "2024-01-02".length(), 90, true);
+                multiModel.intersectIntervals("2024-01-02", 0, "2024-01-02".length(), 90, true, sqlExecutionContext);
                 multiModel.subtractRuntimeIntervals(new RuntimeStrFunction("not a tick 2024"), 100, true);
                 try (RuntimeIntrinsicIntervalModel built = multiModel.buildIntervalModel()) {
                     Assert.assertEquals(0, built.calculateIntervals(sqlExecutionContext).size());
@@ -1306,6 +1315,98 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickExprValidationUsesContextAndConfigClock() throws Exception {
+        // Compile-time validation reads the execution context's clock (or the configuration clock
+        // when no context is passed), never the singleton timestamp driver's host wall clock.
+        assertMemoryLeak(() -> {
+            final long tuesdayMicros = MicrosFormatUtils.parseTimestamp("2026-06-16T23:59:59.000000Z");
+            final long wednesdayMicros = MicrosFormatUtils.parseTimestamp("2026-06-17T00:00:00.000000Z");
+            final long validNanoClock = NanosTimestampDriver.INSTANCE.parseFloorLiteral("2020-01-01T00:00:00.000000000Z");
+            final long overflowNanoClock = NanosTimestampDriver.INSTANCE.parseFloorLiteral("2026-01-01T00:00:00.000000000Z");
+            final String wednesdayBoundary = "[$today..$today + 7168d]#WED";
+            final String nanoYearBoundary = "$today + 240y";
+            final String limitError = "Date range expansion produces too many intervals (max 1024)";
+            final String nanoRangeError = "Date expression timestamp is outside valid TIMESTAMP_NS range";
+
+            final RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                ctx.with(securityContext, bindVariableService, null);
+
+                // 1. Fixed execution context clock wins over driver clock (TIMESTAMP micro and TIMESTAMP_NS nano).
+                for (int operation = 0; operation < 3; operation++) {
+                    setCurrentMicros(wednesdayMicros);
+                    ctx.setNowAndFixClock(tuesdayMicros, ColumnType.TIMESTAMP_MICRO);
+                    builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, true);
+                    addTickExpr(builder, operation, wednesdayBoundary, ctx);
+                    try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                        Assert.assertFalse(model.isStatic());
+                    }
+                    builder.clear();
+
+                    setCurrentMicros(tuesdayMicros);
+                    ctx.setNowAndFixClock(wednesdayMicros, ColumnType.TIMESTAMP_MICRO);
+                    builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, true);
+                    assertTickExprRejected(builder, operation, wednesdayBoundary, ctx, limitError);
+                    builder.clear();
+
+                    setCurrentMicros(overflowNanoClock / Nanos.MICRO_NANOS);
+                    ctx.setNowAndFixClock(validNanoClock, ColumnType.TIMESTAMP_NANO);
+                    builder.of(ColumnType.TIMESTAMP_NANO, PartitionBy.DAY, configuration, true);
+                    addTickExpr(builder, operation, nanoYearBoundary, ctx);
+                    try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                        Assert.assertFalse(model.isStatic());
+                    }
+                    builder.clear();
+
+                    setCurrentMicros(validNanoClock / Nanos.MICRO_NANOS);
+                    ctx.setNowAndFixClock(overflowNanoClock, ColumnType.TIMESTAMP_NANO);
+                    builder.of(ColumnType.TIMESTAMP_NANO, PartitionBy.DAY, configuration, true);
+                    assertTickExprRejected(builder, operation, nanoYearBoundary, ctx, nanoRangeError);
+                    builder.clear();
+                }
+
+                // 2. Null execution context falls back to CairoConfiguration's clock, ignoring driver ticks.
+                final CairoConfiguration validConfig = configWithFixedClocks(tuesdayMicros, validNanoClock);
+                final CairoConfiguration invalidConfig = configWithFixedClocks(wednesdayMicros, overflowNanoClock);
+                for (int operation = 0; operation < 3; operation++) {
+                    ((MicrosTimestampDriver) MicrosTimestampDriver.INSTANCE).setTicker(() -> wednesdayMicros);
+                    ((NanosTimestampDriver) NanosTimestampDriver.INSTANCE).setTicker(() -> overflowNanoClock);
+
+                    builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, validConfig, true);
+                    addTickExpr(builder, operation, wednesdayBoundary, null);
+                    try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                        Assert.assertFalse(model.isStatic());
+                    }
+                    builder.clear();
+
+                    builder.of(ColumnType.TIMESTAMP_NANO, PartitionBy.DAY, validConfig, true);
+                    addTickExpr(builder, operation, nanoYearBoundary, null);
+                    try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                        Assert.assertFalse(model.isStatic());
+                    }
+                    builder.clear();
+
+                    ((MicrosTimestampDriver) MicrosTimestampDriver.INSTANCE).setTicker(() -> tuesdayMicros);
+                    ((NanosTimestampDriver) NanosTimestampDriver.INSTANCE).setTicker(() -> validNanoClock);
+
+                    builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, invalidConfig, true);
+                    assertTickExprRejected(builder, operation, wednesdayBoundary, null, limitError);
+                    builder.clear();
+
+                    builder.of(ColumnType.TIMESTAMP_NANO, PartitionBy.DAY, invalidConfig, true);
+                    assertTickExprRejected(builder, operation, nanoYearBoundary, null, nanoRangeError);
+                    builder.clear();
+                }
+            } finally {
+                builder.clear();
+                ((MicrosTimestampDriver) MicrosTimestampDriver.INSTANCE).setTicker(testMicrosClock);
+                ((NanosTimestampDriver) NanosTimestampDriver.INSTANCE).setTicker(testNanoClock);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testTickStringAfterDynamicIntervalResolvesStatically() throws Exception {
         // A tick string after a run-time interval resolves with the static parser, which merges the
         // adjacent days into one interval, and the builder combines the whole list with the
@@ -1468,6 +1569,23 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         }
     }
 
+    private static void addTickExpr(
+            RuntimeIntervalModelBuilder builder,
+            int operation,
+            String expression,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (executionContext == null) {
+            addTickExpr(builder, operation, expression);
+            return;
+        }
+        switch (operation) {
+            case 0 -> builder.intersectIntervals(expression, 0, expression.length(), 42, false, executionContext);
+            case 1 -> builder.subtractIntervals(expression, 0, expression.length(), 42, false, executionContext);
+            default -> builder.unionIntervals(expression, 0, expression.length(), 42, false, executionContext);
+        }
+    }
+
     private static void assertBuildFailure(BuildFailingBuilder builder, BuildFailureStage stage) {
         builder.failAt = stage;
         try {
@@ -1479,13 +1597,37 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     }
 
     private static void assertTickExprRejected(RuntimeIntervalModelBuilder builder, int operation, String expression, String expectedError) {
+        assertTickExprRejected(builder, operation, expression, null, expectedError);
+    }
+
+    private static void assertTickExprRejected(
+            RuntimeIntervalModelBuilder builder,
+            int operation,
+            String expression,
+            @Nullable SqlExecutionContext executionContext,
+            String expectedError
+    ) {
         try {
-            addTickExpr(builder, operation, expression);
+            addTickExpr(builder, operation, expression, executionContext);
             Assert.fail("compiled: " + expression);
         } catch (SqlException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
             Assert.assertEquals(42, e.getPosition());
         }
+    }
+
+    private static CairoConfiguration configWithFixedClocks(long micros, long nanos) {
+        return new DefaultCairoConfiguration(".") {
+            @Override
+            public MicrosecondClock getMicrosecondClock() {
+                return () -> micros;
+            }
+
+            @Override
+            public NanosecondClock getNanosecondClock() {
+                return () -> nanos;
+            }
+        };
     }
 
     private static BuildFailingBuilder newBuildFailingBuilder() {

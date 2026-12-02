@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
@@ -40,6 +41,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 import java.time.temporal.ChronoUnit;
 
@@ -232,9 +234,27 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
      */
     public void intersectIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+        intersectIntervals(seq, lo, lim, position, isExpiryPolicy, null);
+    }
+
+    /**
+     * Intersects the model with the intervals of a tick expression, validating date-variable
+     * expressions against the clock of {@code executionContext}.
+     *
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void intersectIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
         if (isEmptySet()) {
             if (!isExpiryPolicy && !isNonDeterministicAllowed && DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-                Misc.free(compileTickExpr(seq, lo, lim, position, isExpiryPolicy));
+                Misc.free(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
             }
             return;
         }
@@ -244,7 +264,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         // compileTickExpr() returns a CompiledTickExpression that re-evaluates on each query
         // execution, after checking the parts of the expression that do not depend on "now".
         if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-            intersectCompiledTickExpr(compileTickExpr(seq, lo, lim, position, isExpiryPolicy));
+            intersectCompiledTickExpr(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
             return;
         }
 
@@ -636,9 +656,27 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
      */
     public void subtractIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+        subtractIntervals(seq, lo, lim, position, isExpiryPolicy, null);
+    }
+
+    /**
+     * Subtracts the intervals of a tick expression from the model, validating date-variable
+     * expressions against the clock of {@code executionContext}.
+     *
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void subtractIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
         if (isEmptySet()) {
             if (!isExpiryPolicy && !isNonDeterministicAllowed && DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-                Misc.free(compileTickExpr(seq, lo, lim, position, isExpiryPolicy));
+                Misc.free(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
             }
             return;
         }
@@ -646,7 +684,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         // Date variable expressions ($now, $today, etc.) must be evaluated dynamically
         // so that cached queries always use the current time.
         if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-            subtractCompiledTickExpr(compileTickExpr(seq, lo, lim, position, isExpiryPolicy));
+            subtractCompiledTickExpr(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
             return;
         }
 
@@ -713,10 +751,29 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
      */
     public void unionIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+        unionIntervals(seq, lo, lim, position, isExpiryPolicy, null);
+    }
+
+    /**
+     * Unions the intervals of a tick expression into the model, validating date-variable
+     * expressions against the clock of {@code executionContext}. An empty model does not stop the
+     * union, see {@link #union(long, long)}.
+     *
+     * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
+     *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
+     */
+    public void unionIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
         // Date variable expressions ($now, $today, etc.) must be evaluated dynamically
         // so that cached queries always use the current time.
         if (DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-            unionCompiledTickExpr(compileTickExpr(seq, lo, lim, position, isExpiryPolicy));
+            unionCompiledTickExpr(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
             return;
         }
 
@@ -950,12 +1007,19 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         return result;
     }
 
-    private CompiledTickExpression compileTickExpr(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
+    private CompiledTickExpression compileTickExpr(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
         final CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, seq, lo, lim, position);
         compiled.setExpiryPolicy(isExpiryPolicy);
         if (isTickExprValidated) {
             try {
-                compiled.validate(timestampDriver.getTicks());
+                compiled.validate(executionContext);
             } catch (Throwable th) {
                 Misc.free(compiled);
                 throw th;

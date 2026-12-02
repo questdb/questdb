@@ -28,10 +28,12 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Part of implicit rule optimizer.
@@ -117,8 +119,15 @@ public class IntrinsicModel implements Mutable {
      * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
      *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
      */
-    public void intersectIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
-        runtimeIntervalBuilder.intersectIntervals(seq, lo, lim, position, isExpiryPolicy);
+    public void intersectIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        runtimeIntervalBuilder.intersectIntervals(seq, lo, lim, position, isExpiryPolicy, executionContext);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }
@@ -284,8 +293,15 @@ public class IntrinsicModel implements Mutable {
      * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
      *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
      */
-    public void subtractIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
-        runtimeIntervalBuilder.subtractIntervals(seq, lo, lim, position, isExpiryPolicy);
+    public void subtractIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        runtimeIntervalBuilder.subtractIntervals(seq, lo, lim, position, isExpiryPolicy, executionContext);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }
@@ -319,8 +335,15 @@ public class IntrinsicModel implements Mutable {
      * @param isExpiryPolicy whether the expression is part of the EXPIRE ROWS policy of a table, see
      *                       {@link CompiledTickExpression#setExpiryPolicy(boolean)}
      */
-    public void unionIntervals(CharSequence seq, int lo, int lim, int position, boolean isExpiryPolicy) throws SqlException {
-        runtimeIntervalBuilder.unionIntervals(seq, lo, lim, position, isExpiryPolicy);
+    public void unionIntervals(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        runtimeIntervalBuilder.unionIntervals(seq, lo, lim, position, isExpiryPolicy, executionContext);
     }
 
     public void unionRuntimeTimestamp(Function function, int functionPosition) {

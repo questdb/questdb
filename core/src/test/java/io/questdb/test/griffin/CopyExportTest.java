@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
@@ -67,6 +68,8 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -1510,6 +1513,140 @@ public class CopyExportTest extends AbstractCairoTest {
                 }
             };
             testCopyExport(stmt, test, false, 1);
+        });
+    }
+
+    @Test
+    public void testCopyExportTickValidationUsesPinnedClockAcrossBoundary() throws Exception {
+        // SQLSerialParquetExporter pins its execution context clock to the enqueue-time "now" via
+        // setNowAndFixClock(). Worker compilations (TEMP_TABLE and streaming recompileSelect()) must
+        // validate date-variable TICK literals against that pinned clock rather than the host wall
+        // clock, even after the wall clock crosses an interval-count or TIMESTAMP_NS year boundary.
+        assertMemoryLeak(() -> {
+            try {
+                execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('2026-06-14T09:30:00.000000Z', 1),
+                            ('2026-06-15T08:00:00.000000Z', 2),
+                            ('2026-06-17T12:00:00.000000Z', 3)
+                        """);
+                execute("CREATE TABLE t_nond (ts TIMESTAMP, v INT, dts TIMESTAMP) TIMESTAMP(dts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t_nond VALUES
+                            ('2026-06-14T09:30:00.000000Z', 1, '2026-06-14T09:30:00.000000Z'),
+                            ('2026-06-15T08:00:00.000000Z', 2, '2026-06-14T09:30:00.000000Z'),
+                            ('2026-06-17T12:00:00.000000Z', 3, '2026-06-14T09:30:00.000000Z')
+                        """);
+                execute("CREATE TABLE t_ns (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t_ns VALUES ('2026-06-15T12:00:00.000000000Z', 7)");
+
+                // 1. Partitioned TEMP_TABLE export (zero concurrent DDL) crossing 09:00:00Z on
+                //    [$today - 1024d..$now]T09:00;1h (1,024 intervals before 09:00, 1,025 at/after).
+                final long before0900 = MicrosFormatUtils.parseTimestamp("2026-06-15T08:59:59.000000Z");
+                final long at0900 = MicrosFormatUtils.parseTimestamp("2026-06-15T09:00:00.000000Z");
+                setCurrentMicros(before0900);
+                sqlExecutionContext.initNow();
+                runAndFetchCopyExportID(
+                        "COPY (SELECT ts, v FROM t WHERE ts IN '[$today - 1024d..$now]T09:00;1h') TO 'tick_0900_desig' WITH FORMAT parquet PARTITION_BY DAY",
+                        sqlExecutionContext
+                );
+                runAndFetchCopyExportID(
+                        "COPY (SELECT ts, v, dts FROM t_nond WHERE ts IN '[$today - 1024d..$now]T09:00;1h') TO 'tick_0900_nond' WITH FORMAT parquet PARTITION_BY DAY",
+                        sqlExecutionContext
+                );
+
+                setCurrentMicros(at0900);
+                try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+                    Assert.assertTrue(job.run());
+                    Assert.assertTrue(job.run());
+                }
+                assertParquetRows("tick_0900_desig", "ts", """
+                        ts\tv
+                        2026-06-14T09:30:00.000000Z\t1
+                        """);
+                assertParquetRows("tick_0900_nond", "dts", """
+                        ts\tv\tdts
+                        2026-06-14T09:30:00.000000Z\t1\t2026-06-14T09:30:00.000000Z
+                        """);
+
+                // 2. Partitioned TEMP_TABLE and streaming recompileSelect() exports crossing
+                //    Tuesday 23:59:59Z -> Wednesday 00:00:00Z on [$today..$today + 7168d]#WED.
+                final long tuesday = MicrosFormatUtils.parseTimestamp("2026-06-16T23:59:59.000000Z");
+                final long wednesday = MicrosFormatUtils.parseTimestamp("2026-06-17T00:00:00.000000Z");
+                setCurrentMicros(tuesday);
+                sqlExecutionContext.initNow();
+                runAndFetchCopyExportID(
+                        "COPY (SELECT ts, v FROM t WHERE ts IN '[$today..$today + 7168d]#WED') TO 'tick_wed_part_desig' WITH FORMAT parquet PARTITION_BY DAY",
+                        sqlExecutionContext
+                );
+                runAndFetchCopyExportID(
+                        "COPY (SELECT ts, v, dts FROM t_nond WHERE ts IN '[$today..$today + 7168d]#WED') TO 'tick_wed_part_nond' WITH FORMAT parquet PARTITION_BY DAY",
+                        sqlExecutionContext
+                );
+                runAndFetchCopyExportID(
+                        "COPY (SELECT * FROM t WHERE ts IN '[$today..$today + 7168d]#WED') TO 'tick_wed_stream_desig' WITH FORMAT parquet",
+                        sqlExecutionContext
+                );
+                runAndFetchCopyExportID(
+                        "COPY (SELECT * FROM t_nond WHERE ts IN '[$today..$today + 7168d]#WED') TO 'tick_wed_stream_nond' WITH FORMAT parquet",
+                        sqlExecutionContext
+                );
+
+                // Bump table metadata versions so both streaming exports take recompileSelect().
+                execute("ALTER TABLE t ADD COLUMN extra INT");
+                execute("ALTER TABLE t_nond ADD COLUMN extra INT");
+
+                setCurrentMicros(wednesday);
+                try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+                    Assert.assertTrue(job.run());
+                    Assert.assertTrue(job.run());
+                    Assert.assertTrue(job.run());
+                    Assert.assertTrue(job.run());
+                }
+                assertParquetRows("tick_wed_part_desig", "ts", """
+                        ts\tv
+                        2026-06-17T12:00:00.000000Z\t3
+                        """);
+                assertParquetRows("tick_wed_part_nond", "dts", """
+                        ts\tv\tdts
+                        2026-06-17T12:00:00.000000Z\t3\t2026-06-14T09:30:00.000000Z
+                        """);
+                assertParquetRows("tick_wed_stream_desig", "ts", """
+                        ts\tv\textra
+                        2026-06-17T12:00:00.000000Z\t3\tnull
+                        """);
+                assertParquetRows("tick_wed_stream_nond", "dts", """
+                        ts\tv\tdts\textra
+                        2026-06-17T12:00:00.000000Z\t3\t2026-06-14T09:30:00.000000Z\tnull
+                        """);
+
+                // 3. Partitioned TEMP_TABLE export on TIMESTAMP_NS crossing the 2262-04-10 full-day
+                //    boundary between enqueue and worker compile.
+                final long day1Micros = MicrosFormatUtils.parseTimestamp("2026-06-15T23:59:59.000000Z");
+                final long day2Micros = MicrosFormatUtils.parseTimestamp("2026-06-16T00:00:00.000000Z");
+                final long day1StartNanos = NanosTimestampDriver.INSTANCE.parseFloorLiteral("2026-06-15");
+                final long maxFullDayNanos = NanosTimestampDriver.INSTANCE.parseFloorLiteral("2262-04-10");
+                final long offsetDays = (maxFullDayNanos - day1StartNanos) / Nanos.DAY_NANOS;
+
+                setCurrentMicros(day1Micros);
+                sqlExecutionContext.initNow();
+                runAndFetchCopyExportID(
+                        "COPY (SELECT ts, v FROM t_ns WHERE ts IN '[$today, $today + " + offsetDays + "d]') TO 'tick_ns_2262' WITH FORMAT parquet PARTITION_BY DAY",
+                        sqlExecutionContext
+                );
+
+                setCurrentMicros(day2Micros);
+                try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+                    Assert.assertTrue(job.run());
+                }
+                assertParquetRows("tick_ns_2262", "ts", """
+                        ts\tv
+                        2026-06-15T12:00:00.000000000Z\t7
+                        """);
+            } finally {
+                setCurrentMicros(-1);
+            }
         });
     }
 

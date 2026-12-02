@@ -746,6 +746,24 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     /**
+     * Checks the expression as {@link #validate(long)} does, against the current clock of
+     * {@code executionContext} (falling back to the configuration clock when {@code executionContext}
+     * is null).
+     */
+    public void validate(@Nullable SqlExecutionContext executionContext) throws SqlException {
+        validate(validationNow(executionContext));
+    }
+
+    /**
+     * Checks the expression as {@link #validate(long, LongList)} does, against the current clock of
+     * {@code executionContext} (falling back to the configuration clock when {@code executionContext}
+     * is null), and appends the resulting intervals to {@code outIntervals}.
+     */
+    public void validate(@Nullable SqlExecutionContext executionContext, LongList outIntervals) throws SqlException {
+        validate(validationNow(executionContext), outIntervals);
+    }
+
+    /**
      * Checks the expression as its SQL compiles, against the given "now": an expression that does
      * not parse, and one with more intervals than the limit, fail with the error that evaluating
      * it would raise. A range that starts after it ends does not fail here, because whether it
@@ -1477,5 +1495,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     .put(expansion).put(" produces too many intervals (max ").put(maxIntervals).put(')');
         }
         return mergeCount;
+    }
+
+    private long validationNow(@Nullable SqlExecutionContext executionContext) {
+        final boolean isNano = ColumnType.isTimestampNano(timestampDriver.getTimestampType());
+        if (executionContext != null) {
+            return isNano ? executionContext.getNanosecondTimestamp() : executionContext.getMicrosecondTimestamp();
+        }
+        return isNano ? configuration.getNanosecondClock().getTicks() : configuration.getMicrosecondClock().getTicks();
     }
 }

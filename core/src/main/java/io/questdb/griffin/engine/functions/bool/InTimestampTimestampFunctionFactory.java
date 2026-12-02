@@ -117,7 +117,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         // the SQL that the engine runs on its own was validated when its user compiled it,
                         // and per-worker clones re-parse an AST that the primary compile already validated
                         try {
-                            compiled.validate(driver.getTicks());
+                            compiled.validate(sqlExecutionContext);
                         } catch (Throwable th) {
                             Misc.free(compiled);
                             throw th;

@@ -27,6 +27,7 @@ package io.questdb.test.griffin.model;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
@@ -38,6 +39,7 @@ import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.lv.LiveViewRefreshSqlExecutionContext;
 import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -62,7 +64,12 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.microtime.MicrosecondClockImpl;
+import io.questdb.std.datetime.nanotime.NanosecondClockImpl;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TestTickCalendarService;
@@ -72,6 +79,8 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.io.File;
 
 import static io.questdb.test.griffin.GriffinParserTestUtils.intervalToString;
 
@@ -127,6 +136,186 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
     @Before
     public void capturePooledObjectsInUse() {
         pooledObjectsInUse = IntervalUtils.getPooledObjectsInUseCountForTesting();
+    }
+
+    @Test
+    public void testCompileTimeValidationRespectsCustomConfigurationClock() throws Exception {
+        // Embedded Java engines with custom CairoConfiguration clocks must validate date-variable
+        // TICK literals against those clocks rather than the host OS wall clock on the singleton
+        // timestamp drivers.
+        assertMemoryLeak(() -> {
+            final String[] dowTags = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"};
+            ((MicrosTimestampDriver) MicrosTimestampDriver.INSTANCE).setTicker(MicrosecondClockImpl.INSTANCE);
+            ((NanosTimestampDriver) NanosTimestampDriver.INSTANCE).setTicker(NanosecondClockImpl.INSTANCE);
+            try {
+                final long hostNowMicros = MicrosecondClockImpl.INSTANCE.getTicks();
+                final int hostDow = Micros.getDayOfWeek(hostNowMicros);
+                final String hostDowTag = dowTags[hostDow - 1];
+                // One day earlier than the host OS clock yields 1,024 matches for #hostDowTag
+                // instead of 1,025 at hostNowMicros.
+                final long customMicros = hostNowMicros - Micros.DAY_MICROS;
+                final long customDayStart = Micros.floorDD(customMicros);
+                final long matchingWedMicros = customDayStart + Micros.DAY_MICROS + 12 * Micros.HOUR_MICROS;
+                final long nonMatchingMicros = customDayStart + 12 * Micros.HOUR_MICROS;
+                final String matchingWedIso = Micros.toUSecString(matchingWedMicros);
+                final String nonMatchingIso = Micros.toUSecString(nonMatchingMicros);
+                final String tickDow = "[$today..$today + 7168d]#" + hostDowTag;
+
+                // 2020-01-01 + 240y = 2260 (within TIMESTAMP_NS range), whereas the current host
+                // year + 240y overflows 2262-04-11.
+                final long customNanos = NanosTimestampDriver.INSTANCE.parseFloorLiteral("2020-01-01T00:00:00.000000000Z");
+
+                final File dbDir = temp.newFolder("custom_tick_clock_db");
+                final DefaultCairoConfiguration customConf = new DefaultCairoConfiguration(dbDir.getAbsolutePath()) {
+                    @Override
+                    public MicrosecondClock getMicrosecondClock() {
+                        return () -> customMicros;
+                    }
+
+                    @Override
+                    public NanosecondClock getNanosecondClock() {
+                        return () -> customNanos;
+                    }
+                };
+
+                try (
+                        CairoEngine customEngine = new CairoEngine(customConf);
+                        SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(customEngine, 1)
+                ) {
+                    ctx.with(AllowAllSecurityContext.INSTANCE);
+                    ctx.initNow();
+                    customEngine.execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                    customEngine.execute(
+                            "INSERT INTO t VALUES ('" + nonMatchingIso + "', 1), ('" + matchingWedIso + "', 2)",
+                            ctx
+                    );
+                    customEngine.execute("CREATE TABLE t_nond (ts TIMESTAMP, v INT)", ctx);
+                    customEngine.execute(
+                            "INSERT INTO t_nond VALUES ('" + nonMatchingIso + "', 1), ('" + matchingWedIso + "', 2)",
+                            ctx
+                    );
+                    customEngine.execute("CREATE TABLE t_ns (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                    customEngine.execute(
+                            "INSERT INTO t_ns VALUES ('2259-12-31T12:00:00.000000000Z', 1), ('2260-01-01T12:00:00.000000000Z', 2)",
+                            ctx
+                    );
+                    customEngine.execute("CREATE TABLE t_ns_nond (ts TIMESTAMP_NS, v INT)", ctx);
+                    customEngine.execute(
+                            "INSERT INTO t_ns_nond VALUES ('2259-12-31T12:00:00.000000000Z', 1), ('2260-01-01T12:00:00.000000000Z', 2)",
+                            ctx
+                    );
+
+                    final String expectedMatch = "v\n2\n";
+                    final String expectedExclude = "v\n1\n";
+
+                    // Designated timestamp: IN, NOT IN, !=, OR, constant function IN/NOT IN, monotonic inversion.
+                    assertQuery("SELECT v FROM t WHERE ts IN '" + tickDow + "'")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedMatch);
+                    assertQuery("SELECT v FROM t WHERE ts NOT IN '" + tickDow + "'")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedExclude);
+                    assertQuery("SELECT v FROM t WHERE ts != '" + tickDow + "'")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedExclude);
+                    assertQuery("SELECT v FROM t WHERE ts IN '2010-01-01' OR ts IN '" + tickDow + "'")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedMatch);
+                    assertQuery("SELECT v FROM t WHERE ts IN concat('[', '$today..$today + 7168d]#" + hostDowTag + "')")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedMatch);
+                    assertQuery("SELECT v FROM t WHERE ts NOT IN concat('[', '$today..$today + 7168d]#" + hostDowTag + "')")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedExclude);
+                    assertQuery("SELECT v FROM t WHERE dateadd('h', 1, ts) IN '" + tickDow + "'")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedMatch);
+
+                    // Non-designated timestamp (InTimestampTimestampFunctionFactory).
+                    assertQuery("SELECT v FROM t_nond WHERE ts IN '" + tickDow + "'")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedMatch);
+
+                    // TIMESTAMP_NS year-2262 boundary on designated and non-designated columns.
+                    assertQuery("SELECT v FROM t_ns WHERE ts IN '$today + 240y'")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedMatch);
+                    assertQuery("SELECT v FROM t_ns_nond WHERE ts IN '$today + 240y'")
+                            .withEngine(customEngine).withContext(ctx).noLeakCheck().returns(expectedMatch);
+                }
+            } finally {
+                ((MicrosTimestampDriver) MicrosTimestampDriver.INSTANCE).setTicker(testMicrosClock);
+                ((NanosTimestampDriver) NanosTimestampDriver.INSTANCE).setTicker(testNanoClock);
+            }
+        });
+    }
+
+    @Test
+    public void testCompileTimeValidationRespectsSetNowAndFixClock() throws Exception {
+        // Compile-time validation obeys setNowAndFixClock() in both directions: accepting queries
+        // that are valid at the pinned clock when the wall clock has moved past the boundary, and
+        // rejecting queries that exceed the limit at the pinned clock when the wall clock has not.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2026-06-16T12:00:00.000000Z', 1),
+                        ('2026-06-17T12:00:00.000000Z', 2)
+                    """);
+            execute("CREATE TABLE t_nond (ts TIMESTAMP, v INT)");
+            execute("""
+                    INSERT INTO t_nond VALUES
+                        ('2026-06-16T12:00:00.000000Z', 1),
+                        ('2026-06-17T12:00:00.000000Z', 2)
+                    """);
+
+            final long tuesday = MicrosFormatUtils.parseTimestamp("2026-06-16T23:59:59.000000Z");
+            final long wednesday = MicrosFormatUtils.parseTimestamp("2026-06-17T00:00:00.000000Z");
+            final String tickWed = "[$today..$today + 7168d]#WED";
+            final String limitError = "Date range expansion produces too many intervals (max 1024)";
+
+            try (SqlExecutionContextImpl fixedCtx = new SqlExecutionContextImpl(engine, 1)) {
+                fixedCtx.with(securityContext, bindVariableService, null);
+
+                // Wall clock on Wednesday (1,025 Wednesdays), pinned clock on Tuesday (1,024).
+                setCurrentMicros(wednesday);
+                fixedCtx.setNowAndFixClock(tuesday, ColumnType.TIMESTAMP_MICRO);
+                assertQuery("SELECT v FROM t WHERE ts IN '" + tickWed + "'")
+                        .withContext(fixedCtx).noLeakCheck().returns("v\n2\n");
+                assertQuery("SELECT v FROM t_nond WHERE ts IN '" + tickWed + "'")
+                        .withContext(fixedCtx).noLeakCheck().returns("v\n2\n");
+                assertQuery("SELECT v FROM t WHERE ts != '" + tickWed + "'")
+                        .withContext(fixedCtx).noLeakCheck().returns("v\n1\n");
+                assertQuery("SELECT v FROM t WHERE dateadd('h', 1, ts) IN '" + tickWed + "'")
+                        .withContext(fixedCtx).noLeakCheck().returns("v\n2\n");
+
+                // Wall clock on Tuesday (1,024 Wednesdays), pinned clock on Wednesday (1,025).
+                setCurrentMicros(tuesday);
+                fixedCtx.setNowAndFixClock(wednesday, ColumnType.TIMESTAMP_MICRO);
+                assertQuery("SELECT v FROM t WHERE ts IN '" + tickWed + "'")
+                        .withContext(fixedCtx).noLeakCheck().fails(28, limitError);
+                assertQuery("SELECT v FROM t_nond WHERE ts IN '" + tickWed + "'")
+                        .withContext(fixedCtx).noLeakCheck().fails(33, limitError);
+                assertQuery("SELECT v FROM t WHERE ts != '" + tickWed + "'")
+                        .withContext(fixedCtx).noLeakCheck().fails(28, limitError);
+                assertQuery("SELECT v FROM t WHERE dateadd('h', 1, ts) IN '" + tickWed + "'")
+                        .withContext(fixedCtx).noLeakCheck().fails(45, limitError);
+
+                // Empty interval set + non-deterministic view rejection also validates against the pinned clock.
+                // WhereClauseParser processes AND conjuncts right-to-left, so the trailing disjoint
+                // intervals empty the builder before the leading TICK predicate runs.
+                fixedCtx.setAllowNonDeterministicFunction(false);
+                try {
+                    assertQuery("SELECT v FROM t WHERE ts IN '" + tickWed + "' AND ts IN '2024-01-01' AND ts IN '2024-01-02'")
+                            .withContext(fixedCtx).noLeakCheck().fails(28, limitError);
+                    assertQuery("SELECT v FROM t WHERE ts NOT IN '" + tickWed + "' AND ts IN '2024-01-01' AND ts IN '2024-01-02'")
+                            .withContext(fixedCtx).noLeakCheck().fails(32, limitError);
+
+                    // At Tuesday's pinned clock, validation succeeds and the non-deterministic check fires instead.
+                    setCurrentMicros(wednesday);
+                    fixedCtx.setNowAndFixClock(tuesday, ColumnType.TIMESTAMP_MICRO);
+                    assertQuery("SELECT v FROM t WHERE ts IN '" + tickWed + "' AND ts IN '2024-01-01' AND ts IN '2024-01-02'")
+                            .withContext(fixedCtx).noLeakCheck().fails(28, "non-deterministic");
+                    assertQuery("SELECT v FROM t WHERE ts NOT IN '" + tickWed + "' AND ts IN '2024-01-01' AND ts IN '2024-01-02'")
+                            .withContext(fixedCtx).noLeakCheck().fails(32, "non-deterministic");
+                } finally {
+                    fixedCtx.setAllowNonDeterministicFunction(true);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
     }
 
     @Test

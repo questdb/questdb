@@ -1292,9 +1292,9 @@ public final class WhereClauseParser implements Mutable {
                         }
                     } else {
                         if (!isNegated) {
-                            model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy);
+                            model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy, executionContext);
                         } else {
-                            model.subtractIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy);
+                            model.subtractIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy, executionContext);
                         }
                     }
                     in.intrinsicValue = IntrinsicModel.TRUE;
@@ -1307,9 +1307,9 @@ public final class WhereClauseParser implements Mutable {
                             if (func.isConstant()) {
                                 CharSequence funcVal = func.getStrA(null);
                                 if (!isNegated) {
-                                    model.intersectIntervals(funcVal, 0, funcVal.length(), inArg.position, inArg.isExpiryPolicy);
+                                    model.intersectIntervals(funcVal, 0, funcVal.length(), inArg.position, inArg.isExpiryPolicy, executionContext);
                                 } else {
-                                    model.subtractIntervals(funcVal, 0, funcVal.length(), inArg.position, inArg.isExpiryPolicy);
+                                    model.subtractIntervals(funcVal, 0, funcVal.length(), inArg.position, inArg.isExpiryPolicy, executionContext);
                                 }
                                 final Function ownedFunc = func;
                                 func = null;
@@ -1893,7 +1893,7 @@ public final class WhereClauseParser implements Mutable {
                     if (foldInvertProbe(head) == MonotonicTimestampFunction.NONE) {
                         return false;
                     }
-                    final boolean isExact = isTickInversionExact(head, tickExpr, outDriver, executionContext);
+                    final boolean isExact = isTickInversionExact(head, tickExpr, executionContext);
                     final TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(head, tickExpr, outDriver, isExact, inArg.position);
                     // ownership transferred to the inverter
                     head = null;
@@ -2028,7 +2028,7 @@ public final class WhereClauseParser implements Mutable {
                         node.intrinsicValue = IntrinsicModel.FALSE;
                         return false;
                     }
-                    model.subtractIntervals(b.token, 1, b.token.length() - 1, b.position, b.isExpiryPolicy);
+                    model.subtractIntervals(b.token, 1, b.token.length() - 1, b.position, b.isExpiryPolicy, executionContext);
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     return true;
                 }
@@ -3112,9 +3112,9 @@ public final class WhereClauseParser implements Mutable {
                 } else {
                     // Constant string - treat as interval (e.g., '2018-01-01' spans full day)
                     if (leftFirst) {
-                        model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy);
+                        model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy, executionContext);
                     } else {
-                        model.unionIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy);
+                        model.unionIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position, inArg.isExpiryPolicy, executionContext);
                     }
                 }
             } else {
@@ -3368,7 +3368,6 @@ public final class WhereClauseParser implements Mutable {
     private boolean isTickInversionExact(
             Function head,
             CompiledTickExpression tickExpr,
-            TimestampDriver driver,
             SqlExecutionContext executionContext
     ) {
         boolean hasOpenLowerWidener = false;
@@ -3394,12 +3393,9 @@ public final class WhereClauseParser implements Mutable {
                 f = arg;
             }
         }
-        final long now = ColumnType.isTimestampNano(driver.getTimestampType())
-                ? executionContext.getNanosecondTimestamp()
-                : executionContext.getMicrosecondTimestamp();
         tempInIntervals.clear();
         try {
-            tickExpr.validate(now, tempInIntervals);
+            tickExpr.validate(executionContext, tempInIntervals);
         } catch (SqlException e) {
             return false;
         }
