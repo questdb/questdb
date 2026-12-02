@@ -1299,6 +1299,12 @@ public interface CairoConfiguration {
         return 100_000_000L;
     }
 
+    /**
+     * Native memory that the readers' shared symbol value caches may hold in total. Once the limit
+     * is reached, other values are read from the mapped symbol file. Zero disables the caches.
+     */
+    long getSymbolCacheMaxSize();
+
     int getSymbolPatternIndexThreshold();
 
     long getSymbolTableMaxAllocationPageSize();
@@ -1341,6 +1347,12 @@ public interface CairoConfiguration {
     int getUnorderedPageFrameReduceQueueCapacity();
 
     int getVectorAggregateQueueCapacity();
+
+    /**
+     * Returns the delay, in milliseconds, before the view compiler compiles a view again after its
+     * compile found a table locked, for example by a TRUNCATE, DROP or RENAME of a non-WAL table.
+     */
+    long getViewCompileBusyRetryTimeout();
 
     int getViewLexerPoolCapacity();
 
@@ -1695,6 +1707,8 @@ public interface CairoConfiguration {
     boolean isSqlParallelWindowJoinEnabled();
 
     boolean isSqlParquetRowGroupPruningEnabled();
+
+    boolean isSqlStreamGroupByEnabled();
 
     boolean isSqlWindowCachedLightEnabled();
 

@@ -336,6 +336,34 @@ public class StringTypeDriver implements ColumnTypeDriver {
     }
 
     @Override
+    public void rewindAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem) {
+        final long auxOffset = getAuxVectorSize(pos);
+        final long dataOffset;
+        if (auxMem.getAppendOffset() > auxOffset) {
+            // aux[pos], which the row before put, is where the row starts in the data vector (the read is
+            // setAppendAuxMemAppendPosition()'s). Putting it back, rather than jumping to (pos + 1) << SHL, leaves
+            // the aux memory at the row start without mapping the next page when the entry ends a page.
+            auxMem.jumpTo(pos << LEGACY_VAR_SIZE_AUX_SHL);
+            dataOffset = pos > 0 ? Unsafe.getLong(auxMem.getAppendAddress()) : 0;
+            auxMem.putLong(dataOffset);
+        } else if (pos > 0) {
+            // The row wrote no aux entry, but a put that failed can still have written data. Read aux[pos] without
+            // jumping into auxMem: it can sit unmapped after a partition-switch cancel or at a page end.
+            assert auxMem.getAppendOffset() == auxOffset;
+            final long entryAddr = auxMem.map(pos << LEGACY_VAR_SIZE_AUX_SHL, Long.BYTES);
+            dataOffset = entryAddr != 0
+                    ? Unsafe.getLong(entryAddr)
+                    : getDataVectorSizeAtFromFd(auxMem.getFilesFacade(), auxMem.getFd(), pos - 1);
+        } else {
+            assert auxMem.getAppendOffset() == auxOffset;
+            dataOffset = 0;
+        }
+        if (dataMem.getAppendOffset() != dataOffset) {
+            dataMem.jumpTo(dataOffset);
+        }
+    }
+
+    @Override
     public long setAppendAuxMemAppendPosition(MemoryMA auxMem, MemoryMA dataMem, int columnType, long rowCount) {
         // For STRING storage aux vector (mem) contains N+1 offsets. Where N is the
         // row count. Offset indexes are 0 based, so reading Nth element of the vector gives

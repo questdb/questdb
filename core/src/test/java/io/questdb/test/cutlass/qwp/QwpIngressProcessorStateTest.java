@@ -35,6 +35,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.wal.DurabilityTier;
 import io.questdb.cairo.wal.DurableAckRegistry;
 import io.questdb.cairo.wal.WalWriter;
@@ -42,6 +43,9 @@ import io.questdb.client.cutlass.qwp.client.GlobalSymbolDictionary;
 import io.questdb.client.cutlass.qwp.client.QwpBufferWriter;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
+import io.questdb.client.std.Decimal128;
+import io.questdb.client.std.Decimal256;
+import io.questdb.client.std.Decimal64;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
 import io.questdb.cutlass.line.tcp.ConnectionSymbolCache;
@@ -94,6 +98,10 @@ import java.util.concurrent.locks.Lock;
 import java.util.function.Consumer;
 
 public class QwpIngressProcessorStateTest extends AbstractCairoTest {
+    private static final int[] DECIMAL_PRECISIONS = {18, 38, 76};
+    private static final byte[] DECIMAL_TYPE_CODES = {
+            QwpConstants.TYPE_DECIMAL64, QwpConstants.TYPE_DECIMAL128, QwpConstants.TYPE_DECIMAL256
+    };
 
     @Test
     public void testArrayColumnFramesJoinCommitBatch() throws Exception {
@@ -225,6 +233,133 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             drainWalQueue();
             assertQuery("SELECT count() FROM first_t").noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
             assertQuery("SELECT count() FROM second_t").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+        });
+    }
+
+    @Test
+    public void testDecimalScaleAbovePrecisionRejectedOnColumnAdd() throws Exception {
+        // A decimal's scale cannot exceed the digits its type holds. No correct
+        // client sends such a block, so the frames carry a patched scale byte.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dec_add (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("dec_add");
+            LineHttpProcessorConfiguration config = new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            long ts = 1_000_000L;
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, config)) {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                for (int t = 0; t < DECIMAL_TYPE_CODES.length; t++) {
+                    final byte typeCode = DECIMAL_TYPE_CODES[t];
+                    final int precision = DECIMAL_PRECISIONS[t];
+                    final String column = "d" + precision;
+                    // 127 and 128 sit either side of the scale byte's sign bit
+                    for (int wireScale : new int[]{precision + 1, 127, 128, 255}) {
+                        prepareDecimalBlock(state, "dec_add", column, typeCode, 2, wireScale, ts++);
+                        state.processPreparedMessage();
+                        Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                        TestUtils.assertContains(
+                                state.getErrorText(),
+                                "decimal scale exceeds " + QwpConstants.getTypeName(typeCode)
+                                        + " precision [column=" + column + ", scale=" + wireScale + ", maxScale=" + precision + ']'
+                        );
+                        try (TableRecordMetadata metadata = engine.getSequencerMetadata(token)) {
+                            Assert.assertEquals(-1, metadata.getColumnIndexQuiet(column));
+                        }
+                        state.clear();
+                    }
+
+                    prepareDecimalBlock(state, "dec_add", column, typeCode, 2, 2, ts++);
+                    state.processPreparedMessage();
+                    state.commit();
+                    Assert.assertTrue(state.getErrorText(), state.isOk());
+                    state.clear();
+
+                    // the column exists now: the value does not fit its scale
+                    prepareDecimalBlock(state, "dec_add", column, typeCode, 2, precision + 1, ts++);
+                    state.processPreparedMessage();
+                    Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                    TestUtils.assertContains(
+                            state.getErrorText(),
+                            "decimal value causes precision loss converting to DECIMAL(" + precision + ",2) [column=" + column
+                    );
+                    state.clear();
+
+                    prepareDecimalBlock(state, "dec_add", column, typeCode, 2, 2, ts++);
+                    state.processPreparedMessage();
+                    state.commit();
+                    Assert.assertTrue(state.getErrorText(), state.isOk());
+                    state.clear();
+                }
+            }
+            drainWalQueue();
+            assertQuery("SELECT d18, d38, d76 FROM dec_add ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            d18\td38\td76
+                            1.23\t\t
+                            1.23\t\t
+                            \t1.23\t
+                            \t1.23\t
+                            \t\t1.23
+                            \t\t1.23
+                            """);
+            try (TableReader reader = engine.getReader(token)) {
+                for (int precision : DECIMAL_PRECISIONS) {
+                    Assert.assertEquals(
+                            "DECIMAL(" + precision + ",2)",
+                            ColumnType.nameOf(reader.getMetadata().getColumnType(reader.getMetadata().getColumnIndex("d" + precision)))
+                    );
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalScaleAbovePrecisionRejectedOnTableCreate() throws Exception {
+        assertMemoryLeak(() -> {
+            LineHttpProcessorConfiguration config = new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            long ts = 1_000_000L;
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, config)) {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                for (int t = 0; t < DECIMAL_TYPE_CODES.length; t++) {
+                    final byte typeCode = DECIMAL_TYPE_CODES[t];
+                    final int precision = DECIMAL_PRECISIONS[t];
+                    final String table = "dec_create_" + precision;
+                    for (int wireScale : new int[]{precision + 1, 127, 128, 255}) {
+                        prepareDecimalBlock(state, table, "d", typeCode, 2, wireScale, ts++);
+                        state.processPreparedMessage();
+                        Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                        TestUtils.assertContains(
+                                state.getErrorText(),
+                                "decimal scale exceeds " + QwpConstants.getTypeName(typeCode)
+                                        + " precision [column=d, scale=" + wireScale + ", maxScale=" + precision + ']'
+                        );
+                        Assert.assertNull(engine.getTableTokenIfExists(table));
+                        state.clear();
+                    }
+
+                    // the largest scale the type holds creates the table
+                    prepareDecimalBlock(state, table, "d", typeCode, precision, precision, ts++);
+                    state.processPreparedMessage();
+                    state.commit();
+                    Assert.assertTrue(state.getErrorText(), state.isOk());
+                    state.clear();
+                }
+            }
+            drainWalQueue();
+            for (int precision : DECIMAL_PRECISIONS) {
+                // 123 at scale p is 0.00...0123 with p fractional digits
+                assertQuery("SELECT d FROM dec_create_" + precision)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("d\n0." + "0".repeat(precision - 3) + "123\n");
+                try (TableReader reader = engine.getReader("dec_create_" + precision)) {
+                    Assert.assertEquals(
+                            "DECIMAL(" + precision + "," + precision + ")",
+                            ColumnType.nameOf(reader.getMetadata().getColumnType(reader.getMetadata().getColumnIndex("d")))
+                    );
+                }
+            }
         });
     }
 
@@ -6069,6 +6204,84 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLookupRefusesWriterThatColumnAddReboundToRenamedTable() throws Exception {
+        // RENAME lands between a lookup and the column add of the block it served. The add catches the writer up with
+        // the table's structure and so replays the RENAME into it, which rebinds it to the renamed table: the
+        // appender refuses the block, before its rows reach the writer. The entry stays cached under the old name with
+        // that writer, and an ack-less receiver goes on to the next lookup, which must not serve it: it salvages the
+        // rows the writer buffered before the rename into the renamed table, the same physical table, evicts the
+        // entry and refuses, as for a RENAME that its own catch-up replays.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE rebound_src (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            ObjList<String> committedTableNames = new ObjList<>();
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            try (
+                    QwpTudCache cache = new QwpTudCache(engine, true, true, new DefaultColumnTypes(lineConfig), PartitionBy.DAY);
+                    QwpWalAppender appender = new QwpWalAppender(true, 127, 50);
+                    QwpStreamingDecoder decoder = new QwpStreamingDecoder()
+            ) {
+                decoder.setSchemaCache(cache);
+                cache.setCommittedTxnConsumer((tableName, tableDirName, seqTxn) -> committedTableNames.add(tableName));
+                WalTableUpdateDetails tud = cache.getTableUpdateDetails(
+                        AllowAllSecurityContext.INSTANCE, new Utf8String("rebound_src"), null, null, 1
+                );
+                Assert.assertNotNull(tud);
+                appendRow(tud);
+
+                execute("RENAME TABLE rebound_src TO rebound_dst");
+                try {
+                    appendOneRow(decoder, appender, tud, "rebound_src", "extra", true);
+                    Assert.fail("the block must not append through a writer bound to the renamed table");
+                } catch (CairoException e) {
+                    Assert.assertFalse(e.isAuthorizationError());
+                    Assert.assertFalse(e.isSchemaMismatch());
+                    Assert.assertFalse(e.isCritical());
+                    TestUtils.assertEquals("table is being renamed, cannot ingest [table=rebound_src]", e.getFlyweightMessage());
+                }
+                Assert.assertEquals("rebound_dst", tud.getWriter().getTableToken().getTableName());
+                Assert.assertEquals("the rows buffered before the rename are still there", 1, tud.getWriter().getUncommittedRowCount());
+
+                try {
+                    cache.getTableUpdateDetails(
+                            AllowAllSecurityContext.INSTANCE, new Utf8String("rebound_src"), null, null, 1
+                    );
+                    Assert.fail("the lookup must not serve an entry whose writer is bound to the renamed table");
+                } catch (CairoException e) {
+                    Assert.assertFalse(e.isCritical());
+                    TestUtils.assertEquals("table is being renamed, cannot ingest [table=rebound_src]", e.getFlyweightMessage());
+                }
+                Assert.assertEquals(0, cache.size());
+                Assert.assertEquals(1, committedTableNames.size());
+                Assert.assertEquals("rebound_dst", committedTableNames.getQuick(0));
+            }
+
+            // the salvaged row is there, and nothing of the refused block, whose extra column holds 2
+            drainWalQueue();
+            assertQuery("SELECT * FROM rebound_dst").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    val\tts\textra
+                    1\t1970-01-01T00:00:01.000000Z\tnull
+                    """);
+        });
+    }
+
+    @Test
+    public void testRenameRoundTripAcrossLookupKeepsColumnAddRows() throws Exception {
+        // RENAME TABLE away lands before a lookup, which finds the table renamed, and the RENAME back to its name before
+        // the column add of the block the lookup served. By then the table goes by its name again, so the block's rows
+        // belong in it: the add catches the writer up with both renames, and the block appends.
+        assertRenameRoundTripKeepsColumnAddRows(true);
+    }
+
+    @Test
+    public void testRenameRoundTripAfterLookupKeepsColumnAddRows() throws Exception {
+        // Both renames land between a lookup and the column add of the block it served. The writer replays each into a
+        // new token, the last one equal to the token it had, and the block appends.
+        assertRenameRoundTripKeepsColumnAddRows(false);
+    }
+
+    @Test
     public void testSalvageAuthorizesAgainstReboundTableToken() throws Exception {
         // M6: a salvage commit writes into the RENAMED table (goActive() rebound
         // the writer), so the ACL check must name that table. The TUD's pinned
@@ -7573,6 +7786,45 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
         }
     }
 
+    // Renames table round_trip away and back, the first rename ahead of the second lookup when isFirstRenameBeforeLookup,
+    // and appends a block that adds a column through the entry that lookup served: the row lands in round_trip.
+    private void assertRenameRoundTripKeepsColumnAddRows(boolean isFirstRenameBeforeLookup) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE round_trip (val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            try (
+                    QwpTudCache cache = new QwpTudCache(engine, true, true, new DefaultColumnTypes(lineConfig), PartitionBy.DAY);
+                    QwpWalAppender appender = new QwpWalAppender(true, 127, 50);
+                    QwpStreamingDecoder decoder = new QwpStreamingDecoder()
+            ) {
+                decoder.setSchemaCache(cache);
+                final Utf8String tableName = new Utf8String("round_trip");
+                // the first lookup caches the table's entry
+                Assert.assertNotNull(cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, tableName, null, null, 1));
+                if (isFirstRenameBeforeLookup) {
+                    execute("RENAME TABLE round_trip TO round_trip_tmp");
+                }
+                final WalTableUpdateDetails tud = cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, tableName, null, null, 1);
+                Assert.assertNotNull(tud);
+                Assert.assertEquals(isFirstRenameBeforeLookup, tud.isRenamedAtLookup());
+                if (!isFirstRenameBeforeLookup) {
+                    execute("RENAME TABLE round_trip TO round_trip_tmp");
+                }
+                execute("RENAME TABLE round_trip_tmp TO round_trip");
+
+                appendOneRow(decoder, appender, tud, "round_trip", "extra", true);
+                Assert.assertEquals(1, tud.getWriter().getUncommittedRowCount());
+                tud.commit(false);
+            }
+            drainWalQueue();
+            assertQuery("SELECT * FROM round_trip").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    val\tts\textra
+                    1\t1970-01-01T00:00:01.000000Z\t2
+                    """);
+        });
+    }
+
     private static void prepareEvolvedBlock(QwpIngressProcessorState state, String name) {
         try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
              QwpTableBuffer table = new QwpTableBuffer(name)) {
@@ -7600,6 +7852,37 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             table.nextRow();
             int length = encoder.encode(table);
             long address = encoder.getBuffer().getBufferPtr();
+            state.addData(address, address + length);
+        }
+        state.prepareMessage();
+        Assert.assertTrue(state.getErrorText(), state.isOk());
+    }
+
+    private static void prepareDecimalBlock(
+            QwpIngressProcessorState state,
+            String tableName,
+            String columnName,
+            byte typeCode,
+            int scale,
+            int wireScale,
+            long timestampMicros
+    ) {
+        try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+             QwpTableBuffer table = new QwpTableBuffer(tableName)) {
+            table.getOrCreateDesignatedTimestampColumn(QwpConstants.TYPE_TIMESTAMP).addLong(timestampMicros);
+            final QwpTableBuffer.ColumnBuffer column = table.getOrCreateColumn(columnName, typeCode, false);
+            switch (typeCode) {
+                case QwpConstants.TYPE_DECIMAL64 -> column.addDecimal64(Decimal64.fromLong(123, scale));
+                case QwpConstants.TYPE_DECIMAL128 -> column.addDecimal128(Decimal128.fromLong(123, scale));
+                default -> column.addDecimal256(Decimal256.fromLong(123, scale));
+            }
+            table.nextRow();
+            int length = encoder.encode(table);
+            long address = encoder.getBuffer().getBufferPtr();
+            // the decimal column comes last: [scale][value]
+            long scaleAddress = address + length - QwpConstants.getFixedTypeSize(typeCode) - 1;
+            Assert.assertEquals(scale, Unsafe.getByte(scaleAddress));
+            Unsafe.putByte(scaleAddress, (byte) wireScale);
             state.addData(address, address + length);
         }
         state.prepareMessage();

@@ -75,6 +75,7 @@ import io.questdb.griffin.model.ViewAuditModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.model.WindowJoinContext;
 import io.questdb.griffin.model.WithClauseModel;
+import io.questdb.std.BoolList;
 import io.questdb.std.BufferWindowCharSequence;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
@@ -137,7 +138,8 @@ public class SqlParser {
     // allowance of MAX_QUERY_MODELS_PER_CHAR for its text, see checkParseBudget().
     public static final int MAX_QUERY_MODELS = 1_000;
     // The query models a statement's parse may take for each character of the text it parses
-    // once: its own text and the body of every view it reads, see checkParseBudget().
+    // once: its own text, the variables a client declared for it outside that text and the body
+    // of every view it reads, see checkParseBudget().
     public static final int MAX_QUERY_MODELS_PER_CHAR = 2;
     // The characters a statement's parse may write to the compiler's character store, before the
     // allowance of MAX_STORED_CHARS_PER_CHAR for its text, see checkParseBudget().
@@ -145,6 +147,13 @@ public class SqlParser {
     // The characters a statement's parse may write to the compiler's character store for each
     // character of the text it parses once, see checkParseBudget().
     public static final int MAX_STORED_CHARS_PER_CHAR = 500;
+    // The position of the first character of the variables a client declared outside the
+    // statement's text, see SqlExecutionContext.getQueryVariables(). The parser reads them there,
+    // see QueryVariablesText. No other text a statement parses reaches it, as that would take a
+    // gigabyte of SQL: neither the statement's own text, nor the body of a view it reads, nor a
+    // text the parser makes up. So a position at or past this one lies in the variables, this
+    // far ahead of the offset in them.
+    public static final int QUERY_VARIABLES_POSITION = 1 << 30;
     public static final ExpressionNode ZERO_OFFSET = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.CONSTANT, "'00:00'", 0, 0);
     // What a token seen at paren depth 0 does to an EXPIRE ROWS clause body: CLEANUP starts the cadence
     // sub-clause, TAIL hands the token to the CREATE TABLE tail, NONE leaves it as clause content.
@@ -209,6 +218,8 @@ public class SqlParser {
     private final ObjList<IQueryModel> pivotSubQueryModelsInAuditedView = new ObjList<>();
     private final ObjectPool<QueryColumn> queryColumnPool;
     private final ObjectPool<QueryModel> queryModelPool;
+    // the variables' assignments, at QUERY_VARIABLES_POSITION, see parseQueryVariables()
+    private final QueryVariablesText queryVariablesText = new QueryVariablesText();
     // One entry per reference to an audited view, in the order the parser expanded them, less the
     // ones an audited view around them shadows. A list rather than a map: the same view read twice
     // is two reads, and each records its own arguments.
@@ -247,6 +258,18 @@ public class SqlParser {
     private final ObjList<IQueryModel> viewAuditWithModels = new ObjList<>();
     private final IntList viewAuditWithReads = new IntList();
     private final ObjectPool<GenericLexer> viewLexers;
+    // Per view the parser is expanding, outermost first: the declarations in effect where the statement, or the body
+    // of a view that reads it, reads the view. Their values reach the body of the view: one replaces the value of a
+    // variable the view declares OVERRIDABLE, and one the body reads under a name the view does not declare is the
+    // value it reads, see QueryModel.copyDeclsFrom().
+    private final ObjList<LowerCaseCharSequenceObjHashMap<ExpressionNode>> viewReadDecls = new ObjList<>();
+    // At the same index as viewReadDecls: whether a value has reached a variable of the view, or of a view it reads,
+    // from those declarations or from the declarations in effect where a view it reads is read, see flagViewReads()
+    // and SqlExecutionContext.TableFunctionView.isReadOverridden().
+    private final BoolList viewReadOverrides = new BoolList();
+    // The declarations whose values set a variable of a view they read, which flag the reads of the views around the
+    // declaration only when a read takes the value, see parseDeclare() and flagDeclaredValueRead().
+    private final ObjList<ExpressionNode> viewReadOverridingDecls = new ObjList<>();
     private final SqlParserCallback viewSqlParserCallback = new SqlParserCallback() {
     };
     // The views whose bodies the parser is expanding at the current parse position, outermost
@@ -276,6 +299,10 @@ public class SqlParser {
     // What the statement's copies of declared values cost, as countDeclaredValueNodes() counts
     // it, see MAX_DECLARED_VARIABLE_NODES.
     private int declaredVariableNodeCount;
+    // The first view frame expanded inside the CTE definition or the declared value being parsed, or zero outside one.
+    // The parse flags the reads of the views around the definition or the value only when a read takes it, see
+    // flagViewReads().
+    private int deferredViewReadFrameLo;
     private int digit;
     // Track tables currently being wrapped by the row-expiry filter, so the synthetic inner
     // "SELECT * FROM t WHERE ..." resolves "t" as a plain table instead of recursing forever.
@@ -300,6 +327,9 @@ public class SqlParser {
     // Designated timestamp column of the table whose EXPIRE ROWS predicate was last looked up (set by
     // lookupExpiryPredicate), so the keep-filter rewrite can null-safely flip only timestamp comparisons.
     private CharSequence expiryTimestampColumnName;
+    // Whether the CTE definition or the declared value being parsed sets a variable of a view it reads, which flags
+    // the reads of the views around it once a read takes it, see deferredViewReadFrameLo.
+    private boolean isDeferredViewReadOverridden;
     private boolean isParsingExpiryPredicate;
     // For each table (by id) whose EXPIRE ROWS policy this parse read straight from the table metadata while a
     // SET/DROP EXPIRE was still in flight: the metadata version that read saw. The optimiser compares it
@@ -310,13 +340,20 @@ public class SqlParser {
     // The context-less parser path is always an ordinary/internal parse and therefore retains FILTER.
     private ExpiryReadPolicy rowExpiryReadPolicy = ExpiryReadPolicy.FILTER;
     private boolean pivotMode = false;
+    // The model parseQueryVariables() parsed the client's variables into, or null: the root of
+    // the statement that reads them, which parseDml0() takes. Null once taken.
+    private IQueryModel queryVariablesModel;
     // the principal of the statement being parsed, see isExpandableView()
     private SecurityContext securityContext;
-    // The length of the text the statement came in, for its parse budget, see checkParseBudget().
+    // The length of the text the statement came in, with the variables a client declared for it
+    // outside that text, see parseQueryVariables(), for its parse budget, see checkParseBudget().
     private int statementTextLength;
     private boolean subQueryMode = false;
     // Number of view bodies compileViewQuery() is expanding at the current parse position.
     private int viewExpansionDepth;
+    // The first index of viewReadDecls a value the parser reads can reach. parseDeclaredQuery() parses a copy of a
+    // sub-query the statement declared as text of the statement, which reaches none of the views it sits in.
+    private int viewReadFrameLo;
     // Where the statement's text reads the outermost view compileViewQuery() is expanding.
     private int viewReferencePosition;
     // The body parseViewSql() last parsed, for a caller that inspects it before the statement runs.
@@ -388,6 +425,15 @@ public class SqlParser {
 
     public static boolean isFullSampleByPeriod(ExpressionNode n) {
         return n != null && (n.type == ExpressionNode.CONSTANT || (n.type == ExpressionNode.LITERAL && isValidSampleByPeriodLetter(n.token)));
+    }
+
+    /**
+     * Whether a position lies in the variables a client declared outside the statement's text,
+     * see {@link #QUERY_VARIABLES_POSITION}: its offset in them is the position less that one.
+     * Only a statement sent with variables has positions that lie in them.
+     */
+    public static boolean isInQueryVariables(int position) {
+        return position >= QUERY_VARIABLES_POSITION;
     }
 
     /**
@@ -547,6 +593,39 @@ public class SqlParser {
                     .put(tok).put('\'');
         }
         return CommonUtils.toHoursOrMonths(ttlValue, unit, valuePos);
+    }
+
+    /**
+     * Parses a sub-hour partition size, {@code <n> MINUTE[S]}, whose number is {@code tok}. Returns
+     * the PartitionBy constant, or -1, consuming no more tokens, when {@code tok} is not a number.
+     */
+    private static int parsePartitionByMinutes(GenericLexer lexer, CharSequence tok, int pos) throws SqlException {
+        final int len = tok.length();
+        if (len == 0) {
+            return -1;
+        }
+        for (int i = 0; i < len; i++) {
+            final char c = tok.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+        }
+        long minutes;
+        try {
+            minutes = Numbers.parseLong(tok);
+        } catch (NumericException e) {
+            // too many digits for a long
+            minutes = Long.MAX_VALUE;
+        }
+        final CharSequence unit = SqlUtil.fetchNext(lexer);
+        if (unit == null || !(isMinuteKeyword(unit) || isMinutesKeyword(unit))) {
+            throw SqlException.$(unit == null ? lexer.getPosition() : lexer.lastTokenPosition(), "'MINUTE' or 'MINUTES' expected");
+        }
+        final int partitionBy = PartitionBy.fromMinutes(minutes);
+        if (partitionBy == -1) {
+            throw SqlException.$(pos, "unsupported partition size, expected 5, 10, 15, 20 or 30 MINUTES");
+        }
+        return partitionBy;
     }
 
     /**
@@ -986,6 +1065,18 @@ public class SqlParser {
         return SqlException.unexpectedToken(lexer.lastTokenPosition(), token, extraMessage);
     }
 
+    // The error for a token that opens no assignment in the variables a client declared outside the
+    // statement's text, see parseQueryVariables(). No statement follows the variables, so the error
+    // names what belongs where the token sits: an assignment, or after a value a comma or the end of
+    // the variables. DECLARE, which can open the text a client sends but not the variables, gets an
+    // error of its own.
+    private static SqlException errUnexpectedInVariables(GenericLexer lexer, CharSequence token, boolean isAfterValue) {
+        if (isDeclareKeyword(token)) {
+            return SqlException.$(lexer.lastTokenPosition(), "variables are the assignments of a DECLARE block, without the DECLARE keyword");
+        }
+        return errUnexpected(lexer, token, isAfterValue ? "',' or end of variables expected" : "variable assignment expected, such as @name := value");
+    }
+
     // The name the row-expiry read filter resolves a table reference by: unquoted, without the no-rowid
     // marker. The marker only turns off random access, and the optimiser and the code generator strip it
     // before they open the table, so a reference spelled with it reads the same table as the bare name.
@@ -998,6 +1089,23 @@ public class SqlParser {
 
     private static SqlException expiryPredicateForeignRead(int position) {
         return SqlException.$(position, "EXPIRE ROWS predicate can read only the view the policy is set on");
+    }
+
+    /**
+     * Whether the client sent variables with the text the lexer parses, see
+     * {@link SqlExecutionContext#getQueryVariables()}.
+     * <p>
+     * The variables belong to the text the client sent them with, as a DECLARE block belongs to
+     * the text it opens. A compile of that text parses it again on a retry, which reads them
+     * again, but also parses SQL of its own with the same context: the body of a view that ALTER
+     * VIEW defines, the query that checks an EXPIRE ROWS policy. Those texts are stored or made
+     * up, and no DECLARE block of the statement reaches them, so the variables do not either.
+     */
+    private static boolean hasQueryVariables(GenericLexer lexer, SqlExecutionContext executionContext) {
+        final CharSequence variables = executionContext.getQueryVariables();
+        return variables != null
+                && variables.length() > 0
+                && Chars.equalsNc(lexer.getContent(), executionContext.getQueryVariablesSqlText());
     }
 
     private static boolean isJsonUnnestSupportedType(int type) {
@@ -1288,8 +1396,9 @@ public class SqlParser {
     /**
      * Refuses to parse more of the statement once its parse has taken more from the compiler's
      * pools and character store than its budget allows. The budget has four parts, each a base
-     * plus an allowance for every character of the text the statement parses once, its own text
-     * and the body of every view it expands:
+     * plus an allowance for every character of the text the statement parses once, its own text,
+     * the variables a client declared for it outside that text and the body of every view it
+     * expands:
      * <ul>
      *     <li>query models: {@link #MAX_QUERY_MODELS}, plus {@link #MAX_QUERY_MODELS_PER_CHAR};</li>
      *     <li>expression nodes: {@link #MAX_EXPRESSION_NODES}, plus
@@ -1378,8 +1487,14 @@ public class SqlParser {
         expiringTablesBeingExpanded.clear();
         auditedViewDepth = 0;
         viewExpansionDepth = 0;
+        viewReadDecls.clear();
+        viewReadFrameLo = 0;
+        viewReadOverrides.clear();
+        viewReadOverridingDecls.clear();
         viewReferencePosition = 0;
         viewTextLength = 0;
+        deferredViewReadFrameLo = 0;
+        isDeferredViewReadOverridden = false;
     }
 
     /**
@@ -1476,6 +1591,9 @@ public class SqlParser {
 
         // Track that we're compiling this view
         viewsBeingCompiled.add(viewName);
+        // The values of the declarations in effect where the view is read reach its body, see compileViewQuery() below.
+        viewReadDecls.add(model.getDecls());
+        viewReadOverrides.add(false);
         if (viewExpansionDepth++ == 0) {
             viewReferencePosition = viewPosition;
         }
@@ -1493,6 +1611,8 @@ public class SqlParser {
             // the body's parse moved the digit from 1 to where it is now
             digit = readDigit + digit - 1;
             viewExpansionDepth--;
+            viewReadDecls.popLast();
+            viewReadOverrides.setPos(viewReadOverrides.size() - 1);
             viewsBeingCompiled.popLast();
         }
     }
@@ -1509,10 +1629,22 @@ public class SqlParser {
         } finally {
             idleViewLexers.add(viewLexer);
         }
+        // The views the body reads were expanded with it, and the body has read the values it takes from the
+        // declarations in effect where each view the parser is expanding is read, see flagDeclaredValueRead(). Every
+        // branch of a set operation takes the value of a variable its own DECLARE block marks OVERRIDABLE, see
+        // parseDml(), so the variables of every branch count, not only those of the first.
+        for (IQueryModel branch = viewModel; branch != null; branch = branch.getUnionModel()) {
+            flagOverridableVariablesSet(branch.getOverridableDecls());
+        }
+        // The scans of a view the body reads in its FROM clause read through the outermost such view, see
+        // setViewNameExpr(), whose flag counts the values that reach any of them, see flagViewReads(). A view read in
+        // a sub-query of an expression keeps its own name and flag, which count the values that reach it or a view it
+        // reads.
+        final boolean isReadOverridden = viewReadOverrides.getLast();
         final ExpressionNode viewExpr = literal(viewDefinition.getViewToken().getTableName(), viewPosition);
         // the definition the model is expanded from, whose dependencies the view's authority covers,
         // see TableUtils.getTableFunctionView()
-        viewExpr.tableFunctionView = new SqlExecutionContext.TableFunctionView(viewDefinition);
+        viewExpr.tableFunctionView = new SqlExecutionContext.TableFunctionView(viewDefinition, isReadOverridden);
         viewModel.setOriginatingViewNameExpr(viewExpr);
         viewModel.setViewNameExpr(viewExpr);
         return viewModel;
@@ -2368,6 +2500,22 @@ public class SqlParser {
         throw SqlException.$((lexer.lastTokenPosition()), "'offset' expected");
     }
 
+    /**
+     * Parses the partitioning unit after PARTITION BY: a single word, such as DAY, or a
+     * sub-hour size written as {@code <n> MINUTE[S]}, such as {@code 15 MINUTES}. The returned
+     * literal's token is a name {@link PartitionBy#fromString(CharSequence)} accepts.
+     */
+    private ExpressionNode expectPartitionByLiteral(GenericLexer lexer) throws SqlException {
+        final CharSequence tok = tok(lexer, "partition unit");
+        final int pos = lexer.lastTokenPosition();
+        final int partitionBy = parsePartitionByMinutes(lexer, tok, pos);
+        if (partitionBy != -1) {
+            return nextLiteral(PartitionBy.toString(partitionBy), pos);
+        }
+        lexer.unparseLast();
+        return expectLiteral(lexer);
+    }
+
     private void expectSample(GenericLexer lexer, IQueryModel model, SqlParserCallback sqlParserCallback) throws SqlException {
         final ExpressionNode n = expr(lexer, null, sqlParserCallback, model.getDecls());
         if (isFullSampleByPeriod(n)) {
@@ -2642,6 +2790,66 @@ public class SqlParser {
         return EXPIRE_BOUNDARY_NONE;
     }
 
+    // Flags the reads of the views the parser is expanding, see flagViewReads(), when the declarations in effect where
+    // one of them is read give a value to one of the variables, which the innermost of them declares OVERRIDABLE. A
+    // view declares few variables, while the declarations in effect where it is read hold those of the statement and of
+    // every view around the read, so this looks each variable up in the declarations, rather than each declaration up
+    // in the variables.
+    private void flagOverridableVariablesSet(LowerCaseCharSequenceHashSet variableNames) {
+        if (variableNames.size() == 0) {
+            return;
+        }
+        for (int i = 0, n = variableNames.getKeyCount(); i < n; i++) {
+            final CharSequence variableName = variableNames.getKey(i);
+            if (variableName != null && isDeclaredWhereViewIsRead(variableName)) {
+                flagViewReads();
+                return;
+            }
+        }
+    }
+
+    // Flags the reads of the views the parser is expanding, see flagViewReads(), when a read takes, under the name, the
+    // value decl: a value whose parse set a variable of a view the value reads, see parseDeclare(), or one that the
+    // declarations in effect where one of the views is read hold, which the body of the innermost of them reads under
+    // a variable the view declares OVERRIDABLE, or under a name the view does not declare, which its body takes from
+    // where it is read unchecked, see QueryModel.copyDeclsFrom(). The read takes the value in an expression, see
+    // RewriteDeclaredVariablesInExpressionVisitor, or in place of a table, such as one named like the variable, see
+    // parseFromClause() and parseSelectFrom().
+    private void flagDeclaredValueRead(CharSequence name, @Nullable ExpressionNode decl) {
+        if (decl == null) {
+            return;
+        }
+        if (viewReadOverridingDecls.contains(decl)) {
+            flagViewReads();
+            return;
+        }
+        for (int i = viewReadFrameLo, n = viewReadDecls.size(); i < n; i++) {
+            if (viewReadDecls.getQuick(i).get(name) == decl) {
+                flagViewReads();
+                return;
+            }
+        }
+    }
+
+    // Flags the read of every view the parser is expanding, from viewReadFrameLo on, as one that sets a variable of
+    // the view or of a view it reads: a value has reached the body of the innermost of them, which each of them reads.
+    // An outer view counts it also when the body of a view it reads, rather than the statement, supplies the value.
+    // The scans of the views its FROM clause reads read through the outer view, see setViewNameExpr(), and its
+    // dependencies may predate the variable: when a view it reads declares the variable OVERRIDABLE only after they
+    // were recorded, they lend, marked, columns that a read setting the variable has to read with the permission of the
+    // reader, see ViewDefinition.OTHER_READ_COLUMN_PREFIX.
+    private void flagViewReads() {
+        if (viewReadFrameLo < deferredViewReadFrameLo) {
+            isDeferredViewReadOverridden = true;
+        }
+        // Views expanded inside a CTE definition or a declared value need their flags now; the enclosing views need
+        // them only if a read takes the definition or the value. Keep looking up declarations in all reachable frames
+        // while deferring those flags.
+        for (int i = Math.max(viewReadFrameLo, deferredViewReadFrameLo), n = viewReadOverrides.size(); i < n; i++) {
+            viewReadOverrides.setQuick(i, true);
+        }
+    }
+
     private void generateColumnAlias(GenericLexer lexer, QueryColumn qc, boolean hasFrom) throws SqlException {
         CharSequence token = qc.getAst().token;
         if (qc.getAst().isWildcard() && !hasFrom) {
@@ -2700,6 +2908,16 @@ public class SqlParser {
         return false;
     }
 
+    // whether the declarations where one of the views the parser is expanding is read give the variable a value
+    private boolean isDeclaredWhereViewIsRead(CharSequence variableName) {
+        for (int i = viewReadFrameLo, n = viewReadDecls.size(); i < n; i++) {
+            if (viewReadDecls.getQuick(i).contains(variableName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean isExcludePrevailing(GenericLexer lexer, CharSequence tok) throws SqlException {
         if (isExcludeKeyword(tok)) {
             tok = tok(lexer, "'prevailing'");
@@ -2726,6 +2944,79 @@ public class SqlParser {
 
     private boolean isFieldTerm(CharSequence tok) {
         return Chars.equals(tok, ')') || Chars.equals(tok, ',');
+    }
+
+    /**
+     * Whether the WITH clause whose CTEs follow {@code from} heads a statement that ignores the
+     * client's variables, see parse0(): an UPDATE, or an INSERT of the rows VALUES lists, which
+     * reads no query. Reads past the CTEs, skipping their bodies by their brackets, to the
+     * statement after them, past the options, the target and the column list of an INSERT to its
+     * rows. It reads with a lexer of its own, see {@link #borrowLookaheadLexer}: the statement's
+     * lexer can already hold the token glued to WITH, such as the opener of a comment, which a
+     * scan from that lexer's position would miss, to read the comment's text as the CTE's name. A
+     * WITH clause of another shape reads them; parseWithClauses() or parseInsert() reports what
+     * is wrong with it, an unclosed quote the scan runs into included, so that the first error in
+     * the text is the one reported.
+     *
+     * @param from the offset just past the WITH keyword
+     */
+    private boolean isIgnoringVariablesAfterWith(CharSequence content, int from) {
+        final GenericLexer lookahead = borrowLookaheadLexer(content, from);
+        try {
+            CharSequence tok;
+            do {
+                // the CTE's name
+                if (SqlUtil.fetchNext(lookahead) == null) {
+                    return false;
+                }
+                tok = SqlUtil.fetchNext(lookahead);
+                if (tok == null || !isAsKeyword(tok)) {
+                    return false;
+                }
+                tok = SqlUtil.fetchNext(lookahead);
+                if (tok == null || !Chars.equals(tok, '(')) {
+                    return false;
+                }
+                int depth = 1;
+                while (depth > 0) {
+                    tok = SqlUtil.fetchNext(lookahead);
+                    if (tok == null) {
+                        return false;
+                    }
+                    if (Chars.equals(tok, '(')) {
+                        depth++;
+                    } else if (Chars.equals(tok, ')')) {
+                        depth--;
+                    }
+                }
+                tok = SqlUtil.fetchNext(lookahead);
+            } while (tok != null && Chars.equals(tok, ','));
+            if (tok == null) {
+                return false;
+            }
+            if (isUpdateKeyword(tok)) {
+                return true;
+            }
+            if (isInsertKeyword(tok)) {
+                // Neither the options, nor the target, nor a column name can be SELECT or VALUES
+                // unless quoted, so the first of the two that follows names the INSERT's rows.
+                while ((tok = SqlUtil.fetchNext(lookahead)) != null) {
+                    if (isValuesKeyword(tok)) {
+                        return true;
+                    }
+                    if (isSelectKeyword(tok)) {
+                        return false;
+                    }
+                }
+            }
+            return false;
+        } catch (SqlException e) {
+            // An unclosed quote, which the parse reports when it reads the same text, unless it
+            // finds an earlier error.
+            return false;
+        } finally {
+            viewLexers.release(lookahead);
+        }
     }
 
     private boolean isIncludePrevailing(GenericLexer lexer, CharSequence tok) throws SqlException {
@@ -2940,6 +3231,14 @@ public class SqlParser {
         // the flag is still false. Every other statement rejects the clause.
         expressionParser.setAnchorAllowed(executionContext.isLiveViewCompile());
         securityContext = executionContext.getSecurityContext();
+        // The client's variables reach the statements that read them: queries, and the query of
+        // an INSERT. Statements that keep their text for later never parse them, because the text
+        // is all that is parsed again: CREATE TABLE AS compiles its query again when it executes,
+        // views and materialized views keep their query as their definition, and the WAL applies
+        // an UPDATE from its text. Parsing them for such a statement would fail it on variables
+        // it does not read, and would record the views their values read as views the statement
+        // reads.
+        queryVariablesModel = null;
         final CharSequence tok = tok(lexer, "'create', 'rename' or 'select'");
 
         if (isExplainKeyword(tok)) {
@@ -2952,7 +3251,7 @@ public class SqlParser {
         }
 
         if (isSelectKeyword(tok)) {
-            return parseSelect(lexer, sqlParserCallback, null);
+            return parseSelect(lexer, sqlParserCallback, parseQueryVariables(lexer, executionContext, sqlParserCallback));
         }
 
         if (isCreateKeyword(tok)) {
@@ -2968,7 +3267,7 @@ public class SqlParser {
         }
 
         if (isInsertKeyword(tok)) {
-            return parseInsert(lexer, sqlParserCallback, null);
+            return parseInsert(lexer, sqlParserCallback, null, executionContext);
         }
 
         if (isCopyKeyword(tok)) {
@@ -2976,7 +3275,7 @@ public class SqlParser {
         }
 
         if (isWithKeyword(tok)) {
-            return parseWith(lexer, sqlParserCallback, null);
+            return parseWith(lexer, executionContext, sqlParserCallback);
         }
 
         if (isCompileKeyword(tok)) {
@@ -2987,7 +3286,7 @@ public class SqlParser {
             throw SqlException.$(lexer.lastTokenPosition(), "Did you mean 'select * from'?");
         }
 
-        return parseSelect(lexer, sqlParserCallback, null);
+        return parseSelect(lexer, sqlParserCallback, parseQueryVariables(lexer, executionContext, sqlParserCallback));
     }
 
     /**
@@ -3128,9 +3427,12 @@ public class SqlParser {
                     } else if (isPartitionKeyword(tok)) {
                         expectTok(lexer, "by");
                         tok = tok(lexer, "year month day hour none");
-                        int partitionBy = PartitionBy.fromString(tok);
+                        int partitionBy = parsePartitionByMinutes(lexer, tok, lexer.lastTokenPosition());
                         if (partitionBy < 0) {
-                            throw SqlException.$(lexer.getPosition(), "'NONE', 'HOUR', 'DAY', 'WEEK', 'MONTH' or 'YEAR' expected");
+                            partitionBy = PartitionBy.fromString(tok);
+                        }
+                        if (partitionBy < 0) {
+                            throw SqlException.$(lexer.getPosition(), "'NONE', 'HOUR', 'DAY', 'WEEK', 'MONTH', 'YEAR' or '<n> MINUTES' expected");
                         }
                         model.setPartitionBy(partitionBy);
                         tok = optTok(lexer);
@@ -3211,7 +3513,7 @@ public class SqlParser {
                         }
                         break;
                     case ExportModel.COPY_OPTION_PARTITION_BY:
-                        final ExpressionNode partitionByExpr = expectLiteral(lexer);
+                        final ExpressionNode partitionByExpr = expectPartitionByLiteral(lexer);
                         final int partitionBy = PartitionBy.fromString(partitionByExpr.token);
                         if (partitionBy < 0) {
                             throw SqlException.$(lexer.lastTokenPosition(), "invalid partition by option: ").put(partitionByExpr.token);
@@ -3422,9 +3724,12 @@ public class SqlParser {
                 expectTok(lexer, "by");
                 tok = tok(lexer, "year month week day hour");
                 int partPos = lexer.lastTokenPosition();
-                int partitionBy = PartitionBy.fromString(tok);
+                int partitionBy = parsePartitionByMinutes(lexer, tok, partPos);
                 if (partitionBy < 0) {
-                    throw SqlException.$(partPos, "'HOUR', 'DAY', 'WEEK', 'MONTH' or 'YEAR' expected");
+                    partitionBy = PartitionBy.fromString(tok);
+                }
+                if (partitionBy < 0) {
+                    throw SqlException.$(partPos, "'HOUR', 'DAY', 'WEEK', 'MONTH', 'YEAR' or '<n> MINUTES' expected");
                 }
                 // The LV's on-disk tier is a WAL-backed table, and WAL tables
                 // require a partition scheme. Explicit PARTITION BY NONE would
@@ -4852,7 +5157,7 @@ public class SqlParser {
         if (partitionByExpr != null) {
             partitionBy = PartitionBy.fromString(partitionByExpr.token);
             if (partitionBy == -1) {
-                throw SqlException.$(partitionByExpr.position, "'HOUR', 'DAY', 'WEEK', 'MONTH' or 'YEAR' expected");
+                throw SqlException.$(partitionByExpr.position, "'HOUR', 'DAY', 'WEEK', 'MONTH', 'YEAR' or '<n> MINUTES' expected");
             }
             if (!PartitionBy.isPartitioned(partitionBy)) {
                 throw SqlException.position(partitionByExpr.position).put("materialized view has to be partitioned");
@@ -5018,7 +5323,7 @@ public class SqlParser {
             }
             final int partitionBy = PartitionBy.fromString(partitionByExpr.token);
             if (partitionBy == -1) {
-                throw SqlException.$(partitionByExpr.position, "'NONE', 'HOUR', 'DAY', 'WEEK', 'MONTH' or 'YEAR' expected");
+                throw SqlException.$(partitionByExpr.position, "'NONE', 'HOUR', 'DAY', 'WEEK', 'MONTH', 'YEAR' or '<n> MINUTES' expected");
             }
             builder.setPartitionByExpr(partitionByExpr);
             tok = optTok(lexer);
@@ -5546,7 +5851,7 @@ public class SqlParser {
     private ExpressionNode parseCreateTablePartition(GenericLexer lexer, CharSequence tok) throws SqlException {
         if (tok != null && isPartitionKeyword(tok)) {
             expectTok(lexer, "by");
-            return expectLiteral(lexer);
+            return expectPartitionByLiteral(lexer);
         }
         return null;
     }
@@ -5632,16 +5937,30 @@ public class SqlParser {
     /**
      * Parses a DECLARE block into the model.
      *
-     * @param isTopLevel whether the block opens a statement or a view body, rather than a
-     *                   sub-query, a CTE or a set operation branch. Only such a block may mark a
-     *                   variable {@code AUDITED}: a read of an audited view records the variables
-     *                   of its body's top-level block and no others, so a marking anywhere else
-     *                   would parse and never be recorded.
+     * @param isTopLevel       whether the block opens a statement or a view body, rather than a
+     *                         sub-query, a CTE or a set operation branch. Only such a block may mark a
+     *                         variable {@code AUDITED}: a read of an audited view records the variables
+     *                         of its body's top-level block and no others, so a marking anywhere else
+     *                         would parse and never be recorded.
+     * @param isQueryVariables whether the block holds the variables a client declared outside the
+     *                         statement's text, see {@link #parseQueryVariables}. No statement
+     *                         follows them, so the block refuses a token that opens no assignment,
+     *                         see {@link #errUnexpectedInVariables}, and either marker where it
+     *                         reads it: {@code OVERRIDABLE} lets a view's caller set the view's
+     *                         variable, and the client's variables are the caller's values, which
+     *                         nothing overrides, and {@code AUDITED} would parse and never be
+     *                         recorded, as anywhere but in the top-level block of a view body.
      */
-    private void parseDeclare(GenericLexer lexer, IQueryModel model, SqlParserCallback sqlParserCallback, boolean isTopLevel) throws SqlException {
+    private void parseDeclare(
+            GenericLexer lexer,
+            IQueryModel model,
+            SqlParserCallback sqlParserCallback,
+            boolean isTopLevel,
+            boolean isQueryVariables
+    ) throws SqlException {
         int contentLength = lexer.getContent().length();
-        // Whether a declaration was read last, which only a comma or the query may follow. A comma
-        // anywhere else separates nothing.
+        // Whether a declaration was read last, which only a comma or the query may follow, or the
+        // end of the client's variables. A comma anywhere else separates nothing.
         boolean isCommaExpected = false;
         while (lexer.getPosition() < contentLength) {
             int pos = lexer.getPosition();
@@ -5660,7 +5979,10 @@ public class SqlParser {
                 continue;
             }
 
-            if (isDeclareKeyword(tok)) {
+            // The client's variables refuse DECLARE in their own terms, see
+            // errUnexpectedInVariables(), once the loop hands it back below as a token that opens
+            // no assignment.
+            if (isDeclareKeyword(tok) && !isQueryVariables) {
                 throw errUnexpected(lexer, tok, "Multiple DECLARE statements are not allowed. Use single DECLARE block: DECLARE @a := 1, @b := 1, @c := 1");
             }
 
@@ -5688,6 +6010,9 @@ public class SqlParser {
             boolean isOverridable = false;
             while (tok != null && (isOverridableKeyword(tok) || isAuditedKeyword(tok))) {
                 final boolean isAuditedMarker = isAuditedKeyword(tok);
+                if (isQueryVariables) {
+                    throw SqlException.$(lexer.lastTokenPosition(), isAuditedMarker ? "variables cannot be AUDITED" : "variables cannot be OVERRIDABLE");
+                }
                 if (isAuditedMarker && !isTopLevel) {
                     throw SqlException.$(lexer.lastTokenPosition(), "AUDITED is only allowed in the top-level DECLARE block");
                 }
@@ -5732,6 +6057,13 @@ public class SqlParser {
 
             final ExpressionNode expr;
             final int valueQueriesLo = declaredValueQueryModels.size();
+            // The value sets the variables of the views it reads for itself. It sets them for the views around the
+            // declaration only when a read takes the value, as a CTE definition does, see flagDeclaredValueRead().
+            final int enclosingDeferredViewReadFrameLo = deferredViewReadFrameLo;
+            final boolean isEnclosingDeferredViewReadOverridden = isDeferredViewReadOverridden;
+            final boolean isValueViewReadOverridden;
+            deferredViewReadFrameLo = viewReadOverrides.size();
+            isDeferredViewReadOverridden = false;
             declaredValueDepth++;
             try {
                 if (isValueListRhs) {
@@ -5778,8 +6110,11 @@ public class SqlParser {
                         throw errUnexpected(lexer, tok, "unexpected bind expression");
                     }
                 }
+                isValueViewReadOverridden = isDeferredViewReadOverridden;
             } finally {
                 declaredValueDepth--;
+                deferredViewReadFrameLo = enclosingDeferredViewReadFrameLo;
+                isDeferredViewReadOverridden = isEnclosingDeferredViewReadOverridden;
             }
 
             addDeclaredQueries(expr.rhs, lexer.getContent(), valueQueriesLo);
@@ -5788,6 +6123,9 @@ public class SqlParser {
             declaredValueQueryModels.setPos(valueQueriesLo);
             declaredValueQueryDigits.setPos(valueQueriesLo);
             model.getDecls().put(tok, expr);
+            if (isValueViewReadOverridden) {
+                viewReadOverridingDecls.add(expr);
+            }
             if (isAudited) {
                 model.getAuditedDecls().add(tok);
             }
@@ -5795,6 +6133,16 @@ public class SqlParser {
                 model.getOverridableDecls().add(tok);
             }
             isCommaExpected = true;
+        }
+
+        // A statement reads the token the block leaves. The client's variables leave none: neither
+        // one the loop hands back, nor one that the last value's parse reads and hands back at the
+        // end of the text, as in `@a := 1 SELECT`.
+        if (isQueryVariables) {
+            final CharSequence tok = optTok(lexer);
+            if (tok != null) {
+                throw errUnexpectedInVariables(lexer, tok, isCommaExpected);
+            }
         }
     }
 
@@ -5881,9 +6229,20 @@ public class SqlParser {
         // digit the read found comes back however the parse ends.
         final int readDigit = digit;
         digit = declaredQueryDigits.getQuick(index);
+        // A sub-query the statement declared reads views as the statement does, wherever a view reads
+        // the copy: the copy is text of the statement, so the values it reads reach none of the views it
+        // sits in, and a view it reads takes the copy's declarations where it reads the view, see
+        // viewReadDecls. The views the read sits in come back however the parse ends. A sub-query a view
+        // declared is text of that view, whose values reach the view.
+        final boolean isStatementQuery = viewDepth == 0;
+        final int readViewReadFrameLo = viewReadFrameLo;
+        if (isStatementQuery) {
+            viewReadFrameLo = viewReadDecls.size();
+        }
         try {
             return parseAsSubQuery(queryLexer, declaredQueryWithClauses.getQuick(index), false, sqlParserCallback, declaredQueryModels.getQuick(index).getDecls(), false);
         } finally {
+            viewReadFrameLo = readViewReadFrameLo;
             digit = readDigit;
             idleViewLexers.add(queryLexer);
             subQueryMode = isSubQueryMode;
@@ -6034,7 +6393,16 @@ public class SqlParser {
             boolean isTopLevel
     ) throws SqlException {
         CharSequence tok;
-        IQueryModel model = queryModelPool.next();
+        final IQueryModel model;
+        if (isTopLevel && queryVariablesModel != null && decls == queryVariablesModel.getDecls()) {
+            // The root of the statement that reads the client's variables is the model they were
+            // parsed into, as if a DECLARE block opened the statement: the model holds what that
+            // parse left in it, the sub-queries of the values among it, see parseQueryVariables().
+            model = queryVariablesModel;
+            queryVariablesModel = null;
+        } else {
+            model = queryModelPool.next();
+        }
         model.setModelPosition(modelPosition);
 
         if (parentWithClauses != null) {
@@ -6048,8 +6416,10 @@ public class SqlParser {
         tok = tok(lexer, "'select', 'with', 'declare' or table name expected");
 
         // [declare]
+        // Over the client's variables, the statement's own block reads them as its earlier
+        // declarations, and a declaration of the same name replaces one.
         if (isDeclareKeyword(tok)) {
-            parseDeclare(lexer, model, sqlParserCallback, isTopLevel);
+            parseDeclare(lexer, model, sqlParserCallback, isTopLevel, false);
             tok = tok(lexer, "'select', 'with', or table name expected");
         }
 
@@ -6058,7 +6428,10 @@ public class SqlParser {
         //   - true: external declares override the query's own declares
         //   - false: query's own declares take precedence over the external ones
         // Currently set to true at view boundaries only, allowing callers to parameterize views.
-        model.copyDeclsFrom(decls, overrideDeclare);
+        // The client's variables are already the root's own.
+        if (decls != model.getDecls()) {
+            model.copyDeclsFrom(decls, overrideDeclare);
+        }
 
         // [with]
         if (isWithKeyword(tok)) {
@@ -6300,8 +6673,9 @@ public class SqlParser {
     ) throws SqlException {
         final CharSequence tok = tok(lexer, "'create', 'format', 'insert', 'update', 'select' or 'with'");
 
+        // the client's variables reach the statements parse0() lets read them, see there
         if (isSelectKeyword(tok)) {
-            return parseSelect(lexer, sqlParserCallback, null);
+            return parseSelect(lexer, sqlParserCallback, parseQueryVariables(lexer, executionContext, sqlParserCallback));
         }
 
         if (isCreateKeyword(tok)) {
@@ -6313,11 +6687,11 @@ public class SqlParser {
         }
 
         if (isInsertKeyword(tok)) {
-            return parseInsert(lexer, sqlParserCallback, null);
+            return parseInsert(lexer, sqlParserCallback, null, executionContext);
         }
 
         if (isWithKeyword(tok)) {
-            return parseWith(lexer, sqlParserCallback, null);
+            return parseWith(lexer, executionContext, sqlParserCallback);
         }
 
         if (isDropKeyword(tok) || isAlterKeyword(tok) || isRefreshKeyword(tok)) {
@@ -6326,7 +6700,7 @@ public class SqlParser {
             ).put(" expected");
         }
 
-        return parseSelect(lexer, sqlParserCallback, null);
+        return parseSelect(lexer, sqlParserCallback, parseQueryVariables(lexer, executionContext, sqlParserCallback));
     }
 
     private int parseExplainOptions(GenericLexer lexer, CharSequence prevTok) throws SqlException {
@@ -6394,6 +6768,10 @@ public class SqlParser {
                 tok = setModelAliasAndTimestamp(lexer, model);
                 // expect "(" in case of sub-query
             } else if (Chars.equals(tok, '(') || declaredQuery != null) {
+                if (declaredQuery != null) {
+                    // the sub-query the statement declared takes the place of a table a view reads
+                    flagDeclaredValueRead(tok, model.getDecls().get(tok));
+                }
                 IQueryModel proposedNested = declaredQuery != null
                         ? takeDeclaredQuery(declaredQuery, sqlParserCallback)
                         : parseAsSubQueryAndExpectClosingBrace(lexer, masterModel.getWithClauses(), false, sqlParserCallback, model.getDecls());
@@ -7262,10 +7640,19 @@ public class SqlParser {
         } while (true);
     }
 
+    /**
+     * @param decls            the declarations in scope, those of the WITH clause that heads the
+     *                         INSERT
+     * @param variablesContext the context of a statement the INSERT opens, whose variables, see
+     *                         {@link #parseQueryVariables}, its query reads; null when a WITH
+     *                         clause heads the INSERT, which has parsed them unless VALUES lists
+     *                         the rows, see {@link #parseWith}. VALUES does not read them.
+     */
     private ExecutionModel parseInsert(
             GenericLexer lexer,
             SqlParserCallback sqlParserCallback,
-            @Nullable LowerCaseCharSequenceObjHashMap<ExpressionNode> decls
+            @Nullable LowerCaseCharSequenceObjHashMap<ExpressionNode> decls,
+            @Nullable SqlExecutionContext variablesContext
     ) throws SqlException {
         final InsertModel model = insertModelPool.next();
         CharSequence tok = tok(lexer, "atomic or into or batch");
@@ -7327,7 +7714,10 @@ public class SqlParser {
         if (isSelectKeyword(tok)) {
             model.setSelectKeywordPosition(lexer.lastTokenPosition());
             lexer.unparseLast();
-            final IQueryModel queryModel = parseDml(lexer, null, lexer.lastTokenPosition(), true, sqlParserCallback, decls, false, true);
+            final LowerCaseCharSequenceObjHashMap<ExpressionNode> queryDecls = variablesContext != null
+                    ? parseQueryVariables(lexer, variablesContext, sqlParserCallback)
+                    : decls;
+            final IQueryModel queryModel = parseDml(lexer, null, lexer.lastTokenPosition(), true, sqlParserCallback, queryDecls, false, true);
             model.setQueryModel(queryModel);
             tok = optTok(lexer);
             // no more tokens or ';' should indicate end of statement
@@ -8064,6 +8454,77 @@ public class SqlParser {
         return col;
     }
 
+    /**
+     * Parses the variables the client declared for the statement outside its text, see
+     * {@link SqlExecutionContext#getQueryVariables()}: the assignments of a DECLARE block that
+     * opens the statement. Returns null when the client declared none. Only a statement that
+     * reads them calls this, once it knows it reads them, see parse0().
+     * <p>
+     * The assignments are parsed from a text of their own, which holds them at
+     * {@link #QUERY_VARIABLES_POSITION}, see {@link QueryVariablesText}. So everything parsed
+     * from them takes a position at or past it, and so does an error in a value, which the code
+     * generator may report long after this parse: the caller tells an error in the variables
+     * apart by its position alone, whichever text the statement reads, see
+     * {@link SqlExecutionContext#getQueryVariables()}. The text outlives this parse, as the
+     * statement's does: a sub-query in a value is parsed again from it for each read past the
+     * first, see {@link #parseDeclaredQuery}.
+     */
+    private @Nullable LowerCaseCharSequenceObjHashMap<ExpressionNode> parseQueryVariables(
+            GenericLexer lexer,
+            SqlExecutionContext executionContext,
+            SqlParserCallback sqlParserCallback
+    ) throws SqlException {
+        queryVariablesModel = null;
+        if (!hasQueryVariables(lexer, executionContext)) {
+            return null;
+        }
+        final CharSequence variables = executionContext.getQueryVariables();
+        if (variables.length() > Integer.MAX_VALUE - QUERY_VARIABLES_POSITION) {
+            // past the last position an int holds; far longer than a URL parameter can be
+            throw SqlException.$(QUERY_VARIABLES_POSITION, "variables are too long [max=")
+                    .put(Integer.MAX_VALUE - QUERY_VARIABLES_POSITION).put(']');
+        }
+        queryVariablesText.of(variables);
+        // The tokens of the model this parses are windows over the lexer's text, so the lexer stays
+        // with the statement until clear(), as one that reads a view body does. It comes from the
+        // same pool: a lexer of its own would sit in every compiler, though only a statement sent
+        // with variables reads them.
+        final GenericLexer variablesLexer = viewLexers.next();
+        variablesLexer.of(queryVariablesText, QUERY_VARIABLES_POSITION, queryVariablesText.length());
+
+        if (optTok(variablesLexer) == null) {
+            // blank, or only comments
+            return null;
+        }
+        // parseDeclare() reads each variable from the lexer's position, which a token handed
+        // back would leave past it: start the lexer over instead
+        variablesLexer.of(queryVariablesText, QUERY_VARIABLES_POSITION, queryVariablesText.length());
+        // The statement parses the variables once, as it does its own text, so they count towards
+        // its parse budget, see checkParseBudget(). Their position does not: the blanks ahead of
+        // them are no text.
+        statementTextLength = Math.max(statementTextLength, lexer.getContent().length() + variables.length());
+
+        // The model becomes the root of the statement that reads the variables, see parseDml0(),
+        // so it keeps everything this parse leaves in it, as the root keeps what the DECLARE block
+        // that opens a statement leaves: the sub-queries of the values among it, which the
+        // optimiser reaches through the root.
+        final IQueryModel model = queryModelPool.next();
+        // a sub-query in a value resolves table names against tables only, as one in a DECLARE
+        // block that opens a statement does
+        final LowerCaseCharSequenceObjHashMap<WithClauseModel> withScopeBefore = withScope;
+        withScope = model.getWithClauses();
+        try {
+            // The client's block, not a top-level one. It refuses whatever is not an assignment,
+            // the markers included, and leaves no token behind, see parseDeclare().
+            parseDeclare(variablesLexer, model, sqlParserCallback, false, true);
+        } finally {
+            withScope = withScopeBefore;
+        }
+
+        queryVariablesModel = model;
+        return model.getDecls();
+    }
+
     private ExecutionModel parseRenameStatement(GenericLexer lexer) throws SqlException {
         expectTok(lexer, "table");
         RenameTableModel model = renameTableModelPool.next();
@@ -8327,7 +8788,9 @@ public class SqlParser {
         if (model.getDecls().contains(expr.token)) {
             if (expr.type == ExpressionNode.LITERAL) {
                 // replace it if so
-                expr = model.getDecls().get(expr.token).rhs;
+                final ExpressionNode decl = model.getDecls().get(expr.token);
+                flagDeclaredValueRead(expr.token, decl);
+                expr = decl.rhs;
             } else {
                 throw SqlException.$(lexer.lastTokenPosition(), "expected literal table name or subquery");
             }
@@ -8844,13 +9307,21 @@ public class SqlParser {
         return list;
     }
 
-    @SuppressWarnings("SameParameterValue")
     @NotNull
     private ExecutionModel parseWith(
             GenericLexer lexer,
-            SqlParserCallback sqlParserCallback,
-            @Nullable LowerCaseCharSequenceObjHashMap<ExpressionNode> decls
+            SqlExecutionContext executionContext,
+            SqlParserCallback sqlParserCallback
     ) throws SqlException {
+        // The WAL applies an UPDATE by parsing its text again, without the client's variables,
+        // and an INSERT of the rows VALUES lists reads no query, so neither statement, nor its
+        // CTEs, reads them, see parse0(). The scan for them runs only when there are variables
+        // to skip, from just past WITH, the token the lexer read last.
+        final LowerCaseCharSequenceObjHashMap<ExpressionNode> decls =
+                hasQueryVariables(lexer, executionContext)
+                        && !isIgnoringVariablesAfterWith(lexer.getContent(), lexer.lastTokenPosition() + "with".length())
+                        ? parseQueryVariables(lexer, executionContext, sqlParserCallback)
+                        : null;
         parseWithClauses(lexer, topLevelWithModel, sqlParserCallback, decls);
         CharSequence tok = tok(lexer, "'select', 'update' or name expected");
         if (isSelectKeyword(tok)) {
@@ -8862,7 +9333,7 @@ public class SqlParser {
         }
 
         if (isInsertKeyword(tok)) {
-            return parseInsert(lexer, sqlParserCallback, decls);
+            return parseInsert(lexer, sqlParserCallback, decls, null);
         }
 
         throw SqlException.$(lexer.lastTokenPosition(), "'select' | 'update' | 'insert' expected");
@@ -8904,6 +9375,9 @@ public class SqlParser {
     ) throws SqlException {
         IQueryModel m = wcm.popModel();
         if (m != null) {
+            if (wcm.isViewReadOverridden()) {
+                flagViewReads();
+            }
             // The definition parsed before whatever this reference sits in began, so its reads
             // are counted here, as the reads of the copy a later reference parses are.
             final int index = viewAuditWithModels.indexOf(m);
@@ -8964,7 +9438,19 @@ public class SqlParser {
             WithClauseModel wcm = withClauseModelPool.next();
             final int definitionDigit = digit;
             final int firstViewAuditRead = viewAuditTrace.size();
-            final IQueryModel definitionModel = parseAsSubQueryAndExpectClosingBrace(lexer, model, false, sqlParserCallback, decls);
+            final int enclosingDeferredViewReadFrameLo = deferredViewReadFrameLo;
+            final boolean isEnclosingDeferredViewReadOverridden = isDeferredViewReadOverridden;
+            final IQueryModel definitionModel;
+            final boolean isDefinitionViewReadOverridden;
+            deferredViewReadFrameLo = viewReadOverrides.size();
+            isDeferredViewReadOverridden = false;
+            try {
+                definitionModel = parseAsSubQueryAndExpectClosingBrace(lexer, model, false, sqlParserCallback, decls);
+                isDefinitionViewReadOverridden = isDeferredViewReadOverridden;
+            } finally {
+                deferredViewReadFrameLo = enclosingDeferredViewReadFrameLo;
+                isDeferredViewReadOverridden = isEnclosingDeferredViewReadOverridden;
+            }
             if (viewAuditTrace.size() > firstViewAuditRead) {
                 // for the reference that takes this model, see parseWith()
                 viewAuditWithModels.add(definitionModel);
@@ -8978,10 +9464,11 @@ public class SqlParser {
                 visibleCtes = withClausesCopyPool.next();
                 visibleCtes.putAll(model);
             }
-            wcm.of(lo + 1, visibleCtes, definitionModel);
+            wcm.of(lo + 1, visibleCtes, definitionModel, isDefinitionViewReadOverridden);
             // For every later reference, see parseWith(). The declarations stay as the definition's
             // parse saw them: they belong to the query that holds this WITH, whose DECLARE block
-            // comes ahead of the WITH, and a statement's top-level WITH has none.
+            // comes ahead of the WITH. A statement's top-level WITH has only the variables a client
+            // declared for the statement outside its text, if any, see parseQueryVariables().
             withDecls.add(decls);
             withDigits.add(definitionDigit);
             withModels.add(wcm);
@@ -10283,6 +10770,7 @@ public class SqlParser {
         explainModelPool.clear();
         idleViewLexers.clear();
         viewLexers.clear();
+        queryVariablesModel = null;
         digit = 1;
         traversalAlgo.clear();
         tempCharSequenceSet.clear();
@@ -10513,7 +11001,9 @@ public class SqlParser {
                 // one before twice double the copies with every level, in a pool that keeps them
                 // until clear(). The parser refuses the reference whose copy would take the
                 // statement past its budget, before copying anything.
-                final ExpressionNode value = decls.get(node.token).rhs;
+                final ExpressionNode decl = decls.get(node.token);
+                flagDeclaredValueRead(node.token, decl);
+                final ExpressionNode value = decl.rhs;
                 final int countedLo = declaredVariableNodeCount;
                 countDeclaredValueNodes(value);
                 if (declaredVariableNodeCount > MAX_DECLARED_VARIABLE_NODES) {
