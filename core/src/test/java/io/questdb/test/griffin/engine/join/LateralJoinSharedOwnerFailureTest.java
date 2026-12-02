@@ -188,6 +188,98 @@ public class LateralJoinSharedOwnerFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNotKeyedGroupByDrainedBeforeClaimAllocationFailures() throws Exception {
+        // CachedWindow.of() -> Distinct.size() drains the shared GroupByNotKeyed cursor during
+        // slave open before primary getCursor() claims it. Failing every allocation point across
+        // the execution must release the reader and native memory and leave the factory reusable.
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = "SELECT o.k, o.n, o.s, l.v FROM ("
+                    + "SELECT max(k) k, count(*) n, string_agg(v::string, ',') s FROM t"
+                    + ") o LEFT JOIN LATERAL ("
+                    + "SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1"
+                    + " FROM u WHERE u.k = o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1"
+                    + ") l ON true";
+            final String expectedBefore = """
+                    k\tn\ts\tv
+                    3\t4\t10,20,21,30\t300
+                    """;
+            final String expectedAfter = """
+                    k\tn\ts\tv
+                    4\t6\t10,20,21,30,40,11\tnull
+                    """;
+            assertQuery(query).noLeakCheck().assertsPlanContaining("(Shared)", "GroupBy vectorized: false", "CachedWindow", "Distinct");
+            assertQuery(query).noLeakCheck().noRandomAccess().returns(expectedBefore);
+            final StringSink rows = new StringSink();
+            int failureCount = 0;
+            long point = 0;
+            while (true) {
+                final long memUsedBefore = Unsafe.getMemUsed();
+                final long nextPoint;
+                try (RecordCursorFactory factory = select(query)) {
+                    nextPoint = executeUnderRssCeiling(factory, point, rows);
+                }
+                Assert.assertEquals("memory after the execution at point " + point, memUsedBefore, Unsafe.getMemUsed());
+                if (nextPoint < 0) {
+                    break;
+                }
+                failureCount++;
+                Assert.assertEquals("busy readers after the failure at point " + point, 0, engine.getBusyReaderCount());
+                try (RecordCursorFactory factory = select(query)) {
+                    Assert.assertTrue("the second execution survived point " + point, executeUnderRssCeiling(factory, point, rows) >= 0);
+                    Assert.assertEquals("busy readers after the failure at point " + point, 0, engine.getBusyReaderCount());
+                    execute("INSERT INTO t VALUES (4, 40), (1, 11)");
+                    new QueryAssertion(engine, factory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .returns(expectedAfter);
+                }
+                execute("TRUNCATE TABLE t");
+                execute("INSERT INTO t VALUES (1, 10), (2, 20), (2, 21), (3, 30)");
+                assertQuery(query).noLeakCheck().noRandomAccess().returns(expectedBefore);
+                point = nextPoint;
+            }
+            Assert.assertTrue("the fault failed no execution", failureCount > 0);
+            TestUtils.assertEquals(expectedBefore, rows);
+        });
+    }
+
+    @Test
+    public void testNotKeyedGroupByDrainedBeforeClaimFailedOpen() throws Exception {
+        // The outer LEFT JOIN LATERAL (l2) opens first and eagerly drains the shared
+        // GroupByNotKeyed cursor via CachedWindow.of() -> Distinct.size(). Then the inner
+        // CROSS JOIN LATERAL (l1) fails to compile $1 before the primary GroupByNotKeyed cursor
+        // ever claims ownership. Unwinding must close the drained owner and release t's reader.
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = "SELECT o.k, o.n, o.s, l1.mv, l2.v FROM ("
+                    + "SELECT max(k) k, count(*) n, string_agg(v::string, ',') s FROM t"
+                    + ") o CROSS JOIN LATERAL ("
+                    + "SELECT max(u.v) mv FROM u WHERE u.k <= o.k AND (u.s ~ $1 OR o.k < 0)"
+                    + ") l1 LEFT JOIN LATERAL ("
+                    + "SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1"
+                    + " FROM u WHERE u.k <= o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1"
+                    + ") l2 ON true";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, ".*");
+            assertQuery(query).noLeakCheck().assertsPlanContaining("(Shared)", "GroupBy vectorized: false", "CachedWindow", "Distinct");
+            try (RecordCursorFactory factory = select(query)) {
+                assertExecutionFails(factory, query);
+                execute("INSERT INTO t VALUES (4, 40), (1, 11)");
+                bindVariableService.setStr(0, ".*");
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .noRandomAccess()
+                        .returns("""
+                                k\tn\ts\tmv\tv
+                                4\t6\t10,20,21,30,40,11\t300\t300
+                                """);
+                assertExecutionFails(factory, query);
+            }
+        });
+    }
+
+    @Test
     public void testNotKeyedGroupByInitFailures() throws Exception {
         // in dev mode, test_fault() returns true, so the aggregate counts the distinct values of v
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");

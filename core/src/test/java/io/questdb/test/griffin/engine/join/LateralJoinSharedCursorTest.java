@@ -1261,6 +1261,272 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNotKeyedDrainedBeforeClaimCachedWindowDistinct() throws Exception {
+        // The outer hash join opens the LATERAL slave before the primary GroupByNotKeyed cursor.
+        // CachedWindow.of() calls Distinct.size(), which eagerly builds its map and drains the
+        // shared GroupByNotKeyed cursor before primary getCursor() runs. Primary getCursor() must
+        // claim and return the cursor as-is instead of re-running cursor.of() on the drained base.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20), (2, 21), (3, 30)");
+            execute("CREATE TABLE w (k INT, v INT)");
+            execute("INSERT INTO w VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE u (k INT, v INT)");
+            execute("INSERT INTO u VALUES (1, 100), (2, 200), (3, 350), (3, 350), (3, 150)");
+
+            final String leftSql = """
+                    SELECT o.k, o.n, o.s, l.v
+                    FROM (SELECT max(k) k, count(*) n, string_agg(v::string, ',') s FROM t) o
+                    LEFT JOIN LATERAL (
+                        SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
+                        FROM u WHERE u.k = o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1
+                    ) l ON true
+                    """;
+            assertQuery(leftSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
+                    .returns("""
+                            k\tn\ts\tv
+                            3\t4\t10,20,21,30\t350
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, o.n, o.s, l.v
+                    FROM (SELECT max(k) k, count(*) n, string_agg(v::string, ',') s FROM t) o
+                    CROSS JOIN LATERAL (
+                        SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
+                        FROM u WHERE u.k = o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1
+                    ) l
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
+                    .returns("""
+                            k\tn\ts\tv
+                            3\t4\t10,20,21,30\t350
+                            """);
+
+            // Minimal trigger without user window functions or string_agg:
+            // JOIN forces serial GroupByNotKeyed; LATERAL LIMIT 1 synthesizes CachedWindow over Distinct.
+            assertQuery("""
+                    SELECT o.k, l.sv
+                    FROM (SELECT max(t.k) k FROM t JOIN w ON t.k = w.k) o
+                    CROSS JOIN LATERAL (
+                        SELECT DISTINCT sum(u.v) sv FROM u WHERE u.v > o.k GROUP BY u.k ORDER BY sv DESC LIMIT 1
+                    ) l
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
+                    .returns("""
+                            k\tsv
+                            3\t850
+                            """);
+
+            assertQuery("""
+                    SELECT o.k, l.sv
+                    FROM (SELECT max(t.k) k FROM t JOIN w ON t.k = w.k) o
+                    LEFT JOIN LATERAL (
+                        SELECT DISTINCT sum(u.v) sv FROM u WHERE u.v > o.k GROUP BY u.k ORDER BY sv DESC LIMIT 1
+                    ) l ON true
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
+                    .returns("""
+                            k\tsv
+                            3\t850
+                            """);
+
+            // Cached factory reuse must still read newly inserted rows after closing the first cursor.
+            try (RecordCursorFactory factory = select(leftSql)) {
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .noRandomAccess()
+                        .returns("""
+                                k\tn\ts\tv
+                                3\t4\t10,20,21,30\t350
+                                """);
+                execute("INSERT INTO t VALUES (4, 40)");
+                execute("INSERT INTO u VALUES (4, 450)");
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .noRandomAccess()
+                        .returns("""
+                                k\tn\ts\tv
+                                4\t5\t10,20,21,30,40\t450
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testNotKeyedDrainedBeforeClaimEarlyExit() throws Exception {
+        // EarlyExitGroupByNotKeyedRecordCursor (chosen for count_distinct(symbol)) stops scanning
+        // as soon as all known symbols are seen. Re-running cursor.of() after a pre-claim drain
+        // either hit EOF (returning 0) or scanned only the unread tail rows (returning 1 instead of 2).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ts1 (s SYMBOL)");
+            execute("INSERT INTO ts1 VALUES ('a')");
+            execute("CREATE TABLE ts2 (s SYMBOL)");
+            execute("INSERT INTO ts2 VALUES ('a'), ('b')");
+            execute("CREATE TABLE ts3 (s SYMBOL)");
+            execute("INSERT INTO ts3 VALUES ('a'), ('b'), ('a')");
+            execute("CREATE TABLE u (k LONG, v INT)");
+            execute("INSERT INTO u VALUES (1, 100), (2, 200), (2, 200), (2, 50)");
+
+            assertQuery("""
+                    SELECT o.c, l.v
+                    FROM (SELECT count_distinct(s) c FROM ts1) o
+                    LEFT JOIN LATERAL (
+                        SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
+                        FROM u WHERE u.k = o.c AND u.v > o.c ORDER BY u.v DESC LIMIT 1
+                    ) l ON true
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
+                    .returns("""
+                            c\tv
+                            1\t100
+                            """);
+
+            assertQuery("""
+                    SELECT o.c, l.v
+                    FROM (SELECT count_distinct(s) c FROM ts2) o
+                    LEFT JOIN LATERAL (
+                        SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
+                        FROM u WHERE u.k = o.c AND u.v > o.c ORDER BY u.v DESC LIMIT 1
+                    ) l ON true
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
+                    .returns("""
+                            c\tv
+                            2\t200
+                            """);
+
+            assertQuery("""
+                    SELECT o.c, l.v
+                    FROM (SELECT count_distinct(s) c FROM ts3) o
+                    LEFT JOIN LATERAL (
+                        SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
+                        FROM u WHERE u.k = o.c AND u.v > o.c ORDER BY u.v DESC LIMIT 1
+                    ) l ON true
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Distinct")
+                    .returns("""
+                            c\tv
+                            2\t200
+                            """);
+        });
+    }
+
+    @Test
+    public void testNotKeyedDrainedBeforeClaimFullHashJoin() throws Exception {
+        // Full-fat HashJoinRecordCursor.size() also drains its slave cursor during CachedWindow.of(),
+        // even with no DISTINCT anywhere in the query.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20), (2, 21), (3, 30)");
+            execute("CREATE TABLE w (k INT, v INT)");
+            execute("INSERT INTO w VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE u (k INT, v INT)");
+            execute("INSERT INTO u VALUES (1, 100), (2, 200), (3, 350), (3, 150)");
+
+            assertQuery("""
+                    SELECT o.k, o.n, l.v
+                    FROM (SELECT max(t.k) k, count(*) n FROM t JOIN w ON t.k = w.k) o
+                    LEFT JOIN LATERAL (
+                        SELECT u.v
+                        FROM u
+                        JOIN (SELECT w.k FROM w CROSS JOIN (SELECT 1 x) z WHERE w.v > o.k - 10 LIMIT 100) g ON u.k = g.k
+                        WHERE u.k = o.k ORDER BY u.v DESC LIMIT 1
+                    ) l ON true
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "CachedWindow", "Hash Join\n")
+                    .returns("""
+                            k\tn\tv
+                            3\t4\t350
+                            """);
+        });
+    }
+
+    @Test
+    public void testNotKeyedDrainedBeforeClaimHashJoinLightSizeSwap() throws Exception {
+        // Even with no window function and no LIMIT anywhere in the query, an inner HashJoinLight
+        // calls slaveCursor.size() -> EncodeSort.size() -> Distinct.size() during outer slave open,
+        // draining the shared GroupByNotKeyed cursor before primary getCursor() runs.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20), (2, 21), (3, 30)");
+            execute("CREATE TABLE w (k INT, v INT)");
+            execute("INSERT INTO w VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE u (k INT, v INT)");
+            execute("INSERT INTO u VALUES (1, 100), (2, 200), (3, 350), (3, 150)");
+
+            assertQuery("""
+                    SELECT o.k, o.n, l.v
+                    FROM (SELECT max(t.k) k, count(*) n FROM t JOIN w ON t.k = w.k) o
+                    LEFT JOIN LATERAL (
+                        SELECT u.v
+                        FROM u
+                        JOIN (
+                            SELECT DISTINCT w.k, sum(w.v) sv
+                            FROM w WHERE w.v > o.k - 10 GROUP BY w.k ORDER BY w.k
+                        ) d ON u.k = d.k
+                    ) l ON true
+                    ORDER BY l.v
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "Hash Join Light", "Encode sort", "Distinct")
+                    .withPlanNotContaining("CachedWindow")
+                    .returns("""
+                            k\tn\tv
+                            3\t4\t100
+                            3\t4\t150
+                            3\t4\t200
+                            3\t4\t350
+                            """);
+        });
+    }
+
+    @Test
+    public void testNotKeyedDrainedBeforeClaimRightJoinInLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20), (2, 21), (3, 30)");
+            execute("CREATE TABLE w (k INT, v INT)");
+            execute("INSERT INTO w VALUES (1, 1), (2, 2), (3, 3)");
+            execute("CREATE TABLE u (k INT, v INT)");
+            execute("INSERT INTO u VALUES (1, 100), (2, 200), (3, 350), (3, 350), (3, 150)");
+
+            assertQuery("""
+                    SELECT o.k, o.n, l.v
+                    FROM (SELECT max(t.k) k, count(*) n FROM t JOIN w ON t.k = w.k) o
+                    LEFT JOIN LATERAL (
+                        SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
+                        FROM w RIGHT JOIN u ON w.k = u.k AND u.v > o.k
+                        WHERE u.v > o.k ORDER BY u.v DESC LIMIT 1
+                    ) l ON true
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("GroupBy vectorized: false", "(Shared)", "Hash Right Outer Join", "CachedWindow", "Distinct")
+                    .returns("""
+                            k\tn\tv
+                            3\t4\t350
+                            """);
+        });
+    }
+
+    @Test
     public void testNotKeyedGroupByOuter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
