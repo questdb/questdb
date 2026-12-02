@@ -51,6 +51,8 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     // ViewGraph.collectLentColumns()
     private final boolean isViewReadOverridden;
     private final long metadataVersion;
+    // the views below the scan's view whose columns a read that sets a variable may take, see setOverriddenReadLenders()
+    private final ObjList<String> overriddenReadLenders = new ObjList<>();
     private final TableDescriptor table;
     private final TableToken tableToken;
     private final boolean updateQuery;
@@ -113,6 +115,16 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
         for (int i = 0, n = columnIndexes.size(); i < n; i++) {
             authorizedColumns.add(columnIndexes.getQuick(i));
         }
+    }
+
+    /**
+     * Sets the views below the view the scan reads its table through whose columns a read that sets an OVERRIDABLE
+     * variable takes when the principal may read them, see {@code ScanPlan.getOverriddenReadLenders()} and
+     * {@link #authorizeSelect}.
+     */
+    public void setOverriddenReadLenders(ObjList<String> viewNames) {
+        overriddenReadLenders.clear();
+        overriddenReadLenders.addAll(viewNames);
     }
 
     @Override
@@ -182,7 +194,15 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
             // Columns the view does not lend require explicit permission. That includes every column of a table the
             // dependency maps do not record, which a dependency-collector gap or a rename of the table after the
             // view was created can cause, see ViewGraph.removeLentColumns().
-            engine.getViewGraph().removeLentColumns(engine, viewDefinition, tableToken.getTableName(), isViewReadOverridden, columnNames);
+            engine.getViewGraph().removeLentColumns(
+                    engine,
+                    securityContext,
+                    viewDefinition,
+                    overriddenReadLenders,
+                    tableToken.getTableName(),
+                    isViewReadOverridden,
+                    columnNames
+            );
             if (columnNames.size() > 0) {
                 securityContext.authorizeSelect(tableToken, columnNames);
             }

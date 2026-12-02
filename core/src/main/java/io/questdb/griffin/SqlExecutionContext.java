@@ -789,15 +789,25 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     /**
      * The view definition, as of the compile, that a table-name function, a SHOW statement or a scan reads through.
      *
-     * @param definition       the definition the parser expanded the view from
-     * @param isReadOverridden whether a value reaches an OVERRIDABLE variable of the view, or of a view it reads, from
-     *                         the declarations in effect where the view is read, those of the statement or of a view
-     *                         whose expression reads it, or from the body of a view it reads. A scan that reads its
-     *                         table through the view then takes only the columns the view lends to every read, those
-     *                         its dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}, see
-     *                         {@link io.questdb.cairo.view.ViewGraph#collectLentColumns}
+     * @param definition          the definition the parser expanded the view from
+     * @param isReadOverridden    whether a value reaches an OVERRIDABLE variable of the view, or of a view it reads,
+     *                            from the declarations in effect where the view is read, those of the statement or of a
+     *                            view whose expression reads it, or from the body of a view it reads. A scan that reads
+     *                            its table through the view then takes only the columns the view lends to every read,
+     *                            those its dependencies list without {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX},
+     *                            and those the views below it that the value reaches lend every read, of the views the
+     *                            principal may read, see {@link io.questdb.cairo.view.ViewGraph#removeLentColumns}
+     * @param isOwnReadOverridden whether such a value reaches a variable the body of the view itself reads, so no view
+     *                            below it lends its columns to the read, see {@code ScanPlan.getOverriddenReadLenders()}
      */
-    record TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
+    record TableFunctionView(ViewDefinition definition, boolean isReadOverridden, boolean isOwnReadOverridden) {
+
+        /**
+         * A view whose read counts every value that reaches it as one its own body reads.
+         */
+        public TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
+            this(definition, isReadOverridden, isReadOverridden);
+        }
 
         /**
          * Returns whether the view's definition names the object, directly or through the views it reads as

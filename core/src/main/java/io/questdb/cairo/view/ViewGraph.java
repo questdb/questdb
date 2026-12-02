@@ -26,6 +26,7 @@ package io.questdb.cairo.view;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.griffin.model.QueryModel;
@@ -145,12 +146,18 @@ public class ViewGraph implements Mutable {
 
     /**
      * Removes from the names of the columns of the table a read takes through the view those the view lends to the
-     * read, see {@link #collectLentColumns}, and keeps the ones the read needs the principal's own permission on. The
-     * scan of the read and the view statements, which open no scan of their SELECT, check the principal on them.
+     * read, see {@link #collectLentColumns}, and keeps the ones the read needs the principal's own permission on. A
+     * read that sets an OVERRIDABLE variable of a view below the view, through the views {@code lenderViewNames} lists,
+     * see {@code ScanPlan.getOverriddenReadLenders()}, also takes the columns each of those the principal may read
+     * lends every read as it is defined now, see {@link SecurityContext#isSelectAuthorized}: the principal could set
+     * the variable reading that view itself. The scan of the read and the view statements, which open no scan of their
+     * SELECT, check the principal on the columns this keeps.
      */
     public void removeLentColumns(
             CairoEngine engine,
+            SecurityContext securityContext,
             ViewDefinition view,
+            ObjList<String> lenderViewNames,
             CharSequence tableName,
             boolean isReadOverridden,
             ObjList<CharSequence> columnNames
@@ -161,14 +168,15 @@ public class ViewGraph implements Mutable {
         final LowerCaseCharSequenceHashSet lentColumns = tlLentColumns.get();
         lentColumns.clear();
         collectLentColumns(engine, view, tableName, isReadOverridden, lentColumns);
-        int keptCount = 0;
-        for (int i = 0, n = columnNames.size(); i < n; i++) {
-            final CharSequence columnName = columnNames.getQuick(i);
-            if (!isLent(lentColumns, columnName)) {
-                columnNames.setQuick(keptCount++, columnName);
+        removeLentColumns(lentColumns, columnNames);
+        for (int i = 0, n = lenderViewNames.size(); i < n && columnNames.size() > 0; i++) {
+            final ViewDefinition lender = innerView(engine, lenderViewNames.getQuick(i));
+            if (lender != null && securityContext.isSelectAuthorized(lender)) {
+                lentColumns.clear();
+                collectLentColumns(engine, lender, tableName, true, lentColumns);
+                removeLentColumns(lentColumns, columnNames);
             }
         }
-        columnNames.setPos(keptCount);
     }
 
     public synchronized void removeView(TableToken viewToken) {
@@ -268,6 +276,17 @@ public class ViewGraph implements Mutable {
             }
         }
         return false;
+    }
+
+    private static void removeLentColumns(LowerCaseCharSequenceHashSet lentColumns, ObjList<CharSequence> columnNames) {
+        int keptCount = 0;
+        for (int i = 0, n = columnNames.size(); i < n; i++) {
+            final CharSequence columnName = columnNames.getQuick(i);
+            if (!isLent(lentColumns, columnName)) {
+                columnNames.setQuick(keptCount++, columnName);
+            }
+        }
+        columnNames.setPos(keptCount);
     }
 
     @NotNull

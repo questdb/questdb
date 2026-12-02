@@ -83,6 +83,8 @@ public final class ViewReads implements Mutable, PlanVisitor {
     private LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap;
     private CairoEngine engine;
     private PlanTables planTables;
+    // the principal of the view statement, whose own reads collect() records
+    private SecurityContext securityContext;
     // the number of nodes the walks have visited over the life of this object, for the tests of their cost
     private long visitCount;
 
@@ -94,7 +96,7 @@ public final class ViewReads implements Mutable, PlanVisitor {
      * the plan would check the same, see {@code AbstractPartitionFrameCursorFactory.authorizeSelect()}, but the view
      * statements open no cursor of their SELECT, whose open does work in proportion to the data.
      */
-    public void authorizeOwnReads(SecurityContext securityContext) {
+    public void authorizeOwnReads() {
         final ObjList<CharSequence> viewNames = ownReadViews.keys();
         for (int i = 0, n = viewNames.size(); i < n; i++) {
             securityContext.authorizeSelect(ownReadViews.get(viewNames.getQuick(i)));
@@ -134,19 +136,23 @@ public final class ViewReads implements Mutable, PlanVisitor {
         depMap = null;
         engine = null;
         planTables = null;
+        securityContext = null;
     }
 
     /**
      * Adds to {@code depMap} the dependencies of the view whose SELECT the plan is, see {@link ViewReads}, and records
      * the principal's own reads for {@link #authorizeOwnReads}, replacing what an earlier call recorded.
      *
-     * @param plan         the optimised plan of the SELECT
-     * @param planTables   the tables binding acquired, with the facts binding recorded on them
-     * @param namedObjects the objects binding met besides the tables, see {@code SqlBinder.getNamedObjects()}
-     * @param depMap       the dependency map of the view
+     * @param securityContext the principal of the view statement, who takes the columns of the views below a view the
+     *                        SELECT reads that it may read itself, see {@link ViewGraph#removeLentColumns}
+     * @param plan            the optimised plan of the SELECT
+     * @param planTables      the tables binding acquired, with the facts binding recorded on them
+     * @param namedObjects    the objects binding met besides the tables, see {@code SqlBinder.getNamedObjects()}
+     * @param depMap          the dependency map of the view
      */
     public void collect(
             CairoEngine engine,
+            SecurityContext securityContext,
             LogicalPlan plan,
             PlanTables planTables,
             ObjList<String> namedObjects,
@@ -168,6 +174,7 @@ public final class ViewReads implements Mutable, PlanVisitor {
         this.depMap = depMap;
         this.engine = engine;
         this.planTables = planTables;
+        this.securityContext = securityContext;
         plan.walkTopDown(this);
         dropColumnsCoveredByWildcard(depMap);
     }
@@ -277,7 +284,15 @@ public final class ViewReads implements Mutable, PlanVisitor {
             readColumnNames.add(table.getColumnName(authorizedColumnIndexes.getQuick(i)));
         }
         if (view != null) {
-            viewGraph.removeLentColumns(engine, view, tableName, scan.isViewReadOverridden(), readColumnNames);
+            viewGraph.removeLentColumns(
+                    engine,
+                    securityContext,
+                    view,
+                    scan.getOverriddenReadLenders(),
+                    tableName,
+                    scan.isViewReadOverridden(),
+                    readColumnNames
+            );
         }
         for (int i = 0, n = readColumnNames.size(); i < n; i++) {
             addTable(ownReads, tableName).add(readColumnNames.getQuick(i));

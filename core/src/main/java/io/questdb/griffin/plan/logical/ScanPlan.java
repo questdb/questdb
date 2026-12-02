@@ -58,6 +58,8 @@ public final class ScanPlan extends LogicalPlan {
     private final IntList indexedColumnIds = new IntList();
     private final ObjList<BoundExpression> indexKeys = new ObjList<>();
     private final LongList joinIntervals = new LongList();
+    // the views below the scan's own view whose columns a read that sets a variable may take, see getOverriddenReadLenders()
+    private final ObjList<String> overriddenReadLenders = new ObjList<>();
     private final IntList referencedColumnIndexes = new IntList();
     private final ObjList<CharSequence> referencedColumnNames = new ObjList<>();
     private final IntList referencedColumnPositions = new IntList();
@@ -122,6 +124,7 @@ public final class ScanPlan extends LogicalPlan {
         viewName = null;
         viewPosition = -1;
         isViewReadOverridden = false;
+        overriddenReadLenders.clear();
         isExpiringRead = false;
         isUpdate = false;
         isSequencedUpdate = false;
@@ -606,6 +609,17 @@ public final class ScanPlan extends LogicalPlan {
     }
 
     /**
+     * The views between the view the scan reads its table through and the table, outermost first, whose columns a read
+     * that sets an OVERRIDABLE variable takes besides those of the scan's own view: each lends such a read the columns
+     * it lends every read when the principal may read that view, see {@code ViewGraph.removeLentColumns()}, unless the
+     * read sets a variable that the body of a view around it reads, whose value can read any column of it. Empty for a
+     * read that sets none.
+     */
+    public ObjList<String> getOverriddenReadLenders() {
+        return overriddenReadLenders;
+    }
+
+    /**
      * Records that a choice of operator planning holds only while the table holds {@code min} to {@code max} rows: a
      * cursor open of the scan that finds another row count asks for the statement to be compiled again.
      */
@@ -831,6 +845,7 @@ public final class ScanPlan extends LogicalPlan {
         visitor.fact("viewName", viewName);
         visitor.fact("viewPosition", viewPosition);
         visitor.fact("isViewReadOverridden", isViewReadOverridden);
+        visitor.fact("overriddenReadLenders", overriddenReadLenders.toString());
     }
 
     @Override

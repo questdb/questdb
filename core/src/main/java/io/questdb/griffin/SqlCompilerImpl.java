@@ -4534,8 +4534,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     ) {
         dependencies.clear();
         try {
-            viewReads.collect(engine, root, planTables, binder.getNamedObjects(), dependencies);
-            viewReads.authorizeOwnReads(executionContext.getSecurityContext());
+            viewReads.collect(engine, executionContext.getSecurityContext(), root, planTables, binder.getNamedObjects(), dependencies);
+            viewReads.authorizeOwnReads();
         } finally {
             viewReads.clear();
         }
