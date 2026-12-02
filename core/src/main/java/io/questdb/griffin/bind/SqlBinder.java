@@ -115,8 +115,6 @@ public final class SqlBinder implements Mutable {
     private final IntHashSet tmpIds;
     private final IntList tmpOutputColumns;
     private final UpdateBinder updateBinder;
-    // the names of the views whose bodies the binder is binding, outermost first, see bindQuery()
-    private final ObjList<ExpressionNode> expandedViews = new ObjList<>();
     private final WildcardReads wildcardReads = new WildcardReads();
     private final WindowBinder windowBinder;
     private int consumedSubqueryDepth;
@@ -235,7 +233,6 @@ public final class SqlBinder implements Mutable {
         temporalJoinBinder.clear();
         lateralBinder.clear();
         hintScopes.clear();
-        expandedViews.clear();
         updateBinder.clear();
         consumedSubqueryDepth = 0;
         predicateSource = null;
@@ -507,7 +504,6 @@ public final class SqlBinder implements Mutable {
         if (originatingView != null) {
             ctx.viewTextDepth++;
             ctx.namedObjects.add(Chars.toString(GenericLexer.unquote(originatingView.token)));
-            expandedViews.add(originatingView);
         }
         final ExpressionNode view = model.getViewNameExpr();
         final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
@@ -522,7 +518,6 @@ public final class SqlBinder implements Mutable {
             scope.currentHints = previousHints;
             executionContext.setTableFunctionView(previousView);
             if (originatingView != null) {
-                expandedViews.setPos(expandedViews.size() - 1);
                 ctx.viewTextDepth--;
                 functionParser.getFunctionResolver().restoreExecutionRequirementPosition(previousRequirementPosition);
             }
@@ -1419,40 +1414,8 @@ public final class SqlBinder implements Mutable {
             final SqlExecutionContext.TableFunctionView expanded = view.tableFunctionView;
             assert expanded != null;
             scan.setView(Chars.toString(view.token), view.position, expanded.definition(), expanded.isReadOverridden());
-            if (expanded.isReadOverridden()) {
-                collectOverriddenReadLenders(view, scan.getOverriddenReadLenders());
-            }
         }
         return scan;
-    }
-
-    /**
-     * Adds to {@code sink} the views, below the view {@code view} names, whose bodies the binder is binding and whose
-     * columns a read that sets an OVERRIDABLE variable takes, see {@link ScanPlan#getOverriddenReadLenders()}: down to
-     * the first view whose body itself reads a value the statement sets, that view included, and none below the scan's
-     * own view when its body reads one.
-     */
-    private void collectOverriddenReadLenders(ExpressionNode view, ObjList<String> sink) {
-        // a copy of a model, such as that of a CTE a view reads, copies the name of the view, which keeps the view
-        int index = -1;
-        for (int i = 0, n = expandedViews.size(); i < n; i++) {
-            if (expandedViews.getQuick(i).tableFunctionView == view.tableFunctionView) {
-                index = i;
-                break;
-            }
-        }
-        if (index < 0) {
-            return;
-        }
-        for (int i = index, n = expandedViews.size(); i < n; i++) {
-            final ExpressionNode expandedView = expandedViews.getQuick(i);
-            if (i > index) {
-                sink.add(Chars.toString(GenericLexer.unquote(expandedView.token)));
-            }
-            if (expandedView.tableFunctionView.isOwnReadOverridden()) {
-                return;
-            }
-        }
     }
 
     /**

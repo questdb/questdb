@@ -707,8 +707,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertRecordedDependencies("DECLARE @c := 1 SELECT k, a, c FROM v_in", "{v_in=[], x=[a, k]}");
             // the read of x the SELECT makes itself lends a to every read
             assertRecordedDependencies("SELECT i.a, x.a a2 FROM v_in i CROSS JOIN x", "{v_in=[], x=[a]}");
-            // A read that sets @c of v_in through a view that reads only k through it takes the columns each of the two
-            // views lends every read: k, and not a, which v_in lends only to the reads that set none of its variables.
+            // A read that sets @c of v_in through a view that reads only k through it takes the columns that view lends
+            // every read: k, and not a, which that view does not read.
             assertReads("SELECT k, c FROM v_in", "{v_in=[], x=[k]}", "SELECT * FROM v", "DECLARE @c := k SELECT * FROM v");
             assertOverrideDenied("SELECT k, c FROM v_in", "DECLARE @c := a SELECT * FROM v", "permission denied [table=x, columns=a]");
         });
@@ -818,6 +818,36 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             final String viewSql = "DECLARE OVERRIDABLE @c := a SELECT k, avg(@c) av FROM (SELECT * FROM x ORDER BY ts DESC)";
             assertDependencies(viewSql, "{x=[a, k]}");
             assertOverrideDenied(viewSql, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
+        });
+    }
+
+    @Test
+    public void testOverridableVariableOfInnerWildcardViewReadsNoColumnThroughOuterView() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE VIEW v_wildcard_set AS (DECLARE OVERRIDABLE @c := 0 SELECT *, @c AS c FROM x)");
+            execute("CREATE VIEW v AS (SELECT c FROM v_wildcard_set)");
+            drainWalAndViewQueues();
+            Assert.assertEquals("{x=[*]}", dependenciesOf("v_wildcard_set"));
+            Assert.assertEquals("{v_wildcard_set=[], x=[]}", dependenciesOf("v"));
+            // a principal with SELECT on v alone
+            try (SqlExecutionContext context = denyBaseTableAndViewSelectContext("v_wildcard_set")) {
+                assertQuery("DECLARE @c := b SELECT c FROM v_wildcard_set")
+                        .withContext(context)
+                        .noLeakCheck()
+                        .failsWith("permission denied [view=v_wildcard_set]");
+                assertQuery("DECLARE @c := b SELECT * FROM v")
+                        .withContext(context)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=x, columns=b]");
+                assertQuery("SELECT * FROM v")
+                        .withContext(context)
+                        .noLeakCheck()
+                        .inferTimestamp()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("c\n0\n0\n");
+            }
         });
     }
 
@@ -1127,10 +1157,11 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             Assert.assertEquals("{x=[k], y=[k]}", dependenciesOf("v_join"));
             Assert.assertEquals("{x=[k]}", dependenciesOf("v_wildcard"));
 
-            // A view whose own plan names only v of such a view scans no column through that view, so it lists no
-            // column of x. A reader that sets @c of that view through it reads only the columns that view lends to
-            // every read.
-            assertReads("SELECT v FROM v_alias", "{v_alias=[], x=[]}", "SELECT v FROM v", "DECLARE @c := k SELECT * FROM v");
+            // A view whose own plan names only v of such a view scans no column through that view, so it lends no
+            // column of x. A reader that sets @c of that view through it reads every column of x as the reader: the
+            // new plan of the view reads no k, which v_alias lends to every read.
+            assertReads("SELECT v FROM v_alias", "{v_alias=[], x=[]}", "SELECT v FROM v");
+            assertOverrideDenied("SELECT v FROM v_alias", "DECLARE @c := k SELECT * FROM v", "permission denied [table=x, columns=k]");
             assertOverrideDenied("SELECT v FROM v_alias", "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
             assertOverrideDenied("SELECT v FROM v_alias", "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
             // The own plan of this view reads only k through v_alias, which v_alias lends to every read, and no read
@@ -1234,40 +1265,6 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
-    public void testOverridableVariableSetInInnerViewLendsColumnsDownToThatView() throws Exception {
-        assertMemoryLeak(() -> {
-            createTables();
-            execute("CREATE VIEW v_k_a AS (SELECT k, a FROM x)");
-            execute("CREATE VIEW v_set AS (DECLARE OVERRIDABLE @c := 0 SELECT k, @c AS c FROM v_k_a)");
-            drainWalAndViewQueues();
-            Assert.assertEquals("{v_k_a=[], x=[k]}", dependenciesOf("v_set"));
-            // A read of v that sets @c of v_set takes the columns v lends every read, none, and those v_set lends every
-            // read, k: the value reaches the body of v_set. It takes nothing of v_k_a, which lends a to every read of
-            // its own, as the value of @c reads the outputs of v_k_a in the body of v_set, which lends only k.
-            assertReads("SELECT c FROM v_set", "{v_k_a=[], v_set=[], x=[]}", "SELECT c FROM v", "DECLARE @c := k SELECT * FROM v");
-            assertOverrideDenied("SELECT c FROM v_set", "DECLARE @c := a SELECT * FROM v", "permission denied [table=x, columns=a]");
-            // A view that sets @c of v_set in its own SELECT is such a read too.
-            assertReads("DECLARE @c := k SELECT c FROM v_set", "{v_k_a=[], v_set=[], x=[k]}", "SELECT c FROM v");
-
-            // A view that lends every column, itself or below the view a read reads it through, lends every column to a
-            // read that sets its variable.
-            final String wildcardSql = "DECLARE OVERRIDABLE @c := 0 SELECT *, @c AS c FROM x";
-            assertReads(wildcardSql, "{x=[*]}", "DECLARE @c := b SELECT c FROM v");
-            execute("CREATE VIEW v_wildcard_set AS (" + wildcardSql + ")");
-            drainWalAndViewQueues();
-            assertReads("SELECT c FROM v_wildcard_set", "{v_wildcard_set=[], x=[]}", "DECLARE @c := b SELECT * FROM v");
-
-            // A copy of the scan that decorrelation reads a LATERAL join's outer values from lends the read as the scan
-            // does.
-            execute("CREATE VIEW v_set_a AS (DECLARE OVERRIDABLE @c := 0 SELECT k, a, @c AS c FROM x)");
-            drainWalAndViewQueues();
-            final String lateralSql = "SELECT t.c, l.n FROM v_set_a t CROSS JOIN LATERAL (SELECT count() n FROM y WHERE y.c > t.c) l";
-            assertReads(false, lateralSql, "{v_set_a=[], x=[], y=[c]}", "DECLARE @c := a SELECT * FROM v");
-            assertOverrideDenied(lateralSql, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
-        });
-    }
-
-    @Test
     public void testOverridableVariableSetInDeclaredSubQueryAnotherViewReads() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -1289,6 +1286,36 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "DECLARE @ids := (SELECT k FROM (DECLARE @c := ts SELECT k, v FROM v_alias) WHERE v > '1970-01-01T00:30') SELECT f2 FROM v",
                     "permission denied [table=x, columns=ts]"
             );
+        });
+    }
+
+    @Test
+    public void testOverridableVariableSetThroughOuterViewReadsOnlyColumnsItLends() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE VIEW v_k_a AS (SELECT k, a FROM x)");
+            execute("CREATE VIEW v_set AS (DECLARE OVERRIDABLE @c := 0 SELECT k, @c AS c FROM v_k_a)");
+            drainWalAndViewQueues();
+            Assert.assertEquals("{v_k_a=[], x=[k]}", dependenciesOf("v_set"));
+            // A read of v that sets @c of v_set takes only the columns v lends every read, none: it takes neither k,
+            // which v_set lends every read, nor a, which v_k_a lends every read.
+            assertReads("SELECT c FROM v_set", "{v_k_a=[], v_set=[], x=[]}", "SELECT c FROM v");
+            assertOverrideDenied("SELECT c FROM v_set", "DECLARE @c := k SELECT * FROM v", "permission denied [table=x, columns=k]");
+            assertOverrideDenied("SELECT c FROM v_set", "DECLARE @c := a SELECT * FROM v", "permission denied [table=x, columns=a]");
+            // A view that sets @c of v_set in its own SELECT reads k through v_set, and lends it.
+            assertReads("DECLARE @c := k SELECT c FROM v_set", "{v_k_a=[], v_set=[], x=[k]}", "SELECT c FROM v");
+
+            // A view that lends every column lends every column to a read that sets its variable.
+            assertReads("DECLARE OVERRIDABLE @c := 0 SELECT *, @c AS c FROM x", "{x=[*]}", "DECLARE @c := b SELECT c FROM v");
+
+            // A copy of the scan that decorrelation reads a LATERAL join's outer values from lends the read as the scan
+            // does.
+            execute("CREATE VIEW v_set_a AS (DECLARE OVERRIDABLE @c := 0 SELECT k, a, @c AS c FROM x)");
+            drainWalAndViewQueues();
+            final String lateralSql = "SELECT t.c, l.n FROM v_set_a t CROSS JOIN LATERAL (SELECT count() n FROM y WHERE y.c > t.c) l";
+            assertReads(false, lateralSql, "{v_set_a=[], x=[], y=[c]}", "SELECT * FROM v");
+            assertOverrideDenied(lateralSql, "DECLARE @c := a SELECT * FROM v", "permission denied [table=x, columns=a]");
+            assertOverrideDenied(lateralSql, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
         });
     }
 

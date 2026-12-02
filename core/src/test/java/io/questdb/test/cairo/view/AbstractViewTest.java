@@ -255,6 +255,18 @@ class AbstractViewTest extends AbstractCairoTest {
         );
     }
 
+    // A principal that reads a base table only on the authority of a view, as denyBaseTableSelectContext() does, and
+    // is denied SELECT on the view of the name as well.
+    static SqlExecutionContext denyBaseTableAndViewSelectContext(String viewName) {
+        return new SqlExecutionContextImpl(engine, 1).with(
+                new DenyBaseTableAndViewSelectSecurityContext(viewName),
+                bindVariableService,
+                null,
+                -1,
+                null
+        );
+    }
+
     // A principal that may read everything but the view of the name, which it is denied SELECT on.
     static SqlExecutionContext denyViewSelectContext(String viewName) {
         return new SqlExecutionContextImpl(engine, 1).with(
@@ -404,7 +416,22 @@ class AbstractViewTest extends AbstractCairoTest {
         assertViewState(viewName);
     }
 
-    private static final class DenyBaseTableSelectSecurityContext extends AllowAllSecurityContext {
+    private static final class DenyBaseTableAndViewSelectSecurityContext extends DenyBaseTableSelectSecurityContext {
+        private final String viewName;
+
+        private DenyBaseTableAndViewSelectSecurityContext(String viewName) {
+            this.viewName = viewName;
+        }
+
+        @Override
+        public void authorizeSelect(ViewDefinition viewDefinition) {
+            if (viewDefinition.getViewToken().getTableName().equals(viewName)) {
+                throw CairoException.authorization().put("permission denied [view=").put(viewName).put(']');
+            }
+        }
+    }
+
+    private static class DenyBaseTableSelectSecurityContext extends AllowAllSecurityContext {
         @Override
         public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
             final CairoException e = CairoException.nonCritical()
