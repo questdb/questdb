@@ -2297,7 +2297,7 @@ public class SqlParser {
         for (int i = 0, n = variableNames.getKeyCount(); i < n; i++) {
             final CharSequence variableName = variableNames.getKey(i);
             if (variableName != null && isDeclaredWhereViewIsRead(variableName)) {
-                flagViewReads();
+                flagViewReads(true);
                 return;
             }
         }
@@ -2314,15 +2314,14 @@ public class SqlParser {
         if (decl == null) {
             return;
         }
-        if (viewReadOverridingDecls.contains(decl)) {
-            flagViewReads();
-            return;
-        }
         for (int i = viewReadFrameLo, n = viewReadDecls.size(); i < n; i++) {
             if (viewReadDecls.getQuick(i).get(name) == decl) {
-                flagViewReads();
+                flagViewReads(true);
                 return;
             }
+        }
+        if (viewReadOverridingDecls.contains(decl)) {
+            flagViewReads(false);
         }
     }
 
@@ -2333,7 +2332,12 @@ public class SqlParser {
     // dependencies may predate the variable: when a view it reads declares the variable OVERRIDABLE only after they
     // were recorded, they lend, marked, columns that a read setting the variable has to read with the permission of the
     // reader, see ViewDefinition.OTHER_READ_COLUMN_PREFIX.
-    private void flagViewReads() {
+    //
+    // isOwnRead tells whether the body of the innermost view reads the value itself, rather than taking a CTE definition
+    // or a declared value whose parse set a variable of a view expanded in it, whose body read the value. A view whose
+    // own text reads a value its reader sets declares the variable OVERRIDABLE, so flagOverridableVariablesSet() marks
+    // its own read even when that text is such a definition or value.
+    private void flagViewReads(boolean isOwnRead) {
         if (viewReadFrameLo < deferredViewReadFrameLo) {
             isDeferredViewReadOverridden = true;
         }
@@ -2344,9 +2348,8 @@ public class SqlParser {
         for (int i = frameLo, n = viewReadOverrides.size(); i < n; i++) {
             viewReadOverrides.setQuick(i, true);
         }
-        // the body of the innermost view reads the value itself
         final int innermost = viewReadOwnOverrides.size() - 1;
-        if (innermost >= frameLo) {
+        if (isOwnRead && innermost >= frameLo) {
             viewReadOwnOverrides.setQuick(innermost, true);
         }
     }
@@ -8826,7 +8829,7 @@ public class SqlParser {
         QueryModel m = wcm.popModel();
         if (m != null) {
             if (wcm.isViewReadOverridden()) {
-                flagViewReads();
+                flagViewReads(false);
             }
             // The definition parsed before whatever this reference sits in began, so its reads
             // are counted here, as the reads of the copy a later reference parses are.

@@ -1321,6 +1321,74 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testOverridableVariableSetThroughCteLendsColumnsAsReadWithoutCte() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE VIEW v_set AS (DECLARE OVERRIDABLE @c := 0 SELECT ts, k, @c AS c FROM x)");
+            execute("CREATE VIEW v_k AS (SELECT ts, k FROM x)");
+            // A view that reads v_set in a CTE or in a declared value lends a read that sets @c of v_set the columns
+            // v_set lends every read, as one that reads v_set in its FROM clause or in a sub-query does: the value
+            // reaches the body of v_set, not that of the view.
+            execute("CREATE VIEW v_inline AS (SELECT ts, c FROM v_set)");
+            execute("CREATE VIEW v_cte AS (WITH w AS (SELECT * FROM v_set) SELECT ts, c FROM w)");
+            execute("CREATE VIEW v_cte_top AS (SELECT ts, c FROM v_cte)");
+            execute("CREATE VIEW v_value_inline AS (SELECT ts, c FROM v_set WHERE (SELECT count(c) FROM v_set) > 0)");
+            execute("CREATE VIEW v_value AS (DECLARE @n := (SELECT count(c) FROM v_set) SELECT ts, c FROM v_set WHERE @n > 0)");
+            // A view whose CTE, or a declared value that reads that CTE, reads the value itself takes it in its own
+            // body, as one whose SELECT reads it does, so no view below it lends the read a column.
+            execute("CREATE VIEW v_own_inline AS (DECLARE OVERRIDABLE @c := 0 SELECT ts, @c AS c FROM v_k)");
+            execute("CREATE VIEW v_own_cte AS (DECLARE OVERRIDABLE @c := 0 WITH w AS (SELECT ts, k, @c AS c FROM v_k) SELECT ts, c FROM w)");
+            execute("""
+                    CREATE VIEW v_own_value_inline AS (
+                        DECLARE OVERRIDABLE @c := 0
+                        WITH w AS (SELECT ts, k, @c AS c FROM v_k)
+                        SELECT ts, c FROM v_set WHERE (SELECT count(*) FROM w) > 0
+                    )""");
+            execute("""
+                    CREATE VIEW v_own_value AS (
+                        DECLARE OVERRIDABLE @c := 0
+                        WITH w AS (SELECT ts, k, @c AS c FROM v_k)
+                        SELECT * FROM (DECLARE @n := (SELECT count(*) FROM w) SELECT ts, c FROM v_set WHERE @n > 0)
+                    )""");
+            drainWalAndViewQueues();
+            final String rows = """
+                    ts\tc
+                    1970-01-01T00:00:00.000000Z\tk1
+                    1970-01-01T01:00:00.000000Z\tk1
+                    """;
+            final String kDenied = "permission denied [table=x, columns=k]";
+            for (String view : new String[]{"v_inline", "v_cte", "v_cte_top", "v_value_inline", "v_value"}) {
+                try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                    assertQuery("DECLARE @c := k SELECT * FROM " + view)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferTimestamp()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns(rows);
+                }
+            }
+            for (String view : new String[]{"v_inline", "v_cte", "v_cte_top"}) {
+                try (SqlExecutionContext context = denyBaseTableAndViewSelectContext("v_set")) {
+                    assertQuery("DECLARE @c := k SELECT * FROM " + view).withContext(context).noLeakCheck().failsWith(kDenied);
+                }
+            }
+            for (String view : new String[]{"v_own_inline", "v_own_cte", "v_own_value_inline", "v_own_value"}) {
+                try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                    assertQuery("DECLARE @c := k SELECT * FROM " + view).withContext(context).noLeakCheck().failsWith(kDenied);
+                }
+            }
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                forEachViewStatement("DECLARE @c := k SELECT * FROM v_cte", context, statement -> Assert.assertEquals(
+                        statement,
+                        "{v_cte=[], v_set=[], x=[k, ts]}",
+                        dependenciesOf("v")
+                ));
+            }
+        });
+    }
+
+    @Test
     public void testOverridableVariableSetThroughOuterViewLendsColumnsOfViewsPrincipalReads() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
