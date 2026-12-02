@@ -3134,9 +3134,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             createTables();
             execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM x) EXPIRE ROWS WHEN a < 2");
             drainWalAndMatViewQueues();
-            // The row-expiry policy makes a read of mv a sub-query that filters it, and the optimiser moves the scan of
-            // mv out of that sub-query into the model that runs LATEST ON, see SqlOptimiser.pushLatestByToTableModel().
-            // That scan reads every column the wildcard selects, whatever the read names.
+            // The row-expiry policy makes every read of mv filter it on a, and LATEST ON reads its partition key: the
+            // plan scans those columns of mv alone, whatever the wildcard selects.
             assertReads("SELECT count() n FROM (SELECT * FROM mv LATEST ON ts PARTITION BY k)", "{mv=[a, k]}", "SELECT n FROM v");
             assertReads("SELECT 1 one FROM (SELECT * FROM mv LATEST ON ts PARTITION BY a)", "{mv=[a]}", "SELECT one FROM v");
         });
