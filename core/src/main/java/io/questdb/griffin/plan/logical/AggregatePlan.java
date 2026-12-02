@@ -44,6 +44,7 @@ public final class AggregatePlan extends GroupingPlan {
     private LimitPlan requestedTopK;
     private int requestedTopKColumnId = -1;
     private int sharedConsumerCount;
+    private int sourceReadCount;
     private int streamKeyIndex = -1;
 
     @Override
@@ -59,6 +60,7 @@ public final class AggregatePlan extends GroupingPlan {
         requestedTopK = null;
         requestedTopKColumnId = -1;
         sharedConsumerCount = 0;
+        sourceReadCount = 0;
         streamKeyIndex = -1;
     }
 
@@ -105,15 +107,25 @@ public final class AggregatePlan extends GroupingPlan {
     }
 
     /**
-     * The number of consumers that read the rows the generator computes once for the aggregate through shared
-     * cursors, which {@code OperatorPlanning} counts: the source reads of the query level whose source the aggregate
-     * is, under column projections, see {@link SourceReadPlan}, and the domain reads of a decorrelation domain that
-     * read it through a shared cursor, see {@link DomainReadPlan.Algorithm#SHARED}. A read that builds the plan again
-     * reads none.
+     * The number of shared cursors the generator hands out from the factory it builds once for the aggregate, which
+     * {@code OperatorPlanning} counts as it plans their consumers: the source reads that read the aggregate's rows
+     * through a shared cursor, as their source or as the head of their source's set operations, see
+     * {@link SourceReadPlan#getSharedHead()}, and the domain reads of a decorrelation domain that read it through a
+     * shared cursor, see {@link ReadPlan.Algorithm#SHARED}. A read that builds the plan again, or that reads a copy
+     * of its rows, reads none.
      */
     public int getSharedConsumerCount() {
         checkPhysicalRead("AggregatePlan.sharedConsumerCount");
         return sharedConsumerCount;
+    }
+
+    /**
+     * The number of source reads of the query level that will read the aggregate's rows through a shared cursor,
+     * which {@code OperatorPlanning} counts before it plans the level, as far as the shape of the plan decides it.
+     */
+    public int getSourceReadCount() {
+        checkPhysicalRead("AggregatePlan.sourceReadCount");
+        return sourceReadCount;
     }
 
     /**
@@ -179,13 +191,13 @@ public final class AggregatePlan extends GroupingPlan {
     }
 
     /**
-     * Whether other consumers read the aggregate's rows: source reads of it, see {@link #getSharedConsumerCount()},
-     * or domain reads of the decorrelation domain, see
-     * {@link #getReaderCount()}, which read it through shared cursors whenever its GROUP BY serves them.
+     * Whether other consumers will read the aggregate's rows: source reads of it, see {@link #getSourceReadCount()},
+     * or domain reads of the decorrelation domain, see {@link #getReaderCount()}, which read it through shared cursors
+     * whenever its GROUP BY serves them.
      */
     public boolean hasSharedConsumers() {
-        checkPhysicalRead("AggregatePlan.sharedConsumerCount");
-        return sharedConsumerCount > 0 || readerCount > 0;
+        checkPhysicalRead("AggregatePlan.sourceReadCount");
+        return sourceReadCount > 0 || readerCount > 0;
     }
 
     @Override
@@ -225,6 +237,10 @@ public final class AggregatePlan extends GroupingPlan {
         this.sharedConsumerCount = sharedConsumerCount;
     }
 
+    public void setSourceReadCount(int sourceReadCount) {
+        this.sourceReadCount = sourceReadCount;
+    }
+
     /**
      * Records how the GROUP BY groups its rows: by hash for a negative {@code streamKeyIndex}, else as a stream by the
      * grouping expression at that index, scanning backward when {@code isStreamBackward}, see
@@ -249,6 +265,7 @@ public final class AggregatePlan extends GroupingPlan {
         visitor.reference("requestedTopK", requestedTopK);
         visitor.fact("requestedTopKColumnId", requestedTopKColumnId);
         visitor.fact("sharedConsumerCount", sharedConsumerCount);
+        visitor.fact("sourceReadCount", sourceReadCount);
         visitor.fact("streamKeyIndex", streamKeyIndex);
     }
 

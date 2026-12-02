@@ -518,15 +518,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     /**
      * Builds the factory the consumer of the plan reads: the plan's own operator, see {@link #generateOperator}, under
-     * the copy of its rows the consumer reads, see {@link #copyRows}. A build of a source read's source again reads the
-     * head of the source's set operations through a shared cursor of the factory the generator built for the head, its
-     * copy included, see {@link GenerationFrame#sharedHeadTarget}.
+     * the copy of its rows the consumer reads, see {@link #copyRows}.
      */
     RecordCursorFactory generate(GenerationFrame frame, LogicalPlan plan, SqlExecutionContext executionContext) throws SqlException {
-        if (plan == frame.sharedHeadTarget) {
-            frame.sharedHeadTarget = null;
-            return frame.shareCursor(frame.sharedHeadEntry);
-        }
         final RecordCursorFactory factory;
         if (plan instanceof AggregatePlan producer && producer.getReaderCount() > 0) {
             factory = generateProducer(frame, producer, executionContext);

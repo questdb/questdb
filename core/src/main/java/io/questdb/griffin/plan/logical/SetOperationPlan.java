@@ -34,6 +34,7 @@ public final class SetOperationPlan extends LogicalPlan {
     private final IntList castTypes = new IntList();
     private final IntList symbolColumns = new IntList();
     private boolean isCastRequired;
+    private boolean isHeadShared;
     private boolean isMerged;
     private boolean isSymbolRestorationRequired;
     private LogicalPlan left;
@@ -52,6 +53,7 @@ public final class SetOperationPlan extends LogicalPlan {
         operation = null;
         castTypes.clear();
         isCastRequired = false;
+        isHeadShared = false;
         isMerged = false;
         isSymbolRestorationRequired = false;
         requestedOrderColumnId = -1;
@@ -138,6 +140,16 @@ public final class SetOperationPlan extends LogicalPlan {
      * True when the UNION ALL merges its branches, each in the requested timestamp order, instead of concatenating
      * them; operator planning decides it.
      */
+    /**
+     * Whether a source read builds the set operation again and reads its left input, the head of the source's set
+     * operations, through a shared cursor of the factory the generator built for the head, see
+     * {@link SourceReadPlan#getSharedHead()}; the generator then shares the head's factory.
+     */
+    public boolean isHeadShared() {
+        checkPhysicalRead("SetOperationPlan.isHeadShared");
+        return isHeadShared;
+    }
+
     public boolean isMerged() {
         checkPhysicalRead("SetOperationPlan.isMerged");
         return isMerged;
@@ -198,6 +210,10 @@ public final class SetOperationPlan extends LogicalPlan {
         symbolColumns.addAll(remappedSymbolColumns);
     }
 
+    public void setHeadShared(boolean isHeadShared) {
+        this.isHeadShared = isHeadShared;
+    }
+
     public void setCastRequired(boolean isCastRequired) {
         this.isCastRequired = isCastRequired;
     }
@@ -219,6 +235,7 @@ public final class SetOperationPlan extends LogicalPlan {
         visitor.facts("castTypes", castTypes);
         visitor.facts("symbolColumns", symbolColumns);
         visitor.fact("isCastRequired", isCastRequired);
+        visitor.fact("isHeadShared", isHeadShared);
         visitor.fact("isMerged", isMerged);
         visitor.fact("isSymbolRestorationRequired", isSymbolRestorationRequired);
         visitor.fact("operation", operation);

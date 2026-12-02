@@ -47,6 +47,7 @@ import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -60,6 +61,7 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import java.util.Objects;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -267,15 +269,6 @@ final class PhysicalChoiceVerifier {
         }
         return algorithm == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER ? PlanToFactoryRules.stolenFilter(source) != null
                 : !isUnsatisfied(PhysicalProperties.supportsPageFrameCursor(source), isPlanned);
-    }
-
-    /**
-     * Whether the generator may build the plan again for a further reader of its rows: nothing in it must be built
-     * once, see {@link LogicalPlans#holdsOnceBuiltNode}, so building it again consumes no shared id and registers no
-     * decorrelation domain twice.
-     */
-    private static boolean isRegenerable(LogicalPlan plan) {
-        return !LogicalPlans.holdsOnceBuiltNode(plan);
     }
 
     /**
@@ -527,11 +520,12 @@ final class PhysicalChoiceVerifier {
 
     /**
      * Checks how a domain read reads its producer: through a shared cursor exactly when the producer's GROUP BY serves
-     * them, else by building the producer's plan again, which only a producer the generator may build again allows, see
-     * {@link #isRegenerable}.
+     * them, else by building the producer's plan again, which only a producer that holds nothing the generator builds
+     * once allows, see {@link LogicalPlans#holdsOnceBuiltNode}: building it again consumes no shared id and registers no
+     * decorrelation domain twice.
      */
     static String domainRead(DomainReadPlan read, boolean isPlanned) {
-        final DomainReadPlan.Algorithm algorithm = read.getAlgorithm();
+        final ReadPlan.Algorithm algorithm = read.getAlgorithm();
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
@@ -539,7 +533,7 @@ final class PhysicalChoiceVerifier {
         final boolean isServed = PhysicalProperties.supportsSharedCursors(producer) == PhysicalProperties.Capability.YES;
         final boolean isValid = switch (algorithm) {
             case SHARED -> isServed;
-            case REGENERATED -> !isServed && isRegenerable(producer.getChild());
+            case REGENERATED -> !isServed && !LogicalPlans.holdsOnceBuiltNode(producer.getChild());
         };
         return isValid ? null : PlanVerifier.DOMAIN_READ_ALGORITHM;
     }
@@ -854,14 +848,16 @@ final class PhysicalChoiceVerifier {
      * which only a plan the generator may build again for it allows, see {@link LogicalPlans#isRebuildableForSourceRead}.
      */
     static String sourceRead(SourceReadPlan read, boolean isPlanned) {
-        final SourceReadPlan.Algorithm algorithm = read.getAlgorithm();
+        final ReadPlan.Algorithm algorithm = read.getAlgorithm();
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
         final LogicalPlan input = read.getSource().getInput();
+        final LogicalPlan head = read.getSharedHead();
         final boolean isValid = switch (algorithm) {
-            case SHARED -> PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES;
-            case REGENERATED -> LogicalPlans.isRebuildableForSourceRead(input);
+            case SHARED -> PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES && head == null;
+            case REGENERATED -> LogicalPlans.isRebuildableForSourceRead(input) && (head == null
+                    || head == PhysicalProperties.sharedHead(input) && Objects.requireNonNull(LogicalPlans.leadingOperation(input)).isHeadShared());
         };
         return isValid ? null : PlanVerifier.SOURCE_READ_ALGORITHM;
     }

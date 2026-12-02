@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunctionConstructor;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.NumericException;
@@ -85,15 +86,34 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether the factory of the aggregate, which groups by no grouping sets, may serve shared cursors as far as its
+     * shape decides it before operator planning, see {@link #aggregateFactory}: a GROUP BY that is no count, horizon or
+     * timestamp endpoint aggregate. Access path planning may still read it through a posting-index distinct, which
+     * serves none.
+     */
+    public static boolean mayServeSharedCursors(AggregatePlan aggregate) {
+        assert !aggregate.hasGroupingSets();
+        return horizonRead(aggregate) == null && !LogicalPlans.isCount(aggregate) && !isSingleRowTimestamp(aggregate);
+    }
+
+    /**
      * The index of the first column of the plan's output a copy of its rows cannot carry, see {@link #isCopyCarried};
      * -1 when a copy carries every column. A factory that keeps copies of the rows of an input, see
      * {@link #isInputRowCopied}, reads only an input whose columns a copy carries.
      */
     public static int copyRejectedColumn(LogicalPlan plan) {
+        return copyRejectedColumn(plan, null);
+    }
+
+    /**
+     * As {@link #copyRejectedColumn(LogicalPlan)}, among the columns {@code readColumnIds} holds; every column when it
+     * is null.
+     */
+    public static int copyRejectedColumn(LogicalPlan plan, @Nullable IntHashSet readColumnIds) {
         final OutputSchema schema = plan.getOutput();
         final boolean isEmpty = PhysicalProperties.isKnownEmpty(plan);
         for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
-            if (!isCopyCarried(schema.getColumnType(i), isEmpty)) {
+            if ((readColumnIds == null || readColumnIds.contains(schema.getColumnId(i))) && !isCopyCarried(schema.getColumnType(i), isEmpty)) {
                 return i;
             }
         }

@@ -46,6 +46,7 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.groupby.MaxTimestampGroupByFunction;
@@ -215,8 +216,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (cursor.isOpenedByShared()) {
-            cursor.setOpenedByShared(false);
+        if (cursor.getHandover().takeOver()) {
             return cursor;
         }
         return openCursor(executionContext);
@@ -248,7 +248,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final boolean isPrimaryOpened = !cursor.isOpen();
         if (isPrimaryOpened) {
             openCursor(executionContext);
-            cursor.setOpenedByShared(true);
+            cursor.getHandover().open(shared);
         }
         // Donate the owner state to the consumer's aligned clones before they initialize, so
         // stateful functions inside aggregate arguments - such as cursor comparisons caching a

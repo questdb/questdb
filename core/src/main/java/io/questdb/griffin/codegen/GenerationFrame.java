@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.codegen;
 
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.IntervalExtractor;
 import io.questdb.griffin.ParquetPushdownExtractor;
 import io.questdb.cairo.AbstractRecordCursorFactory;
@@ -40,7 +41,6 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.join.DomainKeepingEmptyRecordCursorFactory;
 import io.questdb.griffin.engine.join.SharedRecordCursorFactory;
-import io.questdb.griffin.engine.join.SourceReadRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowMapSpec;
@@ -136,10 +136,15 @@ final class GenerationFrame implements Closeable, Mutable {
     /**
      * The plans whose factories the frame built and other consumers may share, one entry each: the input of each join
      * input, which source reads share, the head of each set operation that a build of a source read's source again
-     * reads, see {@link io.questdb.griffin.plan.logical.PhysicalProperties#sharedHead}, and each decorrelation domain
+     * reads, see {@link io.questdb.griffin.plan.logical.SetOperationPlan#isHeadShared()}, and each decorrelation domain
      * with readers.
      */
     private final ObjList<LogicalPlan> sharedPlans = new ObjList<>();
+    /**
+     * A copy of the metadata of each shared factory the generator freed as part of a factory whose rows it proves empty,
+     * see {@link #emptiedSource}; null for any other entry.
+     */
+    private final ObjList<GenericRecordMetadata> emptiedMetadata = new ObjList<>();
     /**
      * The rows of the parallel filter of {@link #masterSuffixScan}, which the LIMIT over the join controls; null until
      * the generator builds that filter, and when the scan has none.
@@ -149,17 +154,6 @@ final class GenerationFrame implements Closeable, Mutable {
      * The master scan of the join a MASTER_SUFFIX LIMIT is generated over, matched by its output schema.
      */
     ScanPlan masterSuffixScan;
-    /**
-     * The entry of the factory of the set operation head whose shared cursor the generator builds in place of
-     * {@link #sharedHeadTarget}.
-     */
-    int sharedHeadEntry;
-    /**
-     * The head of the set operations of a source read's source, which a build of the source again for the read reads
-     * through a shared cursor of the factory the generator built for the head, see
-     * {@link io.questdb.griffin.plan.logical.PhysicalProperties#sharedHead}; null outside that build.
-     */
-    LogicalPlan sharedHeadTarget;
     private int preparedFilterCount;
 
     GenerationFrame(
@@ -197,6 +191,7 @@ final class GenerationFrame implements Closeable, Mutable {
         placements.clear();
         placedScans.clear();
         placedTables.clear();
+        emptiedMetadata.clear();
         sharedConsumerCounts.clear();
         sharedConsumerEntries.clear();
         sharedConsumers.clear();
@@ -209,8 +204,6 @@ final class GenerationFrame implements Closeable, Mutable {
         windowPartitionKeys.clear();
         windowSpecFunctions.clear();
         windowSpecs.clear();
-        sharedHeadEntry = 0;
-        sharedHeadTarget = null;
         for (int i = 0; i < preparedFilterCount; i++) {
             failure = Misc.freeBestEffort(failure, preparedFilters.getQuick(i));
         }
@@ -264,7 +257,8 @@ final class GenerationFrame implements Closeable, Mutable {
     /**
      * Fails a generation that left the factory of a decorrelation domain to no place in the factory tree, freeing it
      * with {@code factory}, the tree, and one that freed a factory a shared cursor the tree keeps reads: a subtree the
-     * generator replaced with an empty factory held it.
+     * generator replaced with an empty factory held it. It asserts that the factory of each GROUP BY handed out as
+     * many shared cursors as operator planning counted, see {@link #isSharedCursorCounted}.
      */
     RecordCursorFactory claimedTree(RecordCursorFactory factory) {
         if (pendingProducers.size() > 0) {
@@ -280,7 +274,22 @@ final class GenerationFrame implements Closeable, Mutable {
                 throw failure;
             }
         }
+        assert isSharedCursorCounted() : "GROUP BY hands out other shared cursors than operator planning counted";
         return factory;
+    }
+
+    /**
+     * Whether the factory of each GROUP BY the frame shares, unless the generator freed it, handed out as many shared
+     * cursors as operator planning counted, see {@link AggregatePlan#getSharedConsumerCount()}.
+     */
+    private boolean isSharedCursorCounted() {
+        for (int i = 0, n = sharedPlans.size(); i < n; i++) {
+            final AggregatePlan aggregate = LogicalPlans.sharedCursorAggregate(sharedPlans.getQuick(i));
+            if (aggregate != null && !isFreed(sharedFactories.getQuick(i)) && sharedConsumerCounts.getQuick(i) - 1 != aggregate.getSharedConsumerCount()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -290,7 +299,8 @@ final class GenerationFrame implements Closeable, Mutable {
      * a table among them references, as the scan would. When the factory holds decorrelation domains that other
      * consumers share, the empty factory keeps the factory and opens those domains whenever it opens, so that their
      * consumers keep reading them. The empty factory copies the metadata container: closeable metadata may own lookup
-     * state the copy must not retain once the factory closes.
+     * state the copy must not retain once the factory closes. The frame keeps a copy of the metadata of each shared
+     * factory this frees, for the source reads it builds later, see {@link #emptiedSource}.
      */
     RecordCursorFactory emptied(int placementLo, int placementHi, RecordCursorFactory factory) {
         final RecordCursorFactory empty;
@@ -318,13 +328,34 @@ final class GenerationFrame implements Closeable, Mutable {
             if (domains != null) {
                 return new DomainKeepingEmptyRecordCursorFactory(metadata, frames, factory, domains);
             }
+            for (int i = 0, n = sharedFactories.size(); i < n; i++) {
+                final RecordCursorFactory shared = sharedFactories.getQuick(i);
+                emptiedMetadata.extendAndSet(i, isFreed(shared) ? emptiedMetadata.getQuiet(i) : GenericRecordMetadata.copyOfNew(shared.getMetadata()));
+            }
             empty = new EmptyTableRecordCursorFactory(metadata, frames);
         } catch (Throwable th) {
             Misc.freeObjList(frames, th);
             Misc.free(factory, th);
             throw th;
         }
-        return SqlCodeGenerator.closeAfter(factory, empty);
+        final RecordCursorFactory result = SqlCodeGenerator.closeAfter(factory, empty);
+        for (int i = 0, n = sharedFactories.size(); i < n; i++) {
+            if (!isFreed(sharedFactories.getQuick(i))) {
+                emptiedMetadata.setQuick(i, null);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * A factory of no rows in place of the shared factory at {@code entry} when the generator freed it as part of a
+     * factory whose rows it proves empty, see {@link #emptied}; null when it did not. A source read the generator builds
+     * after that reads no rows: the master rows of its step hold none of the source's rows, so the domain may hold none.
+     */
+    @Nullable
+    RecordCursorFactory emptiedSource(int entry) {
+        final GenericRecordMetadata metadata = emptiedMetadata.getQuiet(entry);
+        return metadata != null ? new EmptyTableRecordCursorFactory(GenericRecordMetadata.copyOfNew(metadata)) : null;
     }
 
     int getReferenceCount(int columnId) {
@@ -443,7 +474,7 @@ final class GenerationFrame implements Closeable, Mutable {
      * read, whose plan names the input, {@code sourceName}, instead of repeating its factory.
      */
     RecordCursorFactory shareSourceCursor(int entry, @Nullable CharSequence sourceName) {
-        return addSharedConsumer(entry, new SourceReadRecordCursorFactory(sharedFactory(entry), sharedConsumerCounts.getQuick(entry),
+        return addSharedConsumer(entry, new SharedRecordCursorFactory(sharedFactory(entry), sharedConsumerCounts.getQuick(entry),
                 Chars.toString(sourceName)));
     }
 

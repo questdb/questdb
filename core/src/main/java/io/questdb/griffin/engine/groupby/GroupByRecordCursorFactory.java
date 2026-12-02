@@ -47,6 +47,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.AbstractVirtualFunctionRecordCursor;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongLongSortedList;
@@ -168,8 +169,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (cursor.isOpenedByShared) {
-            cursor.isOpenedByShared = false;
+        if (cursor.handover.takeOver()) {
             return cursor;
         }
         return openCursor(executionContext);
@@ -194,7 +194,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         final boolean isPrimaryOpened = !cursor.isOpen;
         if (isPrimaryOpened) {
             openCursor(executionContext);
-            cursor.isOpenedByShared = true;
+            cursor.handover.open(shared);
         }
         try {
             for (int i = 0, n = recordFunctions.size(); i < n; i++) {
@@ -310,7 +310,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void close() {
             super.close();
-            if (primaryCursor.isOpenedByShared) {
+            if (primaryCursor.handover.release(this)) {
                 primaryCursor.close();
             }
         }
@@ -353,10 +353,10 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         private final GroupByAllocator allocator;
         private final Map dataMap;
         private final GroupByFunctionsUpdater groupByFunctionsUpdater;
+        private final SharedCursorHandover handover = new SharedCursorHandover();
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isDataMapBuilt;
         private boolean isOpen;
-        private boolean isOpenedByShared;
         private long rowId;
 
         public GroupByRecordCursor(
@@ -395,7 +395,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            isOpenedByShared = false;
+            handover.clear();
             if (isOpen) {
                 isOpen = false;
                 Misc.free(dataMap);

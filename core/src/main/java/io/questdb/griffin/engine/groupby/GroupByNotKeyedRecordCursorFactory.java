@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.VirtualRecordNoRowid;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.BytecodeAssembler;
@@ -119,8 +120,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (cursor.isOpenedByShared) {
-            cursor.isOpenedByShared = false;
+        if (cursor.handover.takeOver()) {
             return cursor;
         }
         return openCursor(executionContext);
@@ -150,7 +150,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
         final boolean isPrimaryOpened = cursor.baseCursor == null;
         if (isPrimaryOpened) {
             openCursor(executionContext);
-            cursor.isOpenedByShared = true;
+            cursor.handover.open(shared);
         }
         try {
             // donate the owner state to the consumer's aligned clones before they initialize
@@ -278,7 +278,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
         public void close() {
             Function.cursorClosed(groupByFunctions);
             Misc.clearObjList(groupByFunctions);
-            if (primaryCursor.isOpenedByShared) {
+            if (primaryCursor.handover.release(this)) {
                 primaryCursor.close();
             }
         }
@@ -354,12 +354,12 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
     private class GroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
         private final GroupByAllocator allocator;
         private final GroupByFunctionsUpdater groupByFunctionsUpdater;
+        private final SharedCursorHandover handover = new SharedCursorHandover();
         // hold on to reference of base cursor here
         // because we use it as symbol table source for the functions
         private RecordCursor baseCursor;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isExhausted;
-        private boolean isOpenedByShared;
         private boolean isValueBuilt;
 
         public GroupByNotKeyedRecordCursor(
@@ -385,7 +385,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public void close() {
-            isOpenedByShared = false;
+            handover.clear();
             baseCursor = Misc.free(baseCursor);
             Misc.free(allocator);
             Function.cursorClosed(groupByFunctions);

@@ -60,6 +60,7 @@ import io.questdb.griffin.plan.logical.PlanFactRecorder;
 import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.griffin.plan.logical.SampleByPlan;
@@ -503,20 +504,20 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final LogicalPlan plan = compiler.getPlanForTesting();
                 final DomainReadPlan read = find(plan, DomainReadPlan.class);
                 Assert.assertNotNull(read);
-                Assert.assertEquals(DomainReadPlan.Algorithm.SHARED, read.getAlgorithm());
+                Assert.assertEquals(ReadPlan.Algorithm.SHARED, read.getAlgorithm());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
 
                 final AggregatePlan producer = read.getProducer();
                 final AggregatePlan.Algorithm algorithm = producer.getAlgorithm();
-                read.setAlgorithm(DomainReadPlan.Algorithm.REGENERATED);
+                read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
                 assertFails(plan, PlanVerifier.DOMAIN_READ_ALGORITHM, "DomainReadPlan");
                 producer.setAlgorithm(null);
                 verifier.verify(plan, PlanStage.REWRITTEN, PASS);
-                read.setAlgorithm(DomainReadPlan.Algorithm.SHARED);
+                read.setAlgorithm(ReadPlan.Algorithm.SHARED);
                 assertFails(plan, PlanVerifier.DOMAIN_READ_ALGORITHM, "DomainReadPlan");
                 producer.setAlgorithm(algorithm);
 
-                final IntList producerIds = read.getProducerColumnIds();
+                final IntList producerIds = read.getTargetColumnIds();
                 final int producerId = producerIds.getQuick(1);
                 producerIds.setQuick(1, producerIds.getQuick(0));
                 assertFails(plan, PlanVerifier.DOMAIN_READ_COLUMNS, "DomainReadPlan");
@@ -558,15 +559,15 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final AggregatePlan producer = read.getProducer();
                 final SourceReadPlan sourceRead = find(producer, SourceReadPlan.class);
                 Assert.assertNotNull(sourceRead);
-                Assert.assertEquals(SourceReadPlan.Algorithm.SHARED, sourceRead.getAlgorithm());
+                Assert.assertEquals(ReadPlan.Algorithm.SHARED, sourceRead.getAlgorithm());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
 
                 final AggregatePlan.Algorithm algorithm = producer.getAlgorithm();
                 producer.setAlgorithm(null);
-                read.setAlgorithm(DomainReadPlan.Algorithm.REGENERATED);
+                read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
                 assertFails(plan, PlanVerifier.DOMAIN_READ_ALGORITHM, "DomainReadPlan");
                 producer.setAlgorithm(algorithm);
-                read.setAlgorithm(DomainReadPlan.Algorithm.SHARED);
+                read.setAlgorithm(ReadPlan.Algorithm.SHARED);
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }
         });
@@ -1849,12 +1850,42 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final LogicalPlan plan = compiler.getPlanForTesting();
                 final SourceReadPlan read = find(plan, SourceReadPlan.class);
                 Assert.assertNotNull(read);
-                Assert.assertEquals(SourceReadPlan.Algorithm.REGENERATED, read.getAlgorithm());
+                Assert.assertEquals(ReadPlan.Algorithm.REGENERATED, read.getAlgorithm());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
 
-                read.setAlgorithm(SourceReadPlan.Algorithm.SHARED);
+                read.setAlgorithm(ReadPlan.Algorithm.SHARED);
                 assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
-                read.setAlgorithm(SourceReadPlan.Algorithm.REGENERATED);
+                read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                final LogicalPlan head = read.getSharedHead();
+                final SetOperationPlan operation = (SetOperationPlan) LogicalPlans.unwrapColumnProjections(read.getTarget());
+                Assert.assertSame(operation.getLeft(), head);
+                Assert.assertTrue(operation.isHeadShared());
+                read.setSharedHead(operation.getRight());
+                assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
+                read.setSharedHead(head);
+                operation.setHeadShared(false);
+                assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
+                operation.setHeadShared(true);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile(
+                            "SELECT t.k, l.v FROM (SELECT k, count() n FROM x GROUP BY k) t CROSS JOIN LATERAL (SELECT c + t.k v FROM y LIMIT 1) l",
+                            sqlExecutionContext
+                    ).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final SourceReadPlan read = find(plan, SourceReadPlan.class);
+                Assert.assertNotNull(read);
+                Assert.assertEquals(ReadPlan.Algorithm.SHARED, read.getAlgorithm());
+                Assert.assertNull(read.getSharedHead());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                read.setSharedHead(read.getTarget());
+                assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
+                read.setSharedHead(null);
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }
             assertAlgorithmUnplanned(LATERAL_OVER_UNION, SourceReadPlan.class, read -> read.setAlgorithm(null));
@@ -1870,13 +1901,13 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final SourceReadPlan read = PlanShape.find(plan, SourceReadPlan.class,
                         sourceRead -> find(sourceRead.getSource().getInput(), SourceReadPlan.class) != null);
                 Assert.assertNotNull(read);
-                Assert.assertEquals(SourceReadPlan.Algorithm.SHARED, read.getAlgorithm());
+                Assert.assertEquals(ReadPlan.Algorithm.SHARED, read.getAlgorithm());
                 Assert.assertEquals(RowCopy.SHARED, read.getSource().getInput().getOutputCopy());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
 
-                read.setAlgorithm(SourceReadPlan.Algorithm.REGENERATED);
+                read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
                 assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
-                read.setAlgorithm(SourceReadPlan.Algorithm.SHARED);
+                read.setAlgorithm(ReadPlan.Algorithm.SHARED);
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }
         });
@@ -1893,10 +1924,10 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final LogicalPlan plan = compiler.getPlanForTesting();
                 final SourceReadPlan read = find(plan, SourceReadPlan.class);
                 Assert.assertNotNull(read);
-                Assert.assertEquals(SourceReadPlan.Algorithm.SHARED, read.getAlgorithm());
+                Assert.assertEquals(ReadPlan.Algorithm.SHARED, read.getAlgorithm());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
 
-                final IntList sourceIds = read.getSourceColumnIds();
+                final IntList sourceIds = read.getTargetColumnIds();
                 final int sourceId = sourceIds.getQuick(0);
                 sourceIds.setQuick(0, read.getOutput().getColumnId(0));
                 assertFails(plan, PlanVerifier.SOURCE_READ_COLUMNS, "SourceReadPlan");
@@ -1968,6 +1999,9 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 assertFails(plan, PlanVerifier.SOURCE_READ_SOURCE, "SourceReadPlan");
                 ordered.setQuick(0, ordered.getQuick(1));
                 ordered.setQuick(1, step);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                assertFails(step.getInput(), PlanVerifier.SOURCE_READ_SOURCE, "SourceReadPlan");
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }
         });

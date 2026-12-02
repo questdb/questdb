@@ -59,10 +59,11 @@ public enum RowCopy {
     JOIN_RANDOM_ACCESS(true, true, false, false),
     /**
      * As {@link #RANDOM_ACCESS}, for a join input whose rows decorrelation domains read too, see
-     * {@link SourceReadPlan.Algorithm#SHARED}: the copy holds the rows once per execution and serves them to the join
-     * and to each domain through shared cursors. It serves every read any other copy serves its consumer.
+     * {@link ReadPlan.Algorithm#SHARED}: the copy holds the rows once per execution and serves them to the join
+     * and to each domain through shared cursors. It serves every read any other copy serves its consumer. Past the join
+     * budget the copy fails the query.
      */
-    SHARED(true, false, false, true);
+    SHARED(true, true, false, true);
 
     private final boolean isCopiedInBatches;
     private final boolean isJoinBudgeted;

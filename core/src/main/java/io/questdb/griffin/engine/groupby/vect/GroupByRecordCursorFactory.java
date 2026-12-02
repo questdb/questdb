@@ -52,6 +52,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.PerWorkerLocks;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.MCSequence;
@@ -231,8 +232,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (cursor.isOpenedByShared) {
-            cursor.isOpenedByShared = false;
+        if (cursor.handover.takeOver()) {
             return cursor;
         }
         return openCursor(executionContext);
@@ -253,7 +253,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         // symbol tables as it opens; getCursor then hands over the open primary.
         if (cursor.frameCursor == null) {
             openCursor(executionContext);
-            cursor.isOpenedByShared = true;
+            cursor.handover.open(shared);
         }
         shared.of();
         return shared;
@@ -441,8 +441,8 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         private long ctrl;
         private long ctrlStart;
         private int frameCount;
+        private final SharedCursorHandover handover = new SharedCursorHandover();
         private PageFrameCursor frameCursor;
-        private boolean isOpenedByShared;
         private boolean isRostiBuilt;
         private long pRostiBig;
         private RostiRecord recordB;
@@ -470,7 +470,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            isOpenedByShared = false;
+            handover.clear();
             Misc.free(frameAddressCache);
             frameCursor = Misc.free(frameCursor);
             raf.reset(pRostiBig, ROSTI_MINIMIZED_SIZE);
@@ -1027,7 +1027,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            if (cursor.isOpenedByShared) {
+            if (cursor.handover.release(this)) {
                 cursor.close();
             }
         }

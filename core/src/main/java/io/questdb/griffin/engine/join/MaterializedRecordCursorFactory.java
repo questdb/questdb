@@ -43,6 +43,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitOverflowException;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -66,7 +67,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
     private RecordCursorFactory base;
     private DelegatingRecordCursor cursor;
     // Set while a shared cursor opened the cursor and getCursor() has not handed it over yet.
-    private boolean isOpenedByShared;
+    private final SharedCursorHandover handover = new SharedCursorHandover();
     private ObjList<SharedRecordCursor> sharedCursors;
 
     /**
@@ -129,8 +130,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (isOpenedByShared) {
-            isOpenedByShared = false;
+        if (handover.takeOver()) {
             return cursor;
         }
         final RecordCursor baseCursor = base.getCursor(executionContext);
@@ -151,7 +151,8 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
     /**
      * A reader of the rows the cursor copies, from the first, which copies the next base row itself whenever it reads
      * past the copy. A reader that opens before the cursor, as one on the build side of a hash join does, opens the
-     * cursor, which getCursor() then hands over; closing the reader closes a cursor it opened and nobody took over.
+     * cursor, which getCursor() then hands over; closing that reader, and no other, closes the cursor when nobody took
+     * it over.
      */
     @Override
     public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
@@ -169,7 +170,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         }
         if (!primary.isOpen()) {
             getCursor(executionContext);
-            isOpenedByShared = true;
+            handover.open(shared);
         }
         shared.toTop();
         return shared;
@@ -221,7 +222,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         this.cursor = null;
         // Shared cursors hold no native memory: the copy belongs to the cursor.
         sharedCursors = null;
-        isOpenedByShared = false;
+        handover.clear();
         Throwable failure = Misc.freeBestEffort(null, base);
         failure = Misc.freeBestEffort(failure, cursor);
         CairoException.rethrowCleanupFailure(failure);
@@ -707,8 +708,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
         @Override
         public void close() {
-            if (isOpenedByShared) {
-                isOpenedByShared = false;
+            if (handover.release(this)) {
                 primary.close();
             }
         }

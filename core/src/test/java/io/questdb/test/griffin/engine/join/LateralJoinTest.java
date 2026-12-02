@@ -8346,6 +8346,258 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralDomainKeepsFiltersPlacedOnItsSource() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (i INT)");
+            execute("CREATE TABLE x (k INT, v INT)");
+            execute("CREATE TABLE y (k INT, c INT)");
+            execute("INSERT INTO a VALUES (1), (2)");
+            execute("INSERT INTO x VALUES (1, 10), (2, 3), (3, 7)");
+            execute("INSERT INTO y VALUES (1, 100), (2, 20), (3, 3), (4, 4)");
+            // the WHERE conjunct reaches x only through filter placement, after decorrelation built the domain
+            assertQuery("SELECT a.i, x.k, x.v, l.s FROM a CROSS JOIN x JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k) l ON true WHERE x.v > 5 ORDER BY a.i, x.k")
+                    .withPlan("""
+                            Encode sort
+                              keys: [i, k]
+                                SelectedRecord
+                                    Hash Left Outer Join Light
+                                      condition: l.__qdb_outer_ref__0_k=x.k
+                                        Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Async JIT Filter workers: 1
+                                              filter: 5<v
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: x
+                                        Hash
+                                            SelectedRecord
+                                                GroupBy vectorized: false
+                                                  keys: [__qdb_outer_ref__0_k]
+                                                  values: [sum(c)]
+                                                    Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k<k
+                                                        Cross Join
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: y
+                                                            Async JIT Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k]
+                                                              filter: 5<v
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: x
+                            """)
+                    .returns("""
+                            i\tk\tv\ts
+                            1\t1\t10\t27
+                            1\t3\t7\t4
+                            2\t1\t10\t27
+                            2\t3\t7\t4
+                            """);
+            assertQuery("SELECT * FROM (SELECT x.k, x.v, l.s FROM x CROSS JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k) l) WHERE v > 5 ORDER BY k")
+                    .withPlanContaining("""
+                                                            Async JIT Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k]
+                                                              filter: 5<v
+                            """)
+                    .returns("""
+                            k\tv\ts
+                            1\t10\t27
+                            3\t7\t4
+                            """);
+            // a conjunct of the LATERAL body that reads only the outer column joins the one placement moved
+            assertQuery("SELECT a.i, x.k, x.v, l.s FROM a CROSS JOIN x JOIN LATERAL (SELECT sum(c) s FROM y WHERE y.k > x.k AND x.k > 1) l ON true WHERE x.v > 5 ORDER BY a.i, x.k")
+                    .withPlanContaining("""
+                                                            Async JIT Group By workers: 1
+                                                              keys: [__qdb_outer_ref__0_k]
+                                                              filter: (5<v and 1<k)
+                            """)
+                    .returns("""
+                            i\tk\tv\ts
+                            1\t1\t10\tnull
+                            1\t3\t7\t4
+                            2\t1\t10\tnull
+                            2\t3\t7\t4
+                            """);
+        });
+    }
+
+    @Test
+    public void testChainedLateralJoinsReadEarlierStepsOnce() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE y (c INT)");
+            execute("INSERT INTO x VALUES (1, 1, '2024-01-01'), (2, 3, '2024-01-02')");
+            execute("INSERT INTO y VALUES (10), (20)");
+            for (int n = 1; n <= 7; n++) {
+                final StringBuilder sql = new StringBuilder("SELECT x.k, l").append(n - 1).append(".v FROM")
+                        .append(" (SELECT k, a FROM x WHERE test_timestamp_counter(ts) IS NOT NULL) x")
+                        .append(" CROSS JOIN LATERAL (SELECT c + x.a v FROM y ORDER BY c LIMIT 1) l0");
+                for (int i = 1; i < n; i++) {
+                    sql.append(" CROSS JOIN LATERAL (SELECT c + l").append(i - 1).append(".v v FROM y ORDER BY c LIMIT 1) l").append(i);
+                }
+                // each step adds the smallest c, 10, to the value of the step before it, starting from a
+                assertQuery(sql + " ORDER BY 1").noLeakCheck().sizeMayVary()
+                        .returns("k\tv\n1\t" + (1 + 10 * n) + "\n2\t" + (3 + 10 * n) + "\n");
+                // the domain of each step reads every earlier step through a shared read of its rows, and a copy of x
+                printSql("EXPLAIN " + sql);
+                final String plan = sink.toString();
+                Assert.assertEquals(plan, n * (n - 1) / 2, countOccurrences(plan, "(Shared)"));
+                Assert.assertEquals(plan, n + 1, countOccurrences(plan, "Frame forward scan on: x"));
+                try (RecordCursorFactory factory = select(sql)) {
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            Assert.assertTrue(cursor.getRecord().getInt(0) > 0);
+                        }
+                    }
+                    Assert.assertEquals(sql.toString(), 2 * (n + 1), TestTimestampCounterFactory.COUNTER.get());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLateralSharedSourceCopyKeepsToJoinBudget() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 256L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(1_000))");
+            execute("CREATE TABLE u AS (SELECT x FROM long_sequence(3))");
+            // the domain of l and the join share one copy of the rows of o, whose x the random call keeps the domain
+            // from computing again; a thousand rows exceed the join budget of one page of 256 bytes, and three fit
+            final String lateral = " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > o.x) l";
+            assertQuery("SELECT o.x, l.c FROM (SELECT x + rnd_int(0, 1, 0) * 0 x FROM t) o" + lateral)
+                    .failsWith("materialized rows exceed the memory limit [maxBytes=256] (raise cairo.sql.hash.join.value.max.pages)");
+            assertQuery("SELECT o.x, l.c FROM (SELECT x + rnd_int(0, 1, 0) * 0 x FROM u) o" + lateral + " ORDER BY o.x")
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            x\tc
+                            1\t2
+                            2\t1
+                            3\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralDomainReadKeepsHashJoinAggregation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (i INT, d DOUBLE)");
+            execute("CREATE TABLE b (i INT, d DOUBLE)");
+            execute("INSERT INTO a VALUES (1, 1.5), (2, 2.5)");
+            execute("INSERT INTO b VALUES (1, 10.0), (2, 20.0), (3, 30.0)");
+            // the second branch holds a LATERAL join, so the domain of l reads a copy of the rows of s, and the GROUP BY
+            // at the head of s, which no read shares, still fuses into its hash join; the head returns the largest i of
+            // a that b matches, 2, the second branch each i of a, and every d of b exceeds them all
+            assertQuery("SELECT s.n, l.c FROM (SELECT max(a.i) n, 0.0 m FROM a JOIN b ON a.i = b.i"
+                    + " UNION ALL SELECT a.i, l0.m FROM a CROSS JOIN LATERAL (SELECT max(b.d) m FROM b WHERE b.i = a.i) l0) s"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM b WHERE b.d > s.n) l ORDER BY 1")
+                    .withPlanContaining("Async Hash Join Group By")
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            n\tc
+                            1\t3
+                            2\t3
+                            2\t3
+                            """);
+            // a count of the joined rows serves no shared cursor, so no read counts it and it fuses into the hash
+            // join, whose rows the domain reads from a copy; two rows of b match a, and two values of d exceed 10
+            assertQuery("SELECT s.n, l.c FROM (SELECT count() n FROM a JOIN b ON a.i = b.i) s"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM b WHERE b.d > s.n * 5) l")
+                    .noRandomAccess()
+                    .withPlanContaining("Materialize")
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            n\tc
+                            2\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralDomainCopiesInputOrderedAfterIt() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT)");
+            execute("CREATE TABLE y (c INT)");
+            execute("CREATE TABLE o (k INT)");
+            execute("CREATE TABLE z (k INT)");
+            execute("INSERT INTO x VALUES (1, 1), (2, 3)");
+            execute("INSERT INTO y VALUES (10), (20)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("INSERT INTO z VALUES (1), (2), (3)");
+            // m and zz hold a LATERAL join; the domain of l2 reads columns of m and o, so it reads the join of m, zz
+            // and o, but the CROSS join of zz runs after l2, so the domain copies zz and reads m alone; v is the
+            // smallest c, 10, plus a, and w adds the smallest c to v and the key of o
+            final String m = "(SELECT x.k, l.v FROM x CROSS JOIN LATERAL (SELECT c + x.a v FROM y ORDER BY c LIMIT 1) l) m";
+            final String zz = "(SELECT z.k, l.u FROM z CROSS JOIN LATERAL (SELECT c + z.k u FROM y ORDER BY c LIMIT 1) l) zz";
+            assertQuery("SELECT m.k, zz.k zk, o.k ok, l2.w FROM " + m + " CROSS JOIN " + zz + " CROSS JOIN o"
+                    + " CROSS JOIN LATERAL (SELECT c + m.v + o.k w FROM y ORDER BY c LIMIT 1) l2 ORDER BY 1, 2, 3")
+                    .withPlanContaining("source: m")
+                    .withPlanNotContaining("source: zz")
+                    .returns("""
+                            k\tzk\tok\tw
+                            1\t1\t1\t22
+                            1\t1\t2\t23
+                            1\t2\t1\t22
+                            1\t2\t2\t23
+                            1\t3\t1\t22
+                            1\t3\t2\t23
+                            2\t1\t1\t24
+                            2\t1\t2\t25
+                            2\t2\t1\t24
+                            2\t2\t2\t25
+                            2\t3\t1\t24
+                            2\t3\t2\t25
+                            """);
+        });
+    }
+
+    @Test
+    public void testLateralDomainReadsInputEmptiedByFalseOn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT)");
+            execute("CREATE TABLE y (c INT)");
+            execute("CREATE TABLE o (k INT)");
+            execute("CREATE TABLE d (k INT)");
+            execute("INSERT INTO x VALUES (1, 1), (2, 3)");
+            execute("INSERT INTO y VALUES (10), (20)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("INSERT INTO d VALUES (1), (5)");
+            // t holds a LATERAL join, so a domain that reads columns of t and of a later input reads t through a
+            // shared read; v is the smallest c, 10, plus a
+            final String t = "(SELECT x.k, l.v FROM x CROSS JOIN LATERAL (SELECT c + x.a v FROM y ORDER BY c LIMIT 1) l) t";
+            // the false ON matches no row of t, so the RIGHT join returns each row of d with NULL in t and o, and l2
+            // adds the smallest c to zero
+            assertQuery("SELECT t.k, t.v, o.k ok, l2.w, d.k dk FROM " + t + " JOIN o ON t.k = o.k RIGHT JOIN d ON d.k = t.k AND 1 = 0"
+                    + " CROSS JOIN LATERAL (SELECT c + coalesce(t.v, 0) w FROM y ORDER BY c LIMIT 1) l2 ORDER BY dk")
+                    .returns("""
+                            k\tv\tok\tw\tdk
+                            null\tnull\tnull\t10\t1
+                            null\tnull\tnull\t10\t5
+                            """);
+            assertQuery("SELECT t.k, t.v, o.k ok, l2.w, d.k dk FROM " + t + " JOIN o ON t.k = o.k RIGHT JOIN d ON d.k = t.k AND 1 = 0"
+                    + " CROSS JOIN LATERAL (SELECT count() w FROM y WHERE c > coalesce(t.v, 0) + coalesce(o.k, 15)) l2 ORDER BY dk")
+                    .returns("""
+                            k\tv\tok\tw\tdk
+                            null\tnull\tnull\t1\t1
+                            null\tnull\tnull\t1\t5
+                            """);
+            // the LEFT step NULL-extends o in every row of t, and c > v holds for c = 20 alone
+            assertQuery("SELECT t.k, t.v, o.k ok, l2.w FROM " + t + " LEFT JOIN o ON t.k = o.k AND 1 = 0"
+                    + " CROSS JOIN LATERAL (SELECT count() w FROM y WHERE c > t.v + coalesce(o.k, 0)) l2 ORDER BY t.k")
+                    .returns("""
+                            k\tv\tok\tw
+                            1\t11\tnull\t1
+                            2\t13\tnull\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testNestedLateralJoinsGrowLinearly() throws Exception {
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
         assertMemoryLeak(() -> {
@@ -8353,13 +8605,17 @@ public class LateralJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE y (c INT)");
             execute("INSERT INTO x VALUES (1, 1, '2024-01-01'), (2, 3, '2024-01-02')");
             execute("INSERT INTO y VALUES (10), (20)");
+            execute("CREATE TABLE z (k INT)");
+            execute("INSERT INTO z VALUES (0)");
             // each LATERAL join keeps the rows of its left side, so every nesting level returns the rows of x, and
-            // the sum over y of c + a is 30 + 2a
+            // the sum over y of c + a is 30 + 2a; z holds one row, so crossing it keeps them too
             final String[][] shapes = {
                     {"SELECT t.k, t.a, count() n FROM (%s) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l", "k\ta\tn\n1\t1\t1\n2\t3\t1\n"},
                     {"SELECT t.k, t.a FROM (%s) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l", "k\ta\n1\t1\n2\t3\n"},
                     {"SELECT t.k, t.a FROM (%s) t LEFT JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l ON true", "k\ta\n1\t1\n2\t3\n"},
-                    {"SELECT t.k, t.a, l.s FROM (%s) t CROSS JOIN LATERAL (SELECT sum(c + t.a) s FROM y) l", "k\ta\ts\n1\t1\t32\n2\t3\t36\n"}
+                    {"SELECT t.k, t.a, l.s FROM (%s) t CROSS JOIN LATERAL (SELECT sum(c + t.a) s FROM y) l", "k\ta\ts\n1\t1\t32\n2\t3\t36\n"},
+                    // the domain reads columns of two inputs, so it reads the join of both
+                    {"SELECT t.k, t.a FROM (%s) t CROSS JOIN z CROSS JOIN LATERAL (SELECT c + t.a + z.k v FROM y LIMIT 1) l", "k\ta\n1\t1\n2\t3\n"}
             };
             for (String[] shape : shapes) {
                 String sql = "SELECT k, a FROM x WHERE test_timestamp_counter(ts) IS NOT NULL";
@@ -20688,6 +20944,14 @@ public class LateralJoinTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, id AS y, y AS id, row_number() OVER (ORDER BY v) rn FROM t WHERE t.sym = o.sym) l")
                     .fails(44, "Invalid column: id");
         });
+    }
+
+    private static int countOccurrences(String text, String part) {
+        int count = 0;
+        for (int i = text.indexOf(part); i > -1; i = text.indexOf(part, i + part.length())) {
+            count++;
+        }
+        return count;
     }
 
     /**

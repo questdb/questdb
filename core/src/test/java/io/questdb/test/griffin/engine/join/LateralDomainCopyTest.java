@@ -298,6 +298,25 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                             3\t100.0\t2
                             3\t200.0\t1
                             """);
+            // the domain of l reads columns of m and q, so it reads the join of both; m holds a join with no LATERAL
+            // step, so the domain copies it
+            assertQuery("SELECT m.k, q.px, l.c FROM (SELECT t.k, u.y FROM t JOIN u ON t.k = u.k LIMIT 10) m CROSS JOIN q"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.y / 10 + q.px * 5) l ORDER BY m.k, q.px")
+                    .noLeakCheck()
+                    .withPlanContaining("__qdb_outer_ref__")
+                    .withPlanNotContaining("(Shared)")
+                    .returns("""
+                            k\tpx\tc
+                            1\t10.0\t2
+                            1\t10.0\t2
+                            1\t20.0\t1
+                            1\t20.0\t1
+                            1\t30.0\t1
+                            1\t30.0\t1
+                            2\t10.0\t2
+                            2\t20.0\t1
+                            2\t30.0\t1
+                            """);
         });
     }
 
@@ -627,6 +646,22 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                             3\t1\t0
                             3\t2\t0
                             3\t3\t0
+                            """);
+            // m holds a LATERAL join, so the domain of l reads it through a shared read, and the UNNEST step, which
+            // has no input to read, copies; my is the largest y of the rows of u with the key of t, NULL for k = 3,
+            // and UNNEST of a NULL array returns no row
+            assertQuery("SELECT m.k, v.value, l.c FROM (SELECT t.ts, t.k, t.arr, l0.my FROM t CROSS JOIN LATERAL (SELECT max(y) my FROM u WHERE u.k = t.k) l0) m,"
+                    + " UNNEST(m.arr) v(value) CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > v.value * 50 + coalesce(m.my, 0) - 100) l ORDER BY m.ts, v.value")
+                    .noLeakCheck()
+                    .withPlanContaining("source: m")
+                    .returns("""
+                            k\tvalue\tc
+                            1\t1.0\t2
+                            1\t2.0\t1
+                            2\t3.0\t0
+                            3\t4.0\t1
+                            3\t5.0\t1
+                            3\t6.0\t0
                             """);
         });
     }

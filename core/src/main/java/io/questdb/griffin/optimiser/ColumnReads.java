@@ -44,6 +44,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
+import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -75,6 +76,11 @@ final class ColumnReads implements Mutable {
         if (expression instanceof ColumnExpression column) {
             readColumnIds.add(column.getColumnId());
         }
+        return TreeWalk.CONTINUE;
+    };
+    private final PlanVisitor inputReads = plan -> {
+        retainOutputs(plan);
+        collectInputReads(plan);
         return TreeWalk.CONTINUE;
     };
     private final PlanExpressionVisitor planReads = new PlanExpressionVisitor() {
@@ -130,7 +136,7 @@ final class ColumnReads implements Mutable {
             case ScanPlan _, FunctionSourcePlan _, DomainReadPlan _, LimitPlan _ -> {
             }
             // A source read reads every column it pairs: a decorrelation domain groups by all of them.
-            case SourceReadPlan read -> readColumnIds.addAll(read.getSourceColumnIds());
+            case SourceReadPlan read -> readColumnIds.addAll(read.getTargetColumnIds());
             case SampleByPlan sample -> sample.visitReads(planReads);
             case AggregatePlan aggregate -> {
                 // A count reads no column: the rows it counts are those of its input, whatever the input computes.
@@ -272,6 +278,30 @@ final class ColumnReads implements Mutable {
     /**
      * Starts a walk from the root, whose consumer reads all of its output columns, into the given read set.
      */
+    /**
+     * Collects into {@code readColumnIds} the columns the source read reads from its source and, under the source, the
+     * input columns each plan reads to compute the columns it holds that are read: whether the source yields the same
+     * rows for the read when the generator builds it again depends on those alone, see {@link LogicalPlans#isRereadable}.
+     */
+    /**
+     * Collects into {@code readColumnIds} every column the plan reads: its output columns and, under them, the input
+     * columns each plan reads to compute the columns it holds that are read.
+     */
+    void ofPlan(LogicalPlan root, IntHashSet readColumnIds) {
+        of(root, readColumnIds);
+        root.walkTopDown(inputReads);
+        this.readColumnIds = null;
+    }
+
+    void ofSourceRead(SourceReadPlan read, IntHashSet readColumnIds) {
+        clear();
+        this.readColumnIds = readColumnIds;
+        readColumnIds.clear();
+        readColumnIds.addAll(read.getTargetColumnIds());
+        read.getTarget().walkTopDown(inputReads);
+        this.readColumnIds = null;
+    }
+
     void of(LogicalPlan root, IntHashSet readColumnIds) {
         clear();
         this.readColumnIds = readColumnIds;

@@ -121,7 +121,7 @@ import io.questdb.griffin.engine.union.SetRecordCursorFactoryConstructor;
 import io.questdb.griffin.engine.union.UnionAllRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionSymbolCastRecordCursorFactory;
-import io.questdb.griffin.plan.logical.PhysicalProperties;
+import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.SetOperationCasts;
 import io.questdb.griffin.plan.logical.SetOperationKind;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
@@ -706,15 +706,18 @@ final class SetOperationFactoryGenerator {
     }
 
     /**
-     * Builds the set operation, recording in the frame the factory of its head when a build of the set operation again
-     * for a source read reads the head through a shared cursor, see {@link PhysicalProperties#sharedHead}.
+     * Builds the set operation. When a source read builds it again and reads its head through a shared cursor, see
+     * {@link SetOperationPlan#isHeadShared()}, the first build records the factory of the head in the frame, and a
+     * build again for the read reads a shared cursor of that factory instead of building the head.
      */
     RecordCursorFactory generate(GenerationFrame frame, SetOperationPlan operation, SqlExecutionContext executionContext) throws SqlException {
-        final RecordCursorFactory left = codeGenerator.generate(frame, operation.getLeft(), executionContext);
+        final LogicalPlan head = operation.getLeft();
+        final int headEntry = operation.isHeadShared() ? frame.sharedEntry(head) : -1;
+        final RecordCursorFactory left = headEntry >= 0 ? frame.shareCursor(headEntry) : codeGenerator.generate(frame, head, executionContext);
         RecordCursorFactory right;
         try {
-            if (PhysicalProperties.sharedHead(operation) == operation.getLeft()) {
-                frame.addShared(operation.getLeft(), left);
+            if (headEntry < 0 && operation.isHeadShared()) {
+                frame.addShared(head, left);
             }
             right = codeGenerator.generate(frame, operation.getRight(), executionContext);
             if (operation.getRightBranchSort() != null) {

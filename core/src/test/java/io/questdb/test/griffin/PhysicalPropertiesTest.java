@@ -50,6 +50,7 @@ import io.questdb.griffin.plan.logical.PhysicalProperties.ScanDirection;
 import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
@@ -830,20 +831,22 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             execute("CREATE TABLE u (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO u VALUES ('2024-01-03T00:00:00.000000Z', 5)");
             final String lateral = " o JOIN LATERAL (SELECT x y FROM t WHERE x <= o.x) r ORDER BY o.x, r.y";
-            assertSourceRead(SourceReadPlan.Algorithm.SHARED, null, "SELECT o.x, o.c, r.y FROM (SELECT x, count() c FROM t GROUP BY x)" + lateral);
+            assertSourceRead(ReadPlan.Algorithm.SHARED, null, "SELECT o.x, o.c, r.y FROM (SELECT x, count() c FROM t GROUP BY x)" + lateral);
             final String union = "SELECT o.x, r.c FROM (SELECT x, count() c FROM t GROUP BY x UNION SELECT x, count() c FROM u GROUP BY x) o"
                     + " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
-            assertSourceRead(SourceReadPlan.Algorithm.REGENERATED, null, union);
+            assertSourceRead(ReadPlan.Algorithm.REGENERATED, null, union);
             assertSourceRead(null, null, "SELECT o.x, r.y FROM (SELECT x FROM t UNION ALL SELECT x FROM u)" + lateral);
             final String groupingSets = "SELECT o.x, r.c FROM (SELECT x, count() n FROM t GROUP BY ROLLUP(x)) o"
                     + " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
             assertSourceRead(null, null, groupingSets);
             final String counts = " CROSS JOIN LATERAL (SELECT count() c FROM t WHERE t.x > o.x) r ORDER BY o.x";
             final String countUnion = "SELECT o.x, r.c FROM (SELECT count() x FROM t UNION ALL SELECT count() x FROM u) o" + counts;
-            assertSourceRead(SourceReadPlan.Algorithm.REGENERATED, null, "SELECT o.x, r.c FROM (SELECT count() x FROM t) o" + counts);
-            assertSourceRead(SourceReadPlan.Algorithm.REGENERATED, null, countUnion);
-            assertSourceRead(SourceReadPlan.Algorithm.SHARED, RowCopy.SHARED, "SELECT o.x, o.n, r.y FROM (SELECT x, rnd_int() n FROM t)" + lateral);
-            assertSourceRead(SourceReadPlan.Algorithm.SHARED, RowCopy.SHARED,
+            // a count serves no shared cursor, so the domain copies a source it heads
+            assertSourceRead(null, null, "SELECT o.x, r.c FROM (SELECT count() x FROM t) o" + counts);
+            assertSourceRead(null, null, countUnion);
+            assertSourceRead(null, null, "SELECT o.x, o.n, r.y FROM (SELECT x, rnd_int() n FROM t)" + lateral);
+            assertSourceRead(ReadPlan.Algorithm.SHARED, RowCopy.SHARED, "SELECT o.x, o.n, r.y FROM (SELECT x + rnd_int(0, 1, 0) * 0 x, x n FROM t)" + lateral);
+            assertSourceRead(ReadPlan.Algorithm.SHARED, RowCopy.SHARED,
                     "SELECT o.x, r.y FROM (SELECT t.x, l.c FROM t CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > t.x) l)" + lateral);
             assertQuery(union)
                     .returns("""
@@ -1248,7 +1251,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertSourceRead(@Nullable SourceReadPlan.Algorithm expected, RowCopy expectedCopy, String sql) throws Exception {
+    private static void assertSourceRead(@Nullable ReadPlan.Algorithm expected, RowCopy expectedCopy, String sql) throws Exception {
         try (
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                 RecordCursorFactory ignore = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
