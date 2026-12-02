@@ -5235,7 +5235,8 @@ public class CairoEngine implements Closeable, WriterSource {
     // Reads the transactions that the view's WAL holds committed and not applied, newest first, down to the view's
     // applied seqTxn or to the newest MAT_VIEW_DEFINITION event, and records in the view's state:
     // - that definition event, see MatViewState#getPendingDefinitionSeqTxn();
-    // - the user backfills above it, in the accepted-backfill frontier, see MatViewState#getAcceptedBackfillFrontier():
+    // - the user backfills above it, in the accepted-backfill frontier and its bucket end, see
+    //   MatViewState#getAcceptedBackfillFrontier() and MatViewState#getAcceptedBackfillBucketEnd():
     //   the commit-time check recorded them in memory, which the restart lost, and the persisted backfill frontier
     //   covers them only once they apply. A backfill below the definition applies before any refresh runs, since every
     //   refresh waits for the definition, so the persisted frontier covers it in time. The frontier is seeded under the
@@ -5352,6 +5353,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                         bucketEnd,
                                         refreshLimitHoursOrMonths
                                 ));
+                                state.advanceAcceptedBackfillBucketEnd(bucketEnd);
                             } else {
                                 isBackfillUnseeded = true;
                             }

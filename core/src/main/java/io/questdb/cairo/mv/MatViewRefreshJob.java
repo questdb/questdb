@@ -1693,6 +1693,30 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     maxTs = rangeTo;
                     // Bump lastPeriodHi once we're done. Its value is exclusive.
                     refreshContext.periodHi = rangeTo + 1;
+                    // The period refresh computes each period whole and skips the REFRESH LIMIT block below, so it
+                    // takes part in the frozen-zone protocol on its own. The backfill check keeps accepted rows at or
+                    // below lastPeriodHi, so on the main path neither fold moves minTs. They keep the rows where
+                    // the refresh starts lower: lastPeriodHi unset after ALTER ... SET REFRESH ... PERIOD (the base
+                    // table's first row), moved back by an ALTER of the period or a clock step back, or rows accepted
+                    // under a definition without a period timer. The folds take the backfills' bucket ends, not the
+                    // frontier anchors, since lastPeriodHi is a position, and an anchor converts back to one only
+                    // under the LIMIT that recorded it. As in the REFRESH LIMIT block, the refresh publishes its
+                    // floor before it reads the accepted backfills, and the check records an accepted backfill before
+                    // it reads the floor again: either this refresh starts above the row, or the check refuses a row
+                    // above this floor. The period refresh stages no committed floor.
+                    if (viewDefinition.getRefreshLimitHoursOrMonths() != 0 && !configuration.isMatViewRefreshLimitWallClockEnabled()) {
+                        minTs = Math.max(minTs, viewState.getBackfillBucketEnd());
+                        if (minTs <= maxTs) {
+                            final TimestampSampler publishSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
+                            // MatViewDefinition refuses the sampler params that createBucketSampler() cannot read
+                            assert publishSampler != null;
+                            runBeforeRunningRefreshFloorPublishSeamForTesting();
+                            viewState.setRunningRefreshFrozenBoundaryFloor(publishSampler.round(minTs));
+                            isRunningRefreshFloorPublished = true;
+                            runRunningRefreshFloorPublishedSeamForTesting();
+                        }
+                        minTs = Math.max(minTs, viewState.getAcceptedBackfillBucketEnd());
+                    }
                 }
             } else {
                 // User-defined range refresh, e.g.
@@ -1827,6 +1851,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // (createBucketSampler mirrors intervalIterator), so the validator's clamp is
                 // consistent for ALIGN TO CALENDAR TIME ZONE views.
                 final TimestampSampler publishSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
+                // MatViewDefinition refuses the sampler params that createBucketSampler() cannot read; the check below
+                // stays as a fail-safe for builds without assertions
+                assert publishSampler != null;
                 if (publishSampler != null) {
                     refreshContext.pendingFrozenBoundaryFloor = publishSampler.round(rawBoundary);
                     refreshContext.pendingFrozenBoundaryLimitHoursOrMonths = refreshLimitHoursOrMonths;
@@ -4692,10 +4719,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         if (commitBaseTxn > viewState.getLastRefreshBaseTxn() || commitPeriodHi > viewState.getLastPeriodHi() || hasCachedIntervals) {
             final long refreshFinishTimestampUs = microsecondClock.getTicks();
             if (refreshContext.toBaseTxn == -1) {
-                // A range refresh gets here only as a period refresh whose period the partition clip emptied. It
-                // commits the period it reached and leaves the refresh position and the cached intervals, which hold
-                // base changes such as the range of an UPDATE or an ATTACH PARTITION, to the incremental refreshes, as
-                // commitMatView() does for a range refresh that wrote rows.
+                // A range refresh gets here only as a period refresh whose period the partition clip or the fold of
+                // the accepted backfills emptied; after the fold, every bucket of the period lies below an accepted
+                // backfill, in the frozen zone. It commits the period it reached and leaves the refresh position and
+                // the cached intervals, which hold base changes such as the range of an UPDATE or an ATTACH PARTITION,
+                // to the incremental refreshes, as commitMatView() does for a range refresh that wrote rows.
                 fencedResetRangeRefreshState(walWriter, viewState, refreshFinishTimestampUs, commitPeriodHi);
                 viewState.rangeRefreshSuccessNoRows(refreshFinishTimestampUs, refreshTriggerTimestamp, commitPeriodHi);
             } else {
@@ -5255,17 +5283,35 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * latch, which guards the view definition's period sampler.
      */
     static long getCompletePeriodHi(@NotNull MatViewDefinition viewDefinition, long now) throws SqlException {
-        final TimestampDriver driver = viewDefinition.getBaseTableTimestampDriver();
         TimestampSampler periodSampler = viewDefinition.getPeriodSampler();
         if (periodSampler == null) {
-            periodSampler = TimestampSamplerFactory.getInstance(
-                    MicrosTimestampDriver.INSTANCE,
-                    viewDefinition.getPeriodLength(),
-                    viewDefinition.getPeriodLengthUnit(),
-                    -1
-            );
+            periodSampler = createPeriodSampler(viewDefinition);
             viewDefinition.setPeriodSampler(periodSampler);
         }
+        return getCompletePeriodHi(viewDefinition, periodSampler, now);
+    }
+
+    /**
+     * Builds a sampler of the period grid of a period view, in microseconds, for
+     * {@link #getCompletePeriodHi(MatViewDefinition, TimestampSampler, long)}. The statement that set the period
+     * built the same sampler, so it fails only on a definition that no statement wrote.
+     */
+    static TimestampSampler createPeriodSampler(@NotNull MatViewDefinition viewDefinition) throws SqlException {
+        return TimestampSamplerFactory.getInstance(
+                MicrosTimestampDriver.INSTANCE,
+                viewDefinition.getPeriodLength(),
+                viewDefinition.getPeriodLengthUnit(),
+                -1
+        );
+    }
+
+    /**
+     * Same as {@link #getCompletePeriodHi(MatViewDefinition, long)}, on a period sampler that the caller owns, built
+     * with {@link #createPeriodSampler(MatViewDefinition)} for the definition's period LENGTH, so that a thread
+     * that does not hold the view latch, such as the backfill check, can find the period ends.
+     */
+    static long getCompletePeriodHi(@NotNull MatViewDefinition viewDefinition, @NotNull TimestampSampler periodSampler, long now) {
+        final TimestampDriver driver = viewDefinition.getBaseTableTimestampDriver();
         periodSampler.setStart(viewDefinition.getTimerStartUs());
 
         // A period is complete once its delay has passed since its end, as the period timer has it, so the

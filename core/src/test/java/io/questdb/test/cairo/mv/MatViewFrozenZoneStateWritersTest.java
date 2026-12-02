@@ -27,6 +27,7 @@ package io.questdb.test.cairo.mv;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.mv.MatViewRefreshJob;
+import io.questdb.cairo.mv.MatViewState;
 import io.questdb.std.Files;
 import io.questdb.std.Os;
 import io.questdb.std.str.Path;
@@ -269,9 +270,13 @@ public class MatViewFrozenZoneStateWritersTest extends AbstractCairoTest {
         drainWalAndMatViewQueues();
     }
 
-    // A restart of the view states: the store reloads them from disk, as at startup.
+    // A restart of the view states: the store reloads them from disk, as at startup. Every writer of the state file
+    // keeps the bucket end of the backfilled row, [18:00, 19:00), which the period timer's refresh folds.
     private static void restartStates() {
         engine.getMatViewStateStore().clear();
         engine.hydrateMatViewStateStore();
+        final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+        Assert.assertNotNull(state);
+        Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T19:00:00.000000Z"), state.getBackfillBucketEnd());
     }
 }

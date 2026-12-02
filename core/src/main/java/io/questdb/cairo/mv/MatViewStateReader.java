@@ -45,6 +45,7 @@ public class MatViewStateReader implements Mutable {
     private final StringSink backlogLostReason = new StringSink();
     private final StringSink invalidationReason = new StringSink();
     private final LongList refreshIntervals = new LongList();
+    private long backfillBucketEnd = Long.MIN_VALUE;
     private long backfillFrontier = Long.MIN_VALUE;
     private int baseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
     private long frozenBoundaryFloor = Numbers.LONG_NULL;
@@ -84,8 +85,17 @@ public class MatViewStateReader implements Mutable {
         backfillFrontier = Long.MIN_VALUE;
         frozenBoundaryFloor = Numbers.LONG_NULL;
         frozenBoundaryLimitHoursOrMonths = 0;
+        backfillBucketEnd = Long.MIN_VALUE;
         baseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
         setBacklogLostReason(null);
+    }
+
+    /**
+     * Returns the highest bucket end of the backfills that the view's WAL applied, see
+     * {@link MatViewState#getBackfillBucketEnd()}, or {@link Long#MIN_VALUE} when the state carries none.
+     */
+    public long getBackfillBucketEnd() {
+        return backfillBucketEnd;
     }
 
     public long getBackfillFrontier() {
@@ -159,6 +169,7 @@ public class MatViewStateReader implements Mutable {
         backfillFrontier = Long.MIN_VALUE;
         frozenBoundaryFloor = Numbers.LONG_NULL;
         frozenBoundaryLimitHoursOrMonths = 0;
+        backfillBucketEnd = Long.MIN_VALUE;
         // A data commit carries no base table id: its fixed part is followed by the symbol map diffs. The caller
         // takes the id from a newer view state event or the _mv.s state file.
         baseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
@@ -182,6 +193,7 @@ public class MatViewStateReader implements Mutable {
         backfillFrontier = Long.MIN_VALUE;
         frozenBoundaryFloor = Numbers.LONG_NULL;
         frozenBoundaryLimitHoursOrMonths = 0;
+        backfillBucketEnd = Long.MIN_VALUE;
         baseTableId = info.getBaseTableId();
         setBacklogLostReason(info.getBacklogLostReason());
         return this;
@@ -202,6 +214,7 @@ public class MatViewStateReader implements Mutable {
         backfillFrontier = Long.MIN_VALUE;
         frozenBoundaryFloor = Numbers.LONG_NULL;
         frozenBoundaryLimitHoursOrMonths = 0;
+        backfillBucketEnd = Long.MIN_VALUE;
         final BlockFileReader.BlockCursor cursor = reader.getCursor();
         while (cursor.hasNext()) {
             final ReadableBlock block = cursor.next();
@@ -240,11 +253,7 @@ public class MatViewStateReader implements Mutable {
                 continue;
             }
             if (block.type() == MatViewState.MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE) {
-                backfillFrontier = block.getLong(0);
-                frozenBoundaryFloor = block.getLong(Long.BYTES);
-                if (block.length() >= 2L * Long.BYTES + Integer.BYTES) {
-                    frozenBoundaryLimitHoursOrMonths = block.getInt(2L * Long.BYTES);
-                }
+                readFrozenZoneBlock(block);
                 // keep going, because the base table block might follow
                 continue;
             }
@@ -262,10 +271,10 @@ public class MatViewStateReader implements Mutable {
     }
 
     /**
-     * Overlays only the frozen-zone runtime fields (backfill frontier, boundary floor, and its LIMIT) and the base
-     * table id from the {@code _mv.s} state file, leaving the refresh-state fields untouched. Used by
-     * {@link io.questdb.cairo.wal.WalUtils#readMatViewState} when the refresh state was reconstructed
-     * from a WAL event (which does not carry the frozen-zone fields) so the frontier still survives a
+     * Overlays only the frozen-zone runtime fields (backfill frontier, boundary floor, its LIMIT, and the applied
+     * backfill bucket end) and the base table id from the {@code _mv.s} state file, leaving the refresh-state fields
+     * untouched. Used by {@link io.questdb.cairo.wal.WalUtils#readMatViewState} when the refresh state was
+     * reconstructed from a WAL event (which does not carry the frozen-zone fields) so the frontier still survives a
      * restart. Resets the fields to their defaults when the file has no frozen-zone block, and the base table id
      * to unknown when it has no base table block. The caller replaces the base table id with the one of a newer
      * view state event that the view's WAL has not applied yet, see {@link #setBaseTableId(int)}.
@@ -274,16 +283,13 @@ public class MatViewStateReader implements Mutable {
         backfillFrontier = Long.MIN_VALUE;
         frozenBoundaryFloor = Numbers.LONG_NULL;
         frozenBoundaryLimitHoursOrMonths = 0;
+        backfillBucketEnd = Long.MIN_VALUE;
         baseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
         final BlockFileReader.BlockCursor cursor = reader.getCursor();
         while (cursor.hasNext()) {
             final ReadableBlock block = cursor.next();
             if (block.type() == MatViewState.MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE) {
-                backfillFrontier = block.getLong(0);
-                frozenBoundaryFloor = block.getLong(Long.BYTES);
-                if (block.length() >= 2L * Long.BYTES + Integer.BYTES) {
-                    frozenBoundaryLimitHoursOrMonths = block.getInt(2L * Long.BYTES);
-                }
+                readFrozenZoneBlock(block);
             } else if (block.type() == MatViewState.MAT_VIEW_STATE_FORMAT_EXTRA_BASE_TABLE_MSG_TYPE) {
                 baseTableId = readBaseTableId(block);
             }
@@ -309,6 +315,20 @@ public class MatViewStateReader implements Mutable {
             hasBacklogLostReason = true;
         } else {
             hasBacklogLostReason = false;
+        }
+    }
+
+    // The frozen-zone block holds the backfill frontier and the boundary floor, then the floor's LIMIT and the applied
+    // backfill bucket end, which earlier builds did not write: a block that ends before a field carries its default.
+    // A block's length counts its header.
+    private void readFrozenZoneBlock(ReadableBlock block) {
+        backfillFrontier = block.getLong(0);
+        frozenBoundaryFloor = block.getLong(Long.BYTES);
+        if (block.length() >= BlockFileUtils.BLOCK_HEADER_SIZE + 2L * Long.BYTES + Integer.BYTES) {
+            frozenBoundaryLimitHoursOrMonths = block.getInt(2L * Long.BYTES);
+        }
+        if (block.length() >= BlockFileUtils.BLOCK_HEADER_SIZE + 3L * Long.BYTES + Integer.BYTES) {
+            backfillBucketEnd = block.getLong(2L * Long.BYTES + Integer.BYTES);
         }
     }
 

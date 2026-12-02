@@ -1864,6 +1864,59 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    /**
+     * Refuses a {@code REFRESH LIMIT} shorter than {@code PERIOD LENGTH} plus {@code DELAY} on a materialized view
+     * whose period timer refreshes it, that is, any refresh type but {@code MANUAL}. A period completes {@code DELAY}
+     * after its end, and the incremental refresh that runs then replaces nothing older than the limit, so a shorter
+     * limit leaves the older buckets of the period to the period timer's refresh, which computes the period whole
+     * from where the last one ended. Until it runs, backfill into those buckets has to wait, since the period refresh
+     * would replace it, and when an incremental refresh wins the race at the period end, it records the period as
+     * refreshed and no refresh ever computes those buckets. A day in a {@code TIME ZONE} with daylight saving time
+     * lasts up to an hour longer in UTC, so such a period needs an hour more. A limit in months always covers a
+     * period, which is at most 24 hours long and has a shorter delay.
+     * <p>
+     * The statement checks the definition that the view's WAL applied last: two statements that change the limit
+     * and the period, run before the first applies, can still set a shorter limit. The WAL apply, which compiles the
+     * statement again on every node, does not check: by then the statement is in the view's WAL, and a refusal there
+     * would suspend the view's WAL. The backfill check stays correct for such a view, as for one that an older version
+     * set up: it refuses backfill into a period that no refresh computed.
+     *
+     * @param position the position of the offending clause in the statement
+     */
+    private static void validateMatViewRefreshLimitCoversPeriod(
+            SqlExecutionContext executionContext,
+            int refreshLimitHoursOrMonths,
+            int refreshType,
+            int periodLength,
+            char periodLengthUnit,
+            int periodDelay,
+            char periodDelayUnit,
+            @Nullable TimeZoneRules periodTzRules,
+            int position
+    ) throws SqlException {
+        if (
+                executionContext.isWalApplication()
+                        || refreshLimitHoursOrMonths <= 0
+                        || periodLength <= 0
+                        || refreshType == MatViewDefinition.REFRESH_TYPE_MANUAL
+        ) {
+            return;
+        }
+        final boolean hasDaylightSavingTime = periodTzRules != null && !periodTzRules.hasFixedOffset();
+        final long minLimitSeconds = (long) CreateMatViewOperation.matViewPeriodLengthSeconds(periodLength, periodLengthUnit, position)
+                + (periodDelay > 0 ? CreateMatViewOperation.matViewPeriodDelaySeconds(periodDelay, periodDelayUnit, position) : 0)
+                + (hasDaylightSavingTime ? Micros.HOUR_SECONDS : 0);
+        if ((long) refreshLimitHoursOrMonths * Micros.HOUR_SECONDS < minLimitSeconds) {
+            final SqlException e = SqlException.$(position, "REFRESH LIMIT must cover PERIOD LENGTH plus DELAY");
+            if (hasDaylightSavingTime) {
+                e.put(" plus 1 hour for daylight saving time in the TIME ZONE");
+            }
+            throw e.put(" for a materialized view that refreshes on a period timer [refreshLimitHours=").put(refreshLimitHoursOrMonths)
+                    .put(", minRefreshLimitHours=").put((minLimitSeconds + Micros.HOUR_SECONDS - 1) / Micros.HOUR_SECONDS)
+                    .put(']');
+        }
+    }
+
     private int addColumnWithType(
             @Nullable AlterOperationBuilder addColumn,
             CharSequence columnName,
@@ -3899,7 +3952,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (isLimitKeyword(tok)) {
                         // SET REFRESH LIMIT
                         executionContext.getSecurityContext().authorizeAlterMatViewSetRefreshLimit(matViewToken);
+                        final int limitPosition = lexer.getPosition();
                         final int limitHoursOrMonths = SqlParser.parseTtlHoursOrMonths(lexer);
+                        validateMatViewRefreshLimitCoversPeriod(
+                                executionContext,
+                                limitHoursOrMonths,
+                                viewDefinition.getRefreshType(),
+                                viewDefinition.getPeriodLength(),
+                                viewDefinition.getPeriodLengthUnit(),
+                                viewDefinition.getPeriodDelay(),
+                                viewDefinition.getPeriodDelayUnit(),
+                                viewDefinition.getTimerTzRulesUs(),
+                                limitPosition
+                        );
                         // Warn whenever the new limit moves the managed/frozen split, in
                         // either direction. Each direction has different user-visible
                         // consequences and warrants its own message; without an explicit
@@ -3972,6 +4037,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         }
 
                         if (tok != null && isPeriodKeyword(tok)) {
+                            final int periodPosition = lexer.lastTokenPosition();
                             if (viewDefinition.isPassthrough()) {
                                 // Mirrors the CREATE-time rejection. A passthrough view has no SAMPLE BY
                                 // bucket to align a period to: its sampling interval only sets the
@@ -4062,6 +4128,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (!Chars.equals(tok, ')')) {
                                 throw SqlException.position(lexer.lastTokenPosition()).put("')' expected");
                             }
+                            validateMatViewRefreshLimitCoversPeriod(
+                                    executionContext,
+                                    viewDefinition.getRefreshLimitHoursOrMonths(),
+                                    refreshType,
+                                    length,
+                                    lengthUnit,
+                                    delay,
+                                    delayUnit,
+                                    tzRulesMicros,
+                                    periodPosition
+                            );
                             tok = SqlUtil.fetchNext(lexer);
                         } else if (refreshType == MatViewDefinition.REFRESH_TYPE_TIMER) {
                             if (tok != null && isStartKeyword(tok)) {

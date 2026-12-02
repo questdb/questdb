@@ -32,6 +32,7 @@ import java.util.Collection;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.junit.Assert.*;
 
@@ -118,6 +119,129 @@ public class MatViewStateTest extends AbstractCairoTest {
                 assertEquals(Numbers.LONG_NULL, loaded.getRunningRefreshFrozenBoundaryFloor());
             }
         });
+    }
+
+    @Test
+    public void testBackfillBucketEndRoundTrip() throws Exception {
+        // The frozen-zone block ends with the applied backfill bucket end, which earlier builds did not write. A file
+        // with the field loads it; a reused reader resets it for a file whose frozen-zone block ends before it, and
+        // reads the floor's limit only from a block that holds it (a block's length counts its 8-byte header).
+        assertMemoryLeak(() -> {
+            execute("create table base_tok (ts timestamp) timestamp(ts) partition by DAY WAL");
+            final TableToken token = engine.verifyTableName("base_tok");
+            final FilesFacade ff = configuration.getFilesFacade();
+            final int commitMode = configuration.getCommitMode();
+            try (Path path = new Path(); BlockFileReader br = new BlockFileReader(configuration)) {
+                path.of(configuration.getDbRoot());
+                final int rootLen = path.size();
+                final MatViewStateReader reader = new MatViewStateReader();
+
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_bucket_end").$(), writer ->
+                        MatViewState.append(1_000L, 7L, false, null, 50L, null, -1, 1_234L, 1_000L, 1, 5_678L, 3, null, writer)
+                );
+                br.of(path.$());
+                reader.of(br, token);
+                assertEquals(5_678L, reader.getBackfillBucketEnd());
+                assertEquals(1_234L, reader.getBackfillFrontier());
+                assertEquals(1, reader.getFrozenBoundaryLimitHoursOrMonths());
+                assertEquals(3, reader.getBaseTableId());
+                final MatViewState loaded = new MatViewState(new MatViewDefinition(), null);
+                loaded.initFromReader(reader);
+                assertEquals(5_678L, loaded.getBackfillBucketEnd());
+                assertEquals(5_678L, loaded.getPersistedBackfillBucketEnd());
+                assertEquals(Long.MIN_VALUE, loaded.getAcceptedBackfillBucketEnd());
+                // the reader-based append carries the field
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_bucket_end_copy").$(), writer -> MatViewState.append(reader, writer));
+                br.of(path.$());
+                assertEquals(5_678L, new MatViewStateReader().of(br, token).getBackfillBucketEnd());
+
+                // the overloads without the field write none
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_no_bucket_end").$(), writer ->
+                        MatViewState.append(1_000L, 7L, false, null, 50L, null, -1, 1_234L, 1_000L, 1, writer)
+                );
+                br.of(path.$());
+                reader.of(br, token);
+                assertEquals(Long.MIN_VALUE, reader.getBackfillBucketEnd());
+                assertEquals(1_234L, reader.getBackfillFrontier());
+
+                // a frozen-zone block of an earlier build: frontier, floor and the floor's limit
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_three_fields").$(), writer -> {
+                    appendFirstBlock(writer);
+                    final AppendableBlock block = writer.append();
+                    block.putLong(2_222L);
+                    block.putLong(1_111L);
+                    block.putInt(24);
+                    block.commit(MatViewState.MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE);
+                    writer.commit();
+                });
+                br.of(path.$());
+                reader.of(br, token);
+                assertEquals(2_222L, reader.getBackfillFrontier());
+                assertEquals(1_111L, reader.getFrozenBoundaryFloor());
+                assertEquals(24, reader.getFrozenBoundaryLimitHoursOrMonths());
+                assertEquals(Long.MIN_VALUE, reader.getBackfillBucketEnd());
+                reader.ofFrozenZoneOverlay(br);
+                assertEquals(Long.MIN_VALUE, reader.getBackfillBucketEnd());
+
+                // a frozen-zone block of the earliest build: frontier and floor only
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_two_fields").$(), writer -> {
+                    appendFirstBlock(writer);
+                    final AppendableBlock block = writer.append();
+                    block.putLong(3_333L);
+                    block.putLong(1_111L);
+                    block.commit(MatViewState.MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE);
+                    appendBaseTableBlock(writer);
+                    writer.commit();
+                });
+                br.of(path.$());
+                reader.of(br, token);
+                assertEquals(3_333L, reader.getBackfillFrontier());
+                assertEquals(0, reader.getFrozenBoundaryLimitHoursOrMonths());
+                assertEquals(Long.MIN_VALUE, reader.getBackfillBucketEnd());
+                assertEquals(9, reader.getBaseTableId());
+
+                // the overlay reads the field from a file that holds it, and resets it for a file without the block
+                br.of(path.trimTo(rootLen).concat("mv_bucket_end").$());
+                reader.ofFrozenZoneOverlay(br);
+                assertEquals(5_678L, reader.getBackfillBucketEnd());
+                writeStateFile(ff, commitMode, path.trimTo(rootLen).concat("mv_no_frozen_block").$(), writer -> {
+                    appendFirstBlock(writer);
+                    writer.commit();
+                });
+                br.of(path.$());
+                reader.ofFrozenZoneOverlay(br);
+                assertEquals(Long.MIN_VALUE, reader.getBackfillBucketEnd());
+                assertEquals(Long.MIN_VALUE, reader.getBackfillFrontier());
+
+                // clear() resets it too
+                br.of(path.trimTo(rootLen).concat("mv_bucket_end").$());
+                reader.of(br, token);
+                reader.clear();
+                assertEquals(Long.MIN_VALUE, reader.getBackfillBucketEnd());
+            }
+        });
+    }
+
+    @Test
+    public void testBackfillBucketEndsAreMonotonic() {
+        final MatViewState state = new MatViewState(new MatViewDefinition(), null);
+        assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillBucketEnd());
+        assertEquals(Long.MIN_VALUE, state.getBackfillBucketEnd());
+        state.advanceAcceptedBackfillBucketEnd(5);
+        state.advanceAcceptedBackfillBucketEnd(3);
+        assertEquals(5, state.getAcceptedBackfillBucketEnd());
+        state.advanceAcceptedBackfillBucketEnd(7);
+        assertEquals(7, state.getAcceptedBackfillBucketEnd());
+        state.advanceBackfillBucketEnd(4);
+        state.advanceBackfillBucketEnd(2);
+        assertEquals(4, state.getBackfillBucketEnd());
+        // the two values and the frontier anchors are separate
+        assertEquals(7, state.getAcceptedBackfillBucketEnd());
+        assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillFrontier());
+        assertEquals(Long.MIN_VALUE, state.getBackfillFrontier());
+        assertEquals(Long.MIN_VALUE, state.getPersistedBackfillBucketEnd());
+        state.setPersistedBackfillBucketEnd(4);
+        assertEquals(4, state.getPersistedBackfillBucketEnd());
     }
 
     @Test
@@ -400,6 +524,26 @@ public class MatViewStateTest extends AbstractCairoTest {
                 assertTrue(viewState.getRefreshIntervals() == null || viewState.getRefreshIntervals().size() == 0);
             }
             assertEquals(refreshIntervalsBaseTxn, viewState.getRefreshIntervalsBaseTxn());
+        }
+    }
+
+    private static void appendBaseTableBlock(BlockFileWriter writer) {
+        final AppendableBlock block = writer.append();
+        MatViewState.appendBaseTable(9, null, block);
+        block.commit(MatViewState.MAT_VIEW_STATE_FORMAT_EXTRA_BASE_TABLE_MSG_TYPE);
+    }
+
+    private static void appendFirstBlock(BlockFileWriter writer) {
+        final AppendableBlock block = writer.append();
+        MatViewState.appendState(10L, false, null, block);
+        block.commit(MatViewState.MAT_VIEW_STATE_FORMAT_MSG_TYPE);
+    }
+
+    private static void writeStateFile(FilesFacade ff, int commitMode, LPSZ path, Consumer<BlockFileWriter> body) {
+        ff.touch(path);
+        try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+            writer.of(path);
+            body.accept(writer);
         }
     }
 

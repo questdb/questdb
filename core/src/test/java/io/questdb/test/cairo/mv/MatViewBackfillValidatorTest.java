@@ -1063,6 +1063,92 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testComputeFrozenBoundaryBucketFloorCapsPeriodView() throws Exception {
+        // A view with a PERIOD caps the floor at the bucket floor of the earlier of lastPeriodHi and the start of the
+        // period that holds now - DELAY, in every overload. MANUAL PERIOD (LENGTH 6h DELAY 1h), created at 08:00, so
+        // its periods start at 00:00, 06:00, 12:00, 18:00. At 12:30 the own floor is min(12:00, 12:30) - 1h = 11:00
+        // and the incomplete period's start is that of 11:30, 06:00.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T08:00:00.000000Z");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED PERIOD (LENGTH 6h DELAY 1h) AS " +
+                    "(SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h) PARTITION BY DAY");
+            execute("INSERT INTO base_price VALUES('a', 9.0, '2024-09-10T12:00')");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            drainWalQueue();
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T12:30:00.000000Z");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+            final MatViewDefinition def = state.getViewDefinition();
+            Assert.assertEquals(Numbers.LONG_NULL, state.getLastPeriodHi());
+            assertFrozenBoundaryBucketFloor(state, "2024-09-10T06:00");
+            // without the state, the incomplete period's start alone
+            Assert.assertEquals(
+                    parseFloorPartialTimestamp("2024-09-10T06:00"),
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, null)
+            );
+            Assert.assertTrue(state.tryLock());
+            try {
+                // a lagging lastPeriodHi, mid-bucket, rounds down to its bucket
+                state.setLastPeriodHi(parseFloorPartialTimestamp("2024-09-10T00:30"));
+                assertFrozenBoundaryBucketFloor(state, "2024-09-10T00:00");
+                // a lastPeriodHi past the incomplete period's start, as an ALTER of the period leaves it
+                state.setLastPeriodHi(parseFloorPartialTimestamp("2024-09-10T12:00"));
+                assertFrozenBoundaryBucketFloor(state, "2024-09-10T06:00");
+            } finally {
+                state.unlock();
+            }
+            // the overload with a caller's period sampler, which the catalogue caches per LENGTH: none means no cap
+            final TimestampSampler sampler = MatViewBackfillValidator.createBucketSampler(def);
+            final TimestampSampler periodSampler = MatViewBackfillValidator.createPeriodSampler(def);
+            Assert.assertNotNull(periodSampler);
+            final long maxBaseTs = parseFloorPartialTimestamp("2024-09-10T12:00");
+            Assert.assertEquals(
+                    parseFloorPartialTimestamp("2024-09-10T06:00"),
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, state, sampler, periodSampler, maxBaseTs)
+            );
+            Assert.assertEquals(
+                    parseFloorPartialTimestamp("2024-09-10T11:00"),
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, state, sampler, null, maxBaseTs)
+            );
+            Assert.assertEquals(
+                    Numbers.LONG_NULL,
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def.updateRefreshLimit(0), state, sampler, periodSampler, maxBaseTs)
+            );
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+            Assert.assertEquals(
+                    Numbers.LONG_NULL,
+                    MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, def, state, sampler, periodSampler, maxBaseTs)
+            );
+        });
+    }
+
+    @Test
+    public void testCreatePeriodSampler() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            drainWalQueue();
+            final MatViewDefinition def = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h")).getViewDefinition();
+            // no period, no sampler
+            Assert.assertNull(MatViewBackfillValidator.createPeriodSampler(def));
+            // a fresh sampler per call: the definition's own belongs to the holder of the view latch
+            final MatViewDefinition periodDef = def.updateRefreshParams(MatViewDefinition.REFRESH_TYPE_MANUAL, 0, (char) 0, 0, null, 6, 'h', 0, (char) 0);
+            final TimestampSampler periodSampler = MatViewBackfillValidator.createPeriodSampler(periodDef);
+            Assert.assertNotNull(periodSampler);
+            Assert.assertNotSame(periodSampler, MatViewBackfillValidator.createPeriodSampler(periodDef));
+            Assert.assertEquals(6 * 3_600_000_000L, periodSampler.getApproxBucketSize());
+            // a definition whose period no statement could set refuses rather than skips the cap
+            final MatViewDefinition damagedDef = def.updateRefreshParams(MatViewDefinition.REFRESH_TYPE_MANUAL, 0, (char) 0, 0, null, 6, 'x', 0, (char) 0);
+            try {
+                MatViewBackfillValidator.createPeriodSampler(damagedDef);
+                Assert.fail("expected a refusal");
+            } catch (CairoException e) {
+                TestUtils.assertEquals("invalid materialized view period length and/or unit [view=price_1h, length=6, unit=x]", e.getFlyweightMessage());
+                Assert.assertTrue(e.isCritical());
+            }
+        });
+    }
+
+    @Test
     public void testIsBackfillableMatViewGate() throws Exception {
         // Entry-point gate contract (CairoEngine.isBackfillableMatView): a plain table is never
         // backfillable-as-a-mat-view; a mat view is backfillable only with a non-zero REFRESH

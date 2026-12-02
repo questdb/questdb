@@ -1032,6 +1032,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 final Path path = Path.PATH2.get();
                                 path.of(engine.getConfiguration().getDbRoot()).concat(token);
                                 final long backfillFrontier = matViewBackfillFrontier(token);
+                                final long backfillBucketEnd = matViewBackfillBucketEnd(token);
                                 // A data commit carries no base table id, so the rewrite keeps the one the state
                                 // file holds: the id of the newest applied view state event.
                                 final int baseTableId = readMatViewBaseTableId(path, token);
@@ -1048,6 +1049,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                         backfillFrontier,
                                         matViewFrozenBoundaryFloor(token),
                                         matViewFrozenBoundaryLimitHoursOrMonths(token),
+                                        backfillBucketEnd,
                                         baseTableId,
                                         // A data commit makes the view valid, which drops the backlog-lost marker
                                         // along with the cached intervals.
@@ -1056,6 +1058,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 final MatViewState state = engine.getMatViewStateStore().getViewState(token);
                                 if (state != null) {
                                     state.setPersistedBackfillFrontier(backfillFrontier);
+                                    state.setPersistedBackfillBucketEnd(backfillBucketEnd);
                                 }
                                 refreshStateWritten = true;
                             } catch (CairoException e) {
@@ -1163,6 +1166,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             matViewBackfillFrontier(token),
                             matViewFrozenBoundaryFloor(token),
                             matViewFrozenBoundaryLimitHoursOrMonths(token),
+                            matViewBackfillBucketEnd(token),
                             info.getBaseTableId(),
                             info.getBacklogLostReason()
                     );
@@ -1520,6 +1524,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             long backfillFrontier,
             long frozenBoundaryFloor,
             int frozenBoundaryLimitHoursOrMonths,
+            long backfillBucketEnd,
             int baseTableId,
             @Nullable CharSequence backlogLostReason
     ) {
@@ -1537,6 +1542,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     backfillFrontier,
                     frozenBoundaryFloor,
                     frozenBoundaryLimitHoursOrMonths,
+                    backfillBucketEnd,
                     baseTableId,
                     backlogLostReason,
                     stateWriter
@@ -1588,7 +1594,14 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             }
             final long bucketEnd = sampler.nextTimestamp(sampler.round(maxTs));
             state.advanceBackfillFrontier(MatViewBackfillValidator.safeBackfillAnchor(driver, bucketEnd, limit));
+            // the position next to the anchor, for the period timer's refresh, see MatViewState.advanceBackfillBucketEnd()
+            state.advanceBackfillBucketEnd(bucketEnd);
         }
+    }
+
+    private long matViewBackfillBucketEnd(TableToken viewToken) {
+        final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+        return state != null ? state.getBackfillBucketEnd() : Long.MIN_VALUE;
     }
 
     private long matViewBackfillFrontier(TableToken viewToken) {
@@ -1607,15 +1620,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     }
 
     /**
-     * Persists the live backfill frontier (and boundary floor) of a mat view to its {@code _mv.s}
-     * state file when a user backfill has advanced it since the last persist. This is the only place
+     * Persists the live backfill frontier and applied backfill bucket end (and boundary floor) of a mat view to its
+     * {@code _mv.s} state file when a user backfill has advanced either since the last persist. This is the only place
      * a pre-first-refresh backfill becomes durable: a plain user {@code DATA} txn carries no mat-view
      * state, so neither the WAL event nor the refresh-driven state writes capture the frontier.
      * <p>
      * Reads the existing state file first (preserving the refresh state + invalidation reason) and
      * rewrites it with the bumped frontier; when no state file exists yet (never refreshed, never
      * invalidated -> not invalid) it writes a default record carrying just the frozen-zone fields.
-     * No-op when the frontier has not advanced, so refresh-only workloads pay nothing.
+     * No-op when neither has advanced, so refresh-only workloads pay nothing.
      */
     private void persistMatViewBackfillFrontier(TableToken viewToken) {
         final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
@@ -1623,7 +1636,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             return;
         }
         final long frontier = state.getBackfillFrontier();
-        if (frontier <= state.getPersistedBackfillFrontier()) {
+        final long bucketEnd = state.getBackfillBucketEnd();
+        // The frontier is an anchor under the LIMIT of each apply, so after a limit shrink a backfill can raise the
+        // bucket end alone.
+        if (frontier <= state.getPersistedBackfillFrontier() && bucketEnd <= state.getPersistedBackfillBucketEnd()) {
             return; // nothing new to persist
         }
         final long floor = state.getLastRefreshFrozenBoundaryFloor();
@@ -1667,6 +1683,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         frontier,
                         floor,
                         floorLimit,
+                        bucketEnd,
                         matViewStateReader.getBaseTableId(),
                         matViewStateReader.getBacklogLostReason(),
                         stateWriter
@@ -1685,11 +1702,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         frontier,
                         floor,
                         floorLimit,
+                        bucketEnd,
+                        MatViewState.BASE_TABLE_ID_UNKNOWN,
+                        null,
                         stateWriter
                 );
             }
         }
         state.setPersistedBackfillFrontier(frontier);
+        state.setPersistedBackfillBucketEnd(bucketEnd);
     }
 
     /**

@@ -122,6 +122,11 @@ public class MatViewState implements QuietCloseable {
     // Long.MIN_VALUE until a backfill is accepted. Never lowered and never persisted: a commit that
     // fails after the check keeps the view frozen up to that row's bucket end until a restart.
     private final AtomicLong acceptedBackfillFrontier = new AtomicLong(Long.MIN_VALUE);
+    // The highest bucket end of the user backfills that acceptedBackfillFrontier records, a position on the view's
+    // bucket grid rather than an anchor: the period timer's refresh compares its lower bound, lastPeriodHi, with it,
+    // and an anchor converts back to a bucket end only under the LIMIT that recorded it. Recorded, seeded and kept
+    // like acceptedBackfillFrontier. Long.MIN_VALUE until a backfill is accepted.
+    private final AtomicLong acceptedBackfillBucketEnd = new AtomicLong(Long.MIN_VALUE);
     // Backfill frontier high-water mark in the base table's timestamp driver units: the highest
     // MatViewBackfillValidator.safeBackfillAnchor(bucket end, LIMIT) of the user backfills that the
     // view's WAL applied. Advanced lock-free by the WAL apply job via advanceBackfillFrontier; read by
@@ -134,6 +139,11 @@ public class MatViewState implements QuietCloseable {
     // bootstrap window would let a retreating max(base_ts) pull the boundary back over an
     // already-applied backfill; see MatViewRefreshJob.findRefreshIntervals.
     private final AtomicLong backfillFrontier = new AtomicLong(Long.MIN_VALUE);
+    // The highest bucket end of the user backfills that backfillFrontier records, a position for the period timer's
+    // refresh as acceptedBackfillBucketEnd is. Advanced and persisted with backfillFrontier, as the frozen-zone
+    // block's last field. Long.MIN_VALUE until the first backfill applies, and in a state file that an earlier build
+    // wrote without the field.
+    private final AtomicLong backfillBucketEnd = new AtomicLong(Long.MIN_VALUE);
     // Used to avoid concurrent refresh runs.
     private final AtomicBoolean latch = new AtomicBoolean(false);
     // Serializes the writers of bareNameSwitches: the WAL apply threads of the view's base tables.
@@ -338,6 +348,8 @@ public class MatViewState implements QuietCloseable {
     // advanced the frontier since the last persist. Mutated only from the (single-threaded
     // per table) WAL apply path and seeded from disk in initFromReader.
     private long persistedBackfillFrontier = Long.MIN_VALUE;
+    // Highest backfillBucketEnd value already written to the _mv.s state file, kept like persistedBackfillFrontier.
+    private long persistedBackfillBucketEnd = Long.MIN_VALUE;
     // Protected by this.latch.
     private long recordRowCopierMetadataVersion;
     // Protected by this.latch.
@@ -364,7 +376,9 @@ public class MatViewState implements QuietCloseable {
     // The frozen-zone boundary floor that the refresh holding this.latch staged for its commit, the
     // value it publishes as lastRefreshFrozenBoundaryFloor once it commits, or LONG_NULL. A refresh
     // under REFRESH LIMIT that can replace a bucket publishes it after its base snapshot and before
-    // it reads acceptedBackfillFrontier, and unlock() clears it. The backfill validator and
+    // it reads acceptedBackfillFrontier, and unlock() clears it. The period timer's refresh publishes
+    // the floor of its lowest bucket the same way, before it reads acceptedBackfillBucketEnd, and never
+    // commits it. The backfill validator and
     // materialized_views().backfill_max_ts cap their floor at it. Base table's timestamp driver
     // units. Written under this.latch, read without it. Kept in memory only.
     private volatile long runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
@@ -423,6 +437,40 @@ public class MatViewState implements QuietCloseable {
             @Nullable CharSequence backlogLostReason,
             @NotNull BlockFileWriter writer
     ) {
+        append(
+                lastRefreshTimestamp,
+                lastRefreshBaseTxn,
+                invalid,
+                invalidationReason,
+                lastPeriodHi,
+                refreshIntervals,
+                refreshIntervalsBaseTxn,
+                backfillFrontier,
+                frozenBoundaryFloor,
+                frozenBoundaryLimitHoursOrMonths,
+                Long.MIN_VALUE,
+                baseTableId,
+                backlogLostReason,
+                writer
+        );
+    }
+
+    public static void append(
+            long lastRefreshTimestamp,
+            long lastRefreshBaseTxn,
+            boolean invalid,
+            @Nullable CharSequence invalidationReason,
+            long lastPeriodHi,
+            @Nullable LongList refreshIntervals,
+            long refreshIntervalsBaseTxn,
+            long backfillFrontier,
+            long frozenBoundaryFloor,
+            int frozenBoundaryLimitHoursOrMonths,
+            long backfillBucketEnd,
+            int baseTableId,
+            @Nullable CharSequence backlogLostReason,
+            @NotNull BlockFileWriter writer
+    ) {
         AppendableBlock block = writer.append();
         appendState(lastRefreshBaseTxn, invalid, invalidationReason, block);
         block.commit(MAT_VIEW_STATE_FORMAT_MSG_TYPE);
@@ -436,7 +484,7 @@ public class MatViewState implements QuietCloseable {
         appendRefreshIntervals(refreshIntervals, refreshIntervalsBaseTxn, block);
         block.commit(MAT_VIEW_STATE_FORMAT_EXTRA_INTERVALS_MSG_TYPE);
         block = writer.append();
-        appendFrozenZoneState(backfillFrontier, frozenBoundaryFloor, frozenBoundaryLimitHoursOrMonths, block);
+        appendFrozenZoneState(backfillFrontier, frozenBoundaryFloor, frozenBoundaryLimitHoursOrMonths, backfillBucketEnd, block);
         block.commit(MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE);
         block = writer.append();
         appendBaseTable(baseTableId, backlogLostReason, block);
@@ -458,6 +506,7 @@ public class MatViewState implements QuietCloseable {
                     refreshState.getBackfillFrontier(),
                     refreshState.getFrozenBoundaryFloor(),
                     refreshState.getFrozenBoundaryLimitHoursOrMonths(),
+                    refreshState.getBackfillBucketEnd(),
                     refreshState.getBaseTableId(),
                     refreshState.getBacklogLostReason(),
                     writer
@@ -490,11 +539,13 @@ public class MatViewState implements QuietCloseable {
             long backfillFrontier,
             long frozenBoundaryFloor,
             int frozenBoundaryLimitHoursOrMonths,
+            long backfillBucketEnd,
             @NotNull AppendableBlock block
     ) {
         block.putLong(backfillFrontier);
         block.putLong(frozenBoundaryFloor);
         block.putInt(frozenBoundaryLimitHoursOrMonths);
+        block.putLong(backfillBucketEnd);
     }
 
     // kept public for tests
@@ -534,6 +585,16 @@ public class MatViewState implements QuietCloseable {
     // kept public for tests
     public static void appendTs(long lastRefreshTimestamp, @NotNull AppendableBlock block) {
         block.putLong(lastRefreshTimestamp);
+    }
+
+    // Raises value to at least candidate, lock-free.
+    private static void advance(AtomicLong value, long candidate) {
+        long current;
+        while (candidate > (current = value.get())) {
+            if (value.compareAndSet(current, candidate)) {
+                break;
+            }
+        }
     }
 
     /**
@@ -994,6 +1055,22 @@ public class MatViewState implements QuietCloseable {
         return acceptedBackfillFrontier.get();
     }
 
+    /**
+     * The highest bucket end of the accepted backfills, see {@link #advanceAcceptedBackfillBucketEnd(long)}, or
+     * {@link Long#MIN_VALUE} before any backfill was accepted.
+     */
+    public long getAcceptedBackfillBucketEnd() {
+        return acceptedBackfillBucketEnd.get();
+    }
+
+    /**
+     * The highest bucket end of the applied backfills, see {@link #advanceBackfillBucketEnd(long)}, or
+     * {@link Long#MIN_VALUE} before any backfill applied.
+     */
+    public long getBackfillBucketEnd() {
+        return backfillBucketEnd.get();
+    }
+
     public long getBackfillFrontier() {
         return backfillFrontier.get();
     }
@@ -1022,6 +1099,14 @@ public class MatViewState implements QuietCloseable {
      */
     public long getPersistedBackfillFrontier() {
         return persistedBackfillFrontier;
+    }
+
+    /**
+     * The highest {@link #getBackfillBucketEnd() applied backfill bucket end} already written to the {@code _mv.s}
+     * state file. Apply thread only.
+     */
+    public long getPersistedBackfillBucketEnd() {
+        return persistedBackfillBucketEnd;
     }
 
     public long getLastRefreshStartTimestampUs() {
@@ -1218,6 +1303,9 @@ public class MatViewState implements QuietCloseable {
         final long frontier = reader.getBackfillFrontier();
         this.backfillFrontier.set(frontier);
         this.persistedBackfillFrontier = frontier;
+        final long bucketEnd = reader.getBackfillBucketEnd();
+        this.backfillBucketEnd.set(bucketEnd);
+        this.persistedBackfillBucketEnd = bucketEnd;
         this.lastRefreshFrozenBoundaryFloor = reader.getFrozenBoundaryFloor();
         this.lastRefreshFrozenBoundaryLimitHoursOrMonths = reader.getFrozenBoundaryLimitHoursOrMonths();
         this.baseTableId = reader.getBaseTableId();
@@ -1965,6 +2053,14 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Records that the {@code _mv.s} state file now holds {@code bucketEnd} as the persisted applied backfill bucket
+     * end, as {@link #setPersistedBackfillFrontier(long)} does for the frontier. Apply thread only.
+     */
+    public void setPersistedBackfillBucketEnd(long bucketEnd) {
+        persistedBackfillBucketEnd = bucketEnd;
+    }
+
+    /**
      * Advance the backfill frontier high-water mark to {@code anchor} (a monotonic max;
      * lower values are ignored). Called from the WAL apply path
      * ({@link io.questdb.cairo.wal.ApplyWal2TableJob#reconstructBackfillFrontier}) after a user
@@ -1982,12 +2078,19 @@ public class MatViewState implements QuietCloseable {
      * Lock-free CAS max: the apply path advances it while the refresh job reads it concurrently.
      */
     public void advanceBackfillFrontier(long anchor) {
-        long current;
-        while (anchor > (current = backfillFrontier.get())) {
-            if (backfillFrontier.compareAndSet(current, anchor)) {
-                break;
-            }
-        }
+        advance(backfillFrontier, anchor);
+    }
+
+    /**
+     * Raises the highest bucket end of the applied backfills to {@code bucketEnd} (a monotonic max), next to
+     * {@link #advanceBackfillFrontier(long)}, which records the same backfill as an anchor. The period timer's refresh
+     * starts above it: it computes a period whole from lastPeriodHi, a position, and a frontier anchor converts back
+     * to a bucket end only under the LIMIT that recorded it.
+     * <p>
+     * Lock-free CAS max: the apply path advances it while the refresh job reads it concurrently.
+     */
+    public void advanceBackfillBucketEnd(long bucketEnd) {
+        advance(backfillBucketEnd, bucketEnd);
     }
 
     /**
@@ -2001,12 +2104,19 @@ public class MatViewState implements QuietCloseable {
      * Lock-free CAS max: commit threads raise it while the refresh job reads it concurrently.
      */
     public void advanceAcceptedBackfillFrontier(long anchor) {
-        long current;
-        while (anchor > (current = acceptedBackfillFrontier.get())) {
-            if (acceptedBackfillFrontier.compareAndSet(current, anchor)) {
-                break;
-            }
-        }
+        advance(acceptedBackfillFrontier, anchor);
+    }
+
+    /**
+     * Raises the highest bucket end of the accepted backfills to {@code bucketEnd} (a monotonic max), next to
+     * {@link #advanceAcceptedBackfillFrontier(long)}, which records the same backfill as an anchor, and kept the same
+     * way: in memory only, never lowered, and seeded by the boot load from the view's unapplied WAL. See
+     * {@link #advanceBackfillBucketEnd(long)} for why the period timer's refresh needs the position.
+     * <p>
+     * Lock-free CAS max: commit threads raise it while the refresh job reads it concurrently.
+     */
+    public void advanceAcceptedBackfillBucketEnd(long bucketEnd) {
+        advance(acceptedBackfillBucketEnd, bucketEnd);
     }
 
     public void setLastRefreshStartTimestampUs(long timestampUs) {

@@ -1085,6 +1085,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                         matViewStateReader.getBackfillFrontier(),
                         matViewStateReader.getFrozenBoundaryFloor(),
                         matViewStateReader.getFrozenBoundaryLimitHoursOrMonths(),
+                        matViewStateReader.getBackfillBucketEnd(),
                         baseTableId,
                         matViewStateReader.getBacklogLostReason(),
                         matViewFileWriter

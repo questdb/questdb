@@ -69,6 +69,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableRecordMetadata;
@@ -6385,6 +6386,50 @@ public class CheckpointTest extends AbstractCairoTest {
                 Assert.assertEquals(cachedTs, stateReader.getRefreshIntervals().getQuick(1));
             }
             execute("checkpoint release");
+        });
+    }
+
+    @Test
+    public void testIncrementalCheckpointKeepsMatViewBackfillBucketEnd() throws Exception {
+        // The view's refresh lags its base at an incremental checkpoint, so the checkpoint rewrites the view's state
+        // with the base changes it misses. The rewrite keeps the bucket end of the applied backfill, [18:00, 19:00),
+        // which the period timer's refresh folds.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-09-13T12:30:00.000000Z");
+            execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_price VALUES ('a', 5.0, '2024-09-10T12:00'), ('a', 9.0, '2024-09-13T12:00')");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            // boundary min(09-13T12:00, 09-13T12:30) - 48h = 09-11T12:00
+            execute("INSERT INTO price_1h VALUES ('a', 1.0, '2024-09-10T18:00')");
+            execute("INSERT INTO base_price VALUES ('a', 10.0, '2024-09-13T13:00')");
+            drainWalQueue();
+            final long expectedBucketEnd = parseFloorPartialTimestamp("2024-09-10T19:00:00.000000Z");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final MatViewState viewState = engine.getMatViewStateStore().getViewState(viewToken);
+            Assert.assertNotNull(viewState);
+            Assert.assertEquals(expectedBucketEnd, viewState.getBackfillBucketEnd());
+            final long baseSeqTxn = engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("base_price")).getSeqTxn();
+            Assert.assertTrue(viewState.getLastRefreshBaseTxn() < baseSeqTxn);
+
+            engine.checkpointCreate(sqlExecutionContext.getCircuitBreaker(), true);
+            try (Path checkpointPath = new Path(); BlockFileReader reader = new BlockFileReader(configuration)) {
+                checkpointPath.of(configuration.getCheckpointRoot())
+                        .concat(configuration.getDbDirectory())
+                        .concat(viewToken)
+                        .concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+                reader.of(checkpointPath.$());
+                final MatViewStateReader stateReader = new MatViewStateReader().of(reader, viewToken);
+                // the checkpoint merged the missed base change into the view's refresh intervals
+                Assert.assertEquals(baseSeqTxn, stateReader.getRefreshIntervalsBaseTxn());
+                Assert.assertEquals(expectedBucketEnd, stateReader.getBackfillBucketEnd());
+                Assert.assertEquals(viewState.getBackfillFrontier(), stateReader.getBackfillFrontier());
+            }
+            execute("CHECKPOINT RELEASE");
         });
     }
 

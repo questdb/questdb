@@ -211,6 +211,11 @@ public class MatViewsFunctionFactory implements FunctionFactory {
             private long cachedBaseMaxTs = Long.MIN_VALUE;
             private TableToken cachedBaseMaxTsToken;
             private long cachedBaseMaxTsTxn = Long.MIN_VALUE;
+            // Period grid sampler reused across rows of views with the same PERIOD LENGTH; backfill_max_ts sets its
+            // start from each view's definition. Its grid is in microseconds whatever the base table's driver.
+            private int cachedPeriodLength;
+            private char cachedPeriodLengthUnit;
+            private TimestampSampler cachedPeriodSampler;
             private SqlExecutionCircuitBreaker circuitBreaker;
             private SqlExecutionContext executionContext;
             private SecurityContext securityContext;
@@ -386,9 +391,18 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                                 cachedBaseMaxTs = baseMaxTs;
                             }
                         }
+                        TimestampSampler periodSampler = null;
+                        if (isFrozenZonePossible && periodLength > 0) {
+                            if (cachedPeriodSampler == null || cachedPeriodLength != periodLength || cachedPeriodLengthUnit != periodLengthUnit) {
+                                cachedPeriodSampler = MatViewBackfillValidator.createPeriodSampler(viewDefinition);
+                                cachedPeriodLength = periodLength;
+                                cachedPeriodLengthUnit = periodLengthUnit;
+                            }
+                            periodSampler = cachedPeriodSampler;
+                        }
                         final long backfillBucketFloor = !isFrozenZonePossible
                                 ? Numbers.LONG_NULL
-                                : MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, viewDefinition, state, cachedSampler, baseMaxTs);
+                                : MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, viewDefinition, state, cachedSampler, periodSampler, baseMaxTs);
                         final long backfillMaxTs = backfillBucketFloor == Numbers.LONG_NULL
                                 ? Numbers.LONG_NULL
                                 : viewDefinition.getBaseTableTimestampDriver().toMicros(backfillBucketFloor);
