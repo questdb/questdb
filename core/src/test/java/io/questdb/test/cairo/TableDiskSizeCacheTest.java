@@ -619,6 +619,7 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
 
     private static void advanceClock(long micros) {
         setCurrentMicros(currentMicros + micros);
+        awaitFileTimeTick();
     }
 
     private static void assertDiskSize(CairoEngine cairoEngine, SqlExecutionContext context, String tableName) throws SqlException {
