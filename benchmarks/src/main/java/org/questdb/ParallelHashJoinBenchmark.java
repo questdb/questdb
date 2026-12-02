@@ -528,8 +528,9 @@ public class ParallelHashJoinBenchmark {
                 "(x * 7 % 1_000) / 1000.0 w, ('name' || x)::VARCHAR name FROM long_sequence(" + rows + "))", ctx);
     }
 
-    // The dimensions of the SHORT_* and FULL_* shapes, which a data directory of an earlier revision
-    // of the benchmark lacks: ds, the fact table's 64 SYMBOL texts, and dn, its thousand VARCHAR texts.
+    // The dimensions of the SHORT_* and FULL_* shapes: ds, the fact table's 64 SYMBOL texts, and dn,
+    // its thousand VARCHAR texts. createTables() creates them with a new data set, and in a data
+    // directory of an earlier revision of the benchmark, which lacks them.
     private void createShortReadDimensions() throws SqlException {
         if (engine.getTableTokenIfExists("ds") == null) {
             engine.execute("CREATE TABLE ds AS (SELECT ('s' || (x - 1))::SYMBOL sym, (x * 7 % 1_000) / 1000.0 w FROM long_sequence(64))", ctx);
@@ -540,8 +541,8 @@ public class ParallelHashJoinBenchmark {
     }
 
     private void createTables(Path root) throws SqlException {
-        createShortReadDimensions();
         if (engine.getTableTokenIfExists("ready") != null) {
+            createShortReadDimensions();
             return;
         }
         System.out.println("creating benchmark tables in " + root);
@@ -597,6 +598,8 @@ public class ParallelHashJoinBenchmark {
         engine.execute("CREATE TABLE dtiny AS (SELECT ((x - 1) * 16)::INT k, (x * 7 % 1_000) / 1000.0 w, rnd_str(8, 16, 0)::VARCHAR s, " +
                 "timestamp_sequence(0, 8_640_000_000) ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
         createSymbolTables(engine, ctx);
+        // After the drops above, which take ds and dn as well.
+        createShortReadDimensions();
         engine.execute("CREATE TABLE ready (x INT)", ctx);
     }
 
