@@ -47,6 +47,7 @@ import io.questdb.cairo.lv.LiveViewTableStructure;
 import io.questdb.cairo.lv.NoOpLiveViewStateStore;
 import io.questdb.cairo.mig.EngineMigration;
 import io.questdb.cairo.mv.DependentViewGraph;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshTask;
 import io.questdb.cairo.mv.MatViewState;
@@ -141,6 +142,7 @@ import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
 import io.questdb.griffin.engine.ops.CreateMatViewOperation;
 import io.questdb.griffin.engine.ops.CreateViewOperation;
@@ -976,7 +978,8 @@ public class CairoEngine implements Closeable, WriterSource {
                     // hydrates a store while the WAL apply runs, which resolves an event it applies before the install
                     // on no state of that store, and would leave the recorded event pending, see
                     // MatViewState.isDefinitionPending(). A caller of this method with running jobs breaks that order.
-                    loadMatViewPendingDefinition(tableToken, path, pathLen, walEventReader);
+                    // The same walk seeds the accepted-backfill frontier before any refresh runs.
+                    loadMatViewUnappliedWal(tableToken, path, pathLen, walEventReader);
                 }
                 if (tableToken.isLiveView()) {
                     if (TableUtils.isLiveViewDropSentinelFileExists(configuration, path, tableToken.getDirName())) {
@@ -3275,10 +3278,12 @@ public class CairoEngine implements Closeable, WriterSource {
      * (the entire feature is meant to be off).
      * <p>
      * Backfill is allowed even before the first refresh (bootstrap workflow). The
-     * commit-time validator records each accepted backfill's anchor as a
-     * {@link MatViewState#getBackfillFrontier() backfill frontier} high-water mark, which
-     * the refresh job folds into its boundary anchor so a subsequently-retreating
-     * {@code max(base_ts)} cannot pull the boundary back over an already-accepted backfill.
+     * commit-time validator records each accepted backfill's anchor in the
+     * {@link MatViewState#getAcceptedBackfillFrontier() accepted-backfill frontier} before
+     * the commit is sequenced, and the WAL apply job records it in the persisted
+     * {@link MatViewState#getBackfillFrontier() backfill frontier} once the backfill applies.
+     * The refresh job folds both into its boundary anchor, so a subsequently-retreating
+     * {@code max(base_ts)} or clock cannot pull the boundary back over an accepted backfill.
      * <p>
      * This is only the entry-point gate. Per-row bucket-whole enforcement happens later
      * at write/apply time using the boundary computed at commit time -- the compile-time
@@ -5227,19 +5232,34 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
-    // Records in the view's state the newest MAT_VIEW_DEFINITION event that the view's WAL holds committed and not
-    // applied, see MatViewState#getPendingDefinitionSeqTxn(). It reads the sequencer's log, whose open drops a torn tail
-    // whose seqTxns later commits take, newest first, down to the view's applied seqTxn, and opens the event files of
-    // each segment once, for its newest transaction that the walk reads. A record whose log entry or
-    // event cannot be read, or whose event is not its own, claims nothing: the consumers of the record release it only
-    // when the WAL apply applies or skips a definition event there. An unknown applied seqTxn or log records nothing.
-    private void loadMatViewPendingDefinition(TableToken viewToken, Path path, int pathLen, WalEventReader walEventReader) {
+    // Reads the transactions that the view's WAL holds committed and not applied, newest first, down to the view's
+    // applied seqTxn or to the newest MAT_VIEW_DEFINITION event, and records in the view's state:
+    // - that definition event, see MatViewState#getPendingDefinitionSeqTxn();
+    // - the user backfills above it, in the accepted-backfill frontier, see MatViewState#getAcceptedBackfillFrontier():
+    //   the commit-time check recorded them in memory, which the restart lost, and the persisted backfill frontier
+    //   covers them only once they apply. A backfill below the definition applies before any refresh runs, since every
+    //   refresh waits for the definition, so the persisted frontier covers it in time. The frontier is seeded under the
+    //   boot definition's REFRESH LIMIT, which the WAL apply job uses for the persisted frontier, and only when the
+    //   view has a frozen zone: without REFRESH LIMIT, or with the wall-clock escape hatch on, no refresh folds it.
+    // It reads the sequencer's log, whose open drops a torn tail whose seqTxns later commits take, and opens the event
+    // files of each segment once, for its newest transaction that the walk reads. A record whose log entry or event
+    // cannot be read, or whose event is not its own, claims nothing: the consumers of the pending definition release it
+    // only when the WAL apply applies or skips a definition event there. An unknown applied seqTxn or log records
+    // nothing.
+    private void loadMatViewUnappliedWal(TableToken viewToken, Path path, int pathLen, WalEventReader walEventReader) {
         final MatViewState state = matViewStateStore.getViewState(viewToken);
         if (state == null) {
             return;
         }
+        final MatViewDefinition bootDefinition = state.getViewDefinition();
+        final int refreshLimitHoursOrMonths = bootDefinition.getRefreshLimitHoursOrMonths();
+        final boolean isSeedingAcceptedBackfill = refreshLimitHoursOrMonths != 0 && !configuration.isMatViewRefreshLimitWallClockEnabled();
+        // built on the first backfill the walk seeds; null when the stored sampler params are unreadable
+        TimestampSampler backfillSampler = null;
         // a cursor that missed its record, asserted past the catch below, which would swallow the assertion
         boolean isCursorMisstepped = false;
+        // a user backfill that the walk could not seed, asserted past the catch below as well
+        boolean isBackfillUnseeded = false;
         try {
             final long appliedSeqTxn = readMatViewAppliedSeqTxn(viewToken, path, pathLen);
             if (appliedSeqTxn < 0) {
@@ -5296,10 +5316,11 @@ public class CairoEngine implements Closeable, WriterSource {
                     final int segmentTxn = cursor.getSegmentTxn();
                     path.trimTo(pathLen).concat(viewToken).concat(WalUtils.WAL_NAME_BASE).put(walId).slash().put(segmentId);
                     final byte type;
+                    final WalEventCursor eventCursor;
                     try {
                         // The reader keeps the segment's files mapped for the segment's older transactions, which the
                         // walk reads next, so it opens each segment once.
-                        final WalEventCursor eventCursor = walEventReader.of(path, walId, segmentId, segmentTxn);
+                        eventCursor = walEventReader.of(path, walId, segmentId, segmentTxn);
                         // An event stores the segment txn it was written at, so another value is another record's
                         // event, which a damaged event index can point at.
                         type = eventCursor.getTxn() == segmentTxn ? eventCursor.getType() : WalTxnType.NONE;
@@ -5311,6 +5332,32 @@ public class CairoEngine implements Closeable, WriterSource {
                         unreadSeqTxn = Math.max(unreadSeqTxn, seqTxn);
                         continue;
                     }
+                    if (type == WalTxnType.DATA && isSeedingAcceptedBackfill) {
+                        // A user backfill carries the default dedup mode; the refresh's range replace commits carry
+                        // REPLACE_RANGE, and its last commit MAT_VIEW_DATA.
+                        final WalEventCursor.DataInfo dataInfo = eventCursor.getDataInfo();
+                        if (dataInfo.getDedupMode() == WalUtils.WAL_DEDUP_MODE_DEFAULT) {
+                            if (backfillSampler == null) {
+                                backfillSampler = MatViewBackfillValidator.createBucketSampler(bootDefinition);
+                            }
+                            final long maxTimestamp = dataInfo.getMaxTimestamp();
+                            // The check mirrors ApplyWal2TableJob.reconstructBackfillFrontier(), and neither side
+                            // fails: MatViewDefinition.initDefinition() refuses the sampler params that
+                            // createBucketSampler() cannot read, and a user commit writes its record only with rows,
+                            // whose timestamps are never before 1970.
+                            if (backfillSampler != null && maxTimestamp >= 0) {
+                                final long bucketEnd = backfillSampler.nextTimestamp(backfillSampler.round(maxTimestamp));
+                                state.advanceAcceptedBackfillFrontier(MatViewBackfillValidator.safeBackfillAnchor(
+                                        bootDefinition.getBaseTableTimestampDriver(),
+                                        bucketEnd,
+                                        refreshLimitHoursOrMonths
+                                ));
+                            } else {
+                                isBackfillUnseeded = true;
+                            }
+                        }
+                        continue;
+                    }
                     if (type == WalTxnType.MAT_VIEW_DEFINITION) {
                         state.recordPendingDefinitionSeqTxn(seqTxn);
                         LOG.info().$("materialized view definition waits in its WAL, refreshes and view ALTERs wait for it [view=")
@@ -5318,7 +5365,8 @@ public class CairoEngine implements Closeable, WriterSource {
                                 .$(", definitionSeqTxn=").$(seqTxn)
                                 .$(", appliedSeqTxn=").$(appliedSeqTxn)
                                 .I$();
-                        return;
+                        // every refresh waits for this definition, so the older records apply before any refresh runs
+                        break;
                     }
                 }
             } finally {
@@ -5339,6 +5387,7 @@ public class CairoEngine implements Closeable, WriterSource {
             path.trimTo(pathLen);
         }
         assert !isCursorMisstepped : viewToken;
+        assert !isBackfillUnseeded : viewToken;
     }
 
     /**

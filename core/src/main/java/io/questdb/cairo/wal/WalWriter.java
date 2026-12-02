@@ -1023,16 +1023,17 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     /**
-     * Runs the pre-commit validator on user rows with the given designated timestamp bounds, as a commit of
-     * them would, without committing. An ingestion protocol calls it to refuse rows before any table of their
-     * request commits. The rows stay where they are: a refusal, a {@link CairoException}, changes nothing on
-     * the writer, and any other Throwable is a validator fault, which distresses the writer as it does at
-     * commit. Does nothing on a writer without a validator, which is every writer but a materialized view's.
+     * Runs the pre-commit validator's pre-check ({@link WalPreCommitValidator#precheck}) on user rows with the
+     * given designated timestamp bounds, which checks them as a commit of them would, without committing or
+     * recording them. An ingestion protocol calls it to refuse rows before any table of their request commits.
+     * The rows stay where they are: a refusal, a {@link CairoException}, changes nothing on the writer, and any
+     * other Throwable is a validator fault, which distresses the writer as it does at commit. Does nothing on a
+     * writer without a validator, which is every writer but a materialized view's.
      */
     public void validateUserRows(long minTimestamp, long maxTimestamp) {
         if (preCommitValidator != null) {
             try {
-                preCommitValidator.validate(WalTxnType.DATA, WAL_DEDUP_MODE_DEFAULT, minTimestamp, maxTimestamp);
+                preCommitValidator.precheck(WalTxnType.DATA, WAL_DEDUP_MODE_DEFAULT, minTimestamp, maxTimestamp);
             } catch (Throwable th) {
                 if (!(th instanceof CairoException)) {
                     distressed = true;

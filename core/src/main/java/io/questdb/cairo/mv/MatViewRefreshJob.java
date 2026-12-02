@@ -165,6 +165,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     @TestOnly
     private volatile Runnable onBeforeRefreshLockForTesting;
     @TestOnly
+    private volatile Runnable onBeforeRunningRefreshFloorPublishForTesting;
+    @TestOnly
     private volatile Runnable onCastErrorReplayForTesting;
     @TestOnly
     private volatile Runnable onFullRefreshDefinitionReadForTesting;
@@ -176,6 +178,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private volatile Runnable onInvalidationPublishedForTesting;
     @TestOnly
     private volatile Runnable onRefreshTaskDequeuedForTesting;
+    @TestOnly
+    private volatile Runnable onRunningRefreshFloorPublishedForTesting;
 
     public MatViewRefreshJob(int workerId, CairoEngine engine, int sharedQueryWorkerCount) {
         this(engine, sharedQueryWorkerCount);
@@ -483,6 +487,17 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
+     * Test seam: runs when a refresh under REFRESH LIMIT that can replace a bucket has taken its base
+     * snapshot and computed its frozen-zone boundary floor, right before it publishes the floor as the
+     * view's running refresh floor. A test can commit a backfill here, which the floor does not cap
+     * yet. Persistent: fires on every pass until reset.
+     */
+    @TestOnly
+    public void setOnBeforeRunningRefreshFloorPublishForTesting(Runnable onBeforeRunningRefreshFloorPublishForTesting) {
+        this.onBeforeRunningRefreshFloorPublishForTesting = onBeforeRunningRefreshFloorPublishForTesting;
+    }
+
+    /**
      * Test seam: runs when insertAsSelect() is about to replay a row that failed with a value conversion error, to
      * name the column. A test can throw here, as a replay that fails would. Persistent: fires on every replay until
      * reset.
@@ -543,6 +558,16 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     @TestOnly
     public void setOnRefreshTaskDequeuedForTesting(Runnable onRefreshTaskDequeuedForTesting) {
         this.onRefreshTaskDequeuedForTesting = onRefreshTaskDequeuedForTesting;
+    }
+
+    /**
+     * Test seam: runs right after a refresh under REFRESH LIMIT published its running refresh floor, before it
+     * reads the view's accepted-backfill frontier. A test can commit a backfill here, which the floor caps but
+     * the refresh's range does not see. Persistent: fires on every pass until reset.
+     */
+    @TestOnly
+    public void setOnRunningRefreshFloorPublishedForTesting(Runnable onRunningRefreshFloorPublishedForTesting) {
+        this.onRunningRefreshFloorPublishedForTesting = onRunningRefreshFloorPublishedForTesting;
     }
 
     private static long approxStepDuration(long step, long approxBucketSize) {
@@ -1576,6 +1601,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     ) throws SqlException {
         assert viewState.isLocked();
         refreshContext.clear();
+        // Set once the REFRESH LIMIT block below publishes the running refresh floor.
+        boolean isRunningRefreshFloorPublished = false;
 
         final long lastTxn = baseTableReader.getSeqTxn();
         final TableToken baseTableToken = baseTableReader.getTableToken();
@@ -1745,12 +1772,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             if (refreshLimitHoursOrMonths != 0) {
                 // Cap only the data frontier by `now`: stale ingestion and future-dated
                 // base/view rows must not push the boundary past the present. Do not apply
-                // that cap to backfillFrontier. It records the durable anchor that protected
-                // an accepted backfill, and a backward wall-clock step must not retreat the
-                // boundary over that row. The wall-clock escape hatch restores the original
-                // wall-clock-only boundary.
+                // that cap to backfillFrontier or the accepted-backfill frontier. They record
+                // the anchor that protects an accepted backfill, and a backward wall-clock
+                // step must not retreat the boundary over that row. The wall-clock escape
+                // hatch restores the original wall-clock-only boundary.
                 long rawBoundary;
-                if (configuration.isMatViewRefreshLimitWallClockEnabled()) {
+                final boolean isWallClockBoundary = configuration.isMatViewRefreshLimitWallClockEnabled();
+                if (isWallClockBoundary) {
                     rawBoundary = MatViewBackfillValidator.boundaryFromAnchor(driver, now, refreshLimitHoursOrMonths);
                 } else {
                     long dataFrontier = baseTableReader.getMaxTimestamp();
@@ -1786,6 +1814,57 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         }
                     }
                 }
+                // Stage the snapped boundary floor on the refresh context. commitMatView publishes
+                // it as the committed floor only after the REPLACE_RANGE commit lands, so a refresh
+                // that aborts pre-commit never leaves an orphan floor that does not correspond to
+                // actual REPLACE_RANGE coverage. The backfill validator and
+                // materialized_views().backfill_max_ts clamp their accepted floor to it, so user
+                // backfill sits at or below it and survives later REPLACE_RANGE commits even when
+                // ALTER SET REFRESH LIMIT changes the current LIMIT in between. Stage it before the
+                // accepted-backfill frontier's fold below: that frontier can hold a commit that
+                // passed the check and then failed, and must not reach the persisted floor.
+                // Stage the floor on the SAME tz-aware grid the validator and REPLACE_RANGE use
+                // (createBucketSampler mirrors intervalIterator), so the validator's clamp is
+                // consistent for ALIGN TO CALENDAR TIME ZONE views.
+                final TimestampSampler publishSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
+                if (publishSampler != null) {
+                    refreshContext.pendingFrozenBoundaryFloor = publishSampler.round(rawBoundary);
+                    refreshContext.pendingFrozenBoundaryLimitHoursOrMonths = refreshLimitHoursOrMonths;
+                    // A refresh that can replace a bucket publishes the staged floor as the running
+                    // refresh floor, which the backfill validator caps at until the unlock, and only
+                    // then reads the accepted-backfill frontier below. The validator records an
+                    // accepted backfill in that frontier and then reads the running floor again, so
+                    // either this refresh folds the backfill, or the validator refuses a row above this
+                    // floor, which is at or below every bucket this refresh replaces.
+                    if (!isWallClockBoundary && Math.max(minTs, rawBoundary) <= maxTs) {
+                        runBeforeRunningRefreshFloorPublishSeamForTesting();
+                        viewState.setRunningRefreshFrozenBoundaryFloor(refreshContext.pendingFrozenBoundaryFloor);
+                        isRunningRefreshFloorPublished = true;
+                        runRunningRefreshFloorPublishedSeamForTesting();
+                    }
+                }
+                if (!isWallClockBoundary) {
+                    // The accepted-backfill frontier covers backfills the view's WAL has not applied,
+                    // which backfillFrontier misses, so an anchor that moved back since the check cannot
+                    // pull the boundary over them. Fold it under the LIMIT this refresh runs with and,
+                    // when the definition read after the frontier has another non-zero LIMIT, under that
+                    // one too: an ALTER that shrank the LIMIT after this refresh read its definition lets
+                    // the validator accept rows that the longer LIMIT would replace.
+                    final long acceptedBackfillFrontier = viewState.getAcceptedBackfillFrontier();
+                    if (acceptedBackfillFrontier != Long.MIN_VALUE) {
+                        rawBoundary = Math.max(
+                                rawBoundary,
+                                MatViewBackfillValidator.boundaryFromAnchor(driver, acceptedBackfillFrontier, refreshLimitHoursOrMonths)
+                        );
+                        final int currentLimitHoursOrMonths = viewState.getViewDefinition().getRefreshLimitHoursOrMonths();
+                        if (currentLimitHoursOrMonths != 0 && currentLimitHoursOrMonths != refreshLimitHoursOrMonths) {
+                            rawBoundary = Math.max(
+                                    rawBoundary,
+                                    MatViewBackfillValidator.boundaryFromAnchor(driver, acceptedBackfillFrontier, currentLimitHoursOrMonths)
+                            );
+                        }
+                    }
+                }
                 // The interval iterators snap minTs down to the containing bucket floor
                 // (FixedOffsetIntervalIterator.ofCommon and TimeZoneIntervalIterator.of),
                 // so refresh always processes whole buckets even when the boundary lands
@@ -1794,22 +1873,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // boundaryFromAnchor saturates to Long.MIN_VALUE on overflow (absurd limit)
                 // instead of using a wrapped boundary -- see MatViewBackfillValidator.
                 minTs = Math.max(minTs, rawBoundary);
-                // Stage the snapped REPLACE_RANGE.lo on the refresh context. The backfill
-                // validator and materialized_views().backfill_max_ts clamp their accepted
-                // floor to min(own, published) so user backfill sits strictly below it and
-                // survives subsequent REPLACE_RANGE commits even when ALTER SET REFRESH LIMIT
-                // changes the current LIMIT between this publish and the user commit.
-                // commitMatView publishes the staged floor only after the REPLACE_RANGE
-                // commit lands, so a refresh that aborts pre-commit never leaves an orphan
-                // floor that does not correspond to actual REPLACE_RANGE coverage.
-                // Publish the floor on the SAME tz-aware grid the validator and REPLACE_RANGE use
-                // (createBucketSampler mirrors intervalIterator), so the validator's
-                // min(own, published) clamp is consistent for ALIGN TO CALENDAR TIME ZONE views.
-                final TimestampSampler publishSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
-                if (publishSampler != null) {
-                    refreshContext.pendingFrozenBoundaryFloor = publishSampler.round(rawBoundary);
-                    refreshContext.pendingFrozenBoundaryLimitHoursOrMonths = refreshLimitHoursOrMonths;
-                }
                 intersectIntervals(refreshIntervals, minTs, Long.MAX_VALUE);
             }
         }
@@ -1945,6 +2008,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     .I$();
         }
 
+        if (isRunningRefreshFloorPublished && refreshContext.intervalIterator == null) {
+            // The accepted-backfill frontier, the period or the partition clip left nothing to
+            // replace: the refresh commits no REPLACE_RANGE, so it caps no backfill.
+            viewState.setRunningRefreshFrozenBoundaryFloor(Numbers.LONG_NULL);
+        }
         return refreshContext;
     }
 
@@ -4797,6 +4865,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
     }
 
+    private void runBeforeRunningRefreshFloorPublishSeamForTesting() {
+        final Runnable seam = onBeforeRunningRefreshFloorPublishForTesting;
+        if (seam != null) {
+            seam.run();
+        }
+    }
+
     private void runCastErrorReplaySeamForTesting() {
         final Runnable seam = onCastErrorReplayForTesting;
         if (seam != null) {
@@ -4837,6 +4912,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
     private void runRefreshTaskDequeuedSeamForTesting() {
         final Runnable seam = onRefreshTaskDequeuedForTesting;
+        if (seam != null) {
+            seam.run();
+        }
+    }
+
+    private void runRunningRefreshFloorPublishedSeamForTesting() {
+        final Runnable seam = onRunningRefreshFloorPublishedForTesting;
         if (seam != null) {
             seam.run();
         }
@@ -5294,9 +5376,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         public long naturalStep;
         // Snapped REPLACE_RANGE.lo computed by findRefreshIntervals, staged for
         // publish via MatViewState.setLastRefreshFrozenBoundaryFloor only after
-        // the REPLACE_RANGE commit actually lands. Publishing pre-commit would
-        // leave the validator clamped to a floor that no REPLACE_RANGE covers if
-        // the refresh aborts mid-flight.
+        // the REPLACE_RANGE commit actually lands. Publishing it as the committed
+        // floor pre-commit would leave the validator clamped to a floor that no
+        // REPLACE_RANGE covers if the refresh aborts mid-flight; the running
+        // refresh floor carries it only while the refresh holds the latch.
         public long pendingFrozenBoundaryFloor = Numbers.LONG_NULL;
         public int pendingFrozenBoundaryLimitHoursOrMonths;
         public long periodHi = Numbers.LONG_NULL;

@@ -5,6 +5,7 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.file.AppendableBlock;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.wal.WalWriter;
@@ -12,6 +13,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -27,7 +29,9 @@ import org.junit.runners.Parameterized;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 
@@ -43,6 +47,76 @@ public class MatViewStateTest extends AbstractCairoTest {
     public static Collection<Object[]> testParams() {
         return Arrays.asList(new Object[][]{
                 {TestTimestampType.MICRO}, {TestTimestampType.NANO}
+        });
+    }
+
+    @Test
+    public void testAcceptedBackfillFrontierConcurrentAdvance() throws Exception {
+        // Commit threads raise the accepted-backfill frontier at once: the CAS max keeps the highest anchor any of them
+        // recorded, whichever thread wins each round.
+        final MatViewState state = new MatViewState(new MatViewDefinition(), null);
+        final int threadCount = 4;
+        final int advanceCount = 100_000;
+        final CyclicBarrier start = new CyclicBarrier(threadCount);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final ObjList<Thread> threads = new ObjList<>();
+        for (int t = 0; t < threadCount; t++) {
+            final int threadId = t;
+            final Thread thread = new Thread(() -> {
+                try {
+                    start.await();
+                    // interleaved, ascending anchors: the threads keep overtaking each other
+                    for (int i = 0; i < advanceCount; i++) {
+                        state.advanceAcceptedBackfillFrontier((long) i * threadCount + threadId);
+                    }
+                } catch (Throwable th) {
+                    failure.compareAndSet(null, th);
+                }
+            });
+            threads.add(thread);
+            thread.start();
+        }
+        for (int t = 0; t < threadCount; t++) {
+            threads.getQuick(t).join();
+        }
+        assertNull(failure.get());
+        assertEquals((long) advanceCount * threadCount - 1, state.getAcceptedBackfillFrontier());
+    }
+
+    @Test
+    public void testAcceptedBackfillFrontierIsMonotonic() throws Exception {
+        // The commit-time check raises the accepted-backfill frontier as a CAS max that a lower anchor never lowers.
+        // It lives in memory only: a state loaded from a state file that holds a backfill frontier starts without it.
+        assertMemoryLeak(() -> {
+            final MatViewState state = new MatViewState(new MatViewDefinition(), null);
+            assertEquals(Long.MIN_VALUE, state.getAcceptedBackfillFrontier());
+            state.advanceAcceptedBackfillFrontier(5);
+            assertEquals(5, state.getAcceptedBackfillFrontier());
+            state.advanceAcceptedBackfillFrontier(3);
+            assertEquals(5, state.getAcceptedBackfillFrontier());
+            state.advanceAcceptedBackfillFrontier(7);
+            assertEquals(7, state.getAcceptedBackfillFrontier());
+            // the persisted backfill frontier is a separate value
+            assertEquals(Long.MIN_VALUE, state.getBackfillFrontier());
+
+            execute("create table base_tok (ts timestamp) timestamp(ts) partition by DAY WAL");
+            final TableToken token = engine.verifyTableName("base_tok");
+            try (Path path = new Path(); BlockFileWriter writer = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())) {
+                path.of(configuration.getDbRoot()).concat("mv_state_with_frontier").$();
+                configuration.getFilesFacade().touch(path.$());
+                writer.of(path.$());
+                MatViewState.append(1_000L, 7L, false, null, Numbers.LONG_NULL, null, -1, 1_234L, 1_000L, 1, writer);
+                final MatViewStateReader stateReader = new MatViewStateReader();
+                try (BlockFileReader reader = new BlockFileReader(configuration)) {
+                    reader.of(path.$());
+                    stateReader.of(reader, token);
+                }
+                final MatViewState loaded = new MatViewState(new MatViewDefinition(), null);
+                loaded.initFromReader(stateReader);
+                assertEquals(1_234L, loaded.getBackfillFrontier());
+                assertEquals(Long.MIN_VALUE, loaded.getAcceptedBackfillFrontier());
+                assertEquals(Numbers.LONG_NULL, loaded.getRunningRefreshFrozenBoundaryFloor());
+            }
         });
     }
 
@@ -206,6 +280,27 @@ public class MatViewStateTest extends AbstractCairoTest {
                 assertState(tableToken, lastMatViewTxn, lastMatViewTxn, false, null, lastPeriodHi, null, -1);
             }
         });
+    }
+
+    @Test
+    public void testRunningRefreshFloorLifetime() {
+        // A refresh publishes its floor under the latch, and the release of the latch clears it, whoever holds it.
+        final MatViewState state = new MatViewState(new MatViewDefinition(), null);
+        assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+        assertTrue(state.tryLock());
+        state.setRunningRefreshFrozenBoundaryFloor(42);
+        assertEquals(42, state.getRunningRefreshFrozenBoundaryFloor());
+        state.unlock();
+        assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+        // only the latch holder publishes
+        boolean isRefused = false;
+        try {
+            state.setRunningRefreshFrozenBoundaryFloor(42);
+        } catch (AssertionError expected) {
+            isRefused = true;
+        }
+        assertTrue("expected the latch assertion", isRefused);
+        assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
     }
 
     @Test

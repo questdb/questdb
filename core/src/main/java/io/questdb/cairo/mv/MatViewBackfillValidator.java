@@ -44,6 +44,7 @@ import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Enforces the bucket-whole rule on direct user writes into a materialized view.
@@ -52,13 +53,26 @@ import org.jetbrains.annotations.Nullable;
  * ends at-or-before the effective frozen-zone boundary's bucket floor. The
  * effective floor is the minimum of: (1) what this commit's own snapshot of
  * {@code min(max(base_ts), wallClock) - LIMIT}, snapped through the sampler,
- * produces, and (2) the snapped REPLACE_RANGE.lo the most recent refresh tick
- * published via {@link MatViewState#setLastRefreshFrozenBoundaryFloor(long, int)}.
- * Taking the minimum keeps the accepted ceiling strictly below the lo of any
- * in-flight refresh's REPLACE_RANGE coverage even when ALTER SET REFRESH LIMIT
- * changes LIMIT between refresh publish and the user commit, because the
- * published value is the floor refresh actually wipes -- not the anchor it
- * derived it from.
+ * produces, (2) the snapped REPLACE_RANGE.lo the most recent refresh tick
+ * published via {@link MatViewState#setLastRefreshFrozenBoundaryFloor(long, int)},
+ * which holds even when ALTER SET REFRESH LIMIT changes LIMIT between that refresh
+ * and the user commit, because it is the floor refresh actually wipes -- not the
+ * anchor it derived it from, and (3) the floor of the refresh that holds the view's
+ * latch, which it publishes via
+ * {@link MatViewState#setRunningRefreshFrozenBoundaryFloor(long)} before it reads the
+ * accepted backfills.
+ * <p>
+ * {@link #validate} records an accepted backfill in the view's accepted-backfill
+ * frontier ({@link MatViewState#advanceAcceptedBackfillFrontier(long)}) before the
+ * commit is sequenced, and refreshes fold that frontier into their boundary. A
+ * refresh publishes its floor before it reads the frontier, and the check reads the
+ * floor again after it records the frontier: either the refresh folds the backfill
+ * and keeps its bucket frozen, or the check sees the refresh's floor and refuses a row
+ * above it. Neither side depends on where the anchor moves, so neither a base
+ * partition drop, a TRUNCATE, a clock step back or a base reader failure before the
+ * backfill applies, nor base rows that arrive while a refresh runs, lets a refresh
+ * replace an accepted backfill. The boot load seeds the frontier from the view's
+ * unapplied WAL; once the backfill applies, the persisted backfill frontier covers it.
  * <p>
  * Refresh-job writes carry {@link WalTxnType#MAT_VIEW_DATA} or
  * {@link WalTxnType#DATA} with {@link WalUtils#WAL_DEDUP_MODE_REPLACE_RANGE} and
@@ -94,6 +108,8 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
     // cached sampler stays valid for the writer's lifetime.
     private TimestampSampler cachedSampler;
     private boolean isBaseCacheValid;
+    @TestOnly
+    private volatile Runnable onBackfillCheckedForTesting;
 
     public MatViewBackfillValidator(CairoEngine engine, TableToken matViewToken) {
         assert matViewToken.isMatView();
@@ -111,9 +127,10 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
      * reconstructed.
      * <p>
      * When a cutoff is returned, it matches the validator's commit-time check:
-     * {@code min(own anchor, published anchor) - LIMIT}, snapped to the
-     * sampler's bucket floor. {@code state} carries the published anchor when
-     * the engine has the view in memory; when {@code state} is null (transient
+     * the smallest of {@code min(max(base_ts), now) - LIMIT} snapped to the
+     * sampler's bucket floor, the floor the last refresh committed and the floor
+     * of the refresh that holds the latch. {@code state} carries the refresh floors
+     * when the engine has the view in memory; when {@code state} is null (transient
      * race with create/drop) the helper falls back to its own snapshot.
      * <p>
      * Allocates a sampler per call and opens the base reader once per call.
@@ -365,8 +382,78 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         return boundary > anchor ? Long.MIN_VALUE : boundary;
     }
 
+    /**
+     * Minimal backfill-frontier anchor that keeps a backfill whose sample-by bucket ends at
+     * {@code bucketEnd} frozen: the smallest {@code A} for which
+     * {@code boundaryFromAnchor(driver, A, limit) >= bucketEnd}. The refresh job folds the frontiers
+     * into its boundary anchor, so recording this guarantees the refresh boundary floor stays
+     * at-or-above {@code bucketEnd} and the bucket is never recomputed. Saturates to
+     * {@link Long#MAX_VALUE} on overflow (an absurd multi-century limit), which the refresh job's own
+     * {@code boundaryFromAnchor} then treats as the whole view frozen -- the conservative direction.
+     * <p>
+     * For an hours limit the inverse is exact ({@code fromHours} is linear). For a MONTHS limit it is
+     * not: {@code addMonths} clamps day-of-month, so {@code addMonths(addMonths(bucketEnd,+L),-L)} can
+     * land strictly below {@code bucketEnd} at a month-end bucket (e.g. Jul-31 +2 -> Sep-30, then -2
+     * -> Jul-30). A naive anchor would let the refresh boundary retreat below the frozen bucket and a
+     * REPLACE_RANGE would wipe the backfill. We therefore advance the months anchor by whole days
+     * until its inverse no longer underflows; the clamp deficit is under one month so it converges in
+     * a few steps, and the small overshoot only freezes a little extra (the conservative direction).
+     */
+    public static long safeBackfillAnchor(TimestampDriver driver, long bucketEnd, int limitHoursOrMonths) {
+        if (limitHoursOrMonths > 0) {
+            final long anchor = bucketEnd + driver.fromHours(limitHoursOrMonths);
+            // anchor must be >= bucketEnd (we add a positive limit); a smaller value means the
+            // arithmetic overflowed -- saturate so we never record a wrapped (too-low) frontier.
+            return anchor < bucketEnd ? Long.MAX_VALUE : anchor;
+        }
+        long anchor = driver.addMonths(bucketEnd, -limitHoursOrMonths);
+        if (anchor < bucketEnd) {
+            return Long.MAX_VALUE; // overflow (absurd multi-century limit) -> whole view frozen
+        }
+        final long oneDay = driver.fromHours(24);
+        // 62 days bounds any single-month day-of-month clamp deficit with margin. Fail safe: never
+        // return an anchor whose boundary still underflows bucketEnd (that would under-protect the
+        // accepted bucket) and never overflow the day-bump -- saturate to Long.MAX_VALUE (whole view
+        // frozen, conservative) instead. In practice the deficit is resolved in a single step and the
+        // anchor is far from overflow; this is defence-in-depth against a future change to the loop.
+        for (int i = 0; i < 62; i++) {
+            if (boundaryFromAnchor(driver, anchor, limitHoursOrMonths) >= bucketEnd) {
+                return anchor;
+            }
+            if (Long.MAX_VALUE - anchor < oneDay) {
+                return Long.MAX_VALUE;
+            }
+            anchor += oneDay;
+        }
+        return boundaryFromAnchor(driver, anchor, limitHoursOrMonths) >= bucketEnd ? anchor : Long.MAX_VALUE;
+    }
+
+    /**
+     * Checks user rows as {@link #validate} does, against the own, the committed and the running
+     * refresh floors, and records nothing: an ingestion protocol checks a request's rows before any
+     * table of the request commits, and the rows that commit then pass {@link #validate}, which
+     * records them. A request refused after this check leaves no accepted-backfill frontier behind.
+     */
+    @Override
+    public void precheck(byte txnType, byte dedupMode, long txnMinTs, long txnMaxTs) {
+        checkBackfill(txnType, dedupMode, txnMaxTs, false);
+    }
+
+    /**
+     * Test seam: runs once in {@link #validate}, after the backfill passed the check against the
+     * floors and before the check records it. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnBackfillCheckedForTesting(Runnable onBackfillCheckedForTesting) {
+        this.onBackfillCheckedForTesting = onBackfillCheckedForTesting;
+    }
+
     @Override
     public void validate(byte txnType, byte dedupMode, long txnMinTs, long txnMaxTs) {
+        checkBackfill(txnType, dedupMode, txnMaxTs, true);
+    }
+
+    private void checkBackfill(byte txnType, byte dedupMode, long txnMaxTs, boolean isRecordingAcceptance) {
         // Refresh-job writes carry MAT_VIEW_DATA OR DATA+REPLACE_RANGE and are
         // exempt from the bucket-whole rule by definition (the refresh job owns
         // the managed zone). Only the user-INSERT flavour -- DATA + default dedup
@@ -424,35 +511,41 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         final long maxRowBucketEnd = cachedSampler.nextTimestamp(maxRowBucketFloor);
 
         if (maxRowBucketEnd > boundaryBucketFloor) {
-            throw CairoException.schemaMismatch()
-                    .put("backfill row falls in or past the managed zone of materialized view [view=")
-                    .put(matViewToken.getTableName())
-                    .put(", maxRowTs=").ts(driver, txnMaxTs)
-                    .put(", rowBucket=[").ts(driver, maxRowBucketFloor)
-                    .put(", ").ts(driver, maxRowBucketEnd)
-                    .put("), boundaryBucketFloor=").ts(driver, boundaryBucketFloor)
-                    .put("]; backfill bucket end must be at-or-before the boundary bucket floor");
+            throw managedZoneRefusal(driver, txnMaxTs, maxRowBucketFloor, maxRowBucketEnd, boundaryBucketFloor);
+        }
+        if (!isRecordingAcceptance) {
+            return;
         }
 
-        // Accepted: this backfill sits in the frozen zone. The backfill-frontier high-water
-        // mark that pins the refresh boundary at-or-above this row is NOT advanced here:
-        // this is a pre-commit hook (see WalPreCommitValidator), so the txn is not yet
-        // durably sealed. Advancing a monotonic, no-rollback CAS-max before the seal would
-        // leave the frontier (and the refresh boundary it pins) permanently over-advanced if
-        // the commit later fails or is never applied. The frontier is instead advanced on the
-        // WAL apply path (ApplyWal2TableJob.reconstructBackfillFrontier), after the data is
-        // committed -- the single, durability-ordered advance point that also covers crash
-        // replay and replicas (the validator does not run on either).
+        final Runnable onBackfillChecked = onBackfillCheckedForTesting;
+        if (onBackfillChecked != null) {
+            onBackfillCheckedForTesting = null;
+            onBackfillChecked.run();
+        }
+
+        // Accepted: this backfill sits in the frozen zone. Record it in the accepted-backfill frontier before the
+        // commit is sequenced, then read the running refresh floor again. A refresh under REFRESH LIMIT publishes its
+        // floor before it reads this frontier (MatViewRefreshJob.findRefreshIntervals), so either the refresh reads the
+        // record and keeps this row's bucket frozen, or this read sees its floor and refuses a row above it. A read
+        // before the record would let a refresh publish and read the frontier in between, and replace the row. The
+        // frontier is in memory only and never lowered: a commit that fails after this keeps the view frozen up to this
+        // row's bucket end until a restart. The persisted backfill frontier still advances only on the WAL apply path
+        // (ApplyWal2TableJob.reconstructBackfillFrontier), after the data is committed, so a failed commit never pins
+        // it, and that path also covers crash replay and replicas (the validator does not run on either).
+        state.advanceAcceptedBackfillFrontier(safeBackfillAnchor(driver, maxRowBucketEnd, def.getRefreshLimitHoursOrMonths()));
+        final long runningRefreshFloor = state.getRunningRefreshFrozenBoundaryFloor();
+        if (runningRefreshFloor != Numbers.LONG_NULL && maxRowBucketEnd > runningRefreshFloor) {
+            throw managedZoneRefusal(driver, txnMaxTs, maxRowBucketFloor, maxRowBucketEnd, runningRefreshFloor);
+        }
     }
 
     /**
-     * Snap the effective boundary floor -- the smaller of the validator's own
-     * snapshot floor and the floor the last refresh tick published -- through
-     * the sampler. Coordinating with refresh's published floor is what makes
-     * the validator safe under an in-flight refresh and under ALTER SET REFRESH
-     * LIMIT: refresh's REPLACE_RANGE.lo is the published floor itself, so
-     * accepted buckets sitting strictly below it are never overlapped, no
-     * matter what LIMIT the validator subsequently sees.
+     * Snap the effective boundary floor -- the smallest of the validator's own
+     * snapshot floor, the floor the last refresh tick committed and the floor of
+     * the refresh that holds the latch -- through the sampler. A refresh replaces
+     * nothing below its floor, and the floor does not move with ALTER SET REFRESH
+     * LIMIT, so accepted buckets at or below the refresh floors are never
+     * overlapped by those refreshes, no matter what LIMIT the validator sees.
      */
     private static long computeBoundaryBucketFloor(
             CairoEngine engine,
@@ -472,14 +565,18 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         final long now = driver.getTicks();
         final long ownAnchor = ownMaxBaseTs == Long.MIN_VALUE ? now : Math.min(ownMaxBaseTs, now);
         final long ownRawBoundary = boundaryFromAnchor(driver, ownAnchor, limitHoursOrMonths);
-        final long ownFloor = sampler.round(ownRawBoundary);
+        long floor = sampler.round(ownRawBoundary);
         if (state != null) {
             final long publishedFloor = state.getLastRefreshFrozenBoundaryFloor();
             if (publishedFloor != Numbers.LONG_NULL) {
-                return Math.min(ownFloor, publishedFloor);
+                floor = Math.min(floor, publishedFloor);
+            }
+            final long runningRefreshFloor = state.getRunningRefreshFrozenBoundaryFloor();
+            if (runningRefreshFloor != Numbers.LONG_NULL) {
+                floor = Math.min(floor, runningRefreshFloor);
             }
         }
-        return ownFloor;
+        return floor;
     }
 
     /**
@@ -536,6 +633,23 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         cachedBaseTxn = -1;
         cachedMaxBaseTs = Long.MIN_VALUE;
         isBaseCacheValid = false;
+    }
+
+    private CairoException managedZoneRefusal(
+            TimestampDriver driver,
+            long maxRowTs,
+            long maxRowBucketFloor,
+            long maxRowBucketEnd,
+            long boundaryBucketFloor
+    ) {
+        return CairoException.schemaMismatch()
+                .put("backfill row falls in or past the managed zone of materialized view [view=")
+                .put(matViewToken.getTableName())
+                .put(", maxRowTs=").ts(driver, maxRowTs)
+                .put(", rowBucket=[").ts(driver, maxRowBucketFloor)
+                .put(", ").ts(driver, maxRowBucketEnd)
+                .put("), boundaryBucketFloor=").ts(driver, boundaryBucketFloor)
+                .put("]; backfill bucket end must be at-or-before the boundary bucket floor");
     }
 
     private static void logBaseReaderFallback(TableToken viewToken, TableToken baseToken, Throwable cause) {

@@ -1545,61 +1545,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     }
 
     /**
-     * Minimal backfill-frontier anchor that keeps a backfill whose sample-by bucket ends at
-     * {@code bucketEnd} frozen: the smallest {@code A} for which
-     * {@code boundaryFromAnchor(driver, A, limit) >= bucketEnd}. The refresh job folds the frontier
-     * into its boundary anchor, so recording this guarantees the refresh boundary floor stays
-     * at-or-above {@code bucketEnd} and the bucket is never recomputed. Saturates to
-     * {@link Long#MAX_VALUE} on overflow (an absurd multi-century limit), which the refresh job's own
-     * {@code boundaryFromAnchor} then treats as the whole view frozen -- the conservative direction.
-     * <p>
-     * For an hours limit the inverse is exact ({@code fromHours} is linear). For a MONTHS limit it is
-     * not: {@code addMonths} clamps day-of-month, so {@code addMonths(addMonths(bucketEnd,+L),-L)} can
-     * land strictly below {@code bucketEnd} at a month-end bucket (e.g. Jul-31 +2 -> Sep-30, then -2
-     * -> Jul-30). A naive anchor would let the refresh boundary retreat below the frozen bucket and a
-     * REPLACE_RANGE would wipe the backfill. We therefore advance the months anchor by whole days
-     * until its inverse no longer underflows; the clamp deficit is under one month so it converges in
-     * a few steps, and the small overshoot only freezes a little extra (the conservative direction).
-     */
-    private static long safeBackfillAnchor(TimestampDriver driver, long bucketEnd, int limitHoursOrMonths) {
-        if (limitHoursOrMonths > 0) {
-            final long anchor = bucketEnd + driver.fromHours(limitHoursOrMonths);
-            // anchor must be >= bucketEnd (we add a positive limit); a smaller value means the
-            // arithmetic overflowed -- saturate so we never record a wrapped (too-low) frontier.
-            return anchor < bucketEnd ? Long.MAX_VALUE : anchor;
-        }
-        long anchor = driver.addMonths(bucketEnd, -limitHoursOrMonths);
-        if (anchor < bucketEnd) {
-            return Long.MAX_VALUE; // overflow (absurd multi-century limit) -> whole view frozen
-        }
-        final long oneDay = driver.fromHours(24);
-        // 62 days bounds any single-month day-of-month clamp deficit with margin. Fail safe: never
-        // return an anchor whose boundary still underflows bucketEnd (that would under-protect the
-        // accepted bucket) and never overflow the day-bump -- saturate to Long.MAX_VALUE (whole view
-        // frozen, conservative) instead. In practice the deficit is resolved in a single step and the
-        // anchor is far from overflow; this is defence-in-depth against a future change to the loop.
-        for (int i = 0; i < 62; i++) {
-            if (MatViewBackfillValidator.boundaryFromAnchor(driver, anchor, limitHoursOrMonths) >= bucketEnd) {
-                return anchor;
-            }
-            if (Long.MAX_VALUE - anchor < oneDay) {
-                return Long.MAX_VALUE;
-            }
-            anchor += oneDay;
-        }
-        return MatViewBackfillValidator.boundaryFromAnchor(driver, anchor, limitHoursOrMonths) >= bucketEnd ? anchor : Long.MAX_VALUE;
-    }
-
-    /**
      * Advances the in-memory backfill frontier of {@code viewToken} from the user-backfill txns in
      * {@code [fromSeqTxn, toSeqTxn]} just applied. Gated identically to
      * {@link MatViewBackfillValidator#validate} -- only generic {@link WalTxnType#DATA} with the
      * default dedup mode (user INSERT, ILP, QWP and HTTP /imp) is considered; refresh writes (MAT_VIEW_DATA, or
      * DATA + REPLACE_RANGE) are skipped. No-op when the view has no {@code REFRESH LIMIT} or the
-     * wall-clock escape-hatch is on. This is the single advance point for the frontier (the
-     * commit-time validator does not advance it -- see {@link MatViewBackfillValidator#validate}),
-     * so it runs uniformly for local commits, crash replay, and replicas. CAS-max, so repeated
-     * calls over an overlapping txn range are idempotent.
+     * wall-clock escape-hatch is on. This is the single advance point for the persisted frontier (the
+     * commit-time validator raises the in-memory accepted-backfill frontier instead -- see
+     * {@link MatViewBackfillValidator#validate}), so it runs uniformly for local commits, crash replay,
+     * and replicas. CAS-max, so repeated calls over an overlapping txn range are idempotent.
      */
     private void reconstructBackfillFrontier(TableToken viewToken, WalTxnDetails txnDetails, long fromSeqTxn, long toSeqTxn) {
         final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
@@ -1633,7 +1587,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 }
             }
             final long bucketEnd = sampler.nextTimestamp(sampler.round(maxTs));
-            state.advanceBackfillFrontier(safeBackfillAnchor(driver, bucketEnd, limit));
+            state.advanceBackfillFrontier(MatViewBackfillValidator.safeBackfillAnchor(driver, bucketEnd, limit));
         }
     }
 

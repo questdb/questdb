@@ -30,6 +30,9 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -42,6 +45,7 @@ import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.griffin.SqlParser;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Numbers;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
@@ -56,7 +60,11 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -64,6 +72,8 @@ import java.util.concurrent.TimeUnit;
 import static io.questdb.test.AbstractCairoTest.parseFloorPartialTimestamp;
 
 public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
+    // the budget of the band fuzz, 100 steps per round, shared with MatViewBackfillProtectionFuzzTest
+    private static final String BACKFILL_FUZZ_ROUNDS_PROPERTY = "questdb.fuzz.matview.backfill.rounds";
     private static final long HOUR_MICROS = 3_600_000_000L;
     private static final Log LOG = LogFactory.getLog(ServerMainMatViewBackfillTest.class);
 
@@ -154,6 +164,161 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     }
                 }
                 Assert.assertTrue("not all frozen backfills survived concurrent refresh", survived);
+            }
+        });
+    }
+
+    @Test
+    public void testConcurrentBackfillBandAndRefreshFuzz() throws Exception {
+        // Band mode of the concurrency fuzz above: backfills land around backfill_max_ts, from three buckets below its
+        // floor to three above, each with a symbol of its own, while the worker pool runs IMMEDIATE refreshes under
+        // REFRESH LIMIT. The view is DEFERRED and gets its limit before its first refresh, which the first base commit
+        // of the loop starts while the backfills go on, so no refresh without a limit races the ALTER. The loop moves
+        // base ingestion across buckets, writes base rows into the band, so that refreshes replace its buckets, runs
+        // REFRESH FULL, drops the newest base partition now and then, which moves the boundary's anchor back, and
+        // changes the limit among 1, 2 and 3 hours: the first refresh under a limit has no floor committed under it,
+        // and the running refresh floor and the accepted-backfill frontier keep the backfills it would replace.
+        // Oracle: every accepted backfill is in the view exactly once at its timestamp, no refused one is, and every
+        // refusal is the managed-zone refusal. An ALTER that extends the limit recomputes the newly managed zone and
+        // may overwrite the backfills accepted under a shorter limit, as documented, so those count at most once; a
+        // backfill accepted under the new limit or a longer one keeps its bucket frozen under it.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final int steps = 100 * Integer.getInteger(BACKFILL_FUZZ_ROUNDS_PROPERTY, 3);
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute("create table base_price (sym symbol, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
+                // base rows an hour apart, far behind the wall clock, so that max(base_ts) is the anchor and each
+                // forward row moves the boundary a bucket on
+                long baseTs = (System.currentTimeMillis() * 1000L / HOUR_MICROS - 400) * HOUR_MICROS;
+                serverMain.execute("insert into base_price select 'a', 1.0, (" + baseTs + " + x * " + HOUR_MICROS + ")::timestamp from long_sequence(30)");
+                serverMain.awaitTxn("base_price", 1);
+                baseTs += 31 * HOUR_MICROS;
+                serverMain.execute("create materialized view price_1h refresh immediate deferred as " +
+                        "select sym, last(price) price, ts from base_price sample by 1h");
+                setRefreshLimit(serverMain, engine, "price_1h", true);
+                final MatViewState viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+                int limitHours = 1;
+
+                final Map<String, Long> accepted = new HashMap<>();
+                // the limit each backfill was accepted under
+                final Map<String, Integer> acceptedLimitHours = new HashMap<>();
+                // accepted under a shorter limit than a later ALTER set
+                final Set<String> mayBeOverwritten = new HashSet<>();
+                int refusedCount = 0;
+                int acceptedAtFloorCount = 0;
+                int refusedBelowFloorCount = 0;
+                int runningFloorSeenCount = 0;
+                int partitionDropCount = 0;
+                int bandBaseRowCount = 0;
+                int fullRefreshCount = 0;
+                int limitChangeCount = 0;
+                for (int i = 0; i < steps; i++) {
+                    final int op = rnd.nextInt(16);
+                    if (op < 4) {
+                        serverMain.execute("insert into base_price values('a', " + i + ", " + (baseTs + rnd.nextInt(60) * 60_000_000L) + "::timestamp)");
+                        baseTs += HOUR_MICROS;
+                    } else if (op == 4) {
+                        // the newest partition goes, max(base_ts) moves back by up to a day
+                        final String newestDay = Micros.toUSecString(baseTs - HOUR_MICROS).substring(0, 10);
+                        try {
+                            serverMain.execute("alter table base_price drop partition list '" + newestDay + "'");
+                            partitionDropCount++;
+                        } catch (CairoException | AssertionError e) {
+                            // the base holds that day only, or the drop raced the WAL apply: the next one goes
+                            LOG.info().$("partition drop skipped [day=").$(newestDay).$(", msg=").$(e.getMessage()).I$();
+                        }
+                    } else if (op == 5) {
+                        // a base row in the band: the refresh of its commit replaces its bucket when it is managed
+                        final long bandTs = readBackfillMaxTs(serverMain) + (rnd.nextInt(7) - 3) * HOUR_MICROS - (1 + rnd.nextInt(59)) * 60_000_000L;
+                        serverMain.execute("insert into base_price values('a', " + i + ", " + bandTs + "::timestamp)");
+                        bandBaseRowCount++;
+                    } else if (op == 6) {
+                        serverMain.execute("refresh materialized view price_1h full");
+                        fullRefreshCount++;
+                    } else if (op == 7) {
+                        final int newLimitHours = 1 + rnd.nextInt(3);
+                        if (newLimitHours != limitHours) {
+                            for (Map.Entry<String, Integer> e : acceptedLimitHours.entrySet()) {
+                                if (e.getValue() < newLimitHours) {
+                                    mayBeOverwritten.add(e.getKey());
+                                }
+                            }
+                            serverMain.execute("alter materialized view price_1h set refresh limit " + newLimitHours + " hours");
+                            final long deadline = System.currentTimeMillis() + 60_000;
+                            while (viewState.getViewDefinition().getRefreshLimitHoursOrMonths() != newLimitHours) {
+                                Assert.assertTrue("SET REFRESH LIMIT did not apply in time", System.currentTimeMillis() < deadline);
+                                Os.sleep(1);
+                            }
+                            limitHours = newLimitHours;
+                            limitChangeCount++;
+                        }
+                    }
+                    if (viewState.getRunningRefreshFrozenBoundaryFloor() != Numbers.LONG_NULL) {
+                        runningFloorSeenCount++;
+                    }
+                    final long floor = readBackfillMaxTs(serverMain);
+                    final int bucketOffset = rnd.nextInt(7) - 3;
+                    final long ts = floor + bucketOffset * HOUR_MICROS - (1 + rnd.nextInt(59)) * 60_000_000L;
+                    final String sym = "b" + i;
+                    try {
+                        serverMain.execute("insert into price_1h values('" + sym + "', 1.0, " + ts + "::timestamp)");
+                        accepted.put(sym, ts);
+                        acceptedLimitHours.put(sym, limitHours);
+                        if (bucketOffset == 0) {
+                            acceptedAtFloorCount++;
+                        }
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "backfill row falls in or past the managed zone of materialized view [view=price_1h");
+                        refusedCount++;
+                        if (bucketOffset <= 0) {
+                            // the floor moved down between the read and the check: a drop applied, or a refresh
+                            // published its running floor
+                            refusedBelowFloorCount++;
+                        }
+                    }
+                }
+                LOG.info().$("band backfills [accepted=").$(accepted.size())
+                        .$(", acceptedAtFloor=").$(acceptedAtFloorCount)
+                        .$(", mayBeOverwritten=").$(mayBeOverwritten.size())
+                        .$(", refused=").$(refusedCount)
+                        .$(", refusedBelowReadFloor=").$(refusedBelowFloorCount)
+                        .$(", runningFloorSeen=").$(runningFloorSeenCount)
+                        .$(", partitionDrops=").$(partitionDropCount)
+                        .$(", bandBaseRows=").$(bandBaseRowCount)
+                        .$(", fullRefreshes=").$(fullRefreshCount)
+                        .$(", limitChanges=").$(limitChangeCount)
+                        .I$();
+                // rows three buckets above the floor are always refused, rows three below it accepted unless a drop
+                // moved the floor a day back in between
+                Assert.assertTrue(refusedCount > 0);
+                Assert.assertFalse(accepted.isEmpty());
+
+                awaitRefreshed(engine, "price_1h", seqTxn(engine, "base_price"), true);
+                final Map<String, Integer> counts = new HashMap<>();
+                try (
+                        RecordCursorFactory factory = engine.select("select sym, ts from price_1h where sym != 'a'", serverMain.getSqlExecutionContext());
+                        RecordCursor cursor = factory.getCursor(serverMain.getSqlExecutionContext())
+                ) {
+                    final Record record = cursor.getRecord();
+                    while (cursor.hasNext()) {
+                        final String sym = record.getSymA(0).toString();
+                        final Long acceptedTs = accepted.get(sym);
+                        Assert.assertNotNull("a refused backfill is in the view: " + sym, acceptedTs);
+                        Assert.assertEquals("backfill " + sym, (long) acceptedTs, record.getTimestamp(1));
+                        counts.merge(sym, 1, Integer::sum);
+                    }
+                }
+                for (Map.Entry<String, Long> e : accepted.entrySet()) {
+                    final int count = counts.getOrDefault(e.getKey(), 0);
+                    if (mayBeOverwritten.contains(e.getKey())) {
+                        Assert.assertTrue("backfill " + e.getKey() + " twice", count <= 1);
+                    } else {
+                        Assert.assertEquals("accepted backfill lost or duplicated: " + e.getKey() + " at " + Micros.toUSecString(e.getValue()), 1, count);
+                    }
+                }
             }
         });
     }
@@ -878,6 +1043,27 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         } catch (PSQLException e) {
             Assert.assertNotNull(e.getServerErrorMessage());
             TestUtils.assertEquals("cannot modify materialized view [view=price_1h]", e.getServerErrorMessage().getMessage());
+        }
+    }
+
+    // materialized_views() leaves a view out while the view's first refresh creates its state file, so the read waits
+    // for the view's row
+    private static long readBackfillMaxTs(TestServerMain serverMain) throws Exception {
+        final long deadline = System.currentTimeMillis() + 60_000;
+        while (true) {
+            try (
+                    RecordCursorFactory factory = serverMain.getEngine().select(
+                            "select backfill_max_ts from materialized_views() where view_name = 'price_1h'",
+                            serverMain.getSqlExecutionContext()
+                    );
+                    RecordCursor cursor = factory.getCursor(serverMain.getSqlExecutionContext())
+            ) {
+                if (cursor.hasNext()) {
+                    return cursor.getRecord().getTimestamp(0);
+                }
+            }
+            Assert.assertTrue("materialized_views() does not list price_1h", System.currentTimeMillis() < deadline);
+            Os.sleep(1);
         }
     }
 

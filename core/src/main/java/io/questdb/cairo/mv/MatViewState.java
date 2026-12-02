@@ -112,18 +112,27 @@ public class MatViewState implements QuietCloseable {
     // refresh may have just armed. See clearRefreshRetry(long).
     private static final AtomicLongFieldUpdater<MatViewState> REFRESH_RETRY_AFTER_UPDATER =
             AtomicLongFieldUpdater.newUpdater(MatViewState.class, "refreshRetryAfterMicros");
-    // Backfill frontier high-water mark in the base table's timestamp driver units:
-    // the largest boundary anchor (min(max(base_ts), now)) any accepted user backfill was
-    // validated against. Advanced lock-free from WAL commit threads via
-    // advanceBackfillFrontier; read by MatViewRefreshJob, which folds it into the refresh
-    // boundary anchor so a retreating max(base_ts) cannot wipe an already-accepted
-    // backfill. Long.MIN_VALUE until the first backfill is accepted. Persisted to the
-    // _mv.s state file (block type MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE) by the
-    // apply path when a backfill advances it, and restored on restart via initFromReader.
+    // Accepted-backfill frontier in the base table's timestamp driver units: the highest
+    // MatViewBackfillValidator.safeBackfillAnchor(bucket end, LIMIT) of the user backfills that the
+    // commit-time check accepted, recorded before their transactions are sequenced, and of those the
+    // view's WAL held unapplied when the node booted (CairoEngine.loadMatViewUnappliedWal).
+    // MatViewRefreshJob folds it into the refresh boundary as it folds backfillFrontier, which
+    // covers a backfill only once it applies, so an anchor that moves back before then (a base
+    // partition drop, a clock step back) cannot pull the boundary over an accepted row.
+    // Long.MIN_VALUE until a backfill is accepted. Never lowered and never persisted: a commit that
+    // fails after the check keeps the view frozen up to that row's bucket end until a restart.
+    private final AtomicLong acceptedBackfillFrontier = new AtomicLong(Long.MIN_VALUE);
+    // Backfill frontier high-water mark in the base table's timestamp driver units: the highest
+    // MatViewBackfillValidator.safeBackfillAnchor(bucket end, LIMIT) of the user backfills that the
+    // view's WAL applied. Advanced lock-free by the WAL apply job via advanceBackfillFrontier; read by
+    // MatViewRefreshJob, which folds it into the refresh boundary anchor so a retreating
+    // max(base_ts) cannot wipe an applied backfill. Long.MIN_VALUE until the first backfill applies.
+    // Persisted to the _mv.s state file (block type MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE) by
+    // the apply path when a backfill advances it, and restored on restart via initFromReader.
     // Persistence is required because max(view_ts) cannot protect a pre-first-refresh
     // backfill (the backfilled row IS the view's max), so without it a restart in the
     // bootstrap window would let a retreating max(base_ts) pull the boundary back over an
-    // already-accepted backfill; see MatViewRefreshJob.findRefreshIntervals.
+    // already-applied backfill; see MatViewRefreshJob.findRefreshIntervals.
     private final AtomicLong backfillFrontier = new AtomicLong(Long.MIN_VALUE);
     // Used to avoid concurrent refresh runs.
     private final AtomicBoolean latch = new AtomicBoolean(false);
@@ -257,7 +266,9 @@ public class MatViewState implements QuietCloseable {
     // Snapped REPLACE_RANGE.lo (the bucket floor) that the most recent
     // REFRESH LIMIT-bounded refresh tick computed and committed to. The
     // backfill validator and materialized_views().backfill_max_ts read this
-    // so their accepted frozen zone never overlaps refresh's coverage. Stays
+    // so their accepted frozen zone never overlaps the coverage of a later
+    // refresh under the same LIMIT; runningRefreshFrozenBoundaryFloor covers
+    // the refresh that runs before this floor is committed. Stays
     // at LONG_NULL until the first refresh tick that runs under a non-zero
     // REFRESH LIMIT publishes a floor; from then on it advances monotonically
     // (modulo ALTER SET REFRESH LIMIT, which can move the floor in either
@@ -350,6 +361,13 @@ public class MatViewState implements QuietCloseable {
     // MatViewTimerJob is the only writer and SynchronizedJob serializes its ticks, so the
     // read-modify-write in addRegisteredTimers() needs no atomic.
     private volatile int registeredTimerCount;
+    // The frozen-zone boundary floor that the refresh holding this.latch staged for its commit, the
+    // value it publishes as lastRefreshFrozenBoundaryFloor once it commits, or LONG_NULL. A refresh
+    // under REFRESH LIMIT that can replace a bucket publishes it after its base snapshot and before
+    // it reads acceptedBackfillFrontier, and unlock() clears it. The backfill validator and
+    // materialized_views().backfill_max_ts cap their floor at it. Base table's timestamp driver
+    // units. Written under this.latch, read without it. Kept in memory only.
+    private volatile long runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
     private volatile MatViewDefinition viewDefinition;
 
     public MatViewState(
@@ -968,6 +986,14 @@ public class MatViewState implements QuietCloseable {
         return appliedDefinitionSeqTxn;
     }
 
+    /**
+     * The accepted-backfill frontier, see {@link #advanceAcceptedBackfillFrontier(long)}, or
+     * {@link Long#MIN_VALUE} before any backfill was accepted.
+     */
+    public long getAcceptedBackfillFrontier() {
+        return acceptedBackfillFrontier.get();
+    }
+
     public long getBackfillFrontier() {
         return backfillFrontier.get();
     }
@@ -978,6 +1004,15 @@ public class MatViewState implements QuietCloseable {
 
     public int getLastRefreshFrozenBoundaryLimitHoursOrMonths() {
         return lastRefreshFrozenBoundaryLimitHoursOrMonths;
+    }
+
+    /**
+     * The frozen-zone boundary floor of the refresh that holds the latch, see
+     * {@link #setRunningRefreshFrozenBoundaryFloor(long)}, or {@link Numbers#LONG_NULL} when no
+     * refresh under REFRESH LIMIT runs or the running one replaces no bucket.
+     */
+    public long getRunningRefreshFrozenBoundaryFloor() {
+        return runningRefreshFrozenBoundaryFloor;
     }
 
     /**
@@ -1910,6 +1945,17 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Publishes the frozen-zone boundary floor that the refresh holding the latch staged for its
+     * commit, or clears it with {@link Numbers#LONG_NULL}. The refresh deletes nothing below it, and
+     * the backfill validator and {@code materialized_views().backfill_max_ts} cap their floor at it
+     * until {@link #unlock()} clears it. The caller holds the latch.
+     */
+    public void setRunningRefreshFrozenBoundaryFloor(long floor) {
+        assert latch.get();
+        runningRefreshFrozenBoundaryFloor = floor;
+    }
+
+    /**
      * Records that the {@code _mv.s} state file now holds {@code frontier} as the persisted
      * backfill frontier. Called by the WAL apply path right after it (re)writes the state file.
      * Apply thread only.
@@ -1924,12 +1970,14 @@ public class MatViewState implements QuietCloseable {
      * ({@link io.questdb.cairo.wal.ApplyWal2TableJob#reconstructBackfillFrontier}) after a user
      * backfill txn has been committed, with the boundary anchor derived from the committed row
      * ({@code bucketEnd + LIMIT}). It is deliberately NOT advanced by the commit-time validator,
-     * which is a pre-commit hook: advancing before the txn is sealed could leave this no-rollback
-     * max permanently over-advanced if the commit fails. The refresh job folds this value into
-     * its boundary anchor (alongside {@code max(base_ts)} and {@code max(view_ts)}), so once a
-     * backfill has been accepted as frozen, a later {@code max(base_ts)} retreat (base partition
-     * drop / re-ingestion) cannot pull the boundary back over it -- the case {@code max(view_ts)}
-     * alone cannot cover because a backfilled row is older than the view's materialised frontier.
+     * which is a pre-commit hook: advancing this persisted, no-rollback max before the txn is
+     * sealed could leave it permanently over-advanced if the commit fails. The validator raises
+     * {@link #advanceAcceptedBackfillFrontier(long) the accepted-backfill frontier} instead, which
+     * is never persisted. The refresh job folds this value into its boundary anchor (alongside
+     * {@code max(base_ts)} and {@code max(view_ts)}), so once a backfill has applied, a later
+     * {@code max(base_ts)} retreat (base partition drop / re-ingestion) cannot pull the boundary
+     * back over it -- the case {@code max(view_ts)} alone cannot cover because a backfilled row is
+     * older than the view's materialised frontier.
      * <p>
      * Lock-free CAS max: the apply path advances it while the refresh job reads it concurrently.
      */
@@ -1937,6 +1985,25 @@ public class MatViewState implements QuietCloseable {
         long current;
         while (anchor > (current = backfillFrontier.get())) {
             if (backfillFrontier.compareAndSet(current, anchor)) {
+                break;
+            }
+        }
+    }
+
+    /**
+     * Raises the accepted-backfill frontier to {@code anchor} (a monotonic max; lower values are
+     * ignored): {@link MatViewBackfillValidator#safeBackfillAnchor} of the bucket end of a user
+     * backfill that the commit-time check accepted, before the commit is sequenced, or that the
+     * view's WAL held unapplied when the node booted. The refresh job folds it into its boundary as
+     * it folds {@link #getBackfillFrontier() the backfill frontier}, which covers the backfill only
+     * once it applies. Never lowered and never persisted.
+     * <p>
+     * Lock-free CAS max: commit threads raise it while the refresh job reads it concurrently.
+     */
+    public void advanceAcceptedBackfillFrontier(long anchor) {
+        long current;
+        while (anchor > (current = acceptedBackfillFrontier.get())) {
+            if (acceptedBackfillFrontier.compareAndSet(current, anchor)) {
                 break;
             }
         }
@@ -2211,6 +2278,9 @@ public class MatViewState implements QuietCloseable {
             onBeforeUnlockForTesting = null;
             onBeforeUnlock.run();
         }
+        // The refresh that published the floor ends with this release, whether it committed, deferred or failed. Clear
+        // the floor before the latch frees, so that no later holder starts with it.
+        runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
         if (!latch.compareAndSet(true, false)) {
             throw new IllegalStateException("cannot unlock, not locked");
         }
