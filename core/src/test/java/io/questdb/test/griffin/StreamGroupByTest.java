@@ -1260,6 +1260,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
         final AtomicBoolean isFailing = new AtomicBoolean();
         final AtomicBoolean isFrameEnded = new AtomicBoolean();
         final AtomicBoolean isStolen = new AtomicBoolean();
+        final AtomicBoolean isSuccessorClaimed = new AtomicBoolean();
         final AtomicReference<Thread> failingWorker = new AtomicReference<>();
         final AtomicInteger laneCount = new AtomicInteger(-1);
         PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
@@ -1283,9 +1284,14 @@ public class StreamGroupByTest extends AbstractCairoTest {
                 }
             }
         });
+        PageFrameSequence.setPerFrameErrorHookForTesting(taskIndex -> {
+            if (taskIndex == 1 && Thread.currentThread() == failingWorker.get()) {
+                isFrameEnded.set(true);
+            }
+        });
         PageFrameSequence.setLaneClaimHookForTesting(taskIndex -> {
             if (taskIndex == 1 + laneCount.get() && Thread.currentThread() == failingWorker.get()) {
-                isFrameEnded.set(true);
+                isSuccessorClaimed.set(true);
             }
         });
         try {
@@ -1310,7 +1316,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
                                 }
                                 Os.pause();
                             }
-                            throw CairoException.critical(0).put("frame 1 failed");
+                            throw CairoException.nonCritical().put("frame 1 failed");
                         }
                         return true;
                     }
@@ -1337,6 +1343,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     }
                     Assert.assertNotNull("no worker failed frame 1", failingWorker.get());
                     Assert.assertTrue(isFrameEnded.get());
+                    Assert.assertFalse("failing worker must leave frame 1+L staged", isSuccessorClaimed.get());
                     Assert.assertEquals(expected, sortedLines(read(factory, context)));
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
@@ -1344,6 +1351,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
             }, configuration, LOG));
         } finally {
             PageFrameSequence.setReducedCheckHookForTesting(null);
+            PageFrameSequence.setPerFrameErrorHookForTesting(null);
             PageFrameSequence.setLaneClaimHookForTesting(null);
             PageFrameSequence.setLaneRowBudgetForTesting(-1);
         }
@@ -1428,12 +1436,26 @@ public class StreamGroupByTest extends AbstractCairoTest {
         final AtomicBoolean isFrame1Failed = new AtomicBoolean();
         PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
             if (taskIndex == 0) {
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
                 while (isFrame3Failing.get() && !isFrame3Failed.get()) {
+                    if (System.nanoTime() > deadline) {
+                        throw new AssertionError("frame 3 did not fail");
+                    }
                     Os.pause();
                 }
                 while (isFrame1Failing.get() && !isFrame1Failed.get()) {
+                    if (System.nanoTime() > deadline) {
+                        throw new AssertionError("frame 1 did not fail");
+                    }
                     Os.pause();
                 }
+            }
+        });
+        PageFrameSequence.setPerFrameErrorHookForTesting(taskIndex -> {
+            if (taskIndex == 3) {
+                isFrame3Failed.set(true);
+            } else if (taskIndex == 1) {
+                isFrame1Failed.set(true);
             }
         });
         try {
@@ -1445,14 +1467,16 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     public boolean onGet(Record rec, int count) {
                         final long x = rec.getLong(1);
                         if (isFrame3Failing.get() && x == 3L * frameRows + 1) {
-                            isFrame3Failed.set(true);
                             throw CairoException.nonCritical().put("frame 3 failed");
                         }
                         if (isFrame1Failing.get() && x == frameRows + 1) {
+                            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
                             while (!isFrame3Failed.get()) {
+                                if (System.nanoTime() > deadline) {
+                                    throw new AssertionError("frame 3 did not fail before frame 1");
+                                }
                                 Os.pause();
                             }
-                            isFrame1Failed.set(true);
                             throw CairoException.nonCritical().put("frame 1 failed");
                         }
                         return true;
@@ -1500,6 +1524,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
             }, configuration, LOG));
         } finally {
             PageFrameSequence.setReducedCheckHookForTesting(null);
+            PageFrameSequence.setPerFrameErrorHookForTesting(null);
         }
     }
 
@@ -1808,8 +1833,12 @@ public class StreamGroupByTest extends AbstractCairoTest {
                                 cursor.toTop();
                                 pass.clear();
                                 CursorPrinter.println(cursor, factory.getMetadata(), pass, true, false);
-                                Assert.assertEquals(mode + " pass " + i + ": " + sql, expected, pass.toString());
+                                Assert.assertEquals(mode + " rewind " + i + ": " + sql, expected, pass.toString());
                             }
+                        }
+                        final String expected = firstPass.toString();
+                        for (int i = 0; i < 5; i++) {
+                            Assert.assertEquals(mode + " rerun " + i + ": " + sql, expected, read(factory, context));
                         }
                     }
                 }

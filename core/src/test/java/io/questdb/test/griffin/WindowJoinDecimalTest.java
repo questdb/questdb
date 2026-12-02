@@ -24,17 +24,23 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Os;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Tests window joins over decimal columns. A window join whose ON clause folds to constant false is
@@ -99,69 +105,113 @@ public class WindowJoinDecimalTest extends AbstractCairoTest {
 
     @Test
     public void testParallelWindowJoinLimitIgnoresOverflowInLaterFrame() throws Exception {
-        // Master frame 0 (hour 0) has 50 rows whose slave windows hold small DECIMAL(76, 0) values.
+        // Master frame 0 (hour 0) has 60 rows whose slave windows hold small DECIMAL(76, 0) values (all 100).
         // Master frames 1..5 (hours 1..5) match slave windows whose DECIMAL(76, 0) sum overflows 256 bits.
-        // A LIMIT 21 satisfied entirely by frame 0 must succeed cleanly across repeated toTop() passes
-        // even when parallel workers eagerly prefetch and hit the overflow in frames 1..5.
-        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
-            assertMemoryLeak(() -> {
-                final WorkerPool pool = new TestWorkerPool(4, mode);
-                TestUtils.execute(pool, (engine, compiler, context) -> {
-                    engine.execute("DROP TABLE IF EXISTS wj_master", context);
-                    engine.execute("DROP TABLE IF EXISTS wj_slave", context);
-                    engine.execute(
-                            "CREATE TABLE wj_master AS (" +
-                                    "SELECT timestamp_sequence('2024-01-01T00:00:00Z', 60_000_000) ts " +
-                                    "FROM long_sequence(360)" +
-                                    ") TIMESTAMP(ts) PARTITION BY HOUR",
-                            context
-                    );
-                    engine.execute(
-                            "CREATE TABLE wj_slave AS (" +
-                                    "SELECT timestamp_sequence('2024-01-01T00:00:00Z', 60_000_000) ts, " +
-                                    "CASE WHEN x <= 60 " +
-                                    "  THEN 100::DECIMAL(76, 0) " +
-                                    "  ELSE '5000000000000000000000000000000000000000000000000000000000000000000000000000'::DECIMAL(76, 0) " +
-                                    "END d " +
-                                    "FROM long_sequence(360)" +
-                                    ") TIMESTAMP(ts) PARTITION BY HOUR",
-                            context
-                    );
+        // A LIMIT 21 satisfied entirely by frame 0 must return the exact 21 rows across repeated toTop() passes
+        // even when a worker overflows a later frame before the owner collects frame 0.
+        final StringBuilder expectedBuilder = new StringBuilder("ts\ta\n");
+        for (int minute = 0; minute < 21; minute++) {
+            expectedBuilder.append("2024-01-01T00:");
+            if (minute < 10) {
+                expectedBuilder.append('0');
+            }
+            expectedBuilder.append(minute).append(":00.000000Z\t100\n");
+        }
+        final String expected = expectedBuilder.toString();
 
-                    final String limitSql = "SELECT t.ts, avg(p.d) a " +
-                            "FROM wj_master t " +
-                            "WINDOW JOIN wj_slave p " +
-                            "RANGE BETWEEN 20 minutes PRECEDING AND 0 minutes PRECEDING INCLUDE PREVAILING " +
-                            "LIMIT 21";
-                    final StringSink expected = new StringSink();
-                    final StringSink actual = new StringSink();
-                    try (RecordCursorFactory factory = compiler.compile(limitSql, context).getRecordCursorFactory();
-                         RecordCursor cursor = factory.getCursor(context)) {
-                        CursorPrinter.println(cursor, factory.getMetadata(), expected, true, false);
-                        for (int i = 0; i < 20; i++) {
-                            cursor.toTop();
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            final AtomicBoolean isWaitingForLaterFrameError = new AtomicBoolean();
+            final AtomicBoolean isLaterFrameFailed = new AtomicBoolean();
+            PageFrameSequence.setPerFrameErrorHookForTesting(taskIndex -> {
+                if (taskIndex > 0) {
+                    isLaterFrameFailed.set(true);
+                }
+            });
+            PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+                if (taskIndex == 0 && isWaitingForLaterFrameError.get()) {
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                    while (!isLaterFrameFailed.get()) {
+                        if (System.nanoTime() > deadline) {
+                            throw new AssertionError(mode + ": no later frame overflowed before frame 0 was collected");
+                        }
+                        Os.pause();
+                    }
+                }
+            });
+            try {
+                assertMemoryLeak(() -> {
+                    final WorkerPool pool = new TestWorkerPool(4, mode);
+                    TestUtils.execute(pool, (engine, compiler, context) -> {
+                        engine.execute("DROP TABLE IF EXISTS wj_master", context);
+                        engine.execute("DROP TABLE IF EXISTS wj_slave", context);
+                        engine.execute(
+                                """
+                                CREATE TABLE wj_master AS (
+                                    SELECT timestamp_sequence('2024-01-01T00:00:00Z', 60_000_000) ts
+                                    FROM long_sequence(360)
+                                ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                                context
+                        );
+                        engine.execute(
+                                """
+                                CREATE TABLE wj_slave AS (
+                                    SELECT timestamp_sequence('2024-01-01T00:00:00Z', 60_000_000) ts,
+                                    CASE WHEN x <= 60
+                                        THEN 100::DECIMAL(76, 0)
+                                        ELSE '5000000000000000000000000000000000000000000000000000000000000000000000000000'::DECIMAL(76, 0)
+                                    END d
+                                    FROM long_sequence(360)
+                                ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                                context
+                        );
+
+                        final String limitSql = """
+                                SELECT t.ts, avg(p.d) a
+                                FROM wj_master t
+                                WINDOW JOIN wj_slave p
+                                RANGE BETWEEN 20 minutes PRECEDING AND 0 minutes PRECEDING INCLUDE PREVAILING
+                                LIMIT 21""";
+                        final StringSink actual = new StringSink();
+                        try (RecordCursorFactory factory = compiler.compile(limitSql, context).getRecordCursorFactory();
+                             RecordCursor cursor = factory.getCursor(context)) {
+                            isWaitingForLaterFrameError.set(true);
+                            try {
+                                for (int i = 0; i < 5; i++) {
+                                    isLaterFrameFailed.set(false);
+                                    if (i > 0) {
+                                        cursor.toTop();
+                                    }
+                                    actual.clear();
+                                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                                    Assert.assertEquals(mode + " pass " + i, expected, actual.toString());
+                                    Assert.assertTrue(mode + " pass " + i + ": later frame did not fail", isLaterFrameFailed.get());
+                                }
+                            } finally {
+                                isWaitingForLaterFrameError.set(false);
+                            }
+                        }
+
+                        // Reaching frame 1 (beyond hour 0's 60 rows) must still surface the overflow error.
+                        final String overflowSql = """
+                                SELECT t.ts, avg(p.d) a
+                                FROM wj_master t
+                                WINDOW JOIN wj_slave p
+                                RANGE BETWEEN 20 minutes PRECEDING AND 0 minutes PRECEDING INCLUDE PREVAILING
+                                LIMIT 100""";
+                        try (RecordCursorFactory factory = compiler.compile(overflowSql, context).getRecordCursorFactory();
+                             RecordCursor cursor = factory.getCursor(context)) {
                             actual.clear();
                             CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
-                            Assert.assertEquals(mode + " pass " + i, expected.toString(), actual.toString());
+                            Assert.fail(mode + ": expected decimal 256-bit overflow when reading into frame 1");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "Overflow in addition: result exceeds 256-bit capacity");
                         }
-                    }
-
-                    // Reaching frame 1 (beyond hour 0's 60 rows) must still surface the overflow error.
-                    final String overflowSql = "SELECT t.ts, avg(p.d) a " +
-                            "FROM wj_master t " +
-                            "WINDOW JOIN wj_slave p " +
-                            "RANGE BETWEEN 20 minutes PRECEDING AND 0 minutes PRECEDING INCLUDE PREVAILING " +
-                            "LIMIT 100";
-                    try (RecordCursorFactory factory = compiler.compile(overflowSql, context).getRecordCursorFactory();
-                         RecordCursor cursor = factory.getCursor(context)) {
-                        actual.clear();
-                        CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
-                        Assert.fail(mode + ": expected decimal 256-bit overflow when reading into frame 1");
-                    } catch (io.questdb.cairo.CairoException e) {
-                        TestUtils.assertContains(e.getFlyweightMessage(), "Overflow in addition: result exceeds 256-bit capacity");
-                    }
-                }, configuration, LOG);
-            });
+                    }, configuration, LOG);
+                });
+            } finally {
+                PageFrameSequence.setReducedCheckHookForTesting(null);
+                PageFrameSequence.setPerFrameErrorHookForTesting(null);
+            }
         }
     }
 }

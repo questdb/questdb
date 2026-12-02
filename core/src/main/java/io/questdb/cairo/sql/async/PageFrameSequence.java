@@ -84,11 +84,12 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // Runs on a worker path right after the worker takes a lane task, with the task's index, see onLaneTaskClaimed().
     private static volatile IntConsumer laneClaimHookForTesting;
     private static volatile long laneRowBudgetForTesting = -1;
+    private static volatile IntConsumer perFrameErrorHookForTesting;
     private static volatile IntConsumer reducedCheckHookForTesting;
     private static volatile Consumer<PageFrameSequence<?>> reducerErrorHookForTesting;
     private static volatile Runnable stagedTasksSkippedHookForTesting;
     private final MillisecondClock clock;
-    // The first reducer error of a completion-tracked sequence, whose owner never reads the failed task.
+    // The first sequence-wide reducer error of a completion-tracked sequence, whose owner never reads the failed task.
     private final AsyncQueryErrorState errorState;
     // Smallest task index that failed with a per-frame data error on a completion-tracked sequence, or
     // Integer.MAX_VALUE if none. Tasks at or after this index are neither dispatched nor reduced, while earlier tasks
@@ -229,14 +230,21 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         laneRowBudgetForTesting = budget;
     }
 
+    // Runs on the thread that ends a completion-tracked task whose result slot carries an error, after the task is
+    // marked reduced, with the task's index, see onTaskReduced().
+    @TestOnly
+    public static void setPerFrameErrorHookForTesting(@Nullable IntConsumer hook) {
+        perFrameErrorHookForTesting = hook;
+    }
+
     // Runs on the owner between its two checks of the task it waits for, with the task's index, see nextReduced().
     @TestOnly
     public static void setReducedCheckHookForTesting(@Nullable IntConsumer hook) {
         reducedCheckHookForTesting = hook;
     }
 
-    // Runs on the thread that records the first reducer error of a completion-tracked sequence, before it stops the
-    // sequence, see onReducerError().
+    // Runs on the thread that records the first sequence-wide reducer error of a completion-tracked sequence, before
+    // it stops the sequence, see onReducerError().
     @TestOnly
     public static void setReducerErrorHookForTesting(@Nullable Consumer<PageFrameSequence<?>> hook) {
         reducerErrorHookForTesting = hook;
@@ -867,6 +875,10 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 task.detach();
             }
             Unsafe.arrayPutOrdered(reducedTasks, taskIndex, 1);
+            final IntConsumer hook = perFrameErrorHookForTesting;
+            if (hook != null && getResultTask(taskIndex).hasError()) {
+                hook.accept(taskIndex);
+            }
         }
     }
 
@@ -911,6 +923,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         if (hook != null) {
             hook.accept(laneTask.getTaskIndex());
         }
+    }
+
+    private static boolean isSequenceWideError(Throwable th) {
+        if (th instanceof CairoException ce) {
+            return ce.isCritical() || ce.isInterruption() || ce.isCancellation() || ce.isOutOfMemory();
+        }
+        return th instanceof Error
+                || th instanceof TableReferenceOutOfDateException
+                || th instanceof NetworkError;
     }
 
     // Waits until no thread but the owner holds a dispatched task. The owner does not wait for the staged tasks it holds,
@@ -1420,15 +1441,6 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             }
         }
         return STAGED_NONE;
-    }
-
-    private static boolean isSequenceWideError(Throwable th) {
-        if (th instanceof CairoException ce) {
-            return ce.isCritical() || ce.isInterruption() || ce.isCancellation() || ce.isOutOfMemory();
-        }
-        return th instanceof Error
-                || th instanceof TableReferenceOutOfDateException
-                || th instanceof NetworkError;
     }
 
     private void recordPerFrameError(int taskIndex) {
