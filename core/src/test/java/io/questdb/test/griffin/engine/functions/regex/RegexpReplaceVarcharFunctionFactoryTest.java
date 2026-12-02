@@ -83,7 +83,7 @@ public class RegexpReplaceVarcharFunctionFactoryTest extends AbstractCairoTest {
                         .expectSize()
                         .returns("""
                                 regexp_replace
-
+                                
                                 """);
             }
         });
