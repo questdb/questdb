@@ -373,6 +373,17 @@ public class DateExpressionEvaluator {
         return safeAddScaled(timestamp, days, driver.fromDays(1));
     }
 
+    static long safeAddTicks(long base, long delta) {
+        if (base == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        final long sum = base + delta;
+        if (((base ^ sum) & (delta ^ sum)) < 0 || sum == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        return sum;
+    }
+
     /**
      * Shifts {@code timestamp} by {@code shiftDays} ({@code -1}, {@code 0}, or {@code 1}) and floors
      * it to UTC midnight, returning {@link Numbers#LONG_NULL} if the shift or floor overflows or
@@ -559,21 +570,5 @@ public class DateExpressionEvaluator {
             remaining -= maxSingle;
         }
         return safeAddTicks(result, sign * (remaining * unitTicks));
-    }
-
-    private static long safeAddTicks(long base, long delta) {
-        if (base == Numbers.LONG_NULL) {
-            return Numbers.LONG_NULL;
-        }
-        if (delta > 0) {
-            if (base > Long.MAX_VALUE - delta) {
-                return Numbers.LONG_NULL;
-            }
-        } else if (delta < 0) {
-            if (delta == Long.MIN_VALUE || base < Long.MIN_VALUE + 1 - delta) {
-                return Numbers.LONG_NULL;
-            }
-        }
-        return base + delta;
     }
 }

@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ExpiryPolicyFunction;
 import io.questdb.griffin.engine.functions.UntypedFunction;
+import io.questdb.std.Interval;
 import io.questdb.std.LongGroupSort;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
@@ -340,6 +341,130 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final char unit = (char) ((encoded >>> DateVariableExpr.UNIT_SHIFT) & 0xFFFF);
         return unit != 'M' && unit != 'y';
     }
+
+    /**
+     * Computes a bounding interval {@code [minLo, maxHi]} of this expression at the current clock
+     * of {@code executionContext} (falling back to the configuration clock when
+     * {@code executionContext} is null). See {@link #computeProbeBounds(long, Interval)}.
+     */
+    public boolean computeProbeBounds(@Nullable SqlExecutionContext executionContext, Interval out) {
+        return computeProbeBounds(validationNow(executionContext), out);
+    }
+
+    /**
+     * Computes a bounding interval {@code [minLo, maxHi]} of this expression at {@code now},
+     * ignoring day/calendar filters, named-zone DST gaps, and reversed range order. For
+     * parse-on-evaluation expressions without IR, returns a {@code [now - 1d, now + 6d]} window
+     * covering timezone offsets and the next matching weekday. Used by compile-time monotonic
+     * inversion probing so overflowing shifts still keep their residual filter when
+     * {@link #validate} drops intervals at {@code now} (e.g. {@code $today#workday} on a weekend
+     * or {@code $today+10y#Fri}).
+     * <p>
+     * Read-only: does not mutate {@code this.now} or any other instance field. Returns
+     * {@code false} when an endpoint, duration, timezone, or lookahead step overflows the
+     * timestamp range.
+     */
+    public boolean computeProbeBounds(long now, Interval out) {
+        if (ir == null) {
+            final long day = timestampDriver.fromDays(1);
+            final long lookahead = timestampDriver.fromDays(6);
+            if (now <= Long.MIN_VALUE + day || now > Long.MAX_VALUE - lookahead) {
+                return false;
+            }
+            out.of(now - day, now + lookahead);
+            return true;
+        }
+        long dynLo = Long.MAX_VALUE;
+        long dynHi = Long.MIN_VALUE;
+        long staticLo = Long.MAX_VALUE;
+        long staticHi = Long.MIN_VALUE;
+        int pos = elemOff;
+        for (int i = 0; i < elemCount; i++) {
+            final long word = ir.getQuick(pos);
+            final long tag = word & TAG_MASK;
+            if (tag == TAG_SINGLE_VAR) {
+                final long ts = DateExpressionEvaluator.evaluateEncoded(timestampDriver, word, now);
+                if (ts == Numbers.LONG_NULL) {
+                    return false;
+                }
+                final boolean ok = DateVariableExpr.isDayLevel(word)
+                        ? expandDayProbeBounds(ts, out)
+                        : expandSpanProbeBounds(ts, ts, out);
+                if (!ok) {
+                    return false;
+                }
+                dynLo = Math.min(dynLo, out.getLo());
+                dynHi = Math.max(dynHi, out.getHi());
+                pos++;
+            } else if (tag == TAG_STATIC) {
+                final long sLo = ir.getQuick(pos + 1);
+                final long sHi = ir.getQuick(pos + 2);
+                staticLo = Math.min(staticLo, Math.min(sLo, sHi));
+                staticHi = Math.max(staticHi, Math.max(sLo, sHi));
+                pos += 3;
+            } else {
+                final long endWord = ir.getQuick(pos + 1);
+                final long start = DateExpressionEvaluator.evaluateEncoded(timestampDriver, word, now);
+                final long end = DateExpressionEvaluator.evaluateEncoded(timestampDriver, endWord, now);
+                if (start == Numbers.LONG_NULL || end == Numbers.LONG_NULL) {
+                    return false;
+                }
+                final boolean isStartDay = DateVariableExpr.isDayLevel(word);
+                final boolean isEndDay = DateVariableExpr.isDayLevel(endWord);
+                if (!isStartDay && !isEndDay) {
+                    if (!expandSpanProbeBounds(Math.min(start, end), Math.max(start, end), out)) {
+                        return false;
+                    }
+                    dynLo = Math.min(dynLo, out.getLo());
+                    dynHi = Math.max(dynHi, out.getHi());
+                } else {
+                    final long startDay = isStartDay ? start : DateExpressionEvaluator.safeStartOfDay(timestampDriver, start, 0);
+                    final long endDay = isEndDay ? end : DateExpressionEvaluator.safeStartOfDay(timestampDriver, end, 0);
+                    if (!expandDayProbeBounds(startDay, out)) {
+                        return false;
+                    }
+                    dynLo = Math.min(dynLo, out.getLo());
+                    dynHi = Math.max(dynHi, out.getHi());
+                    if (endDay != startDay) {
+                        if (!expandDayProbeBounds(endDay, out)) {
+                            return false;
+                        }
+                        dynLo = Math.min(dynLo, out.getLo());
+                        dynHi = Math.max(dynHi, out.getHi());
+                    }
+                }
+                pos += 2;
+            }
+        }
+        // Static entries in IR are already in UTC and do not shift with now; apply timezone
+        // adjustments and day/calendar lookahead only to the dynamic elements.
+        if (dynLo <= dynHi) {
+            if (numericTzOffset != Long.MIN_VALUE) {
+                dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -numericTzOffset);
+                dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, -numericTzOffset);
+                if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
+                    return false;
+                }
+            }
+            if (tzRules != null || isBoundOnly) {
+                final long margin = timestampDriver.fromHours(24);
+                dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -margin);
+                dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, margin);
+                if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
+                    return false;
+                }
+            }
+            if (dayFilterMask != 0 || exchangeSchedule != null) {
+                dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, timestampDriver.fromDays(6));
+                if (dynHi == Numbers.LONG_NULL) {
+                    return false;
+                }
+            }
+        }
+        out.of(Math.min(dynLo, staticLo), Math.max(dynHi, staticHi));
+        return true;
+    }
+
     /**
      * Evaluates the tick expression with the given "now" timestamp and appends
      * the resulting [lo, hi] interval pairs to outIntervals. For callers that
@@ -1214,6 +1339,44 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return true;
     }
 
+    private boolean expandDayProbeBounds(long dayStart, Interval out) {
+        if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, dayStart)) {
+            return false;
+        }
+        if (timeOverrideCount == 0) {
+            return expandSpanProbeBounds(dayStart, timestampDriver.endOfDay(dayStart), out);
+        }
+        long lo = Long.MAX_VALUE;
+        long hi = Long.MIN_VALUE;
+        for (int j = 0; j < timeOverrideCount; j++) {
+            final long anchor = DateExpressionEvaluator.safeAddTicks(dayStart, ir.getQuick(toOff + j * 3));
+            final long slotEnd = DateExpressionEvaluator.safeAddTicks(anchor, ir.getQuick(toOff + j * 3 + 1));
+            if (slotEnd == Numbers.LONG_NULL || !expandSpanProbeBounds(anchor, slotEnd, out)) {
+                return false;
+            }
+            lo = Math.min(lo, out.getLo());
+            hi = Math.max(hi, out.getHi());
+        }
+        out.of(lo, hi);
+        return true;
+    }
+
+    private boolean expandSpanProbeBounds(long spanLo, long spanHi, Interval out) {
+        long lo = spanLo;
+        long hi = spanHi;
+        if (durationPartCount > 0) {
+            final long durBase = hasDurationWithExchange ? spanHi : spanLo;
+            final long durEnd = safeApplyDuration(durBase);
+            if (durEnd == Numbers.LONG_NULL) {
+                return false;
+            }
+            lo = Math.min(lo, durEnd);
+            hi = Math.max(hi, durEnd);
+        }
+        out.of(lo, hi);
+        return true;
+    }
+
     private boolean failFullDayOverflow(LongList out, int outStart) {
         out.setPos(outStart);
         if (isLenient) {
@@ -1451,6 +1614,20 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 Numbers.decodeLowInt(zoneMatch),
                 timestampDriver.getTZRuleResolution()
         );
+    }
+
+    private long safeApplyDuration(long timestamp) {
+        long result = timestamp;
+        for (int i = 0; i < durationPartCount; i++) {
+            final long encoded = ir.getQuick(durationOff + i);
+            final char unit = (char) ((encoded >>> 32) & 0xFFFF);
+            final int value = (int) encoded;
+            result = DateExpressionEvaluator.safeAdd(timestampDriver, result, unit, value);
+            if (result == Numbers.LONG_NULL) {
+                return Numbers.LONG_NULL;
+            }
+        }
+        return result;
     }
 
     /**

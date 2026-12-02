@@ -25,8 +25,11 @@
 package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.DefaultFactoryProvider;
+import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.Chars;
+import io.questdb.std.LongList;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.cairo.TestTickCalendarService;
@@ -51,6 +54,68 @@ import java.sql.Statement;
 public class PGTickExprPreparedStatementTest extends BasePGTest {
     private static final long NOW_0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
     private static final long NOW_1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+
+    @Test
+    public void testPreparedAndCachedOverflowingShiftAcrossEmptyCompileDay() throws Exception {
+        // Across both PG extended prepared statements (reused PreparedStatement and fresh
+        // statements hitting the PG select cache) and PG simple-protocol cached selects,
+        // overflowing monotonic shifts compiled on a day where the TICK literal is empty
+        // ($today#Sat on Friday, $today#workday / $today#XNYS on Sunday) must keep their
+        // residual filter and succeed on the next matching day.
+        final long friday = MicrosFormatUtils.parseTimestamp("2026-04-10T12:00:00.000000Z");
+        final long saturday = MicrosFormatUtils.parseTimestamp("2026-04-11T12:00:00.000000Z");
+        final long sunday = MicrosFormatUtils.parseTimestamp("2026-04-12T12:00:00.000000Z");
+        final long monday = MicrosFormatUtils.parseTimestamp("2026-04-13T12:00:00.000000Z");
+        final LongList xnys2026 = new LongList();
+        xnys2026.add(
+                MicrosFormatUtils.parseTimestamp("2026-04-13T13:30:00.000000Z"),
+                MicrosFormatUtils.parseTimestamp("2026-04-13T19:59:59.999999Z")
+        );
+        final TickCalendarService calendar = exchange -> Chars.equalsIgnoreCase("XNYS", exchange) ? xnys2026 : null;
+
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            setCurrentMicros(friday);
+            try (Statement st = connection.createStatement()) {
+                st.execute("CREATE TABLE t_ns (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                st.execute("INSERT INTO t_ns VALUES ('2026-04-10T12:00:00.000000000Z', 1), ('2026-04-13T15:00:00.000000000Z', 2)");
+            }
+            drainWalQueue();
+
+            // 1. Reused PreparedStatement: $today#Sat compiled on Friday -> reused on Saturday
+            final String sqlSat = "SELECT count() FROM t_ns WHERE dateadd('d', -87000, ts) IN '$today#Sat'";
+            try (PreparedStatement ps = connection.prepareStatement(sqlSat)) {
+                currentMicros = friday;
+                assertRows(ps, "count[BIGINT]\n0\n");
+                currentMicros = saturday;
+                assertRows(ps, "count[BIGINT]\n0\n");
+            }
+
+            // 2. Fresh PreparedStatement hitting PG select cache (tasCache): $today#workday Sunday -> Monday
+            final String sqlWorkday = "SELECT count() FROM t_ns WHERE dateadd('d', -86200, ts) IN '$today#workday'";
+            currentMicros = sunday;
+            try (PreparedStatement ps1 = connection.prepareStatement(sqlWorkday)) {
+                assertRows(ps1, "count[BIGINT]\n0\n");
+            }
+            currentMicros = monday;
+            try (PreparedStatement ps2 = connection.prepareStatement(sqlWorkday)) {
+                assertRows(ps2, "count[BIGINT]\n0\n");
+            }
+
+            // 3. Reused PreparedStatement: $today#XNYS compiled on Sunday -> reused on Monday
+            final String sqlXnys = "SELECT count() FROM t_ns WHERE dateadd('d', -86200, ts) IN '$today#XNYS'";
+            try (PreparedStatement ps = connection.prepareStatement(sqlXnys)) {
+                currentMicros = sunday;
+                assertRows(ps, "count[BIGINT]\n0\n");
+                currentMicros = monday;
+                assertRows(ps, "count[BIGINT]\n0\n");
+            }
+        }, () -> factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> calendar;
+            }
+        });
+    }
 
     @Test
     public void testPreparedAndSimpleMonotonicChainFollowsDayChangeAndRejectsMalformed() throws Exception {

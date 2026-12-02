@@ -24,6 +24,8 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.DefaultFactoryProvider;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
@@ -32,6 +34,9 @@ import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TickCalendarService;
+import io.questdb.cairo.TickCalendarServiceFactory;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -51,7 +56,9 @@ import io.questdb.griffin.engine.functions.date.TimestampAddWithTimezoneFunction
 import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.date.ToTimezoneTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.date.ToUTCTimestampFunctionFactory;
+import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
@@ -60,12 +67,19 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateLocaleFactory;
+import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.millitime.TimeZoneRulesMillis;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cutlass.http.HttpQueryTestBuilder;
+import io.questdb.test.cutlass.http.HttpServerConfigurationBuilder;
+import io.questdb.test.cutlass.http.TestHttpClient;
 import io.questdb.test.griffin.model.TickExprEngineJobTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -73,6 +87,7 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.ZoneId;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * g(ts) IN a TICK literal with a date variable, where g is a chain of monotonic functions of the
@@ -204,6 +219,89 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
             "$todayT10:00@America/New_York;2h",
             "[$today - 2d..$today]#workday"
     };
+
+    @Test
+    public void testComputeProbeBoundsBoundaryOverflows() throws Exception {
+        // Verify CompiledTickExpression.computeProbeBounds() returns [now - 1d, now + 6d] when
+        // ir == null, returns false on every overflow boundary (no-IR window, date variable,
+        // full-day range, time slot, duration, numeric/named timezone, and day-filter lookahead),
+        // and computes valid envelopes across range shapes.
+        final long baseNow = parseMicros("2026-04-10T12:00:00.000000Z") * 1000L;
+        final long nearMaxDay = parseMicros("2262-04-11T12:00:00.000000Z") * 1000L;
+        final long nearMaxMinus1 = parseMicros("2262-04-10T12:00:00.000000Z") * 1000L;
+        final long nearMaxMinus4 = parseMicros("2262-04-07T12:00:00.000000Z") * 1000L;
+        final long nearMinDay = parseMicros("1677-09-22T12:00:00.000000Z") * 1000L;
+        final Interval out = new Interval();
+
+        final LongList xnys2026 = new LongList();
+        xnys2026.add(
+                parseMicros("2026-04-13T13:30:00.000000Z"),
+                parseMicros("2026-04-13T19:59:59.999999Z")
+        );
+        final TickCalendarService calendar = exchange -> Chars.equalsIgnoreCase("XNYS", exchange) ? xnys2026 : null;
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> calendar;
+            }
+        };
+        try {
+            // ir == null returns [now - 1d, now + 6d] and false when that window overflows
+            final long dayNanos = NanosTimestampDriver.INSTANCE.fromDays(1);
+            assertComputeProbeBounds("$today#Sat;1h;1d;2", baseNow, out, true);
+            Assert.assertEquals(baseNow - dayNanos, out.getLo());
+            Assert.assertEquals(baseNow + 6 * dayNanos, out.getHi());
+            assertComputeProbeBounds("$today#Sat;1h;1d;2", parseMicros("1677-09-22T00:00:00.000000Z") * 1000L, out, false);
+            assertComputeProbeBounds("$today#Sat;1h;1d;2", nearMaxMinus4, out, false);
+
+            // Single-var & duration overflows
+            assertComputeProbeBounds("$today + 300y", baseNow, out, false);
+            assertComputeProbeBounds("$today", nearMaxDay, out, false);
+            assertComputeProbeBounds("$today;300y", baseNow, out, false);
+            assertComputeProbeBounds("$now;300y", baseNow, out, false);
+            assertComputeProbeBounds("$todayT09:00;300y", baseNow, out, false);
+            assertComputeProbeBounds("$todayT[23:00@-14:00];1h", nearMaxMinus1, out, false);
+
+            // Range endpoint overflows (point..point, day..day, point..day, day..point)
+            assertComputeProbeBounds("$now - 400y..$now", baseNow, out, false);
+            assertComputeProbeBounds("$now..$now + 300y", baseNow, out, false);
+            assertComputeProbeBounds("[$now - 1h..$now]#XNYS;300y", baseNow, out, false);
+            assertComputeProbeBounds("$today..$today + 1d", nearMaxDay, out, false);
+            assertComputeProbeBounds("$today..$today - 1d", nearMaxDay, out, false);
+            assertComputeProbeBounds("$today - 1d..$today", nearMaxDay, out, false);
+            assertComputeProbeBounds("$today..$now + 2d", baseNow, out, true);
+            assertComputeProbeBounds("$now..$today", baseNow, out, true);
+            assertComputeProbeBounds("$today;-120d", baseNow, out, true);
+            assertComputeProbeBounds("[2020-01-01T09:30;0h, $today]", baseNow, out, true);
+            assertComputeProbeBounds("[2020-01-01]@+14:00", baseNow, out, true);
+
+            // Timezone, time-slot & lookahead overflows near timestamp limits
+            final long nearMinPoint = parseMicros("1677-09-21T12:00:00.000000Z") * 1000L;
+            final long hours14Nanos = NanosTimestampDriver.INSTANCE.fromHours(14);
+            assertComputeProbeBounds("$now@+14:00", nearMinPoint, out, false);
+            assertComputeProbeBounds("$now@+14:00", Long.MIN_VALUE + hours14Nanos, out, false);
+            assertComputeProbeBounds("$now@+14:00", Long.MIN_VALUE + hours14Nanos + 1L, out, true);
+            Assert.assertEquals(Long.MIN_VALUE + 1L, out.getLo());
+            Assert.assertEquals(Long.MIN_VALUE + 1L, out.getHi());
+            assertComputeProbeBounds("$now@-14:00", nearMaxDay, out, false);
+            assertComputeProbeBounds("$now - 24h..$now@-14:00", nearMaxDay, out, false);
+            assertComputeProbeBounds("$today@Europe/London", nearMinDay, out, false);
+            assertComputeProbeBounds("$today@Europe/London", nearMaxMinus1, out, false);
+            assertComputeProbeBounds("$today#Sat", nearMaxMinus4, out, false);
+            // Microsecond min full-day starts ~4h after Long.MIN_VALUE, so a +14:00 time slot underflows
+            final long dayMicros = MicrosTimestampDriver.INSTANCE.fromDays(1);
+            final long minMicrosDay = Long.MIN_VALUE - (Long.MIN_VALUE % dayMicros);
+            assertComputeProbeBounds(
+                    MicrosTimestampDriver.INSTANCE,
+                    "$todayT[00:00@+14:00]",
+                    minMicrosDay + MicrosTimestampDriver.INSTANCE.fromHours(12),
+                    out,
+                    false
+            );
+        } finally {
+            factoryProvider = DefaultFactoryProvider.INSTANCE;
+        }
+    }
 
     @Test
     public void testDstHeldFactoryFollowsClockChange() throws Exception {
@@ -507,6 +605,116 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         {"Pacific/Apia", "2011-12-30T10:00:00.000000Z"}
                 }
         );
+    }
+
+    @Test
+    public void testEmptyCompileTimeTickKeepsRowFilterOnOverflow() throws Exception {
+        // When compile-time TICK validation produces no intervals (e.g. #Sat on Friday, #workday
+        // or #XNYS on a weekend, reversed range, or a DST spring-forward gap in the TICK timezone),
+        // or drops the overflowing element from a mixed list, isTickInversionExact() must still
+        // probe the expression's unfiltered bounds so overflowing shifts keep the residual filter
+        // instead of throwing (or leniently returning 0 rows) on cached-plan reuse, while benign
+        // chains keep their filter-free fast path.
+        final long tuesday = parseMicros("2026-04-07T12:00:00.000000Z");
+        final long friday = parseMicros("2026-04-10T12:00:00.000000Z");
+        final long friday10 = parseMicros("2026-04-10T10:00:00.000000Z");
+        final long friday16 = parseMicros("2026-04-10T16:00:00.000000Z");
+        final long saturday = parseMicros("2026-04-11T12:00:00.000000Z");
+        final long sunday = parseMicros("2026-04-12T12:00:00.000000Z");
+        final long monday = parseMicros("2026-04-13T12:00:00.000000Z");
+        final long dstSpringSun = parseMicros("2026-03-08T12:00:00.000000Z");
+        final long dstSpringMon = parseMicros("2026-03-09T12:00:00.000000Z");
+
+        final LongList xnys2026 = new LongList();
+        xnys2026.add(
+                parseMicros("2026-04-13T13:30:00.000000Z"),
+                parseMicros("2026-04-13T19:59:59.999999Z")
+        );
+        final TickCalendarService calendar = exchange -> Chars.equalsIgnoreCase("XNYS", exchange) ? xnys2026 : null;
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> calendar;
+            }
+        };
+        try {
+            assertMemoryLeak(() -> {
+                try {
+                    setCurrentMicros(friday);
+                    execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                    execute("""
+                            INSERT INTO t VALUES
+                                ('2026-04-10T12:00:00.000000000Z', '2026-04-10T12:00:00.000000000Z', 1),
+                                ('2026-04-13T15:00:00.000000000Z', '2026-04-13T15:00:00.000000000Z', 2),
+                                ('2261-12-25T12:00:00.000000000Z', '2261-12-25T12:00:00.000000000Z', 3)
+                            """);
+
+                    // Empty compile-time TICK with overflowing shift / stride keeps the residual filter
+                    assertHeldFactoryAcrossClocks("dateadd('d', -87000, {ts}) IN '$today#Sat'", true, friday, new long[]{friday, saturday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -86200, {ts}) IN '$today#workday'", true, sunday, new long[]{sunday, monday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -86200, {ts}) IN '$today#XNYS'", true, sunday, new long[]{sunday, monday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -86200, {ts}) IN '$today#Sat'", true, tuesday, new long[]{tuesday, saturday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -85000, {ts}) IN '$today+10y#Fri'", true, friday, new long[]{friday, saturday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -86080, {ts}) IN '$today#Sat;120d'", true, friday, new long[]{friday, saturday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -86080, {ts}) IN '$today#XNYS;120d'", true, sunday, new long[]{sunday, monday});
+                    // Reversed same-day range ($today + 15h..$now): empty at 10:00 compile time, valid at 16:00
+                    setCurrentMicros(friday10);
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t WHERE dateadd('d', -87000, ts) IN '$today + 15h..$now'")) {
+                        setCurrentMicros(friday16);
+                        planSink.of(factory, sqlExecutionContext);
+                        Assert.assertTrue("expected residual row filter\n" + planSink.getSink(), Chars.contains(planSink.getSink(), "ilter"));
+                        assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n0\n");
+                    }
+                    assertHeldFactoryAcrossClocks("dateadd('d', -87000, {ts}) IN '$todayT02:30@America/New_York;10m'", true, dstSpringSun, new long[]{dstSpringSun, dstSpringMon});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -87000, {ts}) IN '$todayT[02:30@America/New_York]@+02:00#Sat;10m'", true, friday, new long[]{friday, saturday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -87000, {ts}) IN '$todayT15:00:00Z#Sat;1h'", true, friday, new long[]{friday, saturday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -87000, {ts}) IN '$today#Sat;1h;1d;2'", true, friday, new long[]{friday, saturday});
+                    // timestamp_floor('60000d', ts) overflows next bucket when floored bucket >= 60,000d (year 2134+)
+                    assertHeldFactoryAcrossClocks("timestamp_floor('60000d', {ts}) IN '$today+115y#Sat'", true, friday, new long[]{friday, saturday});
+                    // Parse-on-eval (ir == null) and IR lookahead overflows near timestamp limits keep residual filter
+                    assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}) IN '$today#Sat'", true, parseMicros("2262-04-07T12:00:00.000000Z"), new long[]{parseMicros("2262-04-07T12:00:00.000000Z")});
+                    assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}) IN '$today#Sat;1h;1d;2'", true, parseMicros("2262-04-07T12:00:00.000000Z"), new long[]{parseMicros("2262-04-07T12:00:00.000000Z")});
+                    assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}) IN '$today#Sat;1h;1d;2'", true, parseMicros("1677-09-22T00:00:00.000000Z"), new long[]{parseMicros("1677-09-22T00:00:00.000000Z")});
+
+                    // Partially-filtered non-empty lists (static or earlier element survives while overflowing dynamic element is dropped)
+                    assertHeldFactoryAcrossClocks("dateadd('d', -86200, {ts}) IN '[2020-01-01, $today#workday]'", true, sunday, new long[]{sunday, monday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -86200, {ts}) IN '[$today - 5d, $today]#workday'", true, sunday, new long[]{sunday, monday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -86198, {ts}) IN '[2020-01-04, $today]T15:00:00Z#Sat;1h'", true, friday, new long[]{friday, saturday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', 127400, {ts}) IN '[2030-01-05, $today]T15:00:00Z#Sat;1h'", true, friday, new long[]{friday, saturday});
+
+                    // Real matching row on 2261-12-25 is preserved under both normal and lenient background execution
+                    setCurrentMicros(friday);
+                    final String matchingSql = "SELECT count() FROM t WHERE dateadd('d', -86080, ts) IN '$today#Sat;120d'";
+                    try (
+                            RecordCursorFactory factory = select(matchingSql);
+                            SqlExecutionContextImpl engineJob = TickExprEngineJobTest.newEngineJobContext()
+                    ) {
+                        setCurrentMicros(saturday);
+                        assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n1\n");
+                        engineJob.setNowAndFixClock(saturday * 1000L, ColumnType.TIMESTAMP_NANO);
+                        assertFactory(factory).withContext(engineJob).noRandomAccess().expectSize().returns("count\n1\n");
+                    }
+
+                    // Benign chains compiled on empty TICK days still drop the residual filter
+                    assertHeldFactoryAcrossClocks("timestamp_floor('h', {ts}) IN '$today#workday'", false, sunday, new long[]{sunday, monday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -1, {ts}) IN '$today#workday'", false, sunday, new long[]{sunday, monday});
+                    assertHeldFactoryAcrossClocks("to_timezone({ts}, 'Europe/London') IN '$today#XNYS'", false, sunday, new long[]{sunday, monday});
+                    assertHeldFactoryAcrossClocks("dateadd('h', 1, {ts}) IN '$todayT02:30@America/New_York;10m'", false, dstSpringSun, new long[]{dstSpringSun, dstSpringMon});
+
+                    // Microsecond table: overflowing ~292,221y shift and widening cast ts::timestamp_ns
+                    execute("DROP TABLE t");
+                    execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                    execute("INSERT INTO t VALUES ('2026-04-13T12:00:00.000000Z', '2026-04-13T12:00:00.000000Z', 1)");
+                    assertHeldFactoryAcrossClocks("dateadd('d', -106750000, {ts}) IN '$today#workday'", true, sunday, new long[]{sunday, monday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -86200, {ts}::timestamp_ns) IN '$today#workday'", true, sunday, new long[]{sunday, monday});
+                    assertHeldFactoryAcrossClocks("dateadd('d', -1, {ts}::timestamp_ns) IN '$today#workday'", false, sunday, new long[]{sunday, monday});
+                } finally {
+                    setCurrentMicros(-1);
+                }
+            });
+        } finally {
+            factoryProvider = DefaultFactoryProvider.INSTANCE;
+        }
     }
 
     @Test
@@ -872,6 +1080,104 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining("intervals: [(\"2261-11-30T22:00:00.000000000Z\",\"2261-12-01T21:59:59.999999999Z\")]")
                         .returns("count\n0\n");
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testHttpSelectCacheOverflowingShiftAcrossEmptyCompileDay() throws Exception {
+        // HTTP /exec caches RecordCursorFactory instances across requests by default and only
+        // recompiles on TableReferenceOutOfDateException, so an empty compile-time TICK on an
+        // overflowing shift must retain its residual filter instead of failing the next day's
+        // SelectCache hit with CairoException.
+        final long friday = parseMicros("2026-04-10T12:00:00.000000Z");
+        final long saturday = parseMicros("2026-04-11T12:00:00.000000Z");
+        final long sunday = parseMicros("2026-04-12T12:00:00.000000Z");
+        final long monday = parseMicros("2026-04-13T12:00:00.000000Z");
+        final AtomicLong clockMicros = new AtomicLong(friday);
+        final MicrosecondClock testMicrosClock = clockMicros::get;
+        final NanosecondClock testNanosClock = () -> clockMicros.get() * 1000L;
+
+        final CairoConfiguration httpCairoConfig = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull MicrosecondClock getMicrosecondClock() {
+                return testMicrosClock;
+            }
+
+            @Override
+            public NanosecondClock getNanosecondClock() {
+                return testNanosClock;
+            }
+        };
+
+        new HttpQueryTestBuilder()
+                .withTempFolder(root)
+                .withWorkerCount(1)
+                .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder())
+                .withMicrosecondClock(testMicrosClock)
+                .withNanosClock(testNanosClock)
+                .withTelemetry(false)
+                .run(httpCairoConfig, (engine, sqlExecutionContext) -> {
+                    engine.execute("CREATE TABLE t_ns (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY", sqlExecutionContext);
+                    engine.execute("INSERT INTO t_ns VALUES ('2026-04-10T12:00:00.000000000Z', 1), ('2026-04-13T12:00:00.000000000Z', 2)", sqlExecutionContext);
+
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        final CharSequenceObjHashMap<String> params = new CharSequenceObjHashMap<>();
+
+                        params.put("query", "SELECT count() FROM t_ns WHERE dateadd('d', -87000, ts) IN '$today#Sat'");
+                        clockMicros.set(friday);
+                        client.assertGetContains("/exec", "\"dataset\":[[0]]", params);
+                        clockMicros.set(saturday);
+                        client.assertGetContains("/exec", "\"dataset\":[[0]]", params);
+
+                        params.put("query", "SELECT count() FROM t_ns WHERE dateadd('d', -86200, ts) IN '$today#workday'");
+                        clockMicros.set(sunday);
+                        client.assertGetContains("/exec", "\"dataset\":[[0]]", params);
+                        clockMicros.set(monday);
+                        client.assertGetContains("/exec", "\"dataset\":[[0]]", params);
+                    }
+                });
+    }
+
+    @Test
+    public void testMidChainEmptiedCompileProbeKeepsRowFilterOnOverflow() throws Exception {
+        // When an outer exact monotonic function empties a non-empty compile-time TICK interval
+        // (DST spring-forward gap in to_timezone(), sub-bucket interval in timestamp_floor(),
+        // sub-microsecond interval in ::timestamp_ns, or hi < origin in an offset floor), compile-time
+        // probing must still carry the span into inner layers instead of skipping them as EXACT.
+        final long friday = parseMicros("2026-04-10T12:00:00.000000Z");
+        final long friday1015 = parseMicros("2026-04-10T10:15:00.000000Z");
+        final long friday1055 = parseMicros("2026-04-10T10:55:00.000000Z");
+        final long saturday = parseMicros("2026-04-11T12:00:00.000000Z");
+        final long sunday1234 = parseMicros("2026-04-12T12:34:56.000000Z");
+        final long monday = parseMicros("2026-04-13T12:00:00.000000Z");
+        final long dstSpringSun = parseMicros("2026-03-08T12:00:00.000000Z");
+        final long dstSpringMon = parseMicros("2026-03-09T12:00:00.000000Z");
+
+        assertMemoryLeak(() -> {
+            try {
+                setCurrentMicros(friday);
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t VALUES ('2026-03-09T12:00:00.000000000Z', '2026-03-09T12:00:00.000000000Z', 1), ('2026-04-13T12:00:00.000000000Z', '2026-04-13T12:00:00.000000000Z', 2)");
+
+                assertHeldFactoryAcrossClocks("to_timezone(dateadd('d', -87000, {ts}), 'America/New_York') IN '$todayT02:30;10m'", true, dstSpringSun, new long[]{dstSpringSun, dstSpringMon});
+                assertHeldFactoryAcrossClocks("timestamp_floor('h', dateadd('d', -87000, {ts})) IN '$now;10m'", true, friday1015, new long[]{friday1015, friday1055});
+                assertHeldFactoryAcrossClocks("timestamp_floor('h', dateadd('d', -87000, {ts})) IN '$today#workday'", true, sunday1234, new long[]{sunday1234, monday});
+                assertHeldFactoryAcrossClocks("timestamp_floor('d', dateadd('d', -87000, {ts}), '2026-06-01T00:00:00.000000Z') IN '$today#Sat'", true, friday, new long[]{friday, saturday});
+
+                // Benign multi-layer chains still drop the residual filter
+                assertHeldFactoryAcrossClocks("to_timezone(dateadd('h', 1, {ts}), 'America/New_York') IN '$todayT02:30;10m'", false, dstSpringSun, new long[]{dstSpringSun, dstSpringMon});
+                assertHeldFactoryAcrossClocks("timestamp_floor('h', dateadd('h', 1, {ts})) IN '$today#workday'", false, sunday1234, new long[]{sunday1234, monday});
+                assertHeldFactoryAcrossClocks("timestamp_floor('h', dateadd('h', 1, {ts})) IN '$now;10m'", false, friday1015, new long[]{friday1015, friday1055});
+
+                // Sub-microsecond TICK interval emptied by widening ::timestamp_ns before inner overflowing shift
+                execute("DROP TABLE t");
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                assertHeldFactoryAcrossClocks("dateadd('d', -106750000, {ts})::timestamp_ns IN '$todayT00:00:00.000000100;100n'", true, friday, new long[]{friday, saturday});
+                execute("INSERT INTO t VALUES ('2026-04-10T12:00:00.000000Z', '2026-04-10T12:00:00.000000Z', 1)");
+                assertHeldFactoryAcrossClocks("dateadd('d', -1, {ts})::timestamp_ns IN '$todayT00:00:00.000000100;100n'", false, friday, new long[]{friday, saturday});
             } finally {
                 setCurrentMicros(-1);
             }
@@ -2321,6 +2627,33 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         try (RandomAccessFile raf = new RandomAccessFile(filePath, "rw")) {
             raf.seek(0);
             raf.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array());
+        }
+    }
+
+    private void assertComputeProbeBounds(String exprText, long nowNanos, Interval out, boolean expected) throws SqlException {
+        assertComputeProbeBounds(NanosTimestampDriver.INSTANCE, exprText, nowNanos, out, expected);
+    }
+
+    private void assertComputeProbeBounds(
+            TimestampDriver driver,
+            String exprText,
+            long now,
+            Interval out,
+            boolean expected
+    ) throws SqlException {
+        try (CompiledTickExpression expr = IntervalUtils.compileTickExpr(
+                driver,
+                configuration,
+                exprText,
+                0,
+                exprText.length(),
+                0
+        )) {
+            final boolean ok = expr.computeProbeBounds(now, out);
+            Assert.assertEquals("computeProbeBounds mismatch [expr=" + exprText + ", now=" + now + "]", expected, ok);
+            if (ok) {
+                Assert.assertTrue("empty probe bounds [expr=" + exprText + "]", out.getLo() <= out.getHi());
+            }
         }
     }
 
