@@ -174,8 +174,9 @@ public class AlterViewTest extends AbstractViewTest {
                 return super.openRW(name, opts);
             }
         };
+        // the engine pools a compiler under the default facade first, as a test that ran before this one does
+        assertMemoryLeak(() -> createTableWithRows("x"));
         assertMemoryLeak(ff, () -> {
-            createTableWithRows("x");
             execute("CREATE VIEW v AS (SELECT a FROM x)");
             drainWalAndViewQueues();
             final String viewSql = "SELECT a, a * 2 b FROM x";

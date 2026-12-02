@@ -725,70 +725,81 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static void assertMemoryLeak(@Nullable FilesFacade ff, TestUtils.LeakProneCode code) throws Exception {
         final FilesFacade ff2 = ff;
         final FilesFacade ffBefore = AbstractCairoTest.ff;
-        // The engine's pooled frame columns capture the FilesFacade they were built with and outlive the test, so a
-        // facade installed here must get a pool of its own, or a column built under an earlier test's facade flushes
-        // through that one: a crash model then never sees the flush and rolls the file back. The same the other way
-        // round once the facade is taken away, so no later test writes through this one.
+        // The engine's pooled frame columns and compilers capture the FilesFacade they were built with and outlive
+        // the test, so a facade installed here must get pools of its own, or a column built under an earlier test's
+        // facade flushes through that one: a crash model then never sees the flush and rolls the file back, and a
+        // compiler writes a view definition past the failure the test injects. The same the other way round once
+        // the facade is taken away, so no later test writes through this one. The compilers go outside the leak
+        // check, which expects the pooled compilers it starts with to stay.
         final boolean swapsFilesFacade = ff2 != ffBefore;
-        TestUtils.assertMemoryLeak(() -> {
-            AbstractCairoTest.ff = ff2;
-            if (swapsFilesFacade) {
-                forEachNode(node -> node.getEngine().resetFrameFactory());
-            }
-            Throwable th1 = null;
-            try {
-                try {
-                    code.run();
-                } catch (Throwable th) {
-                    th1 = th;
-                    LOG.error().$("Exception in test: ").$(th).$();
-                    throw th;
+        if (swapsFilesFacade) {
+            forEachNode(node -> node.getEngine().getSqlCompilerPool().releaseAll());
+        }
+        try {
+            TestUtils.assertMemoryLeak(() -> {
+                AbstractCairoTest.ff = ff2;
+                if (swapsFilesFacade) {
+                    forEachNode(node -> node.getEngine().resetFrameFactory());
                 }
-
-                forEachNode(node -> releaseInactive(node.getEngine()));
-            } finally {
+                Throwable th1 = null;
                 try {
-                    CLOSEABLE.forEach(Misc::free);
-                    // Catch held (unreleased) readers/writers at the SOURCE test. The clear()
-                    // below "goodbye"s a leaked tenant but RETAINS it for reuse, so without this
-                    // check a leak silently pollutes later tests -- surfacing far away as a stale
-                    // schema/version mismatch or a hang. Capture before clear() resets the counts;
-                    // the "table is left behind" log lines name the offending table.
-                    final StringSink leakSink = new StringSink();
-                    forEachNode(node -> {
-                        final int busyReaders = node.getEngine().getBusyReaderCount();
-                        final int busyWriters = node.getEngine().getBusyWriterCount();
-                        if (busyReaders != 0 || busyWriters != 0) {
-                            leakSink.put("[busyReaders=").put(busyReaders).put(", busyWriters=").put(busyWriters).put("] ");
-                        }
-                    });
-                    forEachNode(node -> node.getEngine().clear());
-                    AbstractCairoTest.ff = ffBefore;
-                    if (swapsFilesFacade) {
-                        forEachNode(node -> node.getEngine().resetFrameFactory());
-                    }
-                    if (!leakSink.isEmpty()) {
-                        final AssertionError leakErr = new AssertionError(
-                                "test leaked unreleased resources " + leakSink
-                                        + "(see 'table is left behind' log lines for table names)");
-                        if (th1 == null) {
-                            th1 = leakErr;
-                        } else {
-                            th1.addSuppressed(leakErr);
-                        }
-                    }
-                } catch (Throwable th) {
-                    LOG.error().$("Exception in assertMemoryLeak finally ").$(th).$();
-                    if (th1 == null) {
+                    try {
+                        code.run();
+                    } catch (Throwable th) {
                         th1 = th;
+                        LOG.error().$("Exception in test: ").$(th).$();
+                        throw th;
+                    }
+
+                    forEachNode(node -> releaseInactive(node.getEngine()));
+                } finally {
+                    try {
+                        CLOSEABLE.forEach(Misc::free);
+                        // Catch held (unreleased) readers/writers at the SOURCE test. The clear()
+                        // below "goodbye"s a leaked tenant but RETAINS it for reuse, so without this
+                        // check a leak silently pollutes later tests -- surfacing far away as a stale
+                        // schema/version mismatch or a hang. Capture before clear() resets the counts;
+                        // the "table is left behind" log lines name the offending table.
+                        final StringSink leakSink = new StringSink();
+                        forEachNode(node -> {
+                            final int busyReaders = node.getEngine().getBusyReaderCount();
+                            final int busyWriters = node.getEngine().getBusyWriterCount();
+                            if (busyReaders != 0 || busyWriters != 0) {
+                                leakSink.put("[busyReaders=").put(busyReaders).put(", busyWriters=").put(busyWriters).put("] ");
+                            }
+                        });
+                        forEachNode(node -> node.getEngine().clear());
+                        AbstractCairoTest.ff = ffBefore;
+                        if (swapsFilesFacade) {
+                            forEachNode(node -> node.getEngine().resetFrameFactory());
+                        }
+                        if (!leakSink.isEmpty()) {
+                            final AssertionError leakErr = new AssertionError(
+                                    "test leaked unreleased resources " + leakSink
+                                            + "(see 'table is left behind' log lines for table names)");
+                            if (th1 == null) {
+                                th1 = leakErr;
+                            } else {
+                                th1.addSuppressed(leakErr);
+                            }
+                        }
+                    } catch (Throwable th) {
+                        LOG.error().$("Exception in assertMemoryLeak finally ").$(th).$();
+                        if (th1 == null) {
+                            th1 = th;
+                        }
                     }
                 }
-            }
 
-            if (th1 != null) {
-                throw new RuntimeException(th1);
+                if (th1 != null) {
+                    throw new RuntimeException(th1);
+                }
+            });
+        } finally {
+            if (swapsFilesFacade) {
+                forEachNode(node -> node.getEngine().getSqlCompilerPool().releaseAll());
             }
-        });
+        }
     }
 
     protected static void assertSqlCursors(CharSequence expectedSql, CharSequence actualSql) throws SqlException {
