@@ -43,6 +43,7 @@ import io.questdb.legacy.griffin.ExpressionParserListener;
 import io.questdb.legacy.griffin.QueryBuilder;
 import io.questdb.legacy.griffin.SqlCompiler;
 import io.questdb.legacy.griffin.SqlCompilerFactory;
+import io.questdb.legacy.griffin.SqlUtil;
 import io.questdb.legacy.griffin.model.ExecutionModel;
 import io.questdb.legacy.griffin.model.ExpressionNode;
 import io.questdb.legacy.griffin.model.IQueryModel;
@@ -158,6 +159,17 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         }
 
         @Override
+        public void collectOtherReadDependencies(
+                CharSequence viewSql,
+                SqlExecutionContext executionContext,
+                LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+                SqlUtil.ViewCompileRecord compileRecord,
+                boolean isOrderByKept
+        ) throws SqlException {
+            delegate.collectOtherReadDependencies(viewSql, executionContext, dependencies, compileRecord, isOrderByKept);
+        }
+
+        @Override
         public CompiledQuery compile(CharSequence sqlText, SqlExecutionContext ctx) throws SqlException {
             return delegate.compile(sqlText, ctx);
         }
@@ -220,9 +232,18 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         public ExecutionModel generateViewExecutionModel(
                 CharSequence viewSql,
                 SqlExecutionContext executionContext,
-                LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> outDependencies
+                LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
         ) throws SqlException {
-            return delegate.generateViewExecutionModel(viewSql, executionContext, outDependencies);
+            return delegate.generateViewExecutionModel(viewSql, executionContext, dependencies);
+        }
+
+        @Override
+        public RecordCursorFactory generateViewMetadataFactory(
+                CharSequence viewSql,
+                SqlExecutionContext executionContext,
+                SqlUtil.ViewCompileRecord compileRecord
+        ) throws SqlException {
+            return delegate.generateViewMetadataFactory(viewSql, executionContext, compileRecord);
         }
 
         @Override

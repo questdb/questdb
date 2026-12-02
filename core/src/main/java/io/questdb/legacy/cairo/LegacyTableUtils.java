@@ -87,6 +87,7 @@ public final class LegacyTableUtils {
         if (viewDefinition == null) {
             throw SqlException.viewDoesNotExist(viewNameExpr.position, viewNameExpr.token);
         }
-        return new SqlExecutionContext.TableFunctionView(viewDefinition);
+        // no scan reads through a view name the parser did not stamp, see SqlCodeGenerator.isViewReadOverridden()
+        return new SqlExecutionContext.TableFunctionView(viewDefinition, false);
     }
 }
