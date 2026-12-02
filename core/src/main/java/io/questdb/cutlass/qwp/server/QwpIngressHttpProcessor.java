@@ -91,6 +91,9 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     public static final Utf8String URL_PARAM_QWP_ACCEPT_ENCODING = new Utf8String("qwp_accept_encoding");
     public static final Utf8String URL_PARAM_QWP_BROWSER_HANDSHAKE = new Utf8String("qwp_browser_handshake");
     public static final Utf8String URL_PARAM_QWP_MAX_BATCH_ROWS = new Utf8String("qwp_max_batch_rows");
+    // Browser carrier of HEADER_X_QWP_MAX_VERSION on egress; see
+    // QwpEgressUpgradeProcessor.parseClientMaxVersion.
+    public static final Utf8String URL_PARAM_QWP_MAX_VERSION = new Utf8String("qwp_max_version");
     // Browser carrier of HEADER_X_QWP_OWNED_BY, consulted only when the header is absent. Percent-encoded
     // like any URL parameter, which the HTTP parser decodes.
     public static final Utf8String URL_PARAM_QWP_OWNED_BY = new Utf8String("qwp_owned_by");
@@ -196,8 +199,8 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     private static final FiberLocal<byte[]> HASH_SCRATCH = new FiberLocal<>(() -> new byte[SHA1_DIGEST_SIZE]);
     // Precomputed X-QWP-Version digit bytes indexed by version number. Lets the
     // handshake response writer skip per-call Integer.toString + getBytes
-    // allocations. QWP runs at a single version today; the table stays indexed by
-    // version so a future bump can re-introduce a range.
+    // allocations. Covers every version an endpoint negotiates: ingress runs at
+    // version 1, egress at up to QwpConstants.EGRESS_MAX_VERSION.
     private static final byte[][] VERSION_BYTES = buildVersionBytes();
     private static final byte[] WEBSOCKET_GUID_BYTES = WEBSOCKET_GUID.getBytes(StandardCharsets.US_ASCII);
     private final QwpIngressUpgradeProcessor processor;
@@ -955,8 +958,11 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     }
 
     private static byte[][] buildVersionBytes() {
-        byte[][] table = new byte[QwpConstants.VERSION + 1][];
-        table[QwpConstants.VERSION] = Integer.toString(QwpConstants.VERSION).getBytes(StandardCharsets.US_ASCII);
+        final int maxVersion = Math.max(QwpConstants.VERSION, QwpConstants.EGRESS_MAX_VERSION);
+        byte[][] table = new byte[maxVersion + 1][];
+        for (int version = QwpConstants.VERSION; version <= maxVersion; version++) {
+            table[version] = Integer.toString(version).getBytes(StandardCharsets.US_ASCII);
+        }
         return table;
     }
 

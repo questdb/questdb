@@ -1,0 +1,223 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.cutlass.qwp;
+
+import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
+import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
+import io.questdb.test.TestServerMain;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
+/**
+ * The QWP version of a query connection on the wire: what each upgrade carrier
+ * negotiates, that every frame carries the negotiated version, and the column
+ * types each version can carry. A connection that negotiated version 1 fails a
+ * query whose result has an INTERVAL or NULL column, as it always did, and one
+ * that negotiated version 2 streams such columns. The Java client reading them
+ * is {@code QwpEgressTypesExhaustiveTest}'s; this pins the server's own bytes.
+ */
+public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
+
+    @Before
+    public void setUp() {
+        super.setUp();
+        TestUtils.unchecked(() -> createDummyConfiguration());
+        dbPath.parent().$();
+    }
+
+    @Test
+    public void testVersion1ConnectionFailsQueriesWithIntervalOrNullColumns() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain ignored = startFragmented();
+                    Socket socket = new Socket("127.0.0.1", HTTP_PORT)
+            ) {
+                socket.setSoTimeout(60_000);
+                String response = QwpWireTestFixtures.performReadHandshake(socket, "", "");
+                Assert.assertTrue(response, response.contains("\r\nX-QWP-Version: 1\r\n"));
+                InputStream in = socket.getInputStream();
+                OutputStream out = socket.getOutputStream();
+                QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.SERVER_INFO);
+
+                sendQuery(out, 1, "SELECT x, NULL n FROM long_sequence(1)");
+                assertQueryError(QwpWireTestFixtures.readServerFrame(in), 1, "QWP egress: unsupported column type NULL");
+                sendQuery(out, 2, "SELECT today() t");
+                assertQueryError(QwpWireTestFixtures.readServerFrame(in), 2, "QWP egress: unsupported column type INTERVAL");
+
+                // the connection still runs queries
+                sendQuery(out, 3, "SELECT 1 x");
+                QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.RESULT_BATCH);
+                QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.RESULT_END);
+            }
+        });
+    }
+
+    @Test
+    public void testVersion2ResultBatchCarriesNullAndIntervalColumns() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain ignored = startFragmented();
+                    Socket socket = new Socket("127.0.0.1", HTTP_PORT)
+            ) {
+                socket.setSoTimeout(60_000);
+                QwpWireTestFixtures.performReadHandshake(socket, "?qwp_max_version=2", "");
+                InputStream in = socket.getInputStream();
+                OutputStream out = socket.getOutputStream();
+                QwpWireTestFixtures.assertQwpMessageKind(
+                        QwpWireTestFixtures.readServerFrame(in),
+                        QwpEgressMsgKind.SERVER_INFO,
+                        QwpConstants.VERSION_2
+                );
+
+                sendQuery(out, 1, "SELECT NULL n, 7 x, interval(1::TIMESTAMP_NS, 2::TIMESTAMP_NS) i");
+                byte[] batch = QwpWireTestFixtures.readServerFrame(in);
+                QwpWireTestFixtures.assertQwpMessageKind(batch, QwpEgressMsgKind.RESULT_BATCH, QwpConstants.VERSION_2);
+
+                ByteArrayOutputStream expected = new ByteArrayOutputStream();
+                expected.write(QwpEgressMsgKind.RESULT_BATCH);
+                expected.writeBytes(littleEndian(1L)); // request_id
+                expected.write(0); // batch_seq
+                expected.write(0); // delta dictionary start
+                expected.write(0); // delta dictionary entries
+                expected.write(0); // table name length
+                expected.write(1); // row count
+                expected.write(3); // column count
+                writeColumnDef(expected, "n", QwpConstants.TYPE_NULL);
+                writeColumnDef(expected, "x", QwpConstants.TYPE_INT);
+                writeColumnDef(expected, "i", QwpConstants.TYPE_INTERVAL);
+                // n: nothing
+                // x: null flag, value
+                expected.write(0);
+                expected.writeBytes(Arrays.copyOf(littleEndian(7L), 4));
+                // i: null flag, unit, lo, hi
+                expected.write(0);
+                expected.write(QwpConstants.INTERVAL_UNIT_NANOS);
+                expected.writeBytes(littleEndian(1L));
+                expected.writeBytes(littleEndian(2L));
+                Assert.assertArrayEquals(
+                        expected.toByteArray(),
+                        Arrays.copyOfRange(batch, QwpConstants.HEADER_SIZE, batch.length)
+                );
+                QwpWireTestFixtures.assertQwpMessageKind(
+                        QwpWireTestFixtures.readServerFrame(in),
+                        QwpEgressMsgKind.RESULT_END,
+                        QwpConstants.VERSION_2
+                );
+
+                // and a QUERY_ERROR carries the version too
+                sendQuery(out, 2, "SELECT nope FROM long_sequence(1)");
+                QwpWireTestFixtures.assertQwpMessageKind(
+                        QwpWireTestFixtures.readServerFrame(in),
+                        QwpEgressMsgKind.QUERY_ERROR,
+                        QwpConstants.VERSION_2
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testVersionCarriers() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain ignored = startFragmented()) {
+                // neither carrier: version 1, as with every client before version 2
+                assertNegotiatedVersion(1, "", "");
+                assertNegotiatedVersion(2, "", "X-QWP-Max-Version: 2\r\n");
+                // the endpoint caps the client's version at its own maximum
+                assertNegotiatedVersion(2, "", "X-QWP-Max-Version: 99\r\n");
+                // a browser, which cannot set headers, names it in the URL
+                assertNegotiatedVersion(2, "?qwp_max_version=2", "");
+                assertNegotiatedVersion(1, "?qwp_max_version=1", "");
+                // the URL parameter wins over a header a proxy could inject, either way
+                assertNegotiatedVersion(1, "?qwp_max_version=1", "X-QWP-Max-Version: 2\r\n");
+                assertNegotiatedVersion(2, "?qwp_max_version=2", "X-QWP-Max-Version: 1\r\n");
+            }
+        });
+    }
+
+    /**
+     * Upgrades the query endpoint and asserts the version the 101 names and the
+     * one the SERVER_INFO frame carries.
+     */
+    private static void assertNegotiatedVersion(int expectedVersion, String query, String extraHeaders) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
+            socket.setSoTimeout(60_000);
+            String response = QwpWireTestFixtures.performReadHandshake(socket, query, extraHeaders);
+            Assert.assertTrue(
+                    "the 101 must name version " + expectedVersion + ", got: <<<" + response + ">>>",
+                    response.contains("\r\nX-QWP-Version: " + expectedVersion + "\r\n")
+            );
+            QwpWireTestFixtures.assertQwpMessageKind(
+                    QwpWireTestFixtures.readServerFrame(socket.getInputStream()),
+                    QwpEgressMsgKind.SERVER_INFO,
+                    (byte) expectedVersion
+            );
+        }
+    }
+
+    private static void assertQueryError(byte[] frame, long requestId, String message) {
+        QwpWireTestFixtures.assertQwpMessageKind(frame, QwpEgressMsgKind.QUERY_ERROR);
+        // msg_kind, request_id, status, message length, message
+        ByteBuffer body = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+        int p = QwpConstants.HEADER_SIZE + 1;
+        Assert.assertEquals(requestId, body.getLong(p));
+        p += 8;
+        Assert.assertEquals(QwpConstants.STATUS_INTERNAL_ERROR, frame[p++]);
+        int length = body.getShort(p) & 0xFFFF;
+        p += 2;
+        Assert.assertEquals(message, new String(frame, p, length, StandardCharsets.UTF_8));
+        Assert.assertEquals("the message ends the frame", frame.length, p + length);
+    }
+
+    private static byte[] littleEndian(long value) {
+        return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array();
+    }
+
+    private static void sendQuery(OutputStream out, long requestId, String sql) throws Exception {
+        out.write(QwpWireTestFixtures.maskedFrame(
+                WebSocketOpcode.BINARY,
+                QwpWireTestFixtures.buildQueryRequest(requestId, sql)
+        ));
+        out.flush();
+    }
+
+    private static void writeColumnDef(ByteArrayOutputStream out, String name, byte wireType) {
+        byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+        out.write(nameBytes.length);
+        out.writeBytes(nameBytes);
+        out.write(wireType);
+    }
+}

@@ -40,6 +40,7 @@ import io.questdb.cutlass.qwp.protocol.QwpVarint;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntIntHashMap;
+import io.questdb.std.Interval;
 import io.questdb.std.Long256;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -1162,6 +1163,15 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                 }
                 break;
             }
+            case QwpConstants.TYPE_INTERVAL: {
+                Interval interval = record.getInterval(ci);
+                if (Interval.NULL.equals(interval)) scratch.appendNull();
+                else scratch.appendInterval(interval.getLo(), interval.getHi());
+                break;
+            }
+            case QwpConstants.TYPE_NULL:
+                // Every row is NULL, and the column has no data on the wire.
+                break;
             default:
                 throw CairoException.nonCritical()
                         .put("QWP egress append: unsupported wire type [code=")
@@ -1173,6 +1183,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
      * Emits one column for rows {@code [srcRowStart, srcRowStart + rowsToEmit)}
      * starting at {@code p}. Layout: null-flag byte + optional bitmap slice,
      * then the type-specific payload restricted to the slice's non-null rows.
+     * A NULL column, whose every row is NULL, emits nothing.
      * When {@code dryRun} is true, computes the byte advance without writing
      * to {@code p} -- used by {@link #computeTableBlockSize} as the single
      * source of truth for prefix sizing.
@@ -1182,6 +1193,12 @@ public class QwpResultBatchBuffer implements QuietCloseable {
      */
     private long emitColumnSlice(QwpColumnScratch scratch, long p, long wireLimit,
                                  int srcRowStart, int rowsToEmit, boolean dryRun) {
+        byte wire = scratch.def.getWireType();
+        if (wire == QwpConstants.TYPE_NULL) {
+            // Every row is NULL: the column has no data on the wire, not even
+            // the null flag.
+            return p;
+        }
         // Derive the dense-storage range from the null bitmap. Three cases:
         //   (a) column has no nulls anywhere -- skip popcount entirely;
         //   (b) full physical slice -- collapse to existing counters;
@@ -1218,7 +1235,6 @@ public class QwpResultBatchBuffer implements QuietCloseable {
         }
 
         // 2. Type-specific payload restricted to the slice's non-null rows.
-        byte wire = scratch.def.getWireType();
         if (wire == QwpConstants.TYPE_BOOLEAN) {
             int bytes = (sliceNonNull + 7) >>> 3;
             if (p + bytes > wireLimit) return -1;
@@ -1274,6 +1290,16 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                 || wire == QwpConstants.TYPE_TIMESTAMP_NANOS
                 || wire == QwpConstants.TYPE_DATE) {
             return emitTimestampSlice(scratch, p, wireLimit, nonNullsBefore, sliceNonNull, dryRun);
+        }
+        if (wire == QwpConstants.TYPE_INTERVAL) {
+            // The unit of the bounds, then lo and hi of each non-null value.
+            long dataBytes = (long) sliceNonNull * 16;
+            if (p + 1 + dataBytes > wireLimit) return -1;
+            if (!dryRun) {
+                Unsafe.putByte(p, scratch.def.getIntervalUnit());
+                Vect.memcpy(p + 1, scratch.valuesAddr + (long) nonNullsBefore * 16, dataBytes);
+            }
+            return p + 1 + dataBytes;
         }
 
         // Generic fixed-width (BYTE/SHORT/CHAR/INT/IPV4/FLOAT/LONG/DOUBLE/UUID/LONG256).

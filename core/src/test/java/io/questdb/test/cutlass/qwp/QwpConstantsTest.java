@@ -87,10 +87,25 @@ public class QwpConstantsTest {
         Assert.assertEquals("DECIMAL128", QwpConstants.getTypeName(TYPE_DECIMAL128));
         Assert.assertEquals("DECIMAL256", QwpConstants.getTypeName(TYPE_DECIMAL256));
         Assert.assertEquals("CHAR", QwpConstants.getTypeName(TYPE_CHAR));
+        Assert.assertEquals("INTERVAL", QwpConstants.getTypeName(TYPE_INTERVAL));
+        Assert.assertEquals("NULL", QwpConstants.getTypeName(TYPE_NULL));
 
         // Type codes with high bit set are unknown — the high bit is not used
         byte badInt = (byte) (TYPE_INT | 0x80);
         Assert.assertTrue(QwpConstants.getTypeName(badInt).startsWith("UNKNOWN"));
+    }
+
+    @Test
+    public void testEgressVersion2Constants() {
+        // Wire constants: clients that speak version 2 decode these values.
+        Assert.assertEquals(1, VERSION);
+        Assert.assertEquals(2, VERSION_2);
+        Assert.assertEquals(VERSION_2, EGRESS_MAX_VERSION);
+        Assert.assertEquals(0x19, TYPE_INTERVAL);
+        Assert.assertEquals(0x1A, TYPE_NULL);
+        Assert.assertEquals(0, INTERVAL_UNIT_RAW);
+        Assert.assertEquals(1, INTERVAL_UNIT_MICROS);
+        Assert.assertEquals(2, INTERVAL_UNIT_NANOS);
     }
 
     @Test

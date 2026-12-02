@@ -46,8 +46,11 @@ import io.questdb.std.str.Utf8Sequence;
  * Storage layout depends on the column wire type and is selected lazily:
  * <ul>
  *   <li>Fixed-width types (BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, CHAR, DATE,
- *       TIMESTAMP, TIMESTAMP_NANOS, UUID, LONG256, DECIMAL64/128/256, GEOHASH):
- *       packed dense values in valuesAddr, byte size determined per type.</li>
+ *       TIMESTAMP, TIMESTAMP_NANOS, UUID, LONG256, DECIMAL64/128/256, GEOHASH,
+ *       INTERVAL): packed dense values in valuesAddr, byte size determined per
+ *       type.</li>
+ *   <li>NULL: nothing; every row of the column is NULL and the column has no
+ *       data on the wire.</li>
  *   <li>BOOLEAN: bit-packed into valuesAddr, 8 values per byte (LSB-first).</li>
  *   <li>STRING/VARCHAR: UTF-8 bytes appended to stringHeapAddr; per-value end offset
  *       stored at stringOffsetsAddr + 4 * (nonNullIdx + 1) (offset 0 is implicit zero).</li>
@@ -938,6 +941,14 @@ final class QwpColumnScratch implements QuietCloseable {
         } else {
             appendInt(v);
         }
+    }
+
+    void appendInterval(long lo, long hi) {
+        ensureValuesCapacity(valuesPos + 16);
+        Unsafe.putLong(valuesAddr + valuesPos, lo);
+        Unsafe.putLong(valuesAddr + valuesPos + 8, hi);
+        valuesPos += 16;
+        markNonNullAndAdvanceRow();
     }
 
     void appendLong(long v) {

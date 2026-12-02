@@ -137,6 +137,11 @@ import org.jetbrains.annotations.TestOnly;
  * {@code QUERY_FLAG_OMIT_BINARY_VALUES}, leaves the bytes of BINARY values out
  * of the {@code RESULT_BATCH} frames, as /exec does.
  * <p>
+ * The QWP version negotiated at the upgrade decides the column types a result
+ * can carry: version 2 adds INTERVAL and NULL columns, while a version 1
+ * connection gets a {@code QUERY_ERROR} for a result with a column of either
+ * type. Every frame the server sends carries the negotiated version.
+ * <p>
  * Wire-level flags on every {@code RESULT_BATCH}: {@code FLAG_DELTA_SYMBOL_DICT}
  * (SYMBOL values ship once per connection, per-row payload is a varint id) and
  * {@code FLAG_GORILLA} (TIMESTAMP / TIMESTAMP_NANOS / DATE columns carry a 1-byte
@@ -430,6 +435,22 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         return factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD
                 ? PartitionFrameCursorFactory.ORDER_DESC
                 : PartitionFrameCursorFactory.ORDER_ASC;
+    }
+
+    /**
+     * Returns the highest QWP version the client speaks. Native clients name it
+     * in the {@code X-QWP-Max-Version} upgrade header; browsers, which cannot
+     * set headers, in the {@code qwp_max_version} URL parameter. When both are
+     * present the URL parameter wins, as in {@link #negotiateAcceptEncoding}: it
+     * can only have come from the client's own connect URL, so a reverse proxy
+     * cannot raise the browser client's version by injecting a header. A client
+     * that names no version from 1 up speaks version 1. The connection then
+     * runs at the lower of this and {@link QwpConstants#EGRESS_MAX_VERSION}.
+     * Exposed for unit tests.
+     */
+    public static int parseClientMaxVersion(Utf8Sequence headerValue, Utf8Sequence urlParamValue) {
+        final int parsed = Numbers.parseNonNegativeIntQuiet(urlParamValue != null ? urlParamValue : headerValue);
+        return parsed >= QwpConstants.VERSION ? parsed : QwpConstants.VERSION;
     }
 
     /**
@@ -976,12 +997,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     private static int parseClientMaxVersion(HttpRequestHeader requestHeader) {
-        Utf8Sequence maxVersionHeader = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MAX_VERSION);
-        if (maxVersionHeader == null) {
-            return QwpConstants.VERSION;
-        }
-        int parsed = Numbers.parseNonNegativeIntQuiet(maxVersionHeader);
-        return parsed >= QwpConstants.VERSION ? parsed : QwpConstants.VERSION;
+        return parseClientMaxVersion(
+                requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MAX_VERSION),
+                requestHeader.getUrlParam(QwpIngressHttpProcessor.URL_PARAM_QWP_MAX_VERSION)
+        );
     }
 
     private static int parseMaxBatchRows(Utf8Sequence value) {
@@ -1646,8 +1665,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             RecordMetadata metadata = factory.getMetadata();
             int columnCount = metadata.getColumnCount();
             ObjList<QwpEgressColumnDef> columnDefs = state.borrowColumnDefs(columnCount);
+            final byte version = state.getNegotiatedVersion();
             for (int i = 0; i < columnCount; i++) {
-                columnDefs.getQuick(i).of(metadata.getColumnName(i), metadata.getColumnType(i));
+                columnDefs.getQuick(i).of(metadata.getColumnName(i), metadata.getColumnType(i), version);
             }
             // RESULT_END reports it under QUERY_FLAG_DESIGNATED_TIMESTAMP, after
             // the stream has released the factory.
@@ -1783,7 +1803,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
     private int negotiateQwpVersion(HttpRequestHeader requestHeader, long fd) {
         int clientMaxVersion = parseClientMaxVersion(requestHeader);
-        int negotiated = Math.min(clientMaxVersion, QwpConstants.VERSION);
+        int negotiated = Math.min(clientMaxVersion, QwpConstants.EGRESS_MAX_VERSION);
         Utf8Sequence clientId = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_CLIENT_ID);
         if (clientId != null) {
             LOG.info().$("Egress QWP version negotiated [fd=").$(fd)

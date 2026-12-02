@@ -32,10 +32,12 @@ import java.nio.charset.StandardCharsets;
 /**
  * Flyweight definition of one result-set column: name, QuestDB column type,
  * and the derived QWP wire type code. For decimal types the scale is recorded;
- * for geohash types the precision in bits.
+ * for geohash types the precision in bits; for interval types the unit of the
+ * bounds.
  */
 public class QwpEgressColumnDef {
     private static final byte[] EMPTY_NAME = new byte[0];
+    private byte intervalUnit; // interval only
     private String name;
     /**
      * UTF-8 encoded {@link #name}, cached at {@link #of} time so the schema writer
@@ -47,6 +49,10 @@ public class QwpEgressColumnDef {
     private int questdbColumnType;
     private int scale; // decimal only
     private byte wireType;
+
+    public byte getIntervalUnit() {
+        return intervalUnit;
+    }
 
     public String getName() {
         return name;
@@ -72,11 +78,25 @@ public class QwpEgressColumnDef {
         return wireType;
     }
 
+    /**
+     * Defines the column as a connection that negotiated QWP version 1 sends it.
+     */
     public void of(String name, int questdbColumnType) {
+        of(name, questdbColumnType, QwpConstants.VERSION);
+    }
+
+    /**
+     * Defines the column as a connection that negotiated {@code version} sends
+     * it, see {@link QwpColumnTypeMapper#toWireType(int, byte)}.
+     */
+    public void of(String name, int questdbColumnType, byte version) {
         this.name = name;
         this.nameUtf8 = name == null ? EMPTY_NAME : name.getBytes(StandardCharsets.UTF_8);
         this.questdbColumnType = questdbColumnType;
-        this.wireType = QwpColumnTypeMapper.toWireType(questdbColumnType);
+        this.wireType = QwpColumnTypeMapper.toWireType(questdbColumnType, version);
+        this.intervalUnit = wireType == QwpConstants.TYPE_INTERVAL
+                ? QwpColumnTypeMapper.toIntervalUnit(questdbColumnType)
+                : 0;
         if (wireType == QwpConstants.TYPE_DECIMAL64
                 || wireType == QwpConstants.TYPE_DECIMAL128
                 || wireType == QwpConstants.TYPE_DECIMAL256) {

@@ -71,6 +71,11 @@ public final class QwpConstants {
      */
     public static final long DEFAULT_MIN_IDLE_MS_BEFORE_WRITER_RELEASE = 30_000;
     /**
+     * The highest QWP version the query endpoint ({@code /read/v1}) negotiates,
+     * {@link #VERSION_2}. Ingress stays at {@link #VERSION}.
+     */
+    public static final byte EGRESS_MAX_VERSION = 2;
+    /**
      * Flag bit: defer WAL commit. The server appends rows to WAL writers
      * but does not commit them until a subsequent message without this flag.
      * Allows clients to split a logical batch across multiple messages that
@@ -135,6 +140,21 @@ public final class QwpConstants {
      * Size of the message header in bytes.
      */
     public static final int HEADER_SIZE = 12;
+    /**
+     * {@link #TYPE_INTERVAL} unit: the bounds are TIMESTAMP values, microseconds
+     * since the epoch.
+     */
+    public static final byte INTERVAL_UNIT_MICROS = 1;
+    /**
+     * {@link #TYPE_INTERVAL} unit: the bounds are TIMESTAMP_NS values,
+     * nanoseconds since the epoch.
+     */
+    public static final byte INTERVAL_UNIT_NANOS = 2;
+    /**
+     * {@link #TYPE_INTERVAL} unit: the bounds are plain integers, as the
+     * {@code lo:hi} range that slices arrays makes them.
+     */
+    public static final byte INTERVAL_UNIT_RAW = 0;
     /**
      * Magic bytes for QWP v1 message: "QWP1" (ASCII).
      */
@@ -314,6 +334,15 @@ public final class QwpConstants {
      */
     public static final byte TYPE_INT = 0x04;
     /**
+     * Column type: INTERVAL, two int64 bounds, both inclusive. Query results
+     * carry it on a connection that negotiated {@link #VERSION_2}; ingress does
+     * not accept it. Wire format: the null flag and bitmap, a 1-byte unit
+     * ({@link #INTERVAL_UNIT_RAW}, {@link #INTERVAL_UNIT_MICROS} or
+     * {@link #INTERVAL_UNIT_NANOS}), then lo and hi, little-endian, for each
+     * non-null value.
+     */
+    public static final byte TYPE_INTERVAL = 0x19;
+    /**
      * Column type: IPv4 (32-bit address). Wire format: 4 bytes LE, identical to INT.
      * NULL is signalled via the standard null bitmap; the int payload for non-null rows
      * is the address bits (network byte order on the wire? No — little-endian like INT).
@@ -335,6 +364,14 @@ public final class QwpConstants {
      * Wire format: [nDims (1B)] [dim1_len (4B)]...[dimN_len (4B)] [flattened values (LE)]
      */
     public static final byte TYPE_LONG_ARRAY = 0x12;
+    /**
+     * Column type: NULL, the type of an untyped NULL such as the {@code NULL}
+     * and {@code NaN} literals, whose every value is NULL. Query results carry
+     * it on a connection that negotiated {@link #VERSION_2}; ingress does not
+     * accept it. Wire format: nothing, the column has no data in a table block,
+     * not even the null flag.
+     */
+    public static final byte TYPE_NULL = 0x1A;
     /**
      * Column type: SHORT (int16, little-endian).
      */
@@ -363,12 +400,19 @@ public final class QwpConstants {
      */
     public static final byte TYPE_VARCHAR = 0x0F;
     /**
-     * The QWP protocol version. QWP runs at a single version: the per-frame
-     * version byte is always written as this value and validated to equal it.
-     * The {@code X-QWP-Max-Version} handshake header and the version-negotiation
-     * machinery are retained so a future version bump can re-introduce a range.
+     * The first QWP protocol version, and the only one ingress speaks: on
+     * ingress the per-frame version byte is always written as this value and
+     * validated to equal it. The query endpoint negotiates up to
+     * {@link #EGRESS_MAX_VERSION}.
      */
     public static final byte VERSION = 1;
+    /**
+     * QWP version 2, which only the query endpoint negotiates. Its query
+     * results may carry INTERVAL and NULL columns, {@link #TYPE_INTERVAL} and
+     * {@link #TYPE_NULL}. A version 1 connection gets a query error for a
+     * result with a column of either type.
+     */
+    public static final byte VERSION_2 = 2;
 
     private QwpConstants() {
         // utility class
@@ -427,6 +471,8 @@ public final class QwpConstants {
             case TYPE_DECIMAL64 -> "DECIMAL64";
             case TYPE_DECIMAL128 -> "DECIMAL128";
             case TYPE_DECIMAL256 -> "DECIMAL256";
+            case TYPE_INTERVAL -> "INTERVAL";
+            case TYPE_NULL -> "NULL";
             default -> "UNKNOWN(" + typeCode + ")";
         };
     }

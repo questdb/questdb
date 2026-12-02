@@ -82,12 +82,20 @@ public class QwpColumnDefTest {
         col.validate();
     }
 
+    @Test
+    public void testValidateRejectsEgressOnlyTypes() {
+        // Query results carry INTERVAL and NULL columns, but no table can
+        // store either, so ingress refuses them.
+        assertRejected(QwpConstants.TYPE_INTERVAL, "invalid column type code: 0x19");
+        assertRejected(QwpConstants.TYPE_NULL, "invalid column type code: 0x1a");
+    }
+
     @Test(expected = QwpParseException.class)
     public void testValidateRejectsInvalidType() throws QwpParseException {
-        // 0x19 sits just past TYPE_IPv4 (0x18) and is not currently assigned
-        // to any QWP wire type. If a new type lands at 0x19, pick another
+        // 0x1B sits just past TYPE_NULL (0x1A) and is not currently assigned
+        // to any QWP wire type. If a new type lands at 0x1B, pick another
         // unassigned byte to keep this rejection coverage meaningful.
-        QwpColumnDef col = new QwpColumnDef("bad", (byte) 0x19);
+        QwpColumnDef col = new QwpColumnDef("bad", (byte) 0x1B);
         col.validate();
     }
 
@@ -95,5 +103,15 @@ public class QwpColumnDefTest {
     public void testValidateRejectsZeroType() throws QwpParseException {
         QwpColumnDef col = new QwpColumnDef("bad", (byte) 0x00);
         col.validate();
+    }
+
+    private static void assertRejected(byte typeCode, String message) {
+        try {
+            new QwpColumnDef("col", typeCode).validate();
+            Assert.fail("ingress must reject type code " + typeCode);
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.INVALID_COLUMN_TYPE, e.getErrorCode());
+            Assert.assertEquals(message, e.getFlyweightMessage().toString());
+        }
     }
 }

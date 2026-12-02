@@ -36,11 +36,24 @@ public final class QwpColumnTypeMapper {
     }
 
     /**
-     * Maps a QuestDB column type to the corresponding QWP wire type code.
+     * Maps a QuestDB column type to the corresponding QWP wire type code of a
+     * version 1 connection.
      *
      * @throws UnsupportedOperationException if the type is not exportable over QWP.
      */
     public static byte toWireType(int questdbColumnType) {
+        return toWireType(questdbColumnType, QwpConstants.VERSION);
+    }
+
+    /**
+     * Maps a QuestDB column type to the corresponding QWP wire type code of a
+     * connection that negotiated {@code version}. INTERVAL and NULL columns
+     * have a wire type from {@link QwpConstants#VERSION_2} on.
+     *
+     * @throws UnsupportedOperationException if the type is not exportable over QWP
+     *                                       at that version.
+     */
+    public static byte toWireType(int questdbColumnType, byte version) {
         short tag = ColumnType.tagOf(questdbColumnType);
         if (tag == ColumnType.TIMESTAMP) {
             return ColumnType.isTimestampNano(questdbColumnType)
@@ -83,8 +96,42 @@ public final class QwpColumnTypeMapper {
                     QwpConstants.TYPE_DECIMAL64;
             case ColumnType.DECIMAL128 -> QwpConstants.TYPE_DECIMAL128;
             case ColumnType.DECIMAL256 -> QwpConstants.TYPE_DECIMAL256;
-            default -> throw new UnsupportedOperationException(
-                    "QWP egress: unsupported column type " + ColumnType.nameOf(questdbColumnType));
+            case ColumnType.INTERVAL -> {
+                if (version < QwpConstants.VERSION_2) {
+                    throw unsupported(questdbColumnType);
+                }
+                yield QwpConstants.TYPE_INTERVAL;
+            }
+            // The type of an untyped NULL, such as the NULL and NaN literals.
+            case ColumnType.NULL -> {
+                if (version < QwpConstants.VERSION_2) {
+                    throw unsupported(questdbColumnType);
+                }
+                yield QwpConstants.TYPE_NULL;
+            }
+            default -> throw unsupported(questdbColumnType);
         };
+    }
+
+    /**
+     * Returns the {@link QwpConstants#TYPE_INTERVAL} unit of an INTERVAL column
+     * type: the unit of its bounds.
+     *
+     * @throws UnsupportedOperationException for an INTERVAL whose bounds have
+     *                                       no unit on the wire.
+     */
+    public static byte toIntervalUnit(int intervalColumnType) {
+        return switch (intervalColumnType) {
+            case ColumnType.INTERVAL_TIMESTAMP_MICRO -> QwpConstants.INTERVAL_UNIT_MICROS;
+            case ColumnType.INTERVAL_TIMESTAMP_NANO -> QwpConstants.INTERVAL_UNIT_NANOS;
+            // The lo:hi integer range that slices arrays.
+            case ColumnType.INTERVAL_RAW -> QwpConstants.INTERVAL_UNIT_RAW;
+            default -> throw unsupported(intervalColumnType);
+        };
+    }
+
+    private static UnsupportedOperationException unsupported(int questdbColumnType) {
+        return new UnsupportedOperationException(
+                "QWP egress: unsupported column type " + ColumnType.nameOf(questdbColumnType));
     }
 }
