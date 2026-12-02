@@ -142,8 +142,8 @@ pub fn append_null_key(out: &mut Vec<u8>, ty: ColumnType) -> CoreResult<()> {
         ColumnTypeTag::GeoLong => &nulls::GEOHASH_LONG.to_le_bytes(),
         ColumnTypeTag::Uuid | ColumnTypeTag::Long128 => &nulls::UUID.to_le_bytes(),
         ColumnTypeTag::Long256 => {
-            for chunk in buf.chunks_exact_mut(8) {
-                chunk.copy_from_slice(&i64::MIN.to_le_bytes());
+            for chunk in buf.as_chunks_mut::<8>().0 {
+                *chunk = i64::MIN.to_le_bytes();
             }
             &buf
         }
