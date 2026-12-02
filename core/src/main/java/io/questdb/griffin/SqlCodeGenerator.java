@@ -2923,22 +2923,79 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         };
     }
 
+    private static OuterJoinNullCheck buildCapturedOuterJoinCheck(
+            @Nullable ObjList<OuterJoinRecordSource> outerJoins,
+            @Nullable IntList outerJoinIndexes,
+            @Nullable MaterializedRecordCursorFactory materializedOuterJoins
+    ) {
+        final OuterJoinNullCheck check = new OuterJoinNullCheck(-1, materializedOuterJoins);
+        if (outerJoins != null) {
+            assert outerJoinIndexes != null && outerJoins.size() == outerJoinIndexes.size();
+            for (int j = 0, m = outerJoins.size(); j < m; j++) {
+                check.add(outerJoins.getQuick(j), outerJoinIndexes.getQuick(j));
+            }
+        }
+        return check;
+    }
+
+    private static boolean hasPendingOuterJoinCheck(
+            ObjList<IQueryModel> joinModels,
+            IntList ordered,
+            int currentPos,
+            int maxOuterJoinIndex
+    ) {
+        if (maxOuterJoinIndex < 0) {
+            return false;
+        }
+        for (int j = currentPos, m = ordered.size(); j < m; j++) {
+            final int laterIndex = ordered.getQuick(j);
+            if (laterIndex < maxOuterJoinIndex && joinModels.getQuick(laterIndex).isMovableAfterOuterJoins()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int maxOuterJoinIndex(
+            @Nullable IntList outerJoinIndexes,
+            int materializedOuterJoinMaxIndex
+    ) {
+        int maxIndex = materializedOuterJoinMaxIndex;
+        if (outerJoinIndexes != null) {
+            for (int j = 0, m = outerJoinIndexes.size(); j < m; j++) {
+                final int idx = outerJoinIndexes.getQuick(j);
+                if (idx > maxIndex) {
+                    maxIndex = idx;
+                }
+            }
+        }
+        return maxIndex;
+    }
+
     // Gives a nested loop LEFT join the RIGHT and FULL joins with join keys that the query writes after it and
     // that run before it, see OuterJoinNullCheck. A RIGHT or FULL join that runs after the LEFT join
     // NULL-extends the LEFT join's columns with the rest.
     private static void setOuterJoinCheck(
             NestedLoopLeftJoinRecordCursorFactory leftJoin,
             int leftJoinIndex,
-            ObjList<OuterJoinRecordSource> outerJoins,
-            IntList outerJoinIndexes
+            @Nullable ObjList<OuterJoinRecordSource> outerJoins,
+            @Nullable IntList outerJoinIndexes,
+            @Nullable MaterializedRecordCursorFactory materializedOuterJoins,
+            int materializedOuterJoinMaxIndex
     ) {
-        OuterJoinNullCheck check = null;
-        for (int i = 0, n = outerJoins.size(); i < n; i++) {
-            if (outerJoinIndexes.getQuick(i) > leftJoinIndex) {
-                if (check == null) {
-                    check = new OuterJoinNullCheck();
+        OuterJoinNullCheck check = materializedOuterJoins != null && materializedOuterJoinMaxIndex > leftJoinIndex
+                ? new OuterJoinNullCheck(leftJoinIndex, materializedOuterJoins)
+                : null;
+        if (outerJoins != null) {
+            assert outerJoinIndexes != null && outerJoins.size() == outerJoinIndexes.size();
+            for (int i = 0, n = outerJoins.size(); i < n; i++) {
+                final int outerJoinIndex = outerJoinIndexes.getQuick(i);
+                if (outerJoinIndex > leftJoinIndex) {
+                    if (check == null) {
+                        check = new OuterJoinNullCheck(leftJoinIndex, null);
+                    }
+                    check.add(outerJoins.getQuick(i), outerJoinIndex);
                 }
-                check.add(outerJoins.getQuick(i));
             }
         }
         if (check != null) {
@@ -9489,9 +9546,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         RecordCursorFactory impliedKeyJoinsMaster = null;
         // the RIGHT and FULL joins with join keys built so far, and their join model indexes, see
         // OuterJoinNullCheck. Like keylessJoin, they are part of master: a branch that frees master and
-        // goes on joining must reset both.
+        // goes on joining must reset both. When master is wrapped in MaterializedRecordCursorFactory while
+        // a later movable LEFT join will still query them, they fold into materializedOuterJoins.
         ObjList<OuterJoinRecordSource> outerJoins = null;
         IntList outerJoinIndexes = null;
+        MaterializedRecordCursorFactory materializedOuterJoins = null;
+        int materializedOuterJoinMaxIndex = -1;
         ObjList<RecordCursorFactory> pendingHorizonSlaves = null;
         ObjList<IQueryModel> pendingHorizonSlaveModels = null;
         ObjList<RecordMetadata> pendingHorizonSlaveProjectionMetadatas = null;
@@ -9708,7 +9768,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         if (isLatestByInput && isRandomAccessLostToStream(master)) {
                             final RecordCursorFactory masterToMaterialize = master;
                             master = null;
-                            master = materialize(masterToMaterialize, true);
+                            final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                            final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                    masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                            );
+                            master = materialized;
+                            if (materialized.hasCapturedOuterJoinCheck()) {
+                                materializedOuterJoins = materialized;
+                                materializedOuterJoinMaxIndex = maxOuterIdx;
+                            }
                         }
                         final RecordMetadata masterMetadata = master.getMetadata();
                         final RecordMetadata slaveMetadata = slaveToFree.getMetadata();
@@ -9735,7 +9803,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     if (master.isRewindRecomputing()) {
                                         final RecordCursorFactory masterToMaterialize = master;
                                         master = null;
-                                        master = materialize(masterToMaterialize, true);
+                                        final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                        final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                                masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                        );
+                                        master = materialized;
+                                        if (materialized.hasCapturedOuterJoinCheck()) {
+                                            materializedOuterJoins = materialized;
+                                            materializedOuterJoinMaxIndex = maxOuterIdx;
+                                        }
                                     }
                                 } else if (physicalCrossJoinType == IQueryModel.JOIN_CROSS_FULL
                                         ? !slaveToFree.recordCursorSupportsRandomAccess()
@@ -9786,8 +9862,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     if (advanceImpliedKeyJoinsOnCrossLeft) {
                                         impliedKeyJoinsMaster = master;
                                     }
-                                    if (slaveModel.isMovableAfterOuterJoins() && outerJoins != null) {
-                                        setOuterJoinCheck((NestedLoopLeftJoinRecordCursorFactory) master, index, outerJoins, outerJoinIndexes);
+                                    if (slaveModel.isMovableAfterOuterJoins() && (outerJoins != null || materializedOuterJoins != null)) {
+                                        setOuterJoinCheck(
+                                                (NestedLoopLeftJoinRecordCursorFactory) master,
+                                                index,
+                                                outerJoins,
+                                                outerJoinIndexes,
+                                                materializedOuterJoins,
+                                                materializedOuterJoinMaxIndex
+                                        );
                                     }
                                 }
                                 masterAlias = null;
@@ -9810,7 +9893,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     if (!master.recordCursorSupportsRandomAccess()) {
                                         final RecordCursorFactory masterToMaterialize = master;
                                         master = null;
-                                        master = materialize(masterToMaterialize, true);
+                                        final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                        final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                                masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                        );
+                                        master = materialized;
+                                        if (materialized.hasCapturedOuterJoinCheck()) {
+                                            materializedOuterJoins = materialized;
+                                            materializedOuterJoinMaxIndex = maxOuterIdx;
+                                        }
                                     }
                                     // Create RecordSink for materializing slave records
                                     entityColumnFilter.of(slaveMetadata.getColumnCount());
@@ -9839,7 +9930,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     if (!isCopySupported(slaveMetadata) && isRandomAccessLostToStream(master)) {
                                         final RecordCursorFactory masterToMaterialize = master;
                                         master = null;
-                                        master = materialize(masterToMaterialize, true);
+                                        final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                        final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                                masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                        );
+                                        master = materialized;
+                                        if (materialized.hasCapturedOuterJoinCheck()) {
+                                            materializedOuterJoins = materialized;
+                                            materializedOuterJoinMaxIndex = maxOuterIdx;
+                                        }
                                     }
                                     final boolean advanceImpliedKeyJoinsOnCross = impliedKeyJoins != null
                                             && impliedKeyJoinsMaster == master;
@@ -9896,7 +9995,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 if (isRandomAccessLostToStream(master)) {
                                     final RecordCursorFactory masterToMaterialize = master;
                                     master = null;
-                                    master = materialize(masterToMaterialize, true);
+                                    final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                    final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                            masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                    );
+                                    master = materialized;
+                                    if (materialized.hasCapturedOuterJoinCheck()) {
+                                        materializedOuterJoins = materialized;
+                                        materializedOuterJoinMaxIndex = maxOuterIdx;
+                                    }
                                 }
                                 if (isRandomAccessLostToStream(slaveToFree)) {
                                     final RecordCursorFactory slaveToMaterialize = slaveToFree;
@@ -10783,6 +10890,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             outerJoins.clear();
                                             outerJoinIndexes.clear();
                                         }
+                                        materializedOuterJoins = null;
+                                        materializedOuterJoinMaxIndex = -1;
                                     }
                                 } else if (downgradedThisJoin
                                         && physicalJoinType == IQueryModel.JOIN_INNER
@@ -10812,7 +10921,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         && master.isRewindRecomputing()) {
                                     final RecordCursorFactory masterToMaterialize = master;
                                     master = null;
-                                    master = materialize(masterToMaterialize, true);
+                                    final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                    final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                            masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                    );
+                                    master = materialized;
+                                    if (materialized.hasCapturedOuterJoinCheck()) {
+                                        materializedOuterJoins = materialized;
+                                        materializedOuterJoinMaxIndex = maxOuterIdx;
+                                    }
                                 }
 
                                 // An INNER join right after a CROSS or nested loop LEFT join, whose keys all read
@@ -18795,10 +18912,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * Consumes the base on entry, including on failure.
      */
     private RecordCursorFactory materialize(RecordCursorFactory base, boolean isStrict) {
-        return materialize(base, isStrict, false);
+        return materialize(base, isStrict, false, null);
     }
 
     private RecordCursorFactory materialize(RecordCursorFactory base, boolean isStrict, boolean isCopiedInBatches) {
+        return materialize(base, isStrict, isCopiedInBatches, null);
+    }
+
+    private MaterializedRecordCursorFactory materialize(
+            RecordCursorFactory base,
+            boolean isStrict,
+            boolean isCopiedInBatches,
+            @Nullable OuterJoinNullCheck capturedOuterJoinCheck
+    ) {
         final RecordSink recordSink;
         try {
             entityColumnFilter.of(base.getMetadata().getColumnCount());
@@ -18807,7 +18933,42 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(base, th);
             throw th;
         }
-        return new MaterializedRecordCursorFactory(configuration, base, recordSink, isStrict, !isRandomAccessLostToStream(base), isCopiedInBatches);
+        return new MaterializedRecordCursorFactory(
+                configuration,
+                base,
+                recordSink,
+                isStrict,
+                !isRandomAccessLostToStream(base),
+                isCopiedInBatches,
+                capturedOuterJoinCheck
+        );
+    }
+
+    /**
+     * Materializes the join master strictly, capturing per-row outer-join NULL-extension watermarks
+     * when any moved key-less LEFT join later in {@code ordered} will still query tracked outer joins.
+     * Consumes {@code masterToMaterialize} on entry, including on failure.
+     */
+    private MaterializedRecordCursorFactory materializeJoinMaster(
+            RecordCursorFactory masterToMaterialize,
+            ObjList<IQueryModel> joinModels,
+            IntList ordered,
+            int currentPos,
+            @Nullable ObjList<OuterJoinRecordSource> outerJoins,
+            @Nullable IntList outerJoinIndexes,
+            @Nullable MaterializedRecordCursorFactory materializedOuterJoins,
+            int maxOuterJoinIndex
+    ) {
+        final OuterJoinNullCheck capturedCheck = hasPendingOuterJoinCheck(joinModels, ordered, currentPos, maxOuterJoinIndex)
+                ? buildCapturedOuterJoinCheck(outerJoins, outerJoinIndexes, materializedOuterJoins)
+                : null;
+        final MaterializedRecordCursorFactory materialized = materialize(masterToMaterialize, true, false, capturedCheck);
+        if (capturedCheck != null && outerJoins != null) {
+            assert outerJoinIndexes != null;
+            outerJoins.clear();
+            outerJoinIndexes.clear();
+        }
+        return materialized;
     }
 
     // A copy of stream GROUP BY rows stands in for the map of a hash GROUP BY, which only the query memory limit bounds.
