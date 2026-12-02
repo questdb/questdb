@@ -25,7 +25,6 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
-import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
@@ -349,8 +348,10 @@ public class PlanTablesTest extends AbstractCairoTest {
                 try {
                     Misc.free(compiler.generateSelectWithRetries(model.getQueryModel(), sqlExecutionContext, false));
                     Assert.fail("generation must fail for a dropped table");
-                } catch (CairoException e) {
+                } catch (SqlException e) {
                     Assert.assertTrue(e.isTableDoesNotExist());
+                    Assert.assertEquals(14, e.getPosition());
+                    TestUtils.assertEquals("table does not exist [table=t]", e.getFlyweightMessage());
                 }
                 Assert.assertEquals(0, engine.getBusyReaderCount());
             }
