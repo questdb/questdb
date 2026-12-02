@@ -4,9 +4,9 @@
 #
 # Each agent puts load on its network in turns: a burst of parallel connections, the
 # download a checkout does, and the download `git clone` does. Meanwhile it probes
-# the network every second: the VM's gateway, DNS through the system resolver, over
-# UDP through the host's proxy and through Cloudflare, over TCP, new TLS connections
-# and long-lived ones. A job that sees a failure ends "succeeded with issues". Every
+# the network every second: ICMP, DNS through the system resolver, over UDP through
+# the host's proxy and through Cloudflare, over TCP, new TLS connections and
+# long-lived ones. A job that sees a failure ends "succeeded with issues". Every
 # job publishes its probe log; the packets captured around a failure go with it.
 #
 # The pipeline runs only on request. The hosted agents are shared: keep `jobs` small.
@@ -82,7 +82,7 @@ jobs:
           CTX.verify_mode = ssl.CERT_NONE
 
           lock = threading.Lock()
-          runs, fails, last_ok, incidents = {}, {}, {}, []
+          runs, fails, last_ok, ever_ok, incidents = {}, {}, {}, set(), []
           log = open(os.path.join(OUT, "probe.log"), "a", buffering=1)
 
 
@@ -92,11 +92,17 @@ jobs:
 
 
           def record(name, ok, detail, is_load=False):
-              """Logs every result to the file; the job log gets changes of state and every load."""
+              """Logs every result to the file; the job log gets changes of state and every load.
+
+              A probe that never answered does not count as a failure: the path does not exist
+              on this agent, as with ICMP to the VM's gateway.
+              """
               line = "%s %-13s %s %s" % (now(), name, "ok  " if ok else "FAIL", detail)
               with lock:
                   runs[name] = runs.get(name, 0) + 1
-                  if not ok:
+                  if ok:
+                      ever_ok.add(name)
+                  elif is_load or name in ever_ok:
                       fails[name] = fails.get(name, 0) + 1
                       incidents.append(time.time())
                   is_change = last_ok.get(name) != ok
@@ -287,7 +293,7 @@ jobs:
           github = socket.gethostbyname("github.com")
           print("%s probing for %g minutes, gateway %s, github.com at %s" % (now(), MINUTES, GW, github), flush=True)
           probes = [
-              (every, "gw_ping", 1, ping, GW),
+              (every, "ping_cf", 1, ping, CLOUDFLARE[0]),
               (every, "dns_system", 2, dns_system, "github.com"),
               (every, "dns_udp_gw", 1, dns_udp, GW),
               (every, "dns_udp_cf", 1, dns_udp, CLOUDFLARE[0]),
@@ -309,7 +315,8 @@ jobs:
 
           print("%s summary (failures/runs):" % now())
           for name in sorted(runs):
-              print("  %-13s %d/%d" % (name, fails.get(name, 0), runs[name]))
+              is_dead_path = name not in ever_ok and name not in fails
+              print("  %-13s %s" % (name, "never answered" if is_dead_path else "%d/%d" % (fails.get(name, 0), runs[name])))
           if fails:
               print("##vso[task.logissue type=warning]network failures: %s" % ", ".join("%s=%d" % kv for kv in sorted(fails.items())))
               print("##vso[task.complete result=SucceededWithIssues;]")
