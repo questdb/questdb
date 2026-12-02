@@ -1089,6 +1089,8 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             MCSequence reduceSubSeq,
             MPSequence reducePubSeq
     ) {
+        // A completion-tracked sequence dispatches through nextReduced() instead.
+        assert !isCompletionTracked;
         int publication = dispatcher != null
                 ? dispatcher.acquirePublication()
                 : PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
@@ -1396,6 +1398,11 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 }
                 continue;
             }
+            // The owner steals without asking the work-stealing strategy. Leaving published tasks to busy workers made
+            // short ordered queries slower, alone and beside a scan (AsyncFilterBenchmark,
+            // AsyncFilterConcurrencyBenchmark): an idle owner leaves every task to the workers, so a LIMIT waits for the
+            // slowest of them, and its own tasks queue behind other queries' tasks. A read that parks in a task the
+            // owner stole from its own query still sees the query's timeout, see enterReducerCancellationScope().
             workStealingStrategy.onBeforeDirectSteal();
             if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
                 continue;
@@ -1513,8 +1520,11 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
                 ? SuspensionScope.getSupplementalCancellationSignalGeneration()
                 : CancellationBinding.NO_GENERATION;
+        final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
+                ? SuspensionScope.getCancellationSource()
+                : null;
         if (isFiberSuspendable) {
-            enterReducerCancellationScope();
+            enterReducerCancellationScope(true);
         }
         try {
             LOG.debug()
@@ -1554,6 +1564,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                         previousSupplementalCancellationSignal,
                         previousSupplementalCancellationSignalGeneration
                 );
+                SuspensionScope.enterCancellationSource(previousCancellationSource);
             } else {
                 SuspensionScope.restoreMode(suspensionScope, previousMode);
             }

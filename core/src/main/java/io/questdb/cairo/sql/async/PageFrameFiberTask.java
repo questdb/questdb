@@ -210,7 +210,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
             final RingQueue<PageFrameReduceTask> queue = orderedQueue;
             final MCSequence subSeq = orderedSubSeq;
             final PageFrameSequence<?> firstFrameSequence = orderedFrameSequence;
-            firstFrameSequence.enterReducerCancellationScope();
+            firstFrameSequence.enterReducerCancellationScope(false);
             if (subSeq == null) {
                 // A lane task, see PageFrameReduceDispatcher.tryLaunchLaneTask(): the fiber goes on along the lane and
                 // takes no frame from the queue. reduceLane() binds the task again before anything can fail or park.
@@ -251,14 +251,14 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 orderedCursor = heldCursor;
                 orderedReduceTask = reduceTask;
                 orderedFrameSequence = frameSequence;
-                frameSequence.enterReducerCancellationScope();
+                frameSequence.enterReducerCancellationScope(false);
                 batch.switchTo(frameSequence.getDispatchContext());
                 reduceLane(reduceOrderedFrame(heldCursor > -1 ? subSeq : null, heldCursor, reduceTask, frameSequence), frameSequence);
             }
         } else if (unorderedFrameSequence != null) {
             final RingQueue<UnorderedPageFrameReduceTask> queue = unorderedQueue;
             final MCSequence subSeq = unorderedSubSeq;
-            unorderedFrameSequence.enterReducerCancellationScope();
+            unorderedFrameSequence.enterReducerCancellationScope(false);
             reduceUnorderedFrame(unorderedFrameIndex, unorderedFrameSequence);
             while (!hasNoPendingTasks(subSeq) && batch.shouldContinue()) {
                 final long cursor;
@@ -289,7 +289,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 }
                 unorderedFrameIndex = frameIndex;
                 unorderedFrameSequence = frameSequence;
-                frameSequence.enterReducerCancellationScope();
+                frameSequence.enterReducerCancellationScope(false);
                 batch.switchTo(frameSequence.getDispatchContext());
                 reduceUnorderedFrame(frameIndex, frameSequence);
             }
