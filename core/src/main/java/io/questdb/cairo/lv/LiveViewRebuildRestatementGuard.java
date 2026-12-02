@@ -36,9 +36,11 @@ import org.jetbrains.annotations.NotNull;
  * and TRUNCATE; recomputing from surviving rows can silently restate that history.
  * <p>
  * The checks rely on unchanged designated timestamps and one output per qualifying
- * base row. Before replay, reject a view prefix below the base's earliest row. Before
- * commit, reject fewer recomputed rows through the durable frontier. When shortfall
- * cannot be compared, check for view rows in timestamp ranges with no base partition.
+ * base row. Before replay, reject a view prefix below the base's earliest row, and a view
+ * row in a timestamp range with no base partition. Before commit, reject fewer recomputed
+ * rows through the durable frontier. The partition check runs beside the shortfall, not
+ * only in its place: a backlog that adds as many rows through the frontier as a lost
+ * partition held evens the count.
  * The pinned base must include every transaction represented by durable view output;
  * an unflushed lead is outside this comparison.
  * <p>
@@ -49,10 +51,11 @@ import org.jetbrains.annotations.NotNull;
  * Use the snapshot dedup flag and subsequent DEDUP changes; other schema changes do
  * not prove replacement. Earlier dedup state may be unknowable after a later change.
  * <p>
- * These checks detect loss but cannot prove equivalence. Equal-count loss, surplus
- * backlog masking removed rows, recreated partitions with shortfall disabled, and
- * abstained rebuilds can still restate output. One worker arms this guard per rebuild
- * and retains the evidence afterward for the refusal reason.
+ * These checks detect loss but cannot prove equivalence. A lost partition that later
+ * commits recreated reads as present, so only the shortfall can see its loss: an equal
+ * count, surplus backlog masking the removed rows, or a disabled shortfall lets it
+ * through. Abstained rebuilds can still restate output. One worker arms this guard per
+ * rebuild and retains the evidence afterward for the refusal reason.
  */
 public final class LiveViewRebuildRestatementGuard implements Mutable {
     /**
@@ -98,8 +101,8 @@ public final class LiveViewRebuildRestatementGuard implements Mutable {
      */
     public static final int ABSTAIN_MAT_VIEW_BASE = 7;
     /**
-     * The guard is armed and compares the history floor and the row shortfall. A guard that
-     * compares less reports the abstention that stood the rest down.
+     * The guard is armed and compares the history floor, the lost partition check and the row
+     * shortfall. A guard that compares less reports the abstention that stood the rest down.
      */
     public static final int ABSTAIN_NONE = 0;
     /**
@@ -140,7 +143,7 @@ public final class LiveViewRebuildRestatementGuard implements Mutable {
     public static final int VERDICT_HISTORY_FLOOR = 1;
     /**
      * The view holds a row in a range of timestamps no partition of the pinned base snapshot
-     * covers, found where the row shortfall stood down.
+     * covers.
      */
     public static final int VERDICT_LOST_PARTITION = 3;
     /**
@@ -281,10 +284,9 @@ public final class LiveViewRebuildRestatementGuard implements Mutable {
 
     /**
      * Stands the row shortfall down for the rebuild the guard is armed for, and records why. The
-     * history floor keeps comparing, and the lost partition check compares in the row shortfall's
-     * place ({@link #observeLostPartition}): this is for a backlog whose only legitimate removals
-     * are dedup replacements, which leave the base's earliest row and every base partition where
-     * they were.
+     * history floor and the lost partition check ({@link #observeLostPartition}) keep comparing:
+     * this is for a backlog whose only legitimate removals are dedup replacements, which leave
+     * the base's earliest row and every base partition where they were.
      *
      * @param abstention {@link #ABSTAIN_BACKLOG_MAY_REMOVE} or {@link #ABSTAIN_BACKLOG_UNREADABLE}
      */
@@ -296,8 +298,8 @@ public final class LiveViewRebuildRestatementGuard implements Mutable {
 
     /**
      * @return why the last rebuild compared nothing, or stood the row shortfall down and compared
-     * the history floor and the lost partition check in its place, or {@link #ABSTAIN_NONE} when it
-     * compared the history floor and the row shortfall
+     * the history floor and the lost partition check alone, or {@link #ABSTAIN_NONE} when it
+     * compared all three
      */
     public int getAbstention() {
         return abstention;
@@ -374,15 +376,16 @@ public final class LiveViewRebuildRestatementGuard implements Mutable {
 
     /**
      * Records a row the view's table holds in a range no partition of the pinned base snapshot
-     * covers, which {@link #isBasePartitionLost} then reports. The job looks for one only once
-     * {@link #disarmRowShortfall} has stood the row shortfall down.
+     * covers, which {@link #isBasePartitionLost} then reports. The job looks for one whenever it
+     * arms the guard over a history floor that holds, whether or not the row shortfall compares:
+     * no recompute reproduces such a row, and the recompute's count can come out even without it.
      *
      * @param rowTimestamp the row's designated timestamp
      * @param partitionLo  the start of the base partition the row belongs to, inclusive
      * @param partitionHi  the end of that partition, exclusive
      */
     public void observeLostPartition(long rowTimestamp, long partitionLo, long partitionHi) {
-        assert isHistoryFloorArmed && abstention != ABSTAIN_NONE : "the row shortfall must have stood down";
+        assert isHistoryFloorArmed : "the guard must be armed";
         assert rowTimestamp != Numbers.LONG_NULL && partitionLo <= rowTimestamp && rowTimestamp < partitionHi;
         this.lostPartitionRowTimestamp = rowTimestamp;
         this.lostPartitionLo = partitionLo;

@@ -10439,9 +10439,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // rows it derived from the removed history - that drops rows the view has
                 // published and restarts accumulations it carried forward. The guard decides
                 // whether it would, before anything moves: the history floor here, from
-                // metadata alone, and the lost partition check where the row shortfall stands
-                // down, from metadata and a binary search of the view's table; and the row
-                // shortfall once the replay below has counted what it reproduces. A refusal
+                // metadata alone, and the lost partition check beside it, from metadata and a
+                // binary search of the view's table; and the row shortfall, unless the backlog
+                // stood it down, once the replay below has counted what it reproduces. A refusal
                 // throws, and the rebuild's caller stops the view. It runs in the prologue so a
                 // refusal unwinds through the prologue's cleanup and leaves the timeline, the
                 // runtime and the view's table as it found them.
@@ -15936,7 +15936,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     /**
      * Arms {@link #restatementGuard} for one whole-view rebuild at the pinned snapshot
      * {@code effectiveSeqTxn}, or records why it compares less - the history floor and the lost
-     * partition check in the row shortfall's place - or nothing. See
+     * partition check without the row shortfall - or nothing. See
      * {@link LiveViewRebuildRestatementGuard} for the checks and every abstention.
      * <p>
      * The snapshot stands at or above the view's own coordinate, {@link #rebuildSnapshotFloor}:
@@ -15948,8 +15948,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * <p>
      * The durable evidence comes off the view's table and the base evidence off the pinned
      * reader, both from their transaction files: nothing here scans a row. The lost partition
-     * check, where it runs, reads the base's partition list the same way and binary-searches the
-     * view's table only inside the ranges between base partitions that its rows span.
+     * check, which runs wherever the guard is armed and the history floor holds, reads the base's
+     * partition list the same way and binary-searches the view's table only inside the ranges
+     * between base partitions that its rows span.
      * <p>
      * A view carried over from an older checkpoint format stands the guard down ahead of every
      * other check, the configuration switch included: its rebuild is the upgrade, and refusing
@@ -16030,27 +16031,27 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         final long appliedWatermark = instance.getAppliedWatermark();
         final int backlog = classifyRebuildBacklog(instance, reader, appliedWatermark, effectiveSeqTxn, durableMaxTimestamp);
-        // Armed to compare the history floor and the row shortfall, which an additive backlog
-        // leaves as they are and a backlog that may lower the output stands down in part or whole.
+        // Armed to compare the history floor, the lost partition check and the row shortfall,
+        // which an additive backlog leaves as they are and a backlog that may lower the output
+        // stands down in part or whole.
         restatementGuard.arm(durableRows, durableMinTimestamp, durableMaxTimestamp, reader.size(), reader.getMinTimestamp());
         switch (backlog) {
-            case LiveViewRebuildRestatementGuard.BACKLOG_MAY_REMOVE ->
-                    standDownRestatementGuard(instance, LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_MAY_REMOVE);
-            case LiveViewRebuildRestatementGuard.BACKLOG_MAY_DEDUP_REPLACE -> standDownRestatementRowShortfall(
-                    instance,
-                    reader,
-                    LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_MAY_REMOVE,
-                    durableMinTimestamp,
-                    durableMaxTimestamp
-            );
+            case LiveViewRebuildRestatementGuard.BACKLOG_MAY_REMOVE -> {
+                standDownRestatementGuard(instance, LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_MAY_REMOVE);
+                return;
+            }
+            case LiveViewRebuildRestatementGuard.BACKLOG_MAY_DEDUP_REPLACE ->
+                    standDownRestatementRowShortfall(instance, LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_MAY_REMOVE);
             case LiveViewRebuildRestatementGuard.BACKLOG_UNREADABLE_MAY_DEDUP_REPLACE ->
-                    standDownRestatementRowShortfall(
-                            instance,
-                            reader,
-                            LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_UNREADABLE,
-                            durableMinTimestamp,
-                            durableMaxTimestamp
-                    );
+                    standDownRestatementRowShortfall(instance, LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_UNREADABLE);
+        }
+        if (!restatementGuard.isHistoryFloorBreached()) {
+            // The history floor refuses first, and needs no search of the view's table. Where it
+            // holds, the lost partition check runs whether or not the row shortfall compares: a
+            // backlog that adds as many rows at or below the frontier as a lost partition held
+            // evens the recompute's count, and no recompute reproduces a row in a range no base
+            // partition covers.
+            observeLostBasePartition(instance, reader, durableMinTimestamp, durableMaxTimestamp);
         }
     }
 
@@ -16204,7 +16205,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 guardChecks = "history floor and base partitions";
             } else {
                 backlog = LiveViewRebuildRestatementGuard.BACKLOG_ADDITIVE;
-                guardChecks = "history floor and row shortfall";
+                guardChecks = "history floor, base partitions and row shortfall";
             }
             LOG.info().$("live view could not read the rebuild's base backlog [view=")
                     .$(instance.getDefinition().getViewName())
@@ -16274,7 +16275,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     /**
      * Records in {@link #restatementGuard} the earliest row the view's table holds in a range of
      * timestamps no partition of the pinned base snapshot covers, if it holds one: the lost
-     * partition check a rebuild runs in the row shortfall's place.
+     * partition check, which every rebuild the guard is armed for runs once the history floor
+     * holds. The row shortfall cannot stand in for it, even where it compares: a backlog that
+     * adds as many rows at or below the frontier as a lost partition held evens the count.
      * <p>
      * Every row the view holds came from a base row at the same timestamp, and that base row sat
      * in the base partition for that timestamp. A dedup replacement leaves a base row at each
@@ -16390,27 +16393,17 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
 
     /**
      * Stands the guard's row shortfall down for a rebuild whose backlog may hold a dedup
-     * replacement a filter rejects, says so, and runs the lost partition check in its place. The
-     * prologue then refuses the rebuild when the view holds a row below the base's earliest row
-     * or in a range no base partition covers. A rebuild neither check refuses runs without the
-     * row shortfall, so a view that turns out restated has this line to explain why nothing
-     * stopped it.
+     * replacement a filter rejects, and says so. The history floor and the lost partition check
+     * still compare: the prologue refuses the rebuild when the view holds a row below the base's
+     * earliest row or in a range no base partition covers. A rebuild neither check refuses runs
+     * without the row shortfall, so a view that turns out restated has this line to explain why
+     * nothing stopped it.
      */
-    private void standDownRestatementRowShortfall(
-            LiveViewInstance instance,
-            TableReader reader,
-            int abstention,
-            long durableMinTimestamp,
-            long durableMaxTimestamp
-    ) {
+    private void standDownRestatementRowShortfall(LiveViewInstance instance, int abstention) {
         restatementGuard.disarmRowShortfall(abstention);
         LOG.info().$("live view rebuild from the applied base checks only the restatement guard's history floor and base partitions [view=")
                 .$(instance.getDefinition().getViewName())
                 .$(", reason=").$(LiveViewRebuildRestatementGuard.abstentionName(abstention)).I$();
-        if (!restatementGuard.isHistoryFloorBreached()) {
-            // The history floor refuses first, and needs no search of the view's table.
-            observeLostBasePartition(instance, reader, durableMinTimestamp, durableMaxTimestamp);
-        }
     }
 
 

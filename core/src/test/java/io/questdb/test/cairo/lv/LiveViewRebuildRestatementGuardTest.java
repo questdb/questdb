@@ -69,6 +69,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -102,10 +103,12 @@ import static io.questdb.cairo.lv.LiveViewRefreshStats.RUNTIME_ANCHOR_REUSE_COUN
  * <p>
  * The checks are witnessed apart. Dropping the OLDEST day moves the base's earliest row
  * above the view's, which the history floor sees before the rebuild reads a row. Dropping a
- * MIDDLE day leaves the base's earliest row where it was, so only the scan's row count can
- * see it. Where a backlog that may hold a dedup replacement stands that count down, the lost
- * partition check sees a dropped day wherever it sits, including an oldest day the history
- * floor misses because the base keeps an older row the view does not.
+ * MIDDLE day leaves the base's earliest row where it was, and the lost partition check sees
+ * it, also before the rebuild reads a row: it sees a dropped day wherever it sits, including
+ * an oldest day the history floor misses because the base keeps an older row the view does
+ * not, and whatever the backlog adds below the view's frontier. A day the base lost and a
+ * later commit put a partition back for is left to the scan's row count, unless a backlog
+ * that may hold a dedup replacement stands that count down.
  * {@link LiveViewRebuildRestatementGuard#getVerdict()} names which one fired.
  * <p>
  * The pass cases matter as much: a rebuild over a base that still holds every row has to go
@@ -227,6 +230,9 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     private static final String FILTERED_FRONTIER_COMMIT = "INSERT INTO base (ts, sym, i) VALUES ('2026-01-02T00:05:00.000000Z', 'a', -1)";
     // The same for a view holding FILTERED_LATER_DAYS_ROWS.
     private static final String FILTERED_LATER_DAYS_FRONTIER_COMMIT = "INSERT INTO base (ts, sym, i) VALUES ('2026-01-03T00:05:00.000000Z', 'a', -1)";
+    // A commit below the frontier of a view holding FILTERED_LATER_DAYS_ROWS, with a row the
+    // filter keeps: over a base without dedup it adds one output row to a rebuild.
+    private static final String FILTERED_LATER_DAYS_LATE_ROW = "INSERT INTO base (ts, sym, i) VALUES ('2026-01-03T00:07:00.000000Z', 'a', 700)";
     // The evidence a lost partition refusal reads once a view holding FILTERED_LATER_DAYS_ROWS
     // outlives its base's second day.
     private static final String FILTERED_LATER_DAYS_LOST_DAY_EVIDENCE = "the view holds a row at 2026-01-02T00:01:00.000000Z "
@@ -297,6 +303,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 ('2026-01-01T00:01:00.000000Z', 'a', 297),
                 ('2026-01-02T00:05:00.000000Z', 'a', 500),
                 ('2026-01-02T00:09:00.000000Z', 'a', 900)""";
+    // The evidence a lost partition refusal reads once a view holding ALL_ROWS outlives its base's
+    // middle day.
+    private static final String LOST_MIDDLE_DAY_EVIDENCE = "the view holds a row at 2026-01-02T09:00:00.000000Z "
+            + "but the base table holds no partition between 2026-01-02T00:00:00.000000Z and 2026-01-03T00:00:00.000000Z";
     // Commits made after the fixture's six rows, in the order the cases below make them, and the
     // view row each one produces on top of ALL_ROWS. They extend day three, so acct-1 and acct-2
     // keep accumulating from 16.0 and 32.0.
@@ -698,7 +708,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         assertMemoryLeak(() -> {
             seedSixRows("");
             // The MIDDLE day: the base's earliest row stays where it was, so the history floor
-            // has nothing to see and only the recompute's own row count can.
+            // has nothing to see, and the base partition the view's rows lost is what tells.
             dropPartitionAndRefresh("2026-01-02");
             // A crash in the middle of a prefix-preserving repair leaves this marker, and the
             // restart that finds it live rebuilds rather than trust the timeline under it.
@@ -714,11 +724,109 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertEquals("rebuild_blocked", LiveViewCheckpointRecoveryPhase.routeName(instance.getCheckpointRestoreRoute()));
             Assert.assertEquals(1, instance.getCheckpointRebuildAttempts());
             Assert.assertEquals(0, instance.getCheckpointTimelineResets());
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_LOST_PARTITION, guard.getVerdict());
+            Assert.assertEquals("the lost partition check needs no scan", 0, guard.getReproducedRows());
+            TestUtils.assertContains(instance.getCheckpointRecoveryReason(), LOST_MIDDLE_DAY_EVIDENCE);
+            // The refusal came ahead of the scan and of the retire the rebuild owed, so the
+            // marker and the timeline under it are exactly as the crash left them.
+            assertViewRows(ALL_ROWS);
+            Assert.assertEquals(generationBefore, newestGeneration(instance));
+            Assert.assertEquals(boundariesBefore, countSealedBoundaries("lv"));
+            try (Path dir = checkpointsDir(instance)) {
+                Assert.assertTrue(
+                        "the marker must survive for the next restart to meet",
+                        LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir)
+                );
+            }
+            assertNoRefreshFaults("lv");
+            capture.drain();
+            capture.assertNotLogged("live view O3 head-miss replay completed");
+        });
+    }
+
+    @Test
+    public void testARestartBehindARepairMarkerRefusesARebuildWhoseBacklogHidesTheMiddleDayTheBaseLost() throws Exception {
+        assertMemoryLeak(() -> {
+            seedSixRows("");
+            dropPartitionAndRefresh("2026-01-02");
+            // As many late rows as the lost day held, below the view's frontier and in a day the
+            // base still holds. The base applies them and the view never consumes them, so the
+            // rebuild reproduces them where the lost rows stood and its row count comes out even:
+            // six rows for the six the view holds. Only the base partition the view's rows lost
+            // tells the two apart.
+            applyUnconsumedBacklog("""
+                    INSERT INTO tx (created_at, account_id, amount) VALUES
+                        ('2026-01-03T08:00:00.000000Z', 'acct-1', 64.0),
+                        ('2026-01-03T08:30:00.000000Z', 'acct-2', 128.0)""");
+            writeRepairMarker(instance("lv"));
+            final long generationBefore = newestGeneration(instance("lv"));
+            final int boundariesBefore = countSealedBoundaries("lv");
+            shutdown();
+
+            final LiveViewRebuildRestatementGuard guard = restart();
+
+            final LiveViewInstance instance = instance("lv");
+            assertRebuildBlocked(instance, "prefix preservation repair marker present");
+            Assert.assertEquals("rebuild_blocked", LiveViewCheckpointRecoveryPhase.routeName(instance.getCheckpointRestoreRoute()));
+            Assert.assertEquals(1, instance.getCheckpointRebuildAttempts());
+            Assert.assertEquals(0, instance.getCheckpointTimelineResets());
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_LOST_PARTITION, guard.getVerdict());
+            Assert.assertEquals("the lost partition check needs no scan", 0, guard.getReproducedRows());
+            TestUtils.assertContains(instance.getCheckpointRecoveryReason(), LOST_MIDDLE_DAY_EVIDENCE);
+            assertViewRows(ALL_ROWS);
+            Assert.assertEquals(generationBefore, newestGeneration(instance));
+            Assert.assertEquals(boundariesBefore, countSealedBoundaries("lv"));
+            try (Path dir = checkpointsDir(instance)) {
+                Assert.assertTrue(
+                        "the marker must survive for the next restart to meet",
+                        LiveViewCheckpointRepairMarker.exists(engine.getConfiguration().getFilesFacade(), dir)
+                );
+            }
+            assertNoRefreshFaults("lv");
+            capture.drain();
+            capture.assertNotLogged("live view O3 head-miss replay completed");
+            capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
+            capture.assertNotLogged(ROW_SHORTFALL_STAND_DOWN_LINE);
+
+            // The next restart asks the same question and gets the same answer.
+            shutdown();
+            restart();
+            assertRebuildBlocked(instance("lv"), "prefix preservation repair marker present");
+            assertViewRows(ALL_ROWS);
+        });
+    }
+
+    @Test
+    public void testARestartBehindARepairMarkerRefusesARebuildOverADayTheBacklogPutBackWithFewerRows() throws Exception {
+        assertMemoryLeak(() -> {
+            seedSixRows("");
+            dropPartitionAndRefresh("2026-01-02");
+            // One row back into the day the base lost, which the base applies and the view never
+            // consumes. The base's earliest row stays where it was and the day has a partition
+            // again, so neither the history floor nor the lost partition check has anything to
+            // see: only the recompute's own row count does, one row for the two the view holds
+            // of that day.
+            applyUnconsumedBacklog("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T09:05:00.000000Z', 'acct-1', 64.0)");
+            writeRepairMarker(instance("lv"));
+            final long generationBefore = newestGeneration(instance("lv"));
+            final int boundariesBefore = countSealedBoundaries("lv");
+            shutdown();
+
+            final LiveViewRebuildRestatementGuard guard = restart();
+
+            final LiveViewInstance instance = instance("lv");
+            assertRebuildBlocked(instance, "prefix preservation repair marker present");
+            Assert.assertEquals("rebuild_blocked", LiveViewCheckpointRecoveryPhase.routeName(instance.getCheckpointRestoreRoute()));
+            Assert.assertEquals(1, instance.getCheckpointRebuildAttempts());
+            Assert.assertEquals(0, instance.getCheckpointTimelineResets());
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_ROW_SHORTFALL, guard.getVerdict());
-            Assert.assertEquals(4, guard.getReproducedRows());
+            Assert.assertEquals(5, guard.getReproducedRows());
             TestUtils.assertContains(
                     instance.getCheckpointRecoveryReason(),
-                    "the rebuild reproduces 4 of the 6 rows the view holds up to 2026-01-03T09:10:00.000000Z"
+                    "the rebuild reproduces 5 of the 6 rows the view holds up to 2026-01-03T09:10:00.000000Z"
             );
             // The refusal came after the scan, with the replacement staged in the view's WAL
             // writer: closing the writer rolled it back, and the retire the rebuild owed never
@@ -2222,14 +2330,35 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
 
     @Test
     public void testAMidDrainRebuildRefusedOverALostMiddleDayRestartsFromTheTimelineItKept() throws Exception {
-        // The row shortfall refuses after the rebuild's scan, in the last step before its
-        // replacement commits, which is also where the rebuild retires the timeline.
-        assertRefusedMidDrainRebuildRestartsFromTheTimelineItKept("2026-01-02", LiveViewRebuildRestatementGuard.VERDICT_ROW_SHORTFALL);
+        // The base's earliest row stays where it was, so the history floor has nothing to see:
+        // the lost partition check refuses, ahead of the rebuild's scan as the floor does.
+        assertRefusedMidDrainRebuildRestartsFromTheTimelineItKept(
+                "2026-01-02",
+                null,
+                LiveViewRebuildRestatementGuard.VERDICT_LOST_PARTITION
+        );
+    }
+
+    @Test
+    public void testAMidDrainRebuildRefusedOverAMiddleDayPutBackWithoutItsRowsRestartsFromTheTimelineItKept() throws Exception {
+        // The base holds a partition for the lost day again, with one row the view's filter
+        // rejects, so only the row shortfall sees the loss. It refuses after the rebuild's scan,
+        // in the last step before its replacement commits, which is also where the rebuild
+        // retires the timeline.
+        assertRefusedMidDrainRebuildRestartsFromTheTimelineItKept(
+                "2026-01-02",
+                "INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-02T23:00:00.000000Z', 'acct-1', -1.0)",
+                LiveViewRebuildRestatementGuard.VERDICT_ROW_SHORTFALL
+        );
     }
 
     @Test
     public void testAMidDrainRebuildRefusedOverALostOldestDayRestartsFromTheTimelineItKept() throws Exception {
-        assertRefusedMidDrainRebuildRestartsFromTheTimelineItKept("2026-01-01", LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR);
+        assertRefusedMidDrainRebuildRestartsFromTheTimelineItKept(
+                "2026-01-01",
+                null,
+                LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR
+        );
     }
 
     @Test
@@ -3588,6 +3717,46 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     @Test
+    public void testALateRowInTheBacklogStillRefusesAnOldestDayLostAboveARowTheFilterRejects() throws Exception {
+        // The base loses the view's oldest day, which held one row of the view, but keeps an
+        // older row the filter rejected, so the history floor cannot see the loss. The backlog
+        // adds one late row below the view's frontier, in a day the base still holds: the rebuild
+        // reproduces three rows for the three the view holds, so the row shortfall, which nothing
+        // stood down, finds nothing either. The base partition the view's oldest row lost does.
+        assertLostOldestDayRebuildRefused(
+                "",
+                false,
+                LiveViewRebuildRestatementGuard.ABSTAIN_NONE,
+                "ALTER TABLE base DROP PARTITION LIST '2026-01-02'",
+                FILTERED_LATER_DAYS_LATE_ROW
+        );
+    }
+
+    @Test
+    public void testALateRowInTheBacklogStillRefusesAnOldestDayLostAboveTheStartFrom() throws Exception {
+        // The same, with the older base row one the view's START FROM leaves out.
+        assertLostOldestDayRebuildRefused(
+                "",
+                true,
+                LiveViewRebuildRestatementGuard.ABSTAIN_NONE,
+                "ALTER TABLE base DROP PARTITION LIST '2026-01-02'",
+                FILTERED_LATER_DAYS_LATE_ROW
+        );
+    }
+
+    @Test
+    public void testALateRowInTheBacklogStillRefusesADetachedOldestDay() throws Exception {
+        // A detached partition is as gone from the base as a dropped one.
+        assertLostOldestDayRebuildRefused(
+                "",
+                false,
+                LiveViewRebuildRestatementGuard.ABSTAIN_NONE,
+                "ALTER TABLE base DETACH PARTITION LIST '2026-01-02'",
+                FILTERED_LATER_DAYS_LATE_ROW
+        );
+    }
+
+    @Test
     public void testADedupToggleAfterAFilteredCommitStillRefusesADetachedOldestDay() throws Exception {
         // A detached partition is as gone from the base as a dropped one.
         assertLostOldestDayRebuildRefused(
@@ -3727,17 +3896,18 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     public void testAFilteredCommitAboveTheFrontierKeepsTheRowShortfallBehindADedupChange() throws Exception {
         final TimelineOpenFault fault = new TimelineOpenFault();
         assertMemoryLeak(fault, () -> {
-            // The base loses the middle of the view's three days, which leaves its earliest row
-            // where it was: only the row shortfall sees that loss. The backlog's commit lies above
-            // the view's frontier, so a DEDUP change behind it cannot have taken a row out of the
-            // view, and the shortfall must still compare.
+            // The base loses the newest of the view's three days, which leaves its earliest row
+            // where it was, and the backlog's commit puts a partition back in that day's place:
+            // only the row shortfall sees that loss. The commit lies above the view's frontier, so
+            // a DEDUP change behind it cannot have taken a row out of the view, and the shortfall
+            // must still compare.
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, i LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             createFilteredView();
             refreshIntoFilteredView(FILTERED_THREE_DAY_ROWS_INSERT);
             Assert.assertTrue("the view's timeline open must have failed", fault.getFailures() > 0);
             assertFilteredViewRows(FILTERED_THREE_DAY_ROWS);
             applyUnconsumedBacklog(
-                    "ALTER TABLE base DROP PARTITION LIST '2026-01-02'",
+                    "ALTER TABLE base DROP PARTITION LIST '2026-01-03'",
                     "INSERT INTO base (ts, sym, i) VALUES ('2026-01-03T00:10:00.000000Z', 'a', -1)",
                     "ALTER TABLE base DEDUP DISABLE"
             );
@@ -4038,7 +4208,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
             assertFilteredViewRows(FILTERED_TWO_DAY_ROWS);
             capture.drain();
-            capture.assertLogged("live view could not read the rebuild's base backlog [view=lv, fromSeqTxn=2, toSeqTxn=4, guardChecks=history floor and row shortfall,");
+            capture.assertLogged("live view could not read the rebuild's base backlog [view=lv, fromSeqTxn=2, toSeqTxn=4, guardChecks=history floor, base partitions and row shortfall,");
             capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
 
             shutdown();
@@ -4049,7 +4219,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     @Test
-    public void testAPurgedBacklogBehindARowShortfallRefusalStaysRefusedAcrossADedupDisable() throws Exception {
+    public void testAPurgedBacklogBehindALostMiddleDayRefusalStaysRefusedAcrossADedupDisable() throws Exception {
         assertPurgedMiddleDayRefusalSurvivesADedupDisable("WAL");
     }
 
@@ -4330,6 +4500,48 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             guard.disarm(abstention);
             Assert.assertFalse(guard.isBasePartitionLost());
         }
+    }
+
+    @Test
+    public void testGuardLostPartitionRefusesBesideAnArmedRowShortfall() {
+        final LiveViewRebuildRestatementGuard guard = new LiveViewRebuildRestatementGuard();
+        final long viewMin = ts("2026-01-01T09:00:00.000000Z");
+        final long viewMax = ts("2026-01-03T09:00:00.000000Z");
+        final long lostRow = ts("2026-01-02T09:00:00.000000Z");
+
+        // Armed with nothing stood down, over a floor that holds: a row recorded in a base
+        // partition that is gone is a loss whatever the recompute goes on to count.
+        guard.arm(3, viewMin, viewMax, 3, viewMin);
+        Assert.assertFalse(guard.isBasePartitionLost());
+        guard.observeLostPartition(lostRow, ts("2026-01-02T00:00:00.000000Z"), ts("2026-01-03T00:00:00.000000Z"));
+        Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
+        Assert.assertTrue(guard.isBasePartitionLost());
+        Assert.assertFalse(guard.isHistoryFloorBreached());
+
+        // The recompute reproduces as many rows as the view holds: a late row the backlog added
+        // stands where the lost one did, so the count alone finds nothing.
+        guard.observe(viewMin);
+        guard.observe(viewMax - 1);
+        guard.observe(viewMax);
+        Assert.assertEquals(3, guard.getReproducedRows());
+        Assert.assertFalse(guard.isRowShortfall());
+        Assert.assertTrue("the count must not clear the lost partition", guard.isBasePartitionLost());
+
+        guard.refuse(LiveViewRebuildRestatementGuard.VERDICT_LOST_PARTITION);
+        Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_LOST_PARTITION, guard.getVerdict());
+        final StringSink sink = new StringSink();
+        guard.appendEvidence(sink, MicrosTimestampDriver.INSTANCE);
+        TestUtils.assertEquals(
+                "the view holds a row at 2026-01-02T09:00:00.000000Z but the base table holds no partition "
+                        + "between 2026-01-02T00:00:00.000000Z and 2026-01-03T00:00:00.000000Z",
+                sink
+        );
+
+        // The row shortfall still compares when no partition is lost.
+        guard.arm(3, viewMin, viewMax, 3, viewMin);
+        guard.observe(viewMin);
+        Assert.assertFalse(guard.isBasePartitionLost());
+        Assert.assertTrue(guard.isRowShortfall());
     }
 
     @Test
@@ -4657,7 +4869,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         }
         if (isBaseWalLost) {
             capture.assertLogged(abstention == LiveViewRebuildRestatementGuard.ABSTAIN_NONE
-                    ? "guardChecks=history floor and row shortfall,"
+                    ? "guardChecks=history floor, base partitions and row shortfall,"
                     : "guardChecks=history floor and base partitions,");
         } else {
             capture.assertNotLogged("live view could not read the rebuild's base backlog");
@@ -4685,6 +4897,26 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             boolean isOlderRowBelowStartFrom,
             String... backlog
     ) throws Exception {
+        assertLostOldestDayRebuildRefused(
+                viewPartitionBy,
+                isOlderRowBelowStartFrom,
+                LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_MAY_REMOVE,
+                backlog
+        );
+    }
+
+    /**
+     * The same, for a guard that compares with {@code abstention} in force: the row shortfall's
+     * stand-down behind a DEDUP change, or {@link LiveViewRebuildRestatementGuard#ABSTAIN_NONE}
+     * for a backlog that leaves the row shortfall armed and adds as many rows below the view's
+     * frontier as the lost day held, so the recompute's count comes out even.
+     */
+    private void assertLostOldestDayRebuildRefused(
+            String viewPartitionBy,
+            boolean isOlderRowBelowStartFrom,
+            int abstention,
+            String... backlog
+    ) throws Exception {
         final TimelineOpenFault fault = new TimelineOpenFault();
         assertMemoryLeak(fault, () -> {
             seedLaterDaysView(viewPartitionBy, isOlderRowBelowStartFrom);
@@ -4698,7 +4930,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             assertLostPartitionRefused(
                     guard,
                     "timeline is absent",
-                    LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_MAY_REMOVE,
+                    abstention,
                     FILTERED_LATER_DAYS_LOST_DAY_EVIDENCE,
                     FILTERED_LATER_DAYS_ROWS
             );
@@ -4714,8 +4946,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     /**
      * Asserts the refusal a whole-view rebuild meets when the view holds a row in a base partition
      * that no longer exists, behind a backlog that stood the row shortfall down with
-     * {@code abstention}: a stopped view whose reason names the route {@code cause} and the
-     * {@code evidence}, no rebuild that ran without the guard, and every one of {@code rows} kept.
+     * {@code abstention}, or left it armed when that is
+     * {@link LiveViewRebuildRestatementGuard#ABSTAIN_NONE}: a stopped view whose reason names the
+     * route {@code cause} and the {@code evidence}, a refusal that came ahead of the scan, no
+     * rebuild that ran without the guard, and every one of {@code rows} kept.
      */
     private void assertLostPartitionRefused(
             LiveViewRebuildRestatementGuard guard,
@@ -4729,9 +4963,14 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         TestUtils.assertContains(instance.getCheckpointRecoveryReason(), evidence);
         Assert.assertEquals(abstention, guard.getAbstention());
         Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_LOST_PARTITION, guard.getVerdict());
+        Assert.assertEquals("the lost partition check needs no scan", 0, guard.getReproducedRows());
         capture.drain();
-        capture.assertLogged(ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason="
-                + LiveViewRebuildRestatementGuard.abstentionName(abstention) + "]");
+        if (abstention == LiveViewRebuildRestatementGuard.ABSTAIN_NONE) {
+            capture.assertNotLogged(ROW_SHORTFALL_STAND_DOWN_LINE);
+        } else {
+            capture.assertLogged(ROW_SHORTFALL_STAND_DOWN_LINE + " [view=lv, reason="
+                    + LiveViewRebuildRestatementGuard.abstentionName(abstention) + "]");
+        }
         capture.assertNotLogged("live view rebuild from the applied base runs without the restatement guard");
         if (abstention == LiveViewRebuildRestatementGuard.ABSTAIN_BACKLOG_UNREADABLE) {
             capture.assertLogged("guardChecks=history floor and base partitions,");
@@ -4788,7 +5027,8 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     /**
      * Refreshes {@link #FILTERED_THREE_DAY_ROWS} into a view with no timeline over a base created
      * with {@code tableOptions}, which then loses the middle day behind a commit above the view's
-     * frontier, and restarts: the rebuild's row shortfall refuses. A blocked view holds no WAL
+     * frontier, and restarts: the lost partition check refuses, beside a row shortfall nothing
+     * stood down. A blocked view holds no WAL
      * floor, so the routine sweep takes the base's WAL behind the refusal, and a DEDUP DISABLE
      * lands on the base after the commits the sweep took. The restart that follows cannot read
      * those commits, and the DEDUP DISABLE leaves it unable to say they ran without dedup, so the
@@ -4812,12 +5052,11 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             );
             fault.disarm();
             shutdown();
-            restart();
+            final LiveViewRebuildRestatementGuard firstGuard = restart();
             assertRebuildBlocked(instance("lv"), "timeline is absent");
-            TestUtils.assertContains(
-                    instance("lv").getCheckpointRecoveryReason(),
-                    "the rebuild reproduces 2 of the 3 rows the view holds up to 2026-01-03T00:09:00.000000Z"
-            );
+            TestUtils.assertContains(instance("lv").getCheckpointRecoveryReason(), FILTERED_THREE_DAY_LOST_DAY_EVIDENCE);
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, firstGuard.getAbstention());
+            Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_LOST_PARTITION, firstGuard.getVerdict());
 
             // Under ADAPTIVE the base keeps its WAL back to its own save points, which would hide
             // the view's floor; save points at the applied head lift that hold.
@@ -4915,18 +5154,34 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
      * Has the base lose {@code lostDay}, then fails a turn mid-drain together with the restore
      * its recovery tries first: a transient fault fails the one open of the view's timeline the
      * restore makes. The recovery falls back to the whole-view rebuild, which the guard refuses
-     * with {@code verdict}, stopping the view. The refusal must leave the timeline as the fault
+     * with {@code verdict}, stopping the view. With {@code putBack}, the view filters
+     * {@code amount > 0} and the base takes that commit after it lost the day: a row the filter
+     * rejects, above every row the view holds of the lost day, which gives the day a partition
+     * again and the view no row. The refusal must leave the timeline as the fault
      * found it, so the restart that runs the recovery again, with the fault gone, restores from
      * that timeline rather than meeting the same refusal on a rebuild: the view keeps every row,
      * drains the commits the failed turn stopped at, and folds a commit made after the restart
      * onto the restored accumulators.
      */
-    private void assertRefusedMidDrainRebuildRestartsFromTheTimelineItKept(String lostDay, int verdict) throws Exception {
+    private void assertRefusedMidDrainRebuildRestartsFromTheTimelineItKept(
+            String lostDay,
+            @Nullable String putBack,
+            int verdict
+    ) throws Exception {
         final LiveViewMidDrainFault fault = new LiveViewMidDrainFault();
         assertMemoryLeak(fault.facade(), () -> {
-            seedSixRows("");
+            seedSixRows("", putBack != null ? "WHERE amount > 0" : "");
             fault.of(engine.verifyTableName("tx").getDirName());
             dropPartitionAndRefresh(lostDay);
+            if (putBack != null) {
+                execute(putBack);
+                drainWalQueue();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertViewRows(ALL_ROWS);
+                assertNoRefreshFaults("lv");
+            }
             final LiveViewInstance instance = instance("lv");
             final long generationBefore = newestGeneration(instance);
             final int boundariesBefore = countSealedBoundaries("lv");

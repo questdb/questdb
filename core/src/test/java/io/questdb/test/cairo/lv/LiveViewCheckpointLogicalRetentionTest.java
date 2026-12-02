@@ -234,6 +234,24 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
     // What a seal that would open a runtime history fails with while it cannot remove the repair
     // marker an older history left.
     private static final String LEFTOVER_MARKER_REFUSAL = "could not remove the repair marker an earlier live view checkpoint timeline left";
+    // The evidence a refused rebuild reads once the base lost the hour of the view's row 01:59:50
+    // and kept its earliest row: no partition of the base covers that row any more.
+    private static final String LOST_HOUR_EVIDENCE = "the view holds a row at 2026-01-01T01:59:50.000000Z "
+            + "but the base table holds no partition between 2026-01-01T01:00:00.000000Z and 2026-01-01T02:00:00.000000Z";
+    // What seedALostRowAmongUnconsumedRowsInItsInterval leaves a view over VIEW_SQL holding, with
+    // no row below the history: s is the sum of x over the row and the rows of 'a' in the 30
+    // seconds below it, by hand.
+    private static final String LOST_ROW_INTERVAL_SEEDED_ROWS = """
+            ts\tsym\ts
+            2026-01-01T00:00:00.000000Z\ta\t1.0
+            2026-01-01T00:00:10.000000Z\ta\t2.0
+            2026-01-01T00:00:20.000000Z\ta\t3.0
+            2026-01-01T00:00:30.000000Z\ta\t4.0
+            2026-01-01T00:59:00.000000Z\ta\t4.0
+            2026-01-01T01:59:50.000000Z\ta\t5.0
+            2026-01-01T02:00:00.000000Z\ta\t11.0
+            2026-01-01T02:00:10.000000Z\ta\t18.0
+            """;
     // The cause the in-place recovery after a faulted refresh turn reports.
     private static final String MID_DRAIN_CAUSE = "mid-drain refresh failure";
     // What an upsert of the owed-root fixture's row 00:04 out of the filter leaves: 00:03's sum
@@ -1229,7 +1247,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // One commit the view has not consumed puts a row into the interval, which cancels the loss
         // in the interval's count. Another puts a row back on the lost row's timestamp, which the
         // view's filter drops. The floor counts the rows the heal folds, which the filter decides,
-        // so that row does not stand in for the lost one.
+        // so that row does not stand in for the lost one. It does give the lost row's hour a base
+        // partition again, so the rebuild the declined heal falls back to goes ahead.
         setCadenceForAGroupSplitAcrossTheFrontier();
         assertMemoryLeak(() -> assertRestartRebuildsOverALostRowAmongUnconsumedRowsInItsInterval(
                 VIEW_SQL + " WHERE sym != 'z'",
@@ -1278,7 +1297,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // files, and every row after it appends there too. So the lost row sits past the day's
         // first liveRows file rows, where the per-timestamp walk only finds it by walking the day's
         // pieces. A walk of those file rows reads the dead rows the repair superseded instead,
-        // never meets the lost row, and the heal goes ahead.
+        // never meets the lost row, and the heal goes ahead. The walk that finds it declines, and
+        // the restatement guard refuses the rebuild that follows over the hour the base lost.
         setCadenceForAGroupSplitAcrossTheFrontier();
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x LONG) TIMESTAMP(ts) PARTITION BY HOUR WAL");
@@ -1307,29 +1327,22 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
             }
 
             final LogCapture capture = restartAndRefreshCapturingLog();
-            assertRebuiltFromAppliedBase("lv");
-            Assert.assertFalse(
-                    "the rebuild from the applied base must not be refused",
-                    viewInstance().isCheckpointRecoveryBlocked()
-            );
             try (LiveViewRefreshJob resumed = new LiveViewRefreshJob(0, engine, 1)) {
                 commitAndRefresh(resumed, "('2026-01-01T02:00:20.000000Z', 'a', 9)");
                 driveRefreshToQuiescence(resumed);
             }
-            assertViewRows("""
+            assertRebuildRefusedOverTheLostHour(false, """
                     ts\tsym\ts
                     2026-01-01T00:00:00.000000Z\ta\t1.0
                     2026-01-01T00:00:05.000000Z\tc\t1.0
                     2026-01-01T00:00:10.000000Z\ta\t2.0
                     2026-01-01T00:00:20.000000Z\ta\t3.0
                     2026-01-01T00:00:30.000000Z\ta\t4.0
-                    2026-01-01T00:58:00.000000Z\tb\t100.0
                     2026-01-01T00:59:00.000000Z\ta\t5.0
                     2026-01-01T00:59:30.000000Z\ta\t11.0
-                    2026-01-01T02:00:10.000000Z\ta\t8.0
-                    2026-01-01T02:00:20.000000Z\ta\t17.0
+                    2026-01-01T01:59:50.000000Z\ta\t7.0
+                    2026-01-01T02:00:10.000000Z\ta\t15.0
                     """);
-            assertViewMatchesRecompute();
             capture.assertLogged(HEAL_DECLINED_ROWS + " on a timestamp [view=lv, "
                     + "timestamp=2026-01-01T01:59:50.000000Z, durableRows=1, baseRows=0]");
             capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
@@ -1342,10 +1355,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         // keeps its row. The base then applies a row the view has not consumed into the root's
         // interval, which cancels the loss in the interval's count. The lost row is on the interval's
         // last timestamp, so no view timestamp above it closes its group inside the per-timestamp
-        // walk, and only the walk's check after its last group declines. The rebuild from the applied
-        // base restates the lost row away and consumes the unconsumed one. A healed head would have
-        // kept the lost row's output and 15.0 at 02:00:10, which counts it, then answered 17.0 at
-        // 02:00:20 from a runtime that never held it, where the build that sealed the head answers 24.0.
+        // walk, and only the walk's check after its last group declines. The rebuild the declined
+        // heal falls back to would restate the lost row away: the unconsumed row evens its row
+        // count, but the lost row's hour has no base partition, so the restatement guard refuses it
+        // and the view stays on the rows it holds. A healed head would have kept the lost row's
+        // output and 15.0 at 02:00:10, which counts it, then answered 17.0 at 02:00:20 from a
+        // runtime that never held it, where the build that sealed the head answers 24.0.
         assertRestartDeclinesToHealALostRowOnItsIntervalsLastTimestamp(false);
     }
 
@@ -1359,7 +1374,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
     @Test
     public void testRestartDeclinesToHealALostRowUnderAsManyUnconsumedRowsInItsInterval() throws Exception {
         // One unconsumed row cancels the lost one in the interval's count, so the per-timestamp
-        // walk declines, at the lost row's timestamp, inside the interval.
+        // walk declines, at the lost row's timestamp, inside the interval. The same row evens the
+        // row count of the rebuild the declined heal falls back to, which the restatement guard
+        // refuses over the hour the base lost.
         assertRestartDeclinesToHealALostRowUnderAsManyUnconsumedRowsInItsInterval(false);
     }
 
@@ -1372,23 +1389,13 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
 
     @Test
     public void testRestartDeclinesToHealALostRowUnderMoreUnconsumedRowsInItsInterval() throws Exception {
-        // Two unconsumed rows outnumber the lost one, so the interval's count shows a surplus.
+        // Two unconsumed rows outnumber the lost one, so the interval's count shows a surplus, and
+        // so does the row count of the rebuild the declined heal falls back to. The restatement
+        // guard refuses that rebuild over the hour the base lost.
         setCadenceForAGroupSplitAcrossTheFrontier();
-        assertMemoryLeak(() -> assertRestartRebuildsOverALostRowAmongUnconsumedRowsInItsInterval(
-                VIEW_SQL,
-                """
-                        ts\tsym\ts
-                        2026-01-01T00:00:00.000000Z\ta\t1.0
-                        2026-01-01T00:00:10.000000Z\ta\t2.0
-                        2026-01-01T00:00:20.000000Z\ta\t3.0
-                        2026-01-01T00:00:30.000000Z\ta\t4.0
-                        2026-01-01T00:58:00.000000Z\tb\t100.0
-                        2026-01-01T00:58:30.000000Z\tb\t300.0
-                        2026-01-01T00:59:00.000000Z\ta\t4.0
-                        2026-01-01T02:00:00.000000Z\ta\t6.0
-                        2026-01-01T02:00:10.000000Z\ta\t13.0
-                        2026-01-01T02:00:20.000000Z\ta\t21.0
-                        """,
+        assertMemoryLeak(() -> assertRestartRefusesToRebuildOverALostRowAmongUnconsumedRowsInItsInterval(
+                false,
+                null,
                 "('2026-01-01T00:58:00.000000Z', 'b', 100), ('2026-01-01T00:58:30.000000Z', 'b', 200)"
         ));
     }
@@ -12299,22 +12306,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
     // row 01:59:50, and the base no row there.
     private void assertRestartDeclinesToHealALostRowUnderAsManyUnconsumedRowsInItsInterval(boolean isNanos) throws Exception {
         setCadenceForAGroupSplitAcrossTheFrontier();
-        assertMemoryLeak(() -> assertRestartRebuildsOverALostRowAmongUnconsumedRowsInItsInterval(
+        assertMemoryLeak(() -> assertRestartRefusesToRebuildOverALostRowAmongUnconsumedRowsInItsInterval(
                 isNanos,
                 HEAL_DECLINED_ROWS + " on a timestamp [view=lv, timestamp=2026-01-01T01:59:50.000000Z, durableRows=1, baseRows=0]",
-                VIEW_SQL,
-                """
-                        ts\tsym\ts
-                        2026-01-01T00:00:00.000000Z\ta\t1.0
-                        2026-01-01T00:00:10.000000Z\ta\t2.0
-                        2026-01-01T00:00:20.000000Z\ta\t3.0
-                        2026-01-01T00:00:30.000000Z\ta\t4.0
-                        2026-01-01T00:58:00.000000Z\tb\t100.0
-                        2026-01-01T00:59:00.000000Z\ta\t4.0
-                        2026-01-01T02:00:00.000000Z\ta\t6.0
-                        2026-01-01T02:00:10.000000Z\ta\t13.0
-                        2026-01-01T02:00:20.000000Z\ta\t21.0
-                        """,
                 "('2026-01-01T00:58:00.000000Z', 'b', 100)"
         ));
     }
@@ -12343,17 +12337,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     "rebuild_blocked",
                     LiveViewCheckpointRecoveryPhase.routeName(viewInstance().getCheckpointRestoreRoute())
             );
-            assertViewRows(owedRootText("""
-                    ts\tsym\ts
-                    2026-01-01T00:00:00.000000Z\ta\t1.0
-                    2026-01-01T00:00:10.000000Z\ta\t2.0
-                    2026-01-01T00:00:20.000000Z\ta\t3.0
-                    2026-01-01T00:00:30.000000Z\ta\t4.0
-                    2026-01-01T00:59:00.000000Z\ta\t4.0
-                    2026-01-01T01:59:50.000000Z\ta\t5.0
-                    2026-01-01T02:00:00.000000Z\ta\t11.0
-                    2026-01-01T02:00:10.000000Z\ta\t18.0
-                    """, "2026-01-01", isNanos));
+            assertViewRows(owedRootText(LOST_ROW_INTERVAL_SEEDED_ROWS, "2026-01-01", isNanos));
             capture.assertLogged(owedRootText(HEAL_DECLINED_ROWS + " [view=lv, lowTsExclusive=2026-01-01T00:00:30.000000Z, "
                     + "highTsInclusive=2026-01-01T02:00:00.000000Z, durableRows=3, baseRows=2]", "2026-01-01", isNanos));
             capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
@@ -12386,28 +12370,21 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
             }
 
             final LogCapture capture = restartAndRefreshCapturingLog();
-            assertRebuiltFromAppliedBase("lv");
-            Assert.assertFalse(
-                    "the rebuild from the applied base must not be refused",
-                    viewInstance().isCheckpointRecoveryBlocked()
-            );
             try (LiveViewRefreshJob resumed = new LiveViewRefreshJob(0, engine, 1)) {
                 commitAndRefresh(resumed, "('2026-01-01T02:00:20.000000Z', 'a', 9)");
                 driveRefreshToQuiescence(resumed);
             }
-            assertViewRows(owedRootText("""
+            assertRebuildRefusedOverTheLostHour(isNanos, """
                     ts\tsym\ts
                     2026-01-01T00:00:00.000000Z\ta\t1.0
                     2026-01-01T00:00:10.000000Z\ta\t2.0
                     2026-01-01T00:00:20.000000Z\ta\t3.0
                     2026-01-01T00:00:30.000000Z\ta\t4.0
-                    2026-01-01T00:58:00.000000Z\tb\t100.0
                     2026-01-01T00:59:00.000000Z\ta\t5.0
                     2026-01-01T00:59:30.000000Z\ta\t11.0
-                    2026-01-01T02:00:10.000000Z\ta\t8.0
-                    2026-01-01T02:00:20.000000Z\ta\t17.0
-                    """, "2026-01-01", isNanos));
-            assertViewMatchesRecompute();
+                    2026-01-01T01:59:50.000000Z\ta\t7.0
+                    2026-01-01T02:00:10.000000Z\ta\t15.0
+                    """);
             capture.assertLogged(owedRootText(HEAL_DECLINED_ROWS + " on a timestamp [view=lv, "
                     + "timestamp=2026-01-01T01:59:50.000000Z, durableRows=1, baseRows=0]", "2026-01-01", isNanos));
             capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
@@ -13396,40 +13373,48 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         Assert.assertEquals(checkpointId, out.checkpointId);
     }
 
-    // The newest interval holds a row the base lost among rows the view has not consumed, over a base
-    // that holds every other row the view does. The heal declines, so the restart rebuilds from the
-    // applied base, which restates the lost row away and consumes the unconsumed ones. A healed head
-    // would have kept the lost row's output and the two above it that count it, then answered 21.0 at
-    // 02:00:20 - whose window reaches back over the lost row - from a runtime that never held it,
-    // where the build that sealed the head answers 26.0.
-    private void assertRestartRebuildsOverALostRowAmongUnconsumedRowsInItsInterval(
-            String viewSql,
-            String expectedRows,
-            String... unconsumedCommits
-    ) throws Exception {
-        assertRestartRebuildsOverALostRowAmongUnconsumedRowsInItsInterval(false, null, viewSql, expectedRows, unconsumedCommits);
+    /**
+     * The restart behind fell back to the rebuild from the applied base once its restore's heal
+     * declined, and the restatement guard refused that rebuild over the hour the base lost under
+     * the view's row 01:59:50: the view stopped with {@code rows}, every row it held. Both are
+     * written for a microsecond base and read in the view's own unit when {@code isNanos}.
+     */
+    private void assertRebuildRefusedOverTheLostHour(boolean isNanos, String rows) throws Exception {
+        final LiveViewInstance instance = viewInstance();
+        Assert.assertEquals(
+                "rebuild_blocked",
+                LiveViewCheckpointRecoveryPhase.routeName(instance.getCheckpointRestoreRoute())
+        );
+        Assert.assertTrue("the refused rebuild stops the view", instance.isCheckpointRecoveryBlocked());
+        Assert.assertFalse("a refused rebuild writes no invalidation", instance.isInvalid());
+        TestUtils.assertContains(
+                instance.getCheckpointRecoveryReason(),
+                "would drop rows it retains [cause=timeline restore failed]: " + owedRootText(LOST_HOUR_EVIDENCE, "2026-01-01", isNanos)
+        );
+        assertViewRows(owedRootText(rows, "2026-01-01", isNanos));
     }
 
-    // As above, over a base whose designated timestamp has nanosecond precision when isNanos,
-    // with expectedRows and declineLine, when not null, written for a microsecond base: the
-    // first restart logs declineLine in the view's own unit.
+    // The newest interval holds a row the base lost among rows the view has not consumed, over a base
+    // that holds every other row the view does. The heal declines, so the restart rebuilds from the
+    // applied base. One of the unconsumed rows sits in the lost row's hour, which gives that hour a
+    // base partition again, and the view's filter drops it, so the unconsumed rows even the
+    // rebuild's row count: the restatement guard has nothing to refuse, and the rebuild restates the
+    // lost row away and consumes the unconsumed ones. A healed head would have kept the lost row's
+    // output and the two above it that count it, then answered 21.0 at 02:00:20 - whose window
+    // reaches back over the lost row - from a runtime that never held it, where the build that
+    // sealed the head answers 26.0.
     private void assertRestartRebuildsOverALostRowAmongUnconsumedRowsInItsInterval(
-            boolean isNanos,
-            @Nullable String declineLine,
             String viewSql,
             String expectedRows,
             String... unconsumedCommits
     ) throws Exception {
-        seedALostRowAmongUnconsumedRowsInItsInterval(isNanos, viewSql, null, unconsumedCommits);
-        final LogCapture capture = restartAndRefreshCapturingLog();
-        if (declineLine != null) {
-            capture.assertLogged(owedRootText(declineLine, "2026-01-01", isNanos));
-        }
+        seedALostRowAmongUnconsumedRowsInItsInterval(viewSql, null, unconsumedCommits);
+        restartAndRefresh();
         try (LiveViewRefreshJob resumed = new LiveViewRefreshJob(0, engine, 1)) {
             commitAndRefresh(resumed, "('2026-01-01T02:00:20.000000Z', 'a', 8)");
             driveRefreshToQuiescence(resumed);
         }
-        assertViewRows(owedRootText(expectedRows, "2026-01-01", isNanos));
+        assertViewRows(expectedRows);
         assertRebuiltFromAppliedBase("lv");
         Assert.assertFalse(viewInstance().isCheckpointRecoveryBlocked());
         assertViewMatchesRecompute(viewSql);
@@ -13437,7 +13422,39 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         restartAndRefresh();
         assertRestoredFromTimeline("lv");
         assertNoRefreshFaults("lv");
-        assertViewRows(owedRootText(expectedRows, "2026-01-01", isNanos));
+        assertViewRows(expectedRows);
+    }
+
+    // The newest interval holds a row the base lost among rows the view has not consumed, none of
+    // them in the lost row's hour, over a base whose designated timestamp has nanosecond precision
+    // when isNanos and that holds every other row the view does. The heal declines, logging
+    // declineLine, when not null and written for a microsecond base, in the view's own unit. The
+    // rebuild the restart falls back to would restate the lost row away: the unconsumed rows stand
+    // in for it in the rebuild's row count, but its hour has no base partition, so the restatement
+    // guard refuses the rebuild, on this restart and on the next, and the view stays on the rows
+    // it holds. A healed head would have kept the lost row's output and the two above it that count
+    // it, then answered 21.0 at 02:00:20 - whose window reaches back over the lost row - from a
+    // runtime that never held it, where the build that sealed the head answers 26.0.
+    private void assertRestartRefusesToRebuildOverALostRowAmongUnconsumedRowsInItsInterval(
+            boolean isNanos,
+            @Nullable String declineLine,
+            String... unconsumedCommits
+    ) throws Exception {
+        seedALostRowAmongUnconsumedRowsInItsInterval(isNanos, VIEW_SQL, null, unconsumedCommits);
+        final LogCapture capture = restartAndRefreshCapturingLog();
+        if (declineLine != null) {
+            capture.assertLogged(owedRootText(declineLine, "2026-01-01", isNanos));
+        }
+        capture.assertNotLogged("reconstructed corrupt live view checkpoint roots");
+        try (LiveViewRefreshJob resumed = new LiveViewRefreshJob(0, engine, 1)) {
+            commitAndRefresh(resumed, "('2026-01-01T02:00:20.000000Z', 'a', 8)");
+            driveRefreshToQuiescence(resumed);
+        }
+        assertRebuildRefusedOverTheLostHour(isNanos, LOST_ROW_INTERVAL_SEEDED_ROWS);
+
+        // The next restart asks the same question and gets the same answer.
+        restartAndRefresh();
+        assertRebuildRefusedOverTheLostHour(isNanos, LOST_ROW_INTERVAL_SEEDED_ROWS);
     }
 
     // A RANGE view whose newest root, at 00:01:20, is torn after the base applied unconsumedRows -
