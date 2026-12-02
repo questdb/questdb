@@ -842,7 +842,8 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
     // t of createLimitTables() as its first 200 rows, whose texts lie 300 keys apart in a dictionary
     // of 60,000 texts, the others of a day that t dropped: each probe key is the only one of its page
     // of 256 keys, so the slots' caches keep them in their hash maps, which grow as they meet keys,
-    // the owner's continuations among them.
+    // the owner's continuations among them. d gains 1,000 rows of texts that t lacks, x1 to x1000, so
+    // that its 1,052 texts fill the build map only from 263 probe rows, more than t's 200.
     private static void createSparseLimitTable() throws Exception {
         execute("DROP TABLE t");
         execute("CREATE TABLE t (v LONG, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -857,6 +858,10 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
         try (TableReader reader = getReader("t")) {
             Assert.assertEquals(200, reader.size());
             Assert.assertTrue(reader.getSymbolMapReader(1).getSymbolCount() > 256 * 200);
+        }
+        execute("INSERT INTO d SELECT 2_000 + x, 'x' || x, 0 FROM long_sequence(1_000)");
+        try (TableReader reader = getReader("d")) {
+            Assert.assertEquals(1_052, reader.getSymbolMapReader(1).getSymbolCount());
         }
     }
 
@@ -971,8 +976,8 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
 
     // Sweeps the per-query memory limit over a LEFT join of t until the join fits, and counts the
     // phase that each breach landed in. With isSlotCached, t holds 200 rows over a dictionary of about
-    // 60,000 texts, fewer than one row per 16 texts, so the slots translate t's keys through caches of
-    // their own, which grow as the owner joins.
+    // 60,000 texts, and d's 1,052 texts would fill the build map from 263 probe rows, so the slots
+    // translate t's keys through caches of their own, which grow as the owner joins.
     private void assertMemoryLimitInEachPhase(boolean isInRounds, boolean isSlotCached) throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
@@ -1062,7 +1067,8 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                 Assert.assertEquals(expected, result(factory, sqlExecutionContext));
             }
-            assertQuery("SELECT count() FROM d").noLeakCheck().noRandomAccess().expectSize().returns("count\n2000\n");
+            // The table still works on its own: createSparseLimitTable() added 1,000 rows to the 2,000.
+            assertQuery("SELECT count() FROM d").noLeakCheck().noRandomAccess().expectSize().returns(isSlotCached ? "count\n3000\n" : "count\n2000\n");
         });
     }
 

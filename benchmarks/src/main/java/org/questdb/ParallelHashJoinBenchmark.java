@@ -176,10 +176,18 @@ import java.util.concurrent.locks.LockSupport;
  *       table's first 39,062 and 39,063 rows, one key each, either side of the 256 texts per probe row
  *       below which the fused GROUP BY translates the key through each worker's own cache rather than
  *       a cache that the dictionary sizes, and {@code SYMBOL_10M_FULL} every row.
- *       {@code SYMBOL_10M_PREFIX_D1K} and {@code SYMBOL_10M_PREFIX_D50K} join the table's first
- *       {@code probeRows} rows, one key each, with either dimension: the join opens the shared cache
- *       from 625,000 rows, one per 16 texts, with the 1,000 texts, which fill it, and from 10,000,000
- *       rows, one per text, with the 50,000, which leave it unresolved.
+ *       {@code SYMBOL_10M_PREFIX_D10}, {@code SYMBOL_10M_PREFIX_D1K} and {@code SYMBOL_10M_PREFIX_D50K}
+ *       join the table's first {@code probeRows} rows, one key each, in the order of its dictionary,
+ *       with dimensions of 10, 1,000 and 50,000 of its texts: the join fills the map of the
+ *       dimension's texts, which every worker shares, from 40, 4,000 and 200,000 rows, four per text,
+ *       and translates each worker's keys through a cache of its own below that.
+ *       {@code SYMBOL_10M_SHUFFLED_PREFIX_D10}, {@code _D1K} and {@code _D50K} join those dimensions
+ *       with the first {@code probeRows} rows of {@code fsym_shuffled}'s 700,000 rows of 2024, whose
+ *       SYMBOL column holds the same 10,000,000 texts and whose rows hold distinct texts out of the
+ *       dictionary's order, as a day's rows of devices that reported before do;
+ *       {@code SYMBOL_10M_SHUFFLED_PREFIX_D2M} joins them with a dimension of 2,000,000 of the texts,
+ *       more than an eighth of the column's, which the join translates through each worker's own
+ *       cache below 10,000,000 rows.
  *       {@code PAGE_1K} and {@code PAGE_LARGE} read the first 1,001 rows of {@code SINGLE_1K} and
  *       {@code SINGLE_LARGE}, as an HTTP page of 1,000 rows without a row count does, and
  *       {@code FETCH_1K} and {@code FETCH_LARGE} read every row of them, as a JDBC client of fetch
@@ -221,8 +229,9 @@ import java.util.concurrent.locks.LockSupport;
  *       runs a factory of its own, whose per-factory classes start cold.</li>
  *   <li>{@code probeRows}: the fact rows that the {@code SMALL_*}, {@code PARQUET_VAR_BUILD_*},
  *       {@code FANOUT_1000_RESIDUAL_ALL}, {@code FANOUT_MISESTIMATE_LEFT*} and
- *       {@code FANOUT_200_SMALL_WHERE_NONE} shapes join, and the fsym rows that the
- *       {@code SYMBOL_10M_PREFIX_*} shapes join.</li>
+ *       {@code FANOUT_200_SMALL_WHERE_NONE} shapes join, the fsym rows that the
+ *       {@code SYMBOL_10M_PREFIX_*} shapes join, and the fsym_shuffled rows, at most 700,000, that the
+ *       {@code SYMBOL_10M_SHUFFLED_PREFIX_*} shapes join.</li>
  *   <li>{@code probePartitionRows}: 0 runs {@code SMALL_SINGLE}, {@code SMALL_STAR} and the
  *       {@code SMALL_LEFT_TINY*} shapes over the fact table, whose hourly partitions hold a million
  *       rows; P over {@code fact_daily_<P>_<probeRows>}, a copy of the fact table's first
@@ -294,7 +303,7 @@ public class ParallelHashJoinBenchmark {
     private static final String SYMBOL_10M_JOIN = "SELECT f.ts, f.sym, d.v FROM fsym f JOIN d1k d ON f.sym = d.sym";
     // fsym's first timestamp, 2024-01-01T00:00:00Z.
     private static final long SYMBOL_10M_START_MICROS = 1_704_067_200_000_000L;
-    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn", "dneg10", "dup200s"};
+    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn", "dneg10", "dup200s", "d10", "dsym2m", "fsym_shuffled"};
 
     @Param({"HOUR"})
     public String factPartitionBy;
@@ -381,7 +390,9 @@ public class ParallelHashJoinBenchmark {
             "FANOUT_200_SMALL_WHERE_NONE",
             "SYMBOL_10M_INTERVAL_D1K", "SYMBOL_10M_INTERVAL_D50K", "SYMBOL_10M_LIMIT_10", "SYMBOL_10M_LIMIT_1001",
             "SYMBOL_10M_BOUNDARY_BELOW", "SYMBOL_10M_BOUNDARY_AT", "SYMBOL_10M_FULL",
-            "SYMBOL_10M_PREFIX_D1K", "SYMBOL_10M_PREFIX_D50K",
+            "SYMBOL_10M_PREFIX_D10", "SYMBOL_10M_PREFIX_D1K", "SYMBOL_10M_PREFIX_D50K",
+            "SYMBOL_10M_SHUFFLED_PREFIX_D10", "SYMBOL_10M_SHUFFLED_PREFIX_D1K", "SYMBOL_10M_SHUFFLED_PREFIX_D50K",
+            "SYMBOL_10M_SHUFFLED_PREFIX_D2M",
             "SHORT_WINDOW_SYM", "SHORT_CROSS_SYM", "SHORT_SNOWFLAKE_SYM", "SHORT_WHERE_SYM",
             "SHORT_UNION_SYM", "SHORT_EXCEPT_SYM", "SHORT_INTERSECT_SYM", "SHORT_ASOF_SLAVE_SYM",
             "SHORT_WINDOW_VARCHAR", "SHORT_CROSS_VARCHAR", "SHORT_SNOWFLAKE_VARCHAR", "SHORT_WHERE_VARCHAR",
@@ -588,9 +599,10 @@ public class ParallelHashJoinBenchmark {
 
     // The tables that later revisions of the benchmark added: ds, the fact table's 64 SYMBOL texts,
     // and dn, its thousand VARCHAR texts, which the SHORT_* and FULL_* shapes join; dneg10 and
-    // dup200s, which the FANOUT_MISESTIMATE_LEFT* and FANOUT_200_SMALL_* shapes join. createTables()
-    // creates them with a new data set, and in a data directory of an earlier revision of the
-    // benchmark, which lacks them, so that the large tables need not regenerate.
+    // dup200s, which the FANOUT_MISESTIMATE_LEFT* and FANOUT_200_SMALL_* shapes join; d10, dsym2m and
+    // fsym_shuffled, which the SYMBOL_10M_PREFIX_D10 and SYMBOL_10M_SHUFFLED_PREFIX_* shapes join.
+    // createTables() creates them with a new data set, and in a data directory of an earlier revision
+    // of the benchmark, which lacks them, so that the large tables need not regenerate.
     private void createLateTables() throws SqlException {
         if (engine.getTableTokenIfExists("ds") == null) {
             engine.execute("CREATE TABLE ds AS (SELECT ('s' || (x - 1))::SYMBOL sym, (x * 7 % 1_000) / 1000.0 w FROM long_sequence(64))", ctx);
@@ -607,6 +619,24 @@ public class ParallelHashJoinBenchmark {
         if (engine.getTableTokenIfExists("dup200s") == null) {
             // 200 rows of each of keys 0 to 9, which 1 in 100 fact rows meet: 2,000 rows over 10 keys.
             engine.execute("CREATE TABLE dup200s AS (SELECT ((x - 1) % 10)::INT k, (x * 7 % 1_000) / 1000.0 w FROM long_sequence(2_000))", ctx);
+        }
+        if (engine.getTableTokenIfExists("d10") == null) {
+            engine.execute("CREATE TABLE d10 AS (SELECT ('k' || x)::SYMBOL sym, x v FROM long_sequence(10))", ctx);
+        }
+        if (engine.getTableTokenIfExists("dsym2m") == null) {
+            // A capacity that holds the 2,000,000 texts, which a column of the default capacity would
+            // look up in ever longer hash buckets as it takes them.
+            engine.execute("CREATE TABLE dsym2m (sym SYMBOL CAPACITY 4194304, v LONG)", ctx);
+            engine.execute("INSERT INTO dsym2m SELECT 'k' || x, x FROM long_sequence(2_000_000)", ctx);
+        }
+        if (engine.getTableTokenIfExists("fsym_shuffled") == null) {
+            // fsym's 10,000,000 texts, k1 to k10000000, in a partition of 2023-01-01, then 700,000 rows
+            // every half second from 2024-01-01, whose texts the multiplier, coprime with 10,000,000,
+            // keeps distinct and spreads over the dictionary.
+            engine.execute("CREATE TABLE fsym_shuffled (sym SYMBOL CAPACITY 16777216 NOCACHE, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
+            engine.execute("INSERT INTO fsym_shuffled SELECT 'k' || x, x, timestamp_sequence('2023-01-01', 1_000) FROM long_sequence(10_000_000)", ctx);
+            engine.execute("INSERT INTO fsym_shuffled SELECT 'k' || (1 + x * 7_368_787 % 10_000_000), x, timestamp_sequence('2024-01-01', 500_000) "
+                    + "FROM long_sequence(700_000)", ctx);
         }
     }
 
@@ -697,7 +727,19 @@ public class ParallelHashJoinBenchmark {
         engine.execute("CREATE TABLE d50k AS (SELECT ('k' || x)::SYMBOL sym, x v FROM long_sequence(50_000))", ctx);
     }
 
-    // The timestamp before which fsym holds the given number of rows, quoted.
+    // The dimension that a SYMBOL_10M_*PREFIX_* shape names by its suffix.
+    private static String symbol10mDimension(String shape) {
+        if (shape.endsWith("_D10")) {
+            return "d10";
+        }
+        if (shape.endsWith("_D1K")) {
+            return "d1k";
+        }
+        return shape.endsWith("_D2M") ? "dsym2m" : "d50k";
+    }
+
+    // The timestamp before which fsym, and fsym_shuffled's rows of 2024, hold the given number of rows,
+    // quoted.
     private static String symbol10mPrefixBound(long rows) {
         final StringSink sink = new StringSink();
         sink.put('\'');
@@ -887,7 +929,8 @@ public class ParallelHashJoinBenchmark {
         if ((shape.startsWith("SMALL_") && !"SMALL_LEFT_TINY_LIMIT".equals(shape)
                 || shape.startsWith("PARQUET_VAR_") || shape.startsWith("COUNT_TINY_PROBE")
                 || "FANOUT_1000_RESIDUAL_ALL".equals(shape) || shape.startsWith("FANOUT_MISESTIMATE_LEFT")
-                || "FANOUT_200_SMALL_WHERE_NONE".equals(shape)
+                || "FANOUT_200_SMALL_WHERE_NONE".equals(shape) || shape.startsWith("SYMBOL_10M_PREFIX_")
+                || shape.startsWith("SYMBOL_10M_SHUFFLED_PREFIX_")
                 || !symbol10mPredicate(shape).isEmpty()) && !planText.contains("Interval forward scan")) {
             throw new IllegalStateException("the probe is not an interval scan: shape=" + shape + '\n' + planText);
         }
@@ -1191,9 +1234,13 @@ public class ParallelHashJoinBenchmark {
                  "SHORT_UNION_VARCHAR", "SHORT_EXCEPT_VARCHAR", "SHORT_INTERSECT_VARCHAR", "SHORT_ASOF_SLAVE_VARCHAR" ->
                     shortReadSql();
             // fsym's first probeRows rows, whose timestamps step by half a second from 2024-01-01.
-            case "SYMBOL_10M_PREFIX_D1K", "SYMBOL_10M_PREFIX_D50K" -> "SELECT f.ts, f.sym, d.v FROM fsym f JOIN "
-                    + (shape.endsWith("D1K") ? "d1k" : "d50k") + " d ON f.sym = d.sym WHERE f.ts < "
-                    + symbol10mPrefixBound(probeRows);
+            case "SYMBOL_10M_PREFIX_D10", "SYMBOL_10M_PREFIX_D1K", "SYMBOL_10M_PREFIX_D50K" -> "SELECT f.ts, f.sym, d.v FROM fsym f JOIN "
+                    + symbol10mDimension(shape) + " d ON f.sym = d.sym WHERE f.ts < " + symbol10mPrefixBound(probeRows);
+            // fsym_shuffled's first probeRows rows of 2024, whose timestamps step by half a second.
+            case "SYMBOL_10M_SHUFFLED_PREFIX_D10", "SYMBOL_10M_SHUFFLED_PREFIX_D1K", "SYMBOL_10M_SHUFFLED_PREFIX_D50K",
+                 "SYMBOL_10M_SHUFFLED_PREFIX_D2M" ->
+                    "SELECT f.ts, f.sym, d.v FROM fsym_shuffled f JOIN " + symbol10mDimension(shape)
+                            + " d ON f.sym = d.sym WHERE f.ts >= '2024-01-01' AND f.ts < " + symbol10mPrefixBound(probeRows);
             default -> throw new IllegalArgumentException("unknown shape: " + shape);
         };
     }

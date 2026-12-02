@@ -115,13 +115,13 @@ import io.questdb.std.Os;
  * the frames after the capped one, within the ramp, while the consumer continues it.
  * <p>
  * The probe rows of the first window, the LIMIT's or the head's, bound the SYMBOL keys that the
- * execution translates first, so that, next to a large probe dictionary, a short read translates
- * through each slot's own cache rather than opening a shared one; see
+ * execution translates first, so that a read short next to the build dictionary, or the probe one,
+ * translates through each slot's own cache rather than opening a shared translation; see
  * {@link AsyncHashJoinAtom#bindSymbolKeyTranslation}. A LIMIT counts the joined rows, not the probe
  * rows that yield them, and an INNER join that drops most rows may read every probe row for them.
  * The cursor thus widens the translation to the whole probe's rows, see
- * {@link AsyncHashJoinAtom#widenSymbolKeyTranslation}, which opens the shared cache once they reach
- * it: when the reader has read the rows that the first window was cut for and reads on, when it
+ * {@link AsyncHashJoinAtom#widenSymbolKeyTranslation}, which opens the shared translation once they
+ * reach it: when the reader has read the rows that the first window was cut for and reads on, when it
  * has collected the first window's frames and fetches the next one, and before a count dispatches
  * its first task. No probe task runs then: no frame past the first window went out, the count
  * first collects the frames in flight, and the frame that the consumer holds is one whose task is

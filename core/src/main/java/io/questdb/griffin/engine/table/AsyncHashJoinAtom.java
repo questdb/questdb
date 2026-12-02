@@ -721,9 +721,10 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
      * since a later stage reads its keys off the left input, whose rows a swapped execution's probe
      * outnumbers; or the rows of the execution's first window, which the cursor widens it from once
      * it joins past them, see {@link #widenSymbolKeyTranslation}. A stage whose probe reads fewer
-     * rows than one per 16 keys of its probe dictionary, or than one per key when the stage's build
-     * is too large to fill the shared cache from, translates through each slot's own cache rather
-     * than a shared one; see {@link HashJoinBuildStage#bindSymbolKeyTranslation}. The cursor calls it
+     * rows than one per four keys of its build dictionary, or than one per key of its probe dictionary
+     * when that one is too small to fill the shared translation from the build, translates through
+     * each slot's own cache rather than a shared translation; see
+     * {@link HashJoinBuildStage#bindSymbolKeyTranslation}. The cursor calls it
      * once per execution, once the probe scan has cut its frames and before the first probe task; on
      * failure the cursor closes, whose clear() releases what the stages opened.
      */
@@ -1147,7 +1148,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
     /**
      * Widens every stage's SYMBOL key translation, which {@link #bindSymbolKeyTranslation} bound for
      * the execution's first window, to a probe of {@code probeRowCount} rows, the probe's frame rows:
-     * a key that translates through each slot's own cache opens the shared cache, once those rows
+     * a key that translates through each slot's own cache opens the shared translation, once those rows
      * reach it, and every slot translates through it from then on; see
      * {@link HashJoinBuildStage#widenSymbolKeyTranslation}. The cursor calls it, at most once per
      * execution, before it dispatches the first frame past the first window and while no probe task

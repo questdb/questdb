@@ -28,6 +28,7 @@ import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.std.DirectIntIntHashMap;
 import io.questdb.std.DirectIntIntPagedMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -43,23 +44,28 @@ import org.jetbrains.annotations.TestOnly;
  * translation is lazy by default: a probe key resolves the first time a worker meets it, and a
  * probe key the frame never reads costs nothing. A probe that reads many distinct keys against a
  * small build dictionary would then look up far more texts than the build holds, so in that case
- * the cache opens filled from the build side instead; see
+ * the translation opens filled from the build side instead: each build key looks its text up in
+ * the probe dictionary once, the direction in which the serial join's SymbolTranslatingRecord
+ * translates; see
  * {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, int, MemoryTracker, SqlExecutionCircuitBreaker)}.
  * <p>
- * The cache is a dense, tracked native array indexed by probe symbol key and sized by the probe
- * dictionary. Every worker shares one cache, because an entry is a function of the two
- * dictionaries alone: two workers that fill the same entry write the same value, so the race is
- * benign and no synchronization is needed. A cache filled from the build holds no unresolved
- * entry, so the workers only read it. The owner opens the cache through {@link #of} before it
- * publishes the first probe task, so the publication that hands a worker its task also makes the
- * cache's contents visible to it. Any failure in {@link #of} releases the cache; {@link #close}
- * releases it and leaves the instance reusable.
+ * Every worker shares one translation, because an entry is a function of the two dictionaries
+ * alone. The parallel hash join fills it from the build into a hash map, the build map, which
+ * holds the build key of each probe key whose text the build dictionary holds, so it grows with
+ * the build dictionary, not the probe one. Otherwise the translation is a cache, a dense, tracked
+ * native array indexed by probe symbol key and sized by the probe dictionary: filled from the
+ * build for the fused GROUP BY, or opened unresolved for either operator, in which case two
+ * workers that fill the same entry write the same value, so the race is benign and no
+ * synchronization is needed. The build map and a cache filled from the build hold no unresolved
+ * entry, so the workers only read them. The owner opens either through {@link #of} before it
+ * publishes the first probe task, so the publication that hands a worker its task also makes
+ * their contents visible to it. Any failure in {@link #of} releases them; {@link #close}
+ * releases them and leaves the instance reusable.
  * <p>
- * Opening the shared cache costs work and memory that grow with the probe dictionary, whatever
- * the probe reads, so it opens only for a probe that reads enough rows per probe key: for the fused
- * GROUP BY, at least one row per 256 probe keys, and for the parallel hash join, whose serial plan
- * opens no such cache, at least one row per 16 probe keys when the cache fills from the build, and
- * one per probe key when it opens unresolved; see
+ * Opening the shared translation costs work and memory, whatever the probe reads, so it opens only
+ * for a probe that reads enough rows: for the parallel hash join, at least one row per four build
+ * keys when it would fill the build map, and one row per probe key when it would open the cache
+ * unresolved; for the fused GROUP BY, at least one row per 256 probe keys; see
  * {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, int, MemoryTracker, SqlExecutionCircuitBreaker)}.
  * For a probe of fewer rows, the translator allocates nothing, and each {@link View} translates
  * through a lazy cache of its own instead, as the ordinary join's SymbolTranslatingRecord does:
@@ -68,20 +74,29 @@ import org.jetbrains.annotations.TestOnly;
  * the view's slot's alone, which one thread uses at a time, and charges the translator's tracker.
  * A caller that opened the translation for the first rows of a probe, which may read on, widens it
  * to the rows it then reads, see {@link #widen(long, SqlExecutionCircuitBreaker)}, which opens the
- * shared cache once those rows reach it.
+ * shared translation once those rows reach it.
  * <p>
  * The dictionaries are not shared. Each worker translates through its own {@link View}, which
- * holds that worker's pair of symbol tables and reads the shared cache, or its own.
+ * holds that worker's pair of symbol tables and reads the shared translation, or its own cache.
  */
 public final class SymbolKeyTranslator implements QuietCloseable {
+    // The build map starts as small as the window join's map of symbol keys, at the same load
+    // factor, and doubles as the fill puts entries in it.
+    private static final int BUILD_MAP_INITIAL_CAPACITY = 16;
+    // The build map keys each entry by the probe key plus one, so that its empty key is 0, which a
+    // probe key of the map, nonnegative and below Integer.MAX_VALUE, never yields.
+    private static final int BUILD_MAP_KEY_SHIFT = 1;
+    private static final double BUILD_MAP_LOAD_FACTOR = 0.5;
     // Clearing checks the breaker once per MiB, as the build's buffers do.
     private static final long FILL_CHUNK_SIZE = 1024 * 1024;
     // Filling from the build checks the breaker once per 1,024 build keys.
     private static final int FILL_FROM_BUILD_CHECK_MASK = 1024 - 1;
-    // Caps the serial work that filling from the build adds when a selective probe reads few
-    // keys. A lookup in an eligible probe dictionary of a million texts took 0.1 to 0.5 us, so
-    // under the default settings, 32,768 build keys against such a dictionary added 5 to 15 ms
-    // to a selective query, 12 ms at the median.
+    // Caps the serial work that filling the fused GROUP BY's cache from the build adds when a
+    // selective probe reads few keys. A lookup in an eligible probe dictionary of a million texts
+    // took 0.1 to 0.5 us, so under the default settings, 32,768 build keys against such a
+    // dictionary added 5 to 15 ms to a selective query, 12 ms at the median. The parallel hash
+    // join's build map has no such cap: it opens only for a probe whose rows would cost the views'
+    // caches about as much as the fill, see JOIN_BUILD_MAP_MAX_BUILD_KEYS_PER_PROBE_ROW.
     private static final int FILL_FROM_BUILD_MAX_KEY_COUNT = 32_768;
     // Fills from the build only when the probe dictionary holds at most two texts per unit of
     // its declared capacity, as auto-scaling keeps every column after a commit: by default it
@@ -92,21 +107,23 @@ public final class SymbolKeyTranslator implements QuietCloseable {
     // texts at capacity 256 took about 120 us a lookup.
     private static final int FILL_FROM_BUILD_MAX_PROBE_LOAD = 2;
     // Fills from the build only when that takes at most an eighth of the lookups that resolving
-    // every probe key would.
+    // every probe key would. A smaller probe dictionary resolves its keys through a cache that it
+    // sizes, which costs little.
     private static final int FILL_FROM_BUILD_MIN_PROBE_RATIO = 8;
-    // The parallel hash join's shared cache, once filled from the build, opens only for a probe that
-    // reads at least one row per this many probe keys. Its serial plan opens no cache, and the
-    // views' caches cost about 25 ns per distinct probe key on each of four workers, so a filled
-    // cache, which costs about 1.6 ns per probe key when its pages are fresh, as glibc maps them for
-    // a large array, and 0.15 ns when warm, as jemalloc reuses them, pays off from about one row per
-    // 14 probe keys on fresh pages and per 128 on warm ones. Measured with
-    // ParallelHashJoinBenchmark's SYMBOL_10M_PREFIX_D1K over 10M probe keys; at this bound the join
-    // takes at most about 2.1x the serial plan's time under either allocator.
-    private static final int JOIN_FILLED_CACHE_MAX_KEYS_PER_PROBE_ROW = 16;
+    // The parallel hash join's build map opens only for a probe that reads at least one row per this
+    // many build keys. The fill looks each build text up in the probe dictionary on the owner, as the
+    // serial plan's build does, which took about 50 ns a text in a dictionary of 10M texts, while the
+    // views' caches cost about 200 ns per distinct probe key that rows read out of the dictionary's
+    // order, and less in its order. Over 50,000 build keys and rows of distinct keys out of the
+    // dictionary's order, the views took less time than the fill up to about 12,500 rows, and more
+    // from 25,000, on two workers, on 23, and on two workers that share one CPU alike. Measured with
+    // ParallelHashJoinBenchmark's SYMBOL_10M_SHUFFLED_PREFIX_D50K.
+    private static final int JOIN_BUILD_MAP_MAX_BUILD_KEYS_PER_PROBE_ROW = 4;
     // The parallel hash join's shared cache, opened unresolved, makes the views' lookups itself, so it
     // spares the views only their repeats of a key across slots, and costs no less than their caches
     // until the probe reads about one row per two probe keys, under either allocator; it opens for at
-    // least one row per probe key. Measured with ParallelHashJoinBenchmark's SYMBOL_10M_PREFIX_D50K.
+    // least one row per probe key. Measured with ParallelHashJoinBenchmark's SYMBOL_10M_PREFIX_D50K
+    // before the build map existed, when that shape's 50,000 build keys opened the cache unresolved.
     private static final int JOIN_UNRESOLVED_CACHE_MAX_KEYS_PER_PROBE_ROW = 1;
     // The fused GROUP BY's shared cache opens only for a probe that reads at least one row per this
     // many probe keys. Before the bound, it opened for every probe, so below it the views only spare
@@ -115,19 +132,32 @@ public final class SymbolKeyTranslator implements QuietCloseable {
     private static final int SHARED_CACHE_MAX_KEYS_PER_PROBE_ROW = 256;
     // Translated keys are nonnegative, VALUE_IS_NULL or VALUE_NOT_FOUND, never -1.
     private static final int UNRESOLVED = -1;
+    // Closed, and holding no memory, until the parallel hash join opens it; a probe key it lacks
+    // reads VALUE_NOT_FOUND.
+    private final DirectIntIntHashMap buildMap = new DirectIntIntHashMap(
+            BUILD_MAP_INITIAL_CAPACITY,
+            BUILD_MAP_LOAD_FACTOR,
+            0,
+            SymbolTable.VALUE_NOT_FOUND,
+            MemoryTag.NATIVE_JOIN_MAP,
+            false
+    );
     // The dictionaries of a translation that left the views to their own caches, which widen() opens
-    // the shared cache over; null otherwise.
+    // the shared translation over; null otherwise.
     @Nullable
     private StaticSymbolTable buildKeyTable;
     private long cacheAddress;
+    // The probe keys that the shared translation covers: those of the probe dictionary when it opened.
     private int cacheKeyCount;
     private long cacheSize;
+    // True when the open translation is the build map, which the parallel hash join filled.
+    private boolean isBuildMapped;
     private boolean isFilledFromBuild;
     // How the translation that left the views to their own caches was opened, which widen() opens
-    // the shared cache by; false otherwise.
+    // the shared translation by; false otherwise.
     private boolean isParallelHashJoin;
     private boolean isProbeDictionaryEligible;
-    // True when the probe reads too few rows for the shared cache, so each view caches on its own.
+    // True when the probe reads too few rows for the shared translation, so each view caches on its own.
     private boolean isSlotCached;
     @Nullable
     private MemoryTracker memoryTracker;
@@ -137,8 +167,8 @@ public final class SymbolKeyTranslator implements QuietCloseable {
     private int slotCacheCapacity;
 
     /**
-     * Returns true when the cache may fill from the build through this probe dictionary, which
-     * is the probe input's shared symbol table for the key column, not a view of it. Only a
+     * Returns true when the translation may fill from the build through this probe dictionary,
+     * which is the probe input's shared symbol table for the key column, not a view of it. Only a
      * table's own symbol map qualifies, and only while it holds at most two texts per unit of
      * its declared capacity:
      * <ul>
@@ -147,8 +177,8 @@ public final class SymbolKeyTranslator implements QuietCloseable {
      *     a text only after looking it up. A live view served from memory overlays its table's
      *     map with the texts it interned since, and that overlay can hold a text under two keys,
      *     so a probe row may carry the key the fill never writes.</li>
-     *     <li>The fill makes up to 32,768 lookups on the owner before the first probe task, so a
-     *     lookup must cost what the lazy path's lookups cost. A symbol map's keyOf() scans one
+     *     <li>The fill makes a lookup per build key on the owner before the first probe task, so
+     *     a lookup must cost what the lazy path's lookups cost. A symbol map's keyOf() scans one
      *     hash bucket, and the bucket grows with the texts per unit of capacity. Auto-scaling
      *     keeps a column within the limit, so it binds only where auto-scaling is disabled or
      *     has not yet run.</li>
@@ -165,8 +195,10 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         if (cacheAddress != 0) {
             cacheAddress = Unsafe.free(cacheAddress, cacheSize, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
         }
+        buildMap.close();
         cacheSize = 0;
         cacheKeyCount = 0;
+        isBuildMapped = false;
         isFilledFromBuild = false;
         isSlotCached = false;
         slotCacheCapacity = 0;
@@ -177,13 +209,27 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         isParallelHashJoin = false;
     }
 
+    /**
+     * Bytes that the open shared translation holds, which its tracker counts: the cache's four per
+     * probe key, or the build map's eight per slot of its hash table; none when the views
+     * translate through caches of their own.
+     */
     public long getSizeInBytes() {
-        return cacheSize;
+        return cacheSize + (buildMap.isOpen() ? 8L * buildMap.capacity() : 0);
     }
 
     /**
-     * True when the open cache was filled from the build dictionary; false when it opened
-     * unresolved, and once it is closed.
+     * True when the open translation is the build map, which the parallel hash join fills from the
+     * build dictionary; false for a cache, and once it is closed.
+     */
+    @TestOnly
+    public boolean isBuildMapped() {
+        return isBuildMapped;
+    }
+
+    /**
+     * True when the open translation was filled from the build dictionary, into the build map or
+     * the cache; false when the cache opened unresolved, and once it is closed.
      */
     @TestOnly
     public boolean isFilledFromBuild() {
@@ -192,7 +238,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
 
     /**
      * True when the open translator left the probe to the views' own caches and opened no shared
-     * cache; false once it is closed.
+     * translation; false once it is closed.
      */
     @TestOnly
     public boolean isSlotCached() {
@@ -227,26 +273,32 @@ public final class SymbolKeyTranslator implements QuietCloseable {
      * Opens the translation for a probe of {@code probeRowCount} rows over the probe dictionary's
      * current key count, which the owner's probe table reports.
      * <p>
-     * The shared cache opens filled from the build when the caller found the probe dictionary
-     * eligible, see {@link #isEligibleProbeDictionary(SymbolTable)}, the build dictionary holds at
-     * most 32,768 keys and the probe dictionary at least eight times as many: every entry reads
-     * VALUE_NOT_FOUND, then each build key looks its text up in the probe dictionary and writes
-     * itself at the probe key it finds. An eligible probe dictionary holds each text once, and
-     * keyOf() and valueOf() match texts exactly, so each entry then holds the build key that
-     * resolving its probe key lazily would have returned. Otherwise it opens unresolved, as
-     * {@link #of(int, MemoryTracker, SqlExecutionCircuitBreaker)} opens it.
+     * The translation fills from the build when the caller found the probe dictionary eligible,
+     * see {@link #isEligibleProbeDictionary(SymbolTable)}, and the probe dictionary holds at least
+     * eight times as many keys as the build dictionary: each build key looks its text up in the
+     * probe dictionary and records itself under the probe key it finds. An eligible probe
+     * dictionary holds each text once, and keyOf() and valueOf() match texts exactly, so each
+     * probe key then translates to the build key that resolving it lazily would have returned,
+     * and VALUE_NOT_FOUND when no build text is its text. The parallel hash join fills the build
+     * map, whatever the build dictionary's size, and the fused GROUP BY fills its cache, only from
+     * a build dictionary of at most 32,768 keys, after it set every entry to VALUE_NOT_FOUND.
+     * Otherwise the cache opens unresolved, as {@link #of(int, MemoryTracker, SqlExecutionCircuitBreaker)}
+     * opens it.
      * <p>
-     * It opens only for a probe of at least one row per so many probe keys: for the parallel hash
-     * join 16 when it would fill from the build and 1 when it would open unresolved, for the fused
-     * GROUP BY 256. A probe of fewer rows leaves the translation to the views' own caches, each of
-     * which stops allocating at {@code slotCacheCapacity} entries: the translator then allocates
-     * nothing, looks no text up and checks no breaker.
+     * It opens only for a probe that reads enough rows. For the parallel hash join that is at
+     * least one row per four build keys when it would fill the build map, as filling it costs
+     * about what the views' lookups of that many rows of distinct keys cost, and the serial plan
+     * pays the fill too, and one row per probe key when it would open the cache unresolved. For
+     * the fused GROUP BY, which opened its cache for any probe before the views' caches existed,
+     * it is one row per 256 probe keys. A probe of fewer rows leaves the translation to the views'
+     * own caches, each of which stops allocating at {@code slotCacheCapacity} entries: the
+     * translator then allocates nothing, looks no text up and checks no breaker.
      *
      * @param probeRowCount      the most probe rows whose keys the execution may translate first, or
      *                           {@code Long.MAX_VALUE} when the caller cannot tell
-     * @param isParallelHashJoin true for the parallel hash join, whose serial plan opens no cache,
-     *                           false for the fused GROUP BY, which opened the shared cache for any
-     *                           probe before the views' caches existed
+     * @param isParallelHashJoin true for the parallel hash join, whose serial plan translates each
+     *                           build key once, false for the fused GROUP BY, which opened the shared
+     *                           cache for any probe before the views' caches existed
      * @param slotCacheCapacity  the entries past which a view's own cache stops allocating
      */
     public void of(
@@ -261,11 +313,16 @@ public final class SymbolKeyTranslator implements QuietCloseable {
     ) {
         final int probeKeyCount = probeKeyTable.getSymbolCount();
         final int buildKeyCount = buildKeyTable.getSymbolCount();
-        final boolean isFilled = isProbeDictionaryEligible && isFillableFromBuild(probeKeyCount, buildKeyCount);
-        final int maxKeysPerProbeRow = !isParallelHashJoin
-                ? SHARED_CACHE_MAX_KEYS_PER_PROBE_ROW
-                : isFilled ? JOIN_FILLED_CACHE_MAX_KEYS_PER_PROBE_ROW : JOIN_UNRESOLVED_CACHE_MAX_KEYS_PER_PROBE_ROW;
-        if (!isSharedCacheInProbeReach(probeKeyCount, probeRowCount, maxKeysPerProbeRow)) {
+        final boolean isFilled = isProbeDictionaryEligible && isFillableFromBuild(probeKeyCount, buildKeyCount, isParallelHashJoin);
+        final boolean isInProbeReach;
+        if (!isParallelHashJoin) {
+            isInProbeReach = isSharedCacheInProbeReach(probeKeyCount, probeRowCount, SHARED_CACHE_MAX_KEYS_PER_PROBE_ROW);
+        } else if (isFilled) {
+            isInProbeReach = isSharedCacheInProbeReach(buildKeyCount, probeRowCount, JOIN_BUILD_MAP_MAX_BUILD_KEYS_PER_PROBE_ROW);
+        } else {
+            isInProbeReach = isSharedCacheInProbeReach(probeKeyCount, probeRowCount, JOIN_UNRESOLVED_CACHE_MAX_KEYS_PER_PROBE_ROW);
+        }
+        if (!isInProbeReach) {
             close();
             this.memoryTracker = memoryTracker;
             this.slotCacheCapacity = slotCacheCapacity;
@@ -283,38 +340,10 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         close();
         this.memoryTracker = memoryTracker;
         try {
-            if (probeKeyCount > 0) {
-                final long size = (long) probeKeyCount * Integer.BYTES;
-                cacheAddress = Unsafe.malloc(size, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
-                cacheSize = size;
-                cacheKeyCount = probeKeyCount;
-                final long chunkKeyCount = FILL_CHUNK_SIZE / Integer.BYTES;
-                for (long key = 0; key < probeKeyCount; key += chunkKeyCount) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
-                    Vect.setMemoryInt(cacheAddress + key * Integer.BYTES, SymbolTable.VALUE_NOT_FOUND,
-                            Math.min(probeKeyCount - key, chunkKeyCount));
-                }
-                for (int buildKey = 0; buildKey < buildKeyCount; buildKey++) {
-                    if ((buildKey & FILL_FROM_BUILD_CHECK_MASK) == 0) {
-                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
-                    }
-                    final CharSequence value = buildKeyTable.valueOfOnce(buildKey);
-                    // A key without a text is no probe text's build key, so it resolves nothing.
-                    if (value == null) {
-                        continue;
-                    }
-                    // A miss, and any key outside the cache, leaves VALUE_NOT_FOUND in place.
-                    final int probeKey = probeKeyTable.keyOf(value);
-                    if (probeKey > -1 && probeKey < probeKeyCount) {
-                        final long address = cacheAddress + (long) probeKey * Integer.BYTES;
-                        // An entry fills once, as a dictionary holds a text once. Should a build
-                        // dictionary hold one twice, the entry takes the key that keyOf() picks, as
-                        // resolving the probe key lazily does.
-                        Unsafe.putInt(address, Unsafe.getInt(address) == SymbolTable.VALUE_NOT_FOUND
-                                ? buildKey
-                                : buildKeyTable.keyOf(value));
-                    }
-                }
+            if (isParallelHashJoin) {
+                fillBuildMap(probeKeyTable, buildKeyTable, probeKeyCount, buildKeyCount, circuitBreaker);
+            } else {
+                fillCache(probeKeyTable, buildKeyTable, probeKeyCount, buildKeyCount, circuitBreaker);
             }
             isFilledFromBuild = true;
         } catch (Throwable th) {
@@ -327,12 +356,13 @@ public final class SymbolKeyTranslator implements QuietCloseable {
      * Reopens a translation that left the views to their own caches for a probe of more rows,
      * {@code probeRowCount}, over the same dictionaries, by the rule of
      * {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, int, MemoryTracker, SqlExecutionCircuitBreaker)}:
-     * the shared cache opens, filled from the build or unresolved, once the rows reach it, and the
-     * translation stays as it is otherwise. Returns true when the shared cache opened, after which
-     * the caller points every view at it, see {@link View#rebind(SymbolKeyTranslator)}, and false
-     * when the translation already shares a cache, or still leaves the views to their own. The
-     * caller widens only while no view translates. On failure the translator closes, as {@code of()}
-     * does, and the views keep translating through their own caches.
+     * the shared translation opens, the build map, or the cache, filled from the build or
+     * unresolved, once the rows reach it, and the translation stays as it is otherwise. Returns
+     * true when the shared translation opened, after which the caller points every view at it, see
+     * {@link View#rebind(SymbolKeyTranslator)}, and false when the translation is already shared,
+     * or still leaves the views to their own caches. The caller widens only while no view
+     * translates. On failure the translator closes, as {@code of()} does, and the views keep
+     * translating through their own caches.
      */
     public boolean widen(long probeRowCount, SqlExecutionCircuitBreaker circuitBreaker) {
         if (!isSlotCached) {
@@ -353,20 +383,103 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         return !isSlotCached;
     }
 
-    private static boolean isFillableFromBuild(int probeKeyCount, int buildKeyCount) {
-        return buildKeyCount <= FILL_FROM_BUILD_MAX_KEY_COUNT
+    // The parallel hash join's build map has no cap on the build keys, as it opens only for a probe
+    // of one row per four build keys; the fused GROUP BY's cache, which opens for a probe of one row
+    // per 256 probe keys, fills only from 32,768 build keys or fewer.
+    private static boolean isFillableFromBuild(int probeKeyCount, int buildKeyCount, boolean isParallelHashJoin) {
+        return (isParallelHashJoin || buildKeyCount <= FILL_FROM_BUILD_MAX_KEY_COUNT)
                 && (long) buildKeyCount * FILL_FROM_BUILD_MIN_PROBE_RATIO <= probeKeyCount;
     }
 
-    // True when the probe reads at least ceil(probeKeyCount / maxKeysPerProbeRow) rows, which a
-    // dictionary without keys always does. The key count is an int, so the long sum cannot overflow.
-    private static boolean isSharedCacheInProbeReach(int probeKeyCount, long probeRowCount, int maxKeysPerProbeRow) {
-        return probeRowCount >= ((long) probeKeyCount + maxKeysPerProbeRow - 1) / maxKeysPerProbeRow;
+    // True when the probe reads at least ceil(keyCount / maxKeysPerProbeRow) rows, which a dictionary
+    // without keys always does. The key count is an int, so the long sum cannot overflow.
+    private static boolean isSharedCacheInProbeReach(int keyCount, long probeRowCount, int maxKeysPerProbeRow) {
+        return probeRowCount >= ((long) keyCount + maxKeysPerProbeRow - 1) / maxKeysPerProbeRow;
+    }
+
+    // Fills the build map: each build key looks its text up in the probe dictionary and records
+    // itself under the probe key it finds, below probeKeyCount. The map grows with the build
+    // texts that the probe dictionary holds, a probe key that it lacks reads VALUE_NOT_FOUND, and
+    // one past probeKeyCount, which a concurrent writer added, resolves through the dictionaries.
+    private void fillBuildMap(
+            StaticSymbolTable probeKeyTable,
+            StaticSymbolTable buildKeyTable,
+            int probeKeyCount,
+            int buildKeyCount,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        buildMap.setMemoryTracker(memoryTracker);
+        buildMap.reopen();
+        cacheKeyCount = probeKeyCount;
+        isBuildMapped = true;
+        for (int buildKey = 0; buildKey < buildKeyCount; buildKey++) {
+            if ((buildKey & FILL_FROM_BUILD_CHECK_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
+            final CharSequence value = buildKeyTable.valueOfOnce(buildKey);
+            // A key without a text is no probe text's build key, so it resolves nothing.
+            if (value == null) {
+                continue;
+            }
+            final int probeKey = probeKeyTable.keyOf(value);
+            if (probeKey > -1 && probeKey < probeKeyCount) {
+                final long index = buildMap.keyIndex(probeKey + BUILD_MAP_KEY_SHIFT);
+                // An entry fills once, as a dictionary holds a text once. Should a build dictionary
+                // hold one twice, the entry takes the key that keyOf() picks, as resolving the probe
+                // key lazily does.
+                buildMap.putAt(index, probeKey + BUILD_MAP_KEY_SHIFT, index > -1 ? buildKey : buildKeyTable.keyOf(value));
+            }
+        }
+    }
+
+    // Fills the fused GROUP BY's cache: every entry reads VALUE_NOT_FOUND, then each build key looks
+    // its text up in the probe dictionary and writes itself at the probe key it finds.
+    private void fillCache(
+            StaticSymbolTable probeKeyTable,
+            StaticSymbolTable buildKeyTable,
+            int probeKeyCount,
+            int buildKeyCount,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        if (probeKeyCount == 0) {
+            return;
+        }
+        final long size = (long) probeKeyCount * Integer.BYTES;
+        cacheAddress = Unsafe.malloc(size, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
+        cacheSize = size;
+        cacheKeyCount = probeKeyCount;
+        final long chunkKeyCount = FILL_CHUNK_SIZE / Integer.BYTES;
+        for (long key = 0; key < probeKeyCount; key += chunkKeyCount) {
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            Vect.setMemoryInt(cacheAddress + key * Integer.BYTES, SymbolTable.VALUE_NOT_FOUND,
+                    Math.min(probeKeyCount - key, chunkKeyCount));
+        }
+        for (int buildKey = 0; buildKey < buildKeyCount; buildKey++) {
+            if ((buildKey & FILL_FROM_BUILD_CHECK_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
+            final CharSequence value = buildKeyTable.valueOfOnce(buildKey);
+            // A key without a text is no probe text's build key, so it resolves nothing.
+            if (value == null) {
+                continue;
+            }
+            // A miss, and any key outside the cache, leaves VALUE_NOT_FOUND in place.
+            final int probeKey = probeKeyTable.keyOf(value);
+            if (probeKey > -1 && probeKey < probeKeyCount) {
+                final long address = cacheAddress + (long) probeKey * Integer.BYTES;
+                // An entry fills once, as a dictionary holds a text once. Should a build
+                // dictionary hold one twice, the entry takes the key that keyOf() picks, as
+                // resolving the probe key lazily does.
+                Unsafe.putInt(address, Unsafe.getInt(address) == SymbolTable.VALUE_NOT_FOUND
+                        ? buildKey
+                        : buildKeyTable.keyOf(value));
+            }
+        }
     }
 
     /**
-     * One worker's translation path: its own two symbol tables over the shared cache, or over a
-     * cache of its own when the translator opened none. A view is valid while the translator stays
+     * One worker's translation path: its own two symbol tables over the shared translation, the
+     * build map or the cache, or over a cache of its own when the translator opened neither. A view is valid while the translator stays
      * open and both tables stay open, which is one execution; the object itself survives
      * {@link #close()} and rebinds for the next execution.
      */
@@ -376,7 +489,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         private static final int SLOT_CACHE_INITIAL_HASH_CAPACITY = 16;
         private static final int SLOT_CACHE_INITIAL_PAGE_TABLE_CAPACITY = 32;
         private static final double SLOT_CACHE_LOAD_FACTOR = 0.5;
-        // Closed, and holding no memory, until the first miss of a view without a shared cache. A
+        // Closed, and holding no memory, until the first miss of a view without a shared translation. A
         // probe key is never VALUE_IS_NULL there, which translate() answers first.
         private final DirectIntIntPagedMap slotCache = new DirectIntIntPagedMap(
                 SLOT_CACHE_INITIAL_PAGE_TABLE_CAPACITY,
@@ -386,6 +499,9 @@ public final class SymbolKeyTranslator implements QuietCloseable {
                 UNRESOLVED,
                 MemoryTag.NATIVE_JOIN_MAP
         );
+        // The translator's build map while it is open, which the view only reads; null otherwise.
+        @Nullable
+        private DirectIntIntHashMap buildMap;
         private StaticSymbolTable buildKeyTable;
         private long cacheAddress;
         private int cacheKeyCount;
@@ -399,6 +515,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
          * binding cached may stand for another text in these tables.
          */
         public void of(SymbolKeyTranslator translator, SymbolTable probeKeyTable, StaticSymbolTable buildKeyTable) {
+            this.buildMap = translator.isBuildMapped ? translator.buildMap : null;
             this.cacheAddress = translator.cacheAddress;
             this.cacheKeyCount = translator.cacheKeyCount;
             this.isSlotCached = translator.isSlotCached;
@@ -410,9 +527,9 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         }
 
         /**
-         * Points the view at the shared cache that the translator's
+         * Points the view at the shared translation that the translator's
          * {@link SymbolKeyTranslator#widen(long, SqlExecutionCircuitBreaker)} opened, over the view's
-         * own tables, and releases the view's own cache, which the shared one supersedes.
+         * own tables, and releases the view's own cache, which the shared translation supersedes.
          */
         public void rebind(SymbolKeyTranslator translator) {
             assert !translator.isSlotCached;
@@ -422,6 +539,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         @Override
         public void close() {
             slotCache.close();
+            buildMap = null;
             cacheAddress = 0;
             cacheKeyCount = 0;
             isSlotCached = false;
@@ -440,6 +558,9 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             if (probeKey < 0 || probeKey >= cacheKeyCount) {
                 return translateOutsideCache(probeKey);
             }
+            if (buildMap != null) {
+                return buildMap.get(probeKey + BUILD_MAP_KEY_SHIFT);
+            }
             final long address = cacheAddress + (long) probeKey * Integer.BYTES;
             int buildKey = Unsafe.getInt(address);
             if (buildKey == UNRESOLVED) {
@@ -449,10 +570,10 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             return buildKey;
         }
 
-        // A key outside the shared cache: any key of a view without one, which goes through the view's
-        // own cache as SymbolTranslatingRecord's keys do, and, past the cap, stays only where its page
-        // exists; or a key past the dictionary that the shared cache covers, which a concurrent writer
-        // added, or a negative one, which resolves without caching.
+        // A key outside the shared translation: any key of a view without one, which goes through the
+        // view's own cache as SymbolTranslatingRecord's keys do, and, past the cap, stays only where its
+        // page exists; or a key past the dictionary that the shared translation covers, which a
+        // concurrent writer added, or a negative one, which resolves without caching.
         private int translateOutsideCache(int probeKey) {
             if (isSlotCached && probeKey > -1) {
                 final int cachedBuildKey = slotCache.get(probeKey);

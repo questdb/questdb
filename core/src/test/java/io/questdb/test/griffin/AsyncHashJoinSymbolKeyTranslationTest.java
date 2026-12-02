@@ -63,22 +63,30 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
 
 /**
  * The SYMBOL key translation of the parallel hash join, by the rows that each execution's probe
- * reads. A join whose probe reads at least one row per 16 texts of the probe column's dictionary,
- * when its build is small enough to fill the cache from, or one row per text otherwise, translates
- * through one cache that every slot shares, of four bytes per text, which the execution fills from
- * the build, or clears; any other translates through a lazy cache of each slot's own, as the
- * ordinary plan's SymbolTranslatingRecord does, which costs nothing until the slot meets a key.
- * f.sym holds 300,000 texts, and d's 903 fill the cache, so it opens for 18,750 probe rows or more:
- * the probe's frame rows, or a LIMIT's rows when fewer. Every query compares its rows, in order,
- * with the ordinary plan's, and asserts each SYMBOL key's mode and the shared cache's size while the
- * cursor is open.
+ * reads. A join whose build dictionary holds at most an eighth of the probe column's texts
+ * translates, once its probe reads at least one row per four build texts, through the build map,
+ * which every slot shares: the execution looks each build text up in the probe dictionary, and the
+ * map holds the build key of each probe text that the build holds. Any other join translates
+ * through one cache that every slot shares, of four bytes per probe text, which the slots fill,
+ * once its probe reads one row per probe text. Below either bound, a join translates through a lazy
+ * cache of each slot's own, as the ordinary plan's SymbolTranslatingRecord does, which costs nothing
+ * until the slot meets a key. f.sym holds 300,000 texts, and dp's 20,000 fill the build map, so it
+ * opens for 5,000 probe rows or more: the probe's frame rows, or a LIMIT's rows when fewer. Every
+ * query compares its rows, in order, with the ordinary plan's, and asserts each SYMBOL key's mode
+ * and the shared translation's size while the cursor is open.
  */
 public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
+    // The probe rows from which dp's 20,000 texts fill the build map: one per four texts.
+    static final long BUILD_MAP_PROBE_ROWS = 20_000 / 4;
+    // The build map of dp's texts, which holds the 903 that f.sym holds, as d's do: 2,048 slots of
+    // eight bytes, as the map doubles from 32 slots whenever its entries reach half its slots.
+    static final long BUILD_MAP_SIZE = 8 * 2_048;
     // f.sym's texts: k1 to k299947, and the 53 texts of the March rows that the January rows lack.
     static final int PROBE_KEY_COUNT = 300_000;
-    // The selective probe: the 1,000 rows of f's March partition, 1,000 < ceil(300,000 / 16) = 18,750.
+    // The selective probe: the 1,000 rows of f's March partition, 1,000 < 5,000.
     static final String SELECTIVE = " WHERE f.ts IN '2024-03-01'";
-    // The shared cache of f.sym: four bytes per text.
+    // The shared cache of f.sym, which a build of more than 37,500 texts opens unresolved: four bytes
+    // per text.
     static final long SHARED_CACHE_SIZE = 4L * PROBE_KEY_COUNT;
     private static final String EMOJI = "\uD83D\uDE00a";
     private static final String LONG_TEXT = "L".repeat(1_000);
@@ -106,24 +114,24 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     public void testBindVariablesPickTheModeOfEachExecution() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // One factory, whose LIMIT decides each execution's reach: 18,749 rows translate through the
-            // slots, 18,750 open the shared cache, and 18,749 go back to the slots.
-            final String limitSql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym LIMIT $1";
+            // One factory, whose LIMIT decides each execution's reach: 4,999 rows translate through the
+            // slots, 5,000 open the build map, and 4,999 go back to the slots.
+            final String limitSql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym LIMIT $1";
             bindVariableService.clear();
-            bindVariableService.setLong(0, 18_749);
+            bindVariableService.setLong(0, BUILD_MAP_PROBE_ROWS - 1);
             try (RecordCursorFactory factory = select(limitSql)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
-                for (long limit : new long[]{18_749, 18_750, 18_749}) {
+                for (long limit : new long[]{BUILD_MAP_PROBE_ROWS - 1, BUILD_MAP_PROBE_ROWS, BUILD_MAP_PROBE_ROWS - 1}) {
                     bindVariableService.setLong(0, limit);
                     final String expected = ordinary(limitSql, sqlExecutionContext);
                     Assert.assertEquals(limit, rowCount(expected));
-                    assertExecution(factory, join, expected, limit < 18_750 ? AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached : AsyncHashJoinSymbolKeyTranslationTest::assertSharedCache);
+                    assertExecution(factory, join, expected, limit < BUILD_MAP_PROBE_ROWS ? AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached : AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap);
                 }
             }
             // An interval of bind variables: the March partition's 1,000 rows, every row, then the March
             // partition again.
-            final String intervalSql = "SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym WHERE f.ts BETWEEN $1 AND $2";
+            final String intervalSql = "SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym WHERE f.ts BETWEEN $1 AND $2";
             final String[][] intervals = {
                     {"2024-03-01T00:00:00.000000Z", "2024-03-01T23:59:59.999999Z"},
                     {"2024-01-01T00:00:00.000000Z", "2024-03-02T00:00:00.000000Z"},
@@ -140,7 +148,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                     bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp(interval[1]));
                     final boolean isMarch = interval[0].startsWith("2024-03");
                     assertExecution(factory, join, ordinary(intervalSql, sqlExecutionContext),
-                            isMarch ? AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached : AsyncHashJoinSymbolKeyTranslationTest::assertSharedCache);
+                            isMarch ? AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached : AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap);
                 }
             }
             bindVariableService.clear();
@@ -148,19 +156,47 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBuildMapOpensAtOneProbeRowPerFourBuildTexts() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // dp's 20,000 texts fill the build map, so 20,000 / 4 = 5,000: a LIMIT, and an interval, of
+            // 4,999 rows translate through the slots, and of 5,000 rows open the build map. The
+            // interval's rows hold k1 to k4999 or k5000, and dp holds k1 to k96 twice, so the LEFT join
+            // returns 96 more rows than the interval holds.
+            for (int rows : new int[]{4_999, 5_000}) {
+                final TranslationCheck check = rows < BUILD_MAP_PROBE_ROWS ? AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached : AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap;
+                Assert.assertEquals(rows, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym LIMIT " + rows, check)));
+                final String bound = rows == 4_999 ? "2024-01-01T01:23:19" : "2024-01-01T01:23:20";
+                Assert.assertEquals(rows + 96, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym WHERE f.ts >= '2024-01-01' AND f.ts < '" + bound + "'", check)));
+            }
+            // dm's 37,500 texts, an eighth of f.sym's and more than the 32,768 that fill the fused GROUP
+            // BY's cache, fill the build map from 9,375 rows: f's first 9,374 rows translate through the
+            // slots, its first 9,375 rows open the map of dm's texts, all of which f.sym holds.
+            execute("CREATE TABLE dm AS (SELECT ('k' || x)::SYMBOL sym, x w FROM long_sequence(37_500))");
+            for (int rows : new int[]{9_374, 9_375}) {
+                final String sql = "SELECT f.ts, f.sym, dm.w FROM f LEFT JOIN dm ON f.sym = dm.sym LIMIT " + rows;
+                Assert.assertEquals(rows, rowCount(assertTranslation(sql, rows < 9_375
+                        ? AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached
+                        // 37,500 entries in 131,072 slots of eight bytes.
+                        : join -> assertBuildMap(join.getAtom().getStage(0), 0, 8L * 131_072))));
+            }
+        });
+    }
+
+    @Test
     public void testCachedFactoryAcrossInsertTruncateAndAlter() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym" + SELECTIVE;
+            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym" + SELECTIVE;
             try (RecordCursorFactory factory = select(sql)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
                 assertExecution(factory, join, ordinary(sql, sqlExecutionContext), AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
-                // 17,750 more March rows of known texts: 18,750 >= 18,750, so the same factory opens the
-                // shared cache.
-                execute("INSERT INTO f SELECT 'k' || x, 's3_' || (x % 50), (x % 100)::INT, x, timestamp_sequence('2024-03-01T01', 1_000_000) FROM long_sequence(17_750)");
+                // 4,000 more March rows of known texts: 5,000 >= 5,000, so the same factory opens the
+                // build map.
+                execute("INSERT INTO f SELECT 'k' || x, 's3_' || (x % 50), (x % 100)::INT, x, timestamp_sequence('2024-03-01T01', 1_000_000) FROM long_sequence(4_000)");
                 assertProbeKeyCount("f", PROBE_KEY_COUNT);
-                assertExecution(factory, join, ordinary(sql, sqlExecutionContext), AsyncHashJoinSymbolKeyTranslationTest::assertSharedCache);
+                assertExecution(factory, join, ordinary(sql, sqlExecutionContext), AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap);
                 // TRUNCATE drops the texts, which come back in another order, under other keys.
                 execute("TRUNCATE TABLE f");
                 execute(marchRows("f", "2024-03-01"));
@@ -179,11 +215,11 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // The LIMIT's first window translates its probe rows through the slots, and the join reads
-            // past them, see testReadPastTheFirstWindowWidensTheTranslation(): the widening clears the
-            // shared cache in chunks of a MiB and fills it from d's texts, and checks the breaker
-            // before each. A cancellation at each check fails the execution, which leaves nothing
-            // behind, and the factory runs on.
-            final String sql = "SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym LIMIT 1171";
+            // past them, see testReadPastTheFirstWindowWidensTheTranslation(): the widening fills the
+            // build map from dp's 20,000 texts, and checks the breaker before each 1,024 of them. A
+            // cancellation at each check fails the execution, which leaves nothing behind, and the
+            // factory runs on.
+            final String sql = "SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym LIMIT 1171";
             final String expected = ordinary(sql, sqlExecutionContext);
             try (RecordCursorFactory factory = select(sql)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
@@ -196,9 +232,9 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                 } finally {
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
                 }
-                // Two chunks of the 1,200,000 bytes, and the first of d's texts.
+                // Before dp's texts 0, 1,024, ..., 19,456.
                 final long checks = counting.checks.get();
-                Assert.assertEquals(3, checks);
+                Assert.assertEquals(20, checks);
                 for (long tripAt = 1; tripAt <= checks; tripAt++) {
                     final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(previous, tripAt, TrippingCircuitBreaker::isWidening);
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
@@ -231,7 +267,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> executeOnWorkers(WorkerPoolMode.LEGACY, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
             createTables(db, context);
             context.changePageFrameSizes(64, 64);
-            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym" + SELECTIVE;
+            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym" + SELECTIVE;
             final String expected = ordinary(sql, context);
             context.setParallelHashJoinEnabled(true);
             try (RecordCursorFactory factory = db.select(sql, context)) {
@@ -299,7 +335,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             // repeated keys continue on the owner's slot, which translates the rest of their keys.
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
             sqlExecutionContext.changePageFrameSizes(64, 64);
-            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym AND d.w > f.v - 1_000_000" + SELECTIVE;
+            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym AND d.w > f.v - 1_000_000" + SELECTIVE;
             for (int capacity : new int[]{1_000_000, 4, 0}) {
                 setProperty(PropertyKey.CAIRO_SQL_JOIN_SYMBOL_TRANSLATION_CACHE_CAPACITY, capacity);
                 assertTranslation(sql, join -> {
@@ -315,7 +351,8 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     public void testCountWidensTheTranslationBeforeItDispatches() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym";
+            // dp's 20,000 texts fill the build map from 5,000 probe rows, past the first frame's head.
+            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym";
             final long rowCount = ordinaryRowCount(sql, sqlExecutionContext);
             try (RecordCursorFactory factory = select(sql)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
@@ -326,7 +363,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                     final RecordCursor.Counter counter = new RecordCursor.Counter();
                     cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
                     Assert.assertEquals(rowCount, counter.get());
-                    assertSharedFilledCache(join);
+                    assertBuildMap(join);
                     Assert.assertEquals(join.getProbeFrameCount(), join.getCountOnlyFrameCount());
                 }
                 // Ten rows of the head translate through the slots, and the count of the rest widens.
@@ -336,7 +373,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                     final RecordCursor.Counter counter = new RecordCursor.Counter();
                     cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
                     Assert.assertEquals(rowCount - 10, counter.get());
-                    assertSharedFilledCache(join);
+                    assertBuildMap(join);
                     Assert.assertEquals(1, join.getCountedTupleFrameCount());
                     Assert.assertEquals(join.getProbeFrameCount() - 1, join.getCountOnlyFrameCount());
                 }
@@ -359,7 +396,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                         final RecordCursor.Counter counter = new RecordCursor.Counter();
                         cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
                         Assert.assertEquals(rowCount - 1, counter.get());
-                        assertSharedFilledCache(join);
+                        assertBuildMap(join);
                         Assert.assertEquals(2, join.getCountedTupleFrameCount());
                         Assert.assertEquals(join.getProbeFrameCount() - 2, join.getCountOnlyFrameCount());
                         tracker = sqlExecutionContext.getMemoryTracker();
@@ -376,25 +413,25 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             createTables();
             // No probe row: a reach of 0 translates through the slots, which meet no key.
             for (String join : new String[]{" JOIN ", " LEFT JOIN "}) {
-                final String empty = "SELECT f.ts, f.sym, d.w FROM f" + join + "d ON f.sym = d.sym WHERE f.ts IN '2024-02-01'";
+                final String empty = "SELECT f.ts, f.sym, d.w FROM f" + join + "dp d ON f.sym = d.sym WHERE f.ts IN '2024-02-01'";
                 Assert.assertEquals(0, rowCount(assertTranslation(empty, AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached)));
             }
             // One probe row, k121's, which d holds once, and the 10 rows of a day whose keys are all NULL,
             // which match d's NULL row.
-            Assert.assertEquals(1, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym WHERE f.ts = '2024-03-01T00:02:00'",
+            Assert.assertEquals(1, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym WHERE f.ts = '2024-03-01T00:02:00'",
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached)));
             execute("INSERT INTO f SELECT NULL, 's3_' || (x % 50), (x % 100)::INT, x, timestamp_sequence('2024-02-15', 1_000_000) FROM long_sequence(10)");
-            Assert.assertEquals(10, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym WHERE f.ts IN '2024-02-15'",
+            Assert.assertEquals(10, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym WHERE f.ts IN '2024-02-15'",
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached)));
-            // A probe column of NULLs alone has an empty dictionary, which the shared cache covers with
-            // no byte: ceil(0 / 16) = 0 rows reach it.
+            // A probe column of NULLs alone has an empty dictionary, fewer than eight texts per build text,
+            // which the shared cache covers with no byte: 0 rows reach it.
             execute("CREATE TABLE fnull AS (SELECT NULL::SYMBOL sym, x v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
             assertProbeKeyCount("fnull", 0);
-            Assert.assertEquals(100, rowCount(assertTranslation("SELECT fnull.ts, fnull.v, d.w FROM fnull JOIN d ON fnull.sym = d.sym WHERE fnull.ts IN '2024-01-01'",
+            Assert.assertEquals(100, rowCount(assertTranslation("SELECT fnull.ts, fnull.v, d.w FROM fnull JOIN dp d ON fnull.sym = d.sym WHERE fnull.ts IN '2024-01-01'",
                     join -> assertSharedCache(join.getAtom().getStage(0), 0, 0))));
             // An INNER join whose build has no row returns none and binds nothing; a LEFT one translates
             // its probe's keys, all of which miss.
-            final String noBuild = "SELECT f.ts, f.sym, d.w FROM f JOIN (SELECT * FROM d WHERE w < 0) d ON f.sym = d.sym" + SELECTIVE;
+            final String noBuild = "SELECT f.ts, f.sym, d.w FROM f JOIN (SELECT * FROM dp WHERE w < 0) d ON f.sym = d.sym" + SELECTIVE;
             Assert.assertEquals(0, rowCount(assertTranslation(noBuild, join -> {
                 final HashJoinBuildStage stage = join.getAtom().getStage(0);
                 Assert.assertEquals(0, stage.getFrozenBuild().getRowCount());
@@ -402,11 +439,11 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                 Assert.assertFalse(stage.isSymbolKeyCacheFilledFromBuild(0));
                 Assert.assertEquals(0, stage.getSymbolKeyCacheSizeInBytes(0));
             })));
-            final String missingBuild = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN (SELECT * FROM d WHERE w < 0) d ON f.sym = d.sym" + SELECTIVE;
+            final String missingBuild = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN (SELECT * FROM dp WHERE w < 0) d ON f.sym = d.sym" + SELECTIVE;
             Assert.assertEquals(1_000, rowCount(assertTranslation(missingBuild, AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached)));
             // Frames of 64 rows, whose keys repeat across frames.
             sqlExecutionContext.changePageFrameSizes(64, 64);
-            assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym" + SELECTIVE, join -> {
+            assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym" + SELECTIVE, join -> {
                 assertSlotCached(join);
                 Assert.assertTrue("frames: " + join.getProbeFrameCount(), join.getProbeFrameCount() > 1);
             });
@@ -417,44 +454,53 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     public void testExecutionModes() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // JIT on and off, under a probe filter whose frames still hold 1,000 rows.
+            // JIT on and off, under a probe filter whose frames still hold 1,000 rows, and whose frames
+            // over every row open the build map.
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                 sqlExecutionContext.setJitMode(jitMode);
-                assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym" + SELECTIVE + " AND f.v % 3 = 0",
+                assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym" + SELECTIVE + " AND f.v % 3 = 0",
                         AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
+                assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym WHERE f.v % 3 = 0",
+                        AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap);
             }
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             // The owner's build, and builds in rounds, which shrink the frames to a few rows.
             for (HashJoinBuildMode mode : HashJoinBuildMode.values()) {
                 mode.apply(node1.getConfigurationOverrides(), sqlExecutionContext);
-                assertTranslation("SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym" + SELECTIVE,
+                assertTranslation("SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym" + SELECTIVE,
                         AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
                 sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
             // A Parquet March partition: a later row keeps it from being the last one.
             execute("INSERT INTO f VALUES ('k1', 's3_1', 1, 1, '2024-04-01')");
             execute("ALTER TABLE f CONVERT PARTITION TO PARQUET LIST '2024-03-01'");
-            assertTranslation("SELECT f.ts, f.sym, f.v, d.w FROM f LEFT JOIN d ON f.sym = d.sym" + SELECTIVE,
+            assertTranslation("SELECT f.ts, f.sym, f.v, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym" + SELECTIVE,
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
+            assertTranslation("SELECT f.ts, f.sym, f.v, d.w FROM f JOIN dp d ON f.sym = d.sym", AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap);
             // A probe key column added after the rows: the March rows hold no s2, which reads NULL and
             // matches d's NULL row, and 300,000 later rows give s2 a dictionary of 300,000 texts.
             execute("ALTER TABLE f ADD COLUMN s2 SYMBOL CAPACITY 524288");
             execute("INSERT INTO f (sym, s2, v, ts) SELECT 'k1', 'n' || x, x, timestamp_sequence('2024-05-01', 1_000_000) FROM long_sequence(300_000)");
             assertProbeKeyCount("f", 5, PROBE_KEY_COUNT);
-            Assert.assertEquals(1_000, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.s2 = d.sym" + SELECTIVE,
+            Assert.assertEquals(1_000, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.s2 = d.sym" + SELECTIVE,
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached)));
+            // The 300,000 later rows open the build map, which holds none of dp's texts: its first 32 slots.
+            Assert.assertEquals(0, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.s2 = d.sym WHERE f.ts >= '2024-05-01'",
+                    join -> assertBuildMap(join.getAtom().getStage(0), 0, 8L * 32))));
             // A WAL table.
             execute("CREATE TABLE fw (sym SYMBOL CAPACITY 524288, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO fw SELECT sym, v, ts FROM f WHERE ts < '2024-04-01'");
             drainWalQueue();
             assertProbeKeyCount("fw", 0, PROBE_KEY_COUNT);
-            assertTranslation("SELECT fw.ts, fw.sym, d.w FROM fw JOIN d ON fw.sym = d.sym WHERE fw.ts IN '2024-03-01'",
+            assertTranslation("SELECT fw.ts, fw.sym, d.w FROM fw JOIN dp d ON fw.sym = d.sym WHERE fw.ts IN '2024-03-01'",
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
+            assertTranslation("SELECT fw.ts, fw.sym, d.w FROM fw JOIN dp d ON fw.sym = d.sym", AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap);
             // A table without partitions, read under a LIMIT of 100 rows.
             execute("CREATE TABLE f2 AS (SELECT sym, v FROM f WHERE ts < '2024-04-01')");
             assertProbeKeyCount("f2", 0, PROBE_KEY_COUNT);
-            assertTranslation("SELECT f2.sym, f2.v, d.w FROM f2 JOIN d ON f2.sym = d.sym LIMIT 100",
+            assertTranslation("SELECT f2.sym, f2.v, d.w FROM f2 JOIN dp d ON f2.sym = d.sym LIMIT 100",
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
+            assertTranslation("SELECT f2.sym, f2.v, d.w FROM f2 JOIN dp d ON f2.sym = d.sym", AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap);
         });
     }
 
@@ -463,24 +509,24 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // The rows that the client reads first bound the execution's reach, as a LIMIT does: one
-            // factory reads them under each bound, and 18,749 rows read first translate through the
-            // slots, 18,750 open the shared cache, and 18,749 go back to the slots. A client that then
+            // factory reads them under each bound, and 4,999 rows read first translate through the
+            // slots, 5,000 open the build map, and 4,999 go back to the slots. A client that then
             // reads on, as a PostgreSQL portal does, reads past the first window, and every join's
-            // translation widens to f's 300,947 rows, which open the shared cache. Without a bound,
-            // the first rows are those of the first frame's head, which a full read reads past too.
+            // translation widens to f's 300,947 rows, which open the build map. Without a bound, the
+            // first rows are those of the first frame's head, which a full read reads past too.
             // The join alone, as the master of an ASOF join, and as both branches of a UNION ALL,
             // whose first rows come from the first branch.
-            final String join = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym";
+            final String join = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym";
             for (String sql : new String[]{
                     join,
-                    "SELECT f.ts, f.sym, d.w, g.v gv FROM f LEFT JOIN d ON f.sym = d.sym ASOF JOIN f g",
+                    "SELECT f.ts, f.sym, d.w, g.v gv FROM f LEFT JOIN dp d ON f.sym = d.sym ASOF JOIN f g",
                     join + " UNION ALL " + join,
             }) {
                 final String expected = ordinaryRows(sql, sqlExecutionContext);
                 try (RecordCursorFactory factory = select(sql)) {
                     final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, sqlExecutionContext);
                     Assert.assertEquals(sql, sql.contains(" UNION ALL ") ? 2 : 1, joins.size());
-                    for (long firstRead : new long[]{18_749, 18_750, Long.MAX_VALUE, 18_749}) {
+                    for (long firstRead : new long[]{BUILD_MAP_PROBE_ROWS - 1, BUILD_MAP_PROBE_ROWS, Long.MAX_VALUE, BUILD_MAP_PROBE_ROWS - 1}) {
                         final MemoryTracker tracker;
                         try (RecordCursor cursor = openCursor(factory, firstRead, sqlExecutionContext)) {
                             final StringSink rows = new StringSink();
@@ -488,10 +534,10 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                                 Assert.assertEquals(sql, firstRead, printRows(cursor, factory, firstRead, rows));
                                 final AsyncHashJoinRecordCursorFactory firstJoin = joins.getQuick(0);
                                 Assert.assertTrue(sql, firstJoin.isClientRowSource());
-                                if (firstRead < 18_750) {
+                                if (firstRead < BUILD_MAP_PROBE_ROWS) {
                                     assertSlotCached(firstJoin);
                                 } else {
-                                    assertSharedFilledCache(firstJoin);
+                                    assertBuildMap(firstJoin);
                                 }
                             }
                             printRows(cursor, factory, Long.MAX_VALUE, rows);
@@ -499,7 +545,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                             tracker = sqlExecutionContext.getMemoryTracker();
                             Assert.assertNotNull(tracker);
                             for (int i = 0, n = joins.size(); i < n; i++) {
-                                assertSharedFilledCache(joins.getQuick(i));
+                                assertBuildMap(joins.getQuick(i));
                             }
                         }
                         Assert.assertEquals(sql, 0, tracker.getUsed());
@@ -510,15 +556,12 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testFullScanFillsTheSharedCacheFromTheBuild() throws Exception {
+    public void testFullScanFillsTheBuildMap() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // 300,947 probe rows: the shared cache opens, filled from d's 903 texts.
+            // 300,947 probe rows: the build map opens, filled from dp's 20,000 texts.
             for (String join : new String[]{" JOIN ", " LEFT JOIN "}) {
-                assertTranslation("SELECT f.ts, f.sym, d.w FROM f" + join + "d ON f.sym = d.sym", join1 -> {
-                    assertSharedCache(join1);
-                    Assert.assertTrue(join1.getAtom().getStage(0).isSymbolKeyCacheFilledFromBuild(0));
-                });
+                assertTranslation("SELECT f.ts, f.sym, d.w FROM f" + join + "dp d ON f.sym = d.sym", AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap);
             }
         });
     }
@@ -528,12 +571,12 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // Without a LIMIT, the first frame's task joins the frame's first 4,096 rows alone, whose
-            // keys translate through the slots: 4,096 < 18,750. Those probe rows yield 4,192 rows, as
-            // d holds k1 to k96 twice. A reader that stops within them opens no shared cache; one that
-            // reads on widens the translation to f's 300,947 rows, which open the shared cache,
-            // before the owner joins the rest of the frame. toTop() reads the head again, and keeps
-            // the translation as it found it.
-            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym";
+            // keys translate through the slots: dp's 20,000 texts fill the build map from 5,000 rows.
+            // Those probe rows yield 4,192 rows, as dp holds k1 to k96 twice. A reader that stops
+            // within them opens no build map; one that reads on widens the translation to f's 300,947
+            // rows, which open the build map, before the owner joins the rest of the frame. toTop()
+            // reads the head again, and keeps the translation as it found it.
+            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym";
             final String expected = ordinaryRows(sql, sqlExecutionContext);
             final long headRows = AsyncHashJoinRecordCursorFactory.FIRST_TASK_ROWS + 96;
             try (RecordCursorFactory factory = select(sql)) {
@@ -552,14 +595,14 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                         TestUtils.assertEquals(head, rows);
                         assertSlotCached(join);
                         Assert.assertEquals(1, printRows(cursor, factory, 1, rows));
-                        assertSharedFilledCache(join);
+                        assertBuildMap(join);
                         printRows(cursor, factory, Long.MAX_VALUE, rows);
                         TestUtils.assertEquals(expected, rows);
                         cursor.toTop();
                         rows.clear();
                         printRows(cursor, factory, Long.MAX_VALUE, rows);
                         TestUtils.assertEquals(expected, rows);
-                        assertSharedFilledCache(join);
+                        assertBuildMap(join);
                         tracker = sqlExecutionContext.getMemoryTracker();
                     }
                     Assert.assertEquals(0, tracker.getUsed());
@@ -567,7 +610,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             }
             // A window function, which no LIMIT reaches, reads ten rows of the head.
             Assert.assertEquals(10, rowCount(assertTranslation(
-                    "SELECT f.ts, f.sym, d.w, row_number() OVER () rn FROM f LEFT JOIN d ON f.sym = d.sym LIMIT 10",
+                    "SELECT f.ts, f.sym, d.w, row_number() OVER () rn FROM f LEFT JOIN dp d ON f.sym = d.sym LIMIT 10",
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached
             )));
         });
@@ -577,19 +620,19 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     public void testLimitBeyondTheWindowTranslatesForTheWholeProbe() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // Frames of 64 rows: the window's frames hold fewer rows than a LIMIT of 18,749, so the
+            // Frames of 64 rows: the window's frames hold fewer rows than a LIMIT of 4,999, so the
             // execution sends the whole window out at once, with no first window that would narrow
             // the translation, which opens for f's 300,947 rows from the start.
             sqlExecutionContext.changePageFrameSizes(64, 64);
             assertTranslationAcrossRead(
-                    "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym LIMIT 18_749",
+                    "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym LIMIT 4_999",
                     Long.MAX_VALUE,
                     1,
                     join -> {
-                        Assert.assertTrue(64L * join.getAtom().getRing().getEntryCount() < 18_749);
-                        assertSharedFilledCache(join);
+                        Assert.assertTrue(64L * join.getAtom().getRing().getEntryCount() < 4_999);
+                        assertBuildMap(join);
                     },
-                    AsyncHashJoinSymbolKeyTranslationTest::assertSharedFilledCache,
+                    AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap,
                     sqlExecutionContext
             );
         });
@@ -610,7 +653,8 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             execute("CREATE MATERIALIZED VIEW mv WITH BASE fw AS (" + view + ") PARTITION BY DAY");
             drainWalAndMatViewQueues();
             Assert.assertTrue(isOperatorCached("mv"));
-            // One hour of 360 rows, which the next refresh reads alone: 360 < 18,750.
+            // One hour of 360 rows, which the next refresh reads alone, joined with d, whose 903 texts
+            // fill the build map from 226 rows.
             execute("INSERT INTO fw SELECT 'k' || x, x, timestamp_sequence('2024-03-02T05', 10_000_000) FROM long_sequence(360)");
             drainWalAndMatViewQueues();
             Assert.assertTrue(isOperatorCached("mv"));
@@ -633,26 +677,26 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     public void testMemoryLimitAtTheWidening() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // A client reads the 18,749 rows that it reads first, and the 96 more rows of their probe
+            // A client reads the 4,999 rows that it reads first, and the 96 more rows of their probe
             // rows' second matches, through the slots. The next row widens the translation, whose
-            // shared cache of 1,200,000 bytes a per-query limit of one byte less than the memory held
-            // then and the cache refuses. The execution fails with nothing left behind, and the
-            // factory runs on under no limit.
-            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym";
+            // build map of 16,384 bytes a per-query limit of one byte less than the memory held then
+            // and the map refuses, as the map's last doubling holds its 8,192 bytes before too. The
+            // execution fails with nothing left behind, and the factory runs on under no limit.
+            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym";
             final String expected = ordinaryRows(sql, sqlExecutionContext);
-            final long firstRows = 18_749 + 96;
+            final long firstRows = BUILD_MAP_PROBE_ROWS - 1 + 96;
             try (RecordCursorFactory factory = select(sql)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
                 final long used;
-                try (RecordCursor cursor = openCursor(factory, 18_749, sqlExecutionContext)) {
+                try (RecordCursor cursor = openCursor(factory, BUILD_MAP_PROBE_ROWS - 1, sqlExecutionContext)) {
                     Assert.assertEquals(firstRows, printRows(cursor, factory, firstRows, new StringSink()));
                     assertSlotCached(join);
                     used = sqlExecutionContext.getMemoryTracker().getUsed();
                 }
                 final MemoryTracker tracker;
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, used + SHARED_CACHE_SIZE - 1);
-                try (RecordCursor cursor = openCursor(factory, 18_749, sqlExecutionContext)) {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, used + BUILD_MAP_SIZE - 1);
+                try (RecordCursor cursor = openCursor(factory, BUILD_MAP_PROBE_ROWS - 1, sqlExecutionContext)) {
                     Assert.assertEquals(firstRows, printRows(cursor, factory, firstRows, new StringSink()));
                     tracker = sqlExecutionContext.getMemoryTracker();
                     Assert.assertEquals(used, tracker.getUsed());
@@ -664,7 +708,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                         TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                         Assert.assertTrue(isThrownInWidening(e));
                     }
-                    // The widening released the cache that it failed to open.
+                    // The widening released the map that it failed to fill.
                     Assert.assertEquals(0, join.getAtom().getStage(0).getSymbolKeyCacheSizeInBytes(0));
                 } finally {
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
@@ -673,11 +717,11 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                 Assert.assertNull(join.getAtom().getStage(0).getFrozenBuild());
                 Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
                 Assert.assertEquals(0, engine.getBusyReaderCount());
-                try (RecordCursor cursor = openCursor(factory, 18_749, sqlExecutionContext)) {
+                try (RecordCursor cursor = openCursor(factory, BUILD_MAP_PROBE_ROWS - 1, sqlExecutionContext)) {
                     final StringSink rows = new StringSink();
                     printRows(cursor, factory, Long.MAX_VALUE, rows);
                     TestUtils.assertEquals(expected, rows);
-                    assertSharedFilledCache(join);
+                    assertBuildMap(join);
                 }
             }
         });
@@ -698,15 +742,20 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                 execute("INSERT INTO " + table + " SELECT sym, v, ts FROM f");
                 assertProbeKeyCount(table, 0, PROBE_KEY_COUNT);
                 for (String join : new String[]{" JOIN ", " LEFT JOIN "}) {
-                    assertTranslation("SELECT p.ts, p.sym, d.w FROM " + table + " p" + join + "d ON p.sym = d.sym WHERE p.ts IN '2024-03-01'",
+                    assertTranslation("SELECT p.ts, p.sym, d.w FROM " + table + " p" + join + "dp d ON p.sym = d.sym WHERE p.ts IN '2024-03-01'",
                             AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
                 }
             }
-            // The full scan of the ineligible dictionary opens the shared cache unresolved.
-            assertTranslation("SELECT p.ts, p.sym, d.w FROM f_small p JOIN d ON p.sym = d.sym", join -> {
+            // The full scan of the ineligible dictionary opens the shared cache unresolved, and those of
+            // the eligible ones, uncached or indexed, the build map.
+            assertTranslation("SELECT p.ts, p.sym, d.w FROM f_small p JOIN dp d ON p.sym = d.sym", join -> {
                 assertSharedCache(join);
                 Assert.assertFalse(join.getAtom().getStage(0).isSymbolKeyCacheFilledFromBuild(0));
             });
+            for (String table : new String[]{"f_nocache", "f_index"}) {
+                assertTranslation("SELECT p.ts, p.sym, d.w FROM " + table + " p LEFT JOIN dp d ON p.sym = d.sym",
+                        AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap);
+            }
         });
     }
 
@@ -719,21 +768,22 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             // 1,171 probe rows through the slots, and once the reader has read their 996 rows, the
             // join reads the rest of the first frame, then every later frame, for the 175 rows that
             // the March rows hold. The translation widens to f's 300,947 rows before the first frame
-            // past the first window goes out, and opens the shared cache, filled from d's texts.
-            final String inner = "SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym";
+            // past the first window goes out, and opens the build map, filled from d's texts.
+            final String inner = "SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym";
             assertTranslationAcrossRead(inner + " LIMIT 1171", Long.MAX_VALUE, 996,
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached,
-                    AsyncHashJoinSymbolKeyTranslationTest::assertSharedFilledCache,
+                    AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap,
                     sqlExecutionContext
             );
             // The rows that a client reads first narrow the first window as the LIMIT does.
             assertTranslationAcrossRead(inner, 1_171, 996,
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached,
-                    AsyncHashJoinSymbolKeyTranslationTest::assertSharedFilledCache,
+                    AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap,
                     sqlExecutionContext
             );
-            // dl's 40,000 texts open the shared cache unresolved, for a probe of a row per text: f's
-            // first 40,001 rows yield dl's 40,000, and the join reads every later row for one more.
+            // dl's 40,000 texts, more than an eighth of f.sym's, open the shared cache unresolved, for a
+            // probe of a row per probe text: f's first 40,001 rows yield dl's 40,000, and the join reads
+            // every later row for one more.
             execute("CREATE TABLE dl AS (SELECT ('k' || x)::SYMBOL sym, x w FROM long_sequence(40_000))");
             assertTranslationAcrossRead("SELECT f.ts, f.sym, dl.w FROM f JOIN dl ON f.sym = dl.sym LIMIT 40_001", Long.MAX_VALUE, 40_000,
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached,
@@ -744,33 +794,35 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                     sqlExecutionContext
             );
             // Two SYMBOL pairs of one stage, whose texts never match together: the join reads every
-            // probe row. f.sym's translation widens, and f.sym3's 50 texts shared their cache all along.
+            // probe row. f.sym's translation widens, and f.sym3's 50 texts, as many as d.sym3's, shared
+            // their unresolved cache all along.
             assertTranslationAcrossRead(inner + " AND f.sym3 = d.sym3 LIMIT 1171", Long.MAX_VALUE, 0, null, join -> {
                 final HashJoinBuildStage stage = join.getAtom().getStage(0);
-                final int symKey = stage.getSymbolKeyCacheSizeInBytes(0) == SHARED_CACHE_SIZE ? 0 : 1;
-                assertSharedCache(stage, symKey, SHARED_CACHE_SIZE);
-                Assert.assertTrue(stage.isSymbolKeyCacheFilledFromBuild(symKey));
+                final int symKey = stage.isSymbolKeyBuildMapped(0) ? 0 : 1;
+                assertBuildMap(stage, symKey, BUILD_MAP_SIZE);
                 assertSharedCache(stage, 1 - symKey, 4L * 50);
+                Assert.assertFalse(stage.isSymbolKeyCacheFilledFromBuild(1 - symKey));
             }, sqlExecutionContext);
             // A star of two SYMBOL stages: f.sym's translation widens, and f.sym3's 50 texts shared
             // their cache all along.
             execute("CREATE TABLE e AS (SELECT ('s3_' || x)::SYMBOL sym3, x u FROM long_sequence(25))");
-            assertTranslationAcrossRead("SELECT f.ts, d.w, e.u FROM f JOIN d ON f.sym = d.sym JOIN e ON f.sym3 = e.sym3 LIMIT 1171",
+            assertTranslationAcrossRead("SELECT f.ts, d.w, e.u FROM f JOIN dp d ON f.sym = d.sym JOIN e ON f.sym3 = e.sym3 LIMIT 1171",
                     Long.MAX_VALUE, 0, null, join -> {
-                        assertSharedFilledCache(join);
+                        assertBuildMap(join);
                         assertSharedCache(join.getAtom().getStage(1), 0, 4L * 50);
                     }, sqlExecutionContext
             );
             // The INNER join of d with f swaps, so that it builds d and probes f's keys.
             assertTranslationAcrossRead("SELECT f.ts, f.sym, d.w FROM d JOIN f ON d.sym = f.sym LIMIT 1171", Long.MAX_VALUE, 0, null, join -> {
                 Assert.assertTrue(join.getAtom().isSwapped());
-                assertSharedFilledCache(join);
+                assertBuildMap(join);
             }, sqlExecutionContext);
-            // d2 holds the even keys k2 to k5000: f's first 1,000 rows yield 500 rows, and the LIMIT of
+            // d2 holds the even keys k2 to k20000: f's first 1,000 rows yield 500 rows, and the LIMIT of
             // 1,000 rows needs 1,000 more probe rows, which the owner joins in a chunk of the rest of
             // the first window's frame. The reader stops there, before any frame past the first
-            // window, and the translation stays with the slots.
-            execute("CREATE TABLE d2 AS (SELECT ('k' || (x * 2))::SYMBOL sym, x w FROM long_sequence(2_500))");
+            // window, and the translation stays with the slots, below the 2,500 rows that d2's 10,000
+            // texts fill the build map from.
+            execute("CREATE TABLE d2 AS (SELECT ('k' || (x * 2))::SYMBOL sym, x w FROM long_sequence(10_000))");
             assertTranslationAcrossRead("SELECT f.ts, f.sym, d2.w FROM f JOIN d2 ON f.sym = d2.sym LIMIT 1000", Long.MAX_VALUE, 500,
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached,
                     join -> {
@@ -779,16 +831,16 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                         Assert.assertEquals(1, join.getDispatchedFrameCount());
                     }, sqlExecutionContext
             );
-            // f's first 10,000 rows in frames of 1,000 rows: the join reads past the first window's
-            // frame, and the widening to 10,000 rows, fewer than ceil(300,000 / 16), leaves the
-            // translation with the slots.
+            // f's first 3,000 rows in frames of 1,000 rows: the join reads past the first window's
+            // frame, and the widening to 3,000 rows, fewer than 5,000, leaves the translation with the
+            // slots.
             sqlExecutionContext.changePageFrameSizes(1_000, 1_000);
-            assertTranslationAcrossRead(inner + " WHERE f.ts < '2024-01-01T02:46:40' LIMIT 1171", Long.MAX_VALUE, 996,
+            assertTranslationAcrossRead(inner + " WHERE f.ts < '2024-01-01T00:50:00' LIMIT 1171", Long.MAX_VALUE, 996,
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached,
                     join -> {
                         assertSlotCached(join);
-                        Assert.assertEquals(10, join.getProbeFrameCount());
-                        Assert.assertEquals(10, join.getDispatchedFrameCount());
+                        Assert.assertEquals(3, join.getProbeFrameCount());
+                        Assert.assertEquals(3, join.getDispatchedFrameCount());
                     }, sqlExecutionContext
             );
         });
@@ -798,7 +850,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     public void testSelectiveProbeTracksLessThanTheSharedCache() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            final String sql = "SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym" + SELECTIVE;
+            final String sql = "SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym" + SELECTIVE;
             try (RecordCursorFactory factory = select(sql)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
                 Assert.assertNotNull(join);
@@ -809,7 +861,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                         tracker = sqlExecutionContext.getMemoryTracker();
                         Assert.assertNotNull(tracker);
                         // The build, the ring, the payload copy and the owner's cache of the 954 keys it met,
-                        // a quarter of the 1,200,000 bytes that the shared cache alone takes, at most.
+                        // a quarter of the 1,200,000 bytes that a shared cache of f.sym alone takes, at most.
                         Assert.assertTrue("tracked " + tracker.getUsed(), tracker.getUsed() < SHARED_CACHE_SIZE / 4);
                         assertSlotCached(join);
                     }
@@ -829,33 +881,14 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             // INNER join returns 96 * 2 + 804 + 4 rows for the first 954 rows and 46 * 2 for the rest, 1,092,
             // and the LEFT join adds the 50 absent rows.
             for (String join : new String[]{" JOIN ", " LEFT JOIN "}) {
-                final String sql = "SELECT f.ts, f.sym, f.v, d.w, d.sym ds FROM f" + join + "d ON f.sym = d.sym" + SELECTIVE;
+                final String sql = "SELECT f.ts, f.sym, f.v, d.w, d.sym ds FROM f" + join + "dp d ON f.sym = d.sym" + SELECTIVE;
                 final String rows = assertTranslation(sql, join1 -> {
                     assertSlotCached(join1);
                     // The stage has one SYMBOL key pair, and no second one to translate.
                     Assert.assertFalse(join1.getAtom().getStage(0).isSymbolKeySlotCached(1));
+                    Assert.assertFalse(join1.getAtom().getStage(0).isSymbolKeyBuildMapped(1));
                 });
                 Assert.assertEquals(sql, join.contains("LEFT") ? 1_142 : 1_092, rowCount(rows));
-            }
-        });
-    }
-
-    @Test
-    public void testSharedCacheOpensAtOneProbeRowPer16SymbolsWhenFilled() throws Exception {
-        assertMemoryLeak(() -> {
-            createTables();
-            // d's 903 texts fill the cache, so ceil(300,000 / 16) = 18,750: a LIMIT, and an interval, of
-            // 18,749 rows translate through the slots, and of 18,750 rows open the shared cache. The
-            // interval's rows hold k1 to k18749 or k18750, and d holds k1 to k96 twice, so the LEFT join
-            // returns 96 more rows than the interval holds.
-            for (int rows : new int[]{18_749, 18_750}) {
-                final TranslationCheck check = rows < 18_750 ? AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached : join -> {
-                    assertSharedCache(join);
-                    Assert.assertTrue(join.getAtom().getStage(0).isSymbolKeyCacheFilledFromBuild(0));
-                };
-                Assert.assertEquals(rows, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym LIMIT " + rows, check)));
-                final String bound = rows == 18_749 ? "2024-01-01T05:12:29" : "2024-01-01T05:12:30";
-                Assert.assertEquals(rows + 96, rowCount(assertTranslation("SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym WHERE f.ts >= '2024-01-01' AND f.ts < '" + bound + "'", check)));
             }
         });
     }
@@ -864,7 +897,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     public void testSharedCacheOpensAtOneProbeRowPerSymbolWhenUnresolved() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // dl's 40,000 texts are more than the 32,768 that fill a cache, so the cache opens unresolved,
+            // dl's 40,000 texts are more than an eighth of f.sym's 300,000, so the cache opens unresolved,
             // once the probe reads a row per probe text: a LIMIT of 299,999 rows translates through the
             // slots, of 300,000 rows opens the shared cache. f's January rows hold k1 to k299947, of which
             // dl holds the first 40,000, so the LEFT join's rows are the probe's.
@@ -884,7 +917,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // f's January rows, 299,947 of its 300,000 texts, one per row, translate through the slots:
-            // dl's 40,000 texts are too many to fill the cache from, and the cache that opens
+            // dl's 40,000 texts are too many to fill the build map from, and the cache that opens
             // unresolved needs a probe row per text. The owner runs every task, on its own slot, so the
             // executions differ in the owner's cache alone.
             execute("CREATE TABLE dl AS (SELECT ('k' || x)::SYMBOL sym, x w FROM long_sequence(40_000))");
@@ -918,37 +951,37 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     public void testSqlContexts() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            final String join = "SELECT f.ts, f.sym, f.v, d.w FROM f JOIN d ON f.sym = d.sym" + SELECTIVE;
+            final String join = "SELECT f.ts, f.sym, f.v, d.w FROM f JOIN dp d ON f.sym = d.sym" + SELECTIVE;
             assertTranslation("SELECT * FROM (" + join + ") WHERE w > 100", AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
             assertTranslation("WITH j AS (" + join + ") SELECT ts, sym, w FROM j", AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
-            assertTranslation("SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym" + SELECTIVE + " ORDER BY f.ts DESC LIMIT 5",
+            assertTranslation("SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym" + SELECTIVE + " ORDER BY f.ts DESC LIMIT 5",
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
             assertTranslation(join + " LIMIT -5", AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
-            assertTranslation("SELECT f.ts, d.w, row_number() OVER (PARTITION BY d.w) rn FROM f JOIN d ON f.sym = d.sym" + SELECTIVE,
+            assertTranslation("SELECT f.ts, d.w, row_number() OVER (PARTITION BY d.w) rn FROM f JOIN dp d ON f.sym = d.sym" + SELECTIVE,
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
             // A GROUP BY over the join, with the fused GROUP BY off.
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
             try {
-                assertTranslation("SELECT d.w % 10 g, count() c FROM f JOIN d ON f.sym = d.sym" + SELECTIVE + " ORDER BY g",
+                assertTranslation("SELECT d.w % 10 g, count() c FROM f JOIN dp d ON f.sym = d.sym" + SELECTIVE + " ORDER BY g",
                         AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
             } finally {
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
             }
             // A LIMIT that reaches the join over every probe row: through a sub-query, a CTE, an ASOF
             // join of which the join is the master, and the first branch of a UNION ALL, of SYMBOL
-            // columns. The join reads the LIMIT's five rows, fewer than ceil(300,000 / 16), and
-            // translates through the slots.
-            final String full = "SELECT f.ts, f.sym, f.v, d.w FROM f JOIN d ON f.sym = d.sym";
+            // columns. The join reads the LIMIT's five rows, fewer than 5,000, and translates through
+            // the slots.
+            final String full = "SELECT f.ts, f.sym, f.v, d.w FROM f JOIN dp d ON f.sym = d.sym";
             for (String sql : new String[]{
                     "SELECT * FROM (" + full + ") LIMIT 5",
                     "WITH j AS (" + full + ") SELECT ts, sym, w FROM j LIMIT 5",
-                    "SELECT f.ts, f.sym, d.w, g.v gv FROM f JOIN d ON f.sym = d.sym ASOF JOIN f g LIMIT 5",
+                    "SELECT f.ts, f.sym, d.w, g.v gv FROM f JOIN dp d ON f.sym = d.sym ASOF JOIN f g LIMIT 5",
                     full + " UNION ALL " + full + " LIMIT 5",
             }) {
                 Assert.assertEquals(sql, 5, rowCount(assertFirstJoinTranslation(sql, AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached)));
             }
             // Set operations, whose sides run the operator.
-            final String other = "SELECT f.ts, f.sym, f.v, d.w FROM f JOIN d ON f.sym = d.sym WHERE f.ts IN '2024-03-01T00:05'";
+            final String other = "SELECT f.ts, f.sym, f.v, d.w FROM f JOIN dp d ON f.sym = d.sym WHERE f.ts IN '2024-03-01T00:05'";
             for (String operation : new String[]{" UNION ", " UNION ALL ", " EXCEPT ", " INTERSECT "}) {
                 assertParallelHashJoin("(" + join + ")" + operation + "(" + other + ")", sqlExecutionContext);
             }
@@ -959,17 +992,17 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                 TestUtils.assertContains(plan, "Interval forward scan on: f");
             }
             // A star of two SYMBOL stages: f.sym's 300,000 texts translate through the slots, and f.sym3's
-            // 50 through the shared cache.
+            // 50, fewer than eight per text of e.sym3's 25, through the shared cache that the slots fill.
             execute("CREATE TABLE e AS (SELECT ('s3_' || x)::SYMBOL sym3, x u FROM long_sequence(25))");
-            assertTranslation("SELECT f.ts, d.w, e.u FROM f JOIN d ON f.sym = d.sym JOIN e ON f.sym3 = e.sym3" + SELECTIVE, join1 -> {
+            assertTranslation("SELECT f.ts, d.w, e.u FROM f JOIN dp d ON f.sym = d.sym JOIN e ON f.sym3 = e.sym3" + SELECTIVE, join1 -> {
                 assertSlotCached(join1);
                 assertSharedCache(join1.getAtom().getStage(1), 0, 4L * 50);
             });
             // A WHERE on the indexed probe column: one that the index serves reads the probe through the
             // index, which the ordinary plan keeps, and one that it does not filters the frames.
             execute("ALTER TABLE f ALTER COLUMN sym ADD INDEX");
-            assertOrdinaryPlan("SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym" + SELECTIVE + " AND f.sym IN ('k5', 'k6')", sqlExecutionContext);
-            assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym" + SELECTIVE + " AND f.sym != 'k5'",
+            assertOrdinaryPlan("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym" + SELECTIVE + " AND f.sym IN ('k5', 'k6')", sqlExecutionContext);
+            assertTranslation("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym" + SELECTIVE + " AND f.sym != 'k5'",
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
         });
     }
@@ -978,19 +1011,22 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     public void testSwappedExecutionsTranslateTheLeftInputsKeys() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // r holds 1,000 rows over a dictionary of 300,000 texts, l 10 rows: the INNER join of l and r
-            // swaps, so the first stage builds l and probes r, and 1,000 < ceil(300,000 / 16) rows.
+            // r holds 1,000 rows over a dictionary of 300,000 texts, l 10 rows of 10 texts: the INNER join
+            // of l and r swaps, so the first stage builds l and probes r, and 1,000 >= 10 / 4 rows fill
+            // the build map from l's texts, which r.sym holds: 10 entries in its first 32 slots.
             createPaddedTable("r", 1_000);
             execute("CREATE TABLE l AS (SELECT * FROM f WHERE ts IN '2024-03-01' LIMIT 10)");
+            assertProbeKeyCount("l", 10);
             assertTranslation("SELECT l.v, r.v rv, r.sym FROM l JOIN r ON l.sym = r.sym", join -> {
                 Assert.assertTrue(join.getAtom().isSwapped());
-                assertSlotCached(join);
+                assertBuildMap(join.getAtom().getStage(0), 0, 8L * 32);
             });
             // l2 holds 10 rows over a dictionary of 300,000 texts, and a later stage reads its keys, which a
-            // swapped execution takes from the first stage's build rows: r2's 1,000 probe rows bound them.
+            // swapped execution takes from the first stage's build rows: r2's 1,000 probe rows bound them,
+            // below the 5,000 that dp's texts fill the build map from.
             createPaddedTable("l2", 10);
             execute("CREATE TABLE r2 AS (SELECT x::INT k, x w2 FROM long_sequence(1_000))");
-            assertTranslation("SELECT l2.v, r2.w2, d.w FROM l2 JOIN r2 ON l2.k = r2.k JOIN d ON l2.sym = d.sym", join -> {
+            assertTranslation("SELECT l2.v, r2.w2, d.w FROM l2 JOIN r2 ON l2.k = r2.k JOIN dp d ON l2.sym = d.sym", join -> {
                 Assert.assertTrue(join.getAtom().isSwapped());
                 assertSlotCached(join.getAtom().getStage(1), 0);
             });
@@ -1002,11 +1038,11 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // A staged key with an INT column.
-            assertTranslation("SELECT f.ts, f.sym, f.k, d.w FROM f JOIN d ON f.sym = d.sym AND f.k = d.k" + SELECTIVE,
+            assertTranslation("SELECT f.ts, f.sym, f.k, d.w FROM f JOIN dp d ON f.sym = d.sym AND f.k = d.k" + SELECTIVE,
                     AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached);
             // Two SYMBOL pairs of one stage, which the planner may list in either order: f.sym's 300,000
             // texts translate through the slots, and f.sym3's 50 through the shared cache.
-            assertTranslation("SELECT f.ts, f.sym, f.sym3, d.w FROM f LEFT JOIN d ON f.sym = d.sym AND f.sym3 = d.sym3" + SELECTIVE, join -> {
+            assertTranslation("SELECT f.ts, f.sym, f.sym3, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym AND f.sym3 = d.sym3" + SELECTIVE, join -> {
                 final HashJoinBuildStage stage = join.getAtom().getStage(0);
                 final int slotCachedKey = stage.isSymbolKeySlotCached(0) ? 0 : 1;
                 assertSlotCached(stage, slotCachedKey);
@@ -1014,7 +1050,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             });
             // SYMBOL against VARCHAR and STRING translates nothing.
             for (String column : new String[]{"sv", "ss"}) {
-                final String plan = assertParallelHashJoin("SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d." + column + SELECTIVE, sqlExecutionContext);
+                final String plan = assertParallelHashJoin("SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d." + column + SELECTIVE, sqlExecutionContext);
                 Assert.assertFalse(plan, plan.contains("symbolKeyJoin"));
             }
         });
@@ -1056,9 +1092,22 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                     FROM long_sequence(1_000)
                 )
                 """.formatted(EMOJI, LONG_TEXT), context);
+        // dp: d's rows, in d's order, in one daily partition, whose sym dictionary also holds the 19,097
+        // texts pad1 to pad19097, which f.sym lacks, of a day that the table dropped: 20,000 texts,
+        // which fill the build map from 5,000 probe rows, past the 4,096 rows of a first frame's head
+        // and the 1,000 of the selective probe. Its joins with f return the rows of d's, and its build
+        // map holds the 903 texts of d's.
+        db.execute("CREATE TABLE dp (sym SYMBOL, sym3 SYMBOL, k INT, w LONG, sv VARCHAR, ss STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+        db.execute("INSERT INTO dp (sym, ts) SELECT 'pad' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(19_097)", context);
+        db.execute("INSERT INTO dp SELECT sym, sym3, k, w, sv, ss, timestamp_sequence('2024-01-01', 1) FROM d", context);
+        db.execute("ALTER TABLE dp DROP PARTITION LIST '2023-12-01'", context);
         try (TableReader reader = db.getReader("f")) {
             Assert.assertEquals(PROBE_KEY_COUNT, reader.getSymbolMapReader(0).getSymbolCount());
             Assert.assertEquals(50, reader.getSymbolMapReader(1).getSymbolCount());
+        }
+        try (TableReader reader = db.getReader("dp")) {
+            Assert.assertEquals(1_000, reader.size());
+            Assert.assertEquals(20_000, reader.getSymbolMapReader(0).getSymbolCount());
         }
     }
 
@@ -1116,16 +1165,24 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertSharedCache(join.getAtom().getStage(0), 0, SHARED_CACHE_SIZE);
     }
 
-    // The first stage's first SYMBOL key translates through the shared cache of f.sym's 300,000 texts,
-    // which d's texts filled.
-    private static void assertSharedFilledCache(AsyncHashJoinRecordCursorFactory join) {
-        assertSharedCache(join);
-        Assert.assertTrue(join.getAtom().getStage(0).isSymbolKeyCacheFilledFromBuild(0));
+    // The first stage's first SYMBOL key translates through the build map of the 903 texts of dp, or d,
+    // that f.sym holds.
+    private static void assertBuildMap(AsyncHashJoinRecordCursorFactory join) {
+        assertBuildMap(join.getAtom().getStage(0), 0, BUILD_MAP_SIZE);
+    }
+
+    // The build map is open, filled from the build, at eight bytes per slot of its hash table.
+    private static void assertBuildMap(HashJoinBuildStage stage, int key, long size) {
+        Assert.assertFalse(stage.isSymbolKeySlotCached(key));
+        Assert.assertTrue(stage.isSymbolKeyBuildMapped(key));
+        Assert.assertTrue(stage.isSymbolKeyCacheFilledFromBuild(key));
+        Assert.assertEquals(size, stage.getSymbolKeyCacheSizeInBytes(key));
     }
 
     // The shared cache is open, at four bytes per text of the probe dictionary.
     private static void assertSharedCache(HashJoinBuildStage stage, int key, long size) {
         Assert.assertFalse(stage.isSymbolKeySlotCached(key));
+        Assert.assertFalse(stage.isSymbolKeyBuildMapped(key));
         Assert.assertEquals(size, stage.getSymbolKeyCacheSizeInBytes(key));
     }
 
@@ -1134,9 +1191,10 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertSlotCached(join.getAtom().getStage(0), 0);
     }
 
-    // No shared cache: the slots translate through caches of their own.
+    // No shared translation: the slots translate through caches of their own.
     private static void assertSlotCached(HashJoinBuildStage stage, int key) {
         Assert.assertTrue(stage.isSymbolKeySlotCached(key));
+        Assert.assertFalse(stage.isSymbolKeyBuildMapped(key));
         Assert.assertFalse(stage.isSymbolKeyCacheFilledFromBuild(key));
         Assert.assertEquals(0, stage.getSymbolKeyCacheSizeInBytes(key));
     }
@@ -1175,7 +1233,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             // Frames of 64 rows spread the March rows over the workers' slots, each of which
             // translates through a cache of its own; the slots move between threads and carriers.
             context.changePageFrameSizes(64, 64);
-            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym WHERE f.ts IN '2024-03'";
+            final String sql = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym WHERE f.ts IN '2024-03'";
             final String expected = ordinary(sql, context);
             context.setParallelHashJoinEnabled(true);
             try (RecordCursorFactory factory = db.select(sql, context)) {
@@ -1203,14 +1261,14 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                 try (TableReader reader = db.getReader("f")) {
                     Assert.assertEquals(PROBE_KEY_COUNT + 20_000, reader.getSymbolMapReader(0).getSymbolCount());
                 }
-                // The next execution reads 21,000 rows over a dictionary of 320,000 texts, which open
-                // the shared cache: 21,000 >= ceil(320,000 / 16) = 20,000.
+                // The next execution reads 21,000 rows, which open the build map of dp's texts over a
+                // dictionary of 320,000 texts: 21,000 >= 5,000.
                 final String grown = ordinary(sql, context);
                 Assert.assertEquals(rowCount(expected) + 20_000, rowCount(grown));
-                assertExecution(factory, join, grown, join1 -> assertSharedCache(join1.getAtom().getStage(0), 0, 4L * (PROBE_KEY_COUNT + 20_000)), context);
+                assertExecution(factory, join, grown, AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap, context);
             }
-            // The March partition alone still translates through the slots: 1,000 < 20,000.
-            final String march = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym WHERE f.ts IN '2024-03-01'";
+            // The March partition alone still translates through the slots: 1,000 < 5,000.
+            final String march = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym WHERE f.ts IN '2024-03-01'";
             final String marchExpected = ordinary(march, context);
             context.setParallelHashJoinEnabled(true);
             try (RecordCursorFactory factory = db.select(march, context)) {
@@ -1299,8 +1357,8 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     private static void assertWideningOnWorkers(WorkerPoolMode mode) throws Exception {
         assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
             createTables(db, context);
-            final String inner = "SELECT f.ts, f.sym, d.w FROM f JOIN d ON f.sym = d.sym";
-            final String left = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN d ON f.sym = d.sym";
+            final String inner = "SELECT f.ts, f.sym, d.w FROM f JOIN dp d ON f.sym = d.sym";
+            final String left = "SELECT f.ts, f.sym, d.w FROM f LEFT JOIN dp d ON f.sym = d.sym";
             final TranslationCheck isNarrowed = join -> {
                 Assert.assertTrue(join.getAtom().getRing().getDispatchLimit() >= 2);
                 assertSlotCached(join);
@@ -1310,7 +1368,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             context.changePageFrameSizes(1_000, 1_000);
             for (int i = 0; i < 5; i++) {
                 assertTranslationAcrossRead(inner + " LIMIT 1171", Long.MAX_VALUE, 996, isNarrowed,
-                        AsyncHashJoinSymbolKeyTranslationTest::assertSharedFilledCache, context);
+                        AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap, context);
             }
             // Frames of 64 rows: the 200 rows that a client reads first span four frames, and the
             // client reads on past them, through the rest of the last one, whose owner joins it once
@@ -1322,7 +1380,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             };
             for (int i = 0; i < 5; i++) {
                 assertTranslationAcrossRead(left, 200, 200, isNarrowedOverFourFrames,
-                        AsyncHashJoinSymbolKeyTranslationTest::assertSharedFilledCache, context);
+                        AsyncHashJoinSymbolKeyTranslationTest::assertBuildMap, context);
             }
             // A count after the first row collects the first window's frames that the workers join,
             // then widens the translation and dispatches the rest.
@@ -1339,7 +1397,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                         final RecordCursor.Counter counter = new RecordCursor.Counter();
                         cursor.calculateSize(context.getCircuitBreaker(), counter);
                         Assert.assertEquals(rowCount - 1, counter.get());
-                        assertSharedFilledCache(join);
+                        assertBuildMap(join);
                         Assert.assertEquals(4, join.getCountedTupleFrameCount());
                         tracker = context.getMemoryTracker();
                     }

@@ -607,7 +607,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         parquetFrameRows = 0;
         failure = Misc.freeBestEffort(failure, intBuild);
         failure = Misc.freeBestEffort(failure, mapBuild);
-        // The slots released their symbol tables above, so the shared caches go next.
+        // The slots released their symbol tables above, so the shared translations go next.
         failure = Misc.freeObjListAndKeepObjectsBestEffort(failure, symbolKeyCaches);
         // The host's functions and slots, the filters and the build have released every symbol
         // table view and payload reader of these frames.
@@ -785,9 +785,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     }
 
     /**
-     * Bytes of the open cursor's shared translation cache of the key-th SYMBOL key pair, which the
-     * execution's tracker counts: four per probe key, and none when the slots translate through
-     * caches of their own.
+     * Bytes of the open cursor's shared translation of the key-th SYMBOL key pair, which the
+     * execution's tracker counts: four per probe key for a cache, eight per slot of the build map's
+     * hash table, and none when the slots translate through caches of their own.
      */
     @TestOnly
     public long getSymbolKeyCacheSizeInBytes(int key) {
@@ -938,9 +938,20 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     }
 
     /**
-     * True when the open cursor's translation cache of the key-th SYMBOL key pair was filled from
-     * the build dictionary rather than opened unresolved; see {@link SymbolKeyTranslator}. False
+     * True when the open cursor's translation of the key-th SYMBOL key pair is the build map, which
+     * a parallel hash join fills from the build dictionary; see {@link SymbolKeyTranslator}. False
      * until the cursor builds, and for a stage without that many SYMBOL key pairs.
+     */
+    @TestOnly
+    public boolean isSymbolKeyBuildMapped(int key) {
+        return key < symbolKeyCaches.size() && symbolKeyCaches.getQuick(key).isBuildMapped();
+    }
+
+    /**
+     * True when the open cursor's translation of the key-th SYMBOL key pair was filled from the
+     * build dictionary, into the build map or a cache, rather than opened unresolved; see
+     * {@link SymbolKeyTranslator}. False until the cursor builds, and for a stage without that many
+     * SYMBOL key pairs.
      */
     public boolean isSymbolKeyCacheFilledFromBuild(int key) {
         return key < symbolKeyCaches.size() && symbolKeyCaches.getQuick(key).isFilledFromBuild();
@@ -1611,13 +1622,15 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     /**
      * Opens each SYMBOL key column's translation for a probe of {@code probeRowCount} rows, and
      * gives every slot its own pair of symbol tables over it. A probe that reads enough rows per
-     * key of the probe dictionary, by the operator's rule, see
+     * key of the dictionaries, by the operator's rule, see
      * {@link SymbolKeyTranslator#of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, int, MemoryTracker, SqlExecutionCircuitBreaker)},
-     * gets a shared cache sized by that dictionary, filled from the build dictionary when that one
-     * is small; any other leaves each slot to translate through a lazy cache of its own, of at most
+     * gets a shared translation: filled from the build dictionary when that one is small next to
+     * the probe dictionary, into a map of the build's texts for a parallel hash join and a cache
+     * sized by the probe dictionary for the fused GROUP BY, or else a cache that the slots fill;
+     * any other leaves each slot to translate through a lazy cache of its own, of at most
      * {@code cairo.sql.join.symbol.translation.cache.capacity} entries, which the server may
      * reload, so every execution reads it. Symbol tables are not
-     * thread safe, so a worker cannot share one; the shared cache is a function of the two
+     * thread safe, so a worker cannot share one; the shared translation is a function of the two
      * dictionaries alone, so every worker does share that. On failure the caller runs
      * {@link #clear()}, which releases both. Runs once per execution, after the build and once the
      * probe scan has cut its frames, on the thread that then dispatches the probes, before the
@@ -1655,10 +1668,10 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      * Widens each SYMBOL key column's translation, which
      * {@link #bindSymbolKeyTranslation(long, boolean, SqlExecutionCircuitBreaker)} bound for fewer
      * rows, to a probe of {@code probeRowCount} rows: a key whose slots translate through caches of
-     * their own opens the shared cache, once the rows reach it, and points every slot's view at it,
-     * with the slot's own symbol tables. The owner of a parallel hash join calls it only while no
+     * their own opens the shared translation, once the rows reach it, and points every slot's view at
+     * it, with the slot's own symbol tables. The owner of a parallel hash join calls it only while no
      * probe task runs, so that no slot translates meanwhile; the probe task that it publishes next
-     * publishes the cache to the workers. On failure the caller runs {@link #clear()}, which releases
+     * publishes the translation to the workers. On failure the caller runs {@link #clear()}, which releases
      * what any key opened.
      */
     void widenSymbolKeyTranslation(long probeRowCount, SqlExecutionCircuitBreaker circuitBreaker) {
