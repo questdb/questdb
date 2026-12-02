@@ -931,6 +931,7 @@ public class IntervalFwdPartitionFrameCursorTest extends AbstractCairoTest {
                     order,
                     null,
                     0,
+                    false,
                     false
             )) {
                 for (int open = 0; open < 2; open++) {

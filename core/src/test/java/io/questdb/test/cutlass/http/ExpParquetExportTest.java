@@ -1585,7 +1585,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                             var sink = new DirectUtf8Sink(16_384)
                     ) {
                         exportParquet(httpClient, sink, query);
-                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "repeated_column.parquet");
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "repeated_column.parquet", "ts");
                     }
                     ParquetTestUtils.assertColumnIds(root + "/export/repeated_column.parquet", engine.getConfiguration().getFilesFacade(), "1,3,0,2");
                 });
@@ -2286,11 +2286,11 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     ) {
                         assertExportMode(compiler, sqlExecutionContext, tableQuery, ParquetExportMode.PAGE_FRAME_BACKED);
                         exportParquet(testHttpClient, sink, tableQuery);
-                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, tableQuery, "pq_hybrid.parquet");
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, tableQuery, "pq_hybrid.parquet", "ts");
 
                         assertExportMode(compiler, sqlExecutionContext, fileQuery, ParquetExportMode.PAGE_FRAME_BACKED);
                         exportParquet(testHttpClient, sink, fileQuery);
-                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, fileQuery, "pq_hybrid_file.parquet");
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, fileQuery, "pq_hybrid_file.parquet", null);
                     }
                     assertParquetExportDataCorrectness(engine, sqlExecutionContext, new String[]{tableQuery, fileQuery}, 6, 50);
                 });
@@ -3044,7 +3044,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     isFailing.set(false);
                     try (TestHttpClient httpClient = new TestHttpClient(); var sink = new DirectUtf8Sink(16_384)) {
                         exportParquet(httpClient, sink, query);
-                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "unnamed_failure.parquet");
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "unnamed_failure.parquet", null);
                     }
                 });
     }
@@ -3146,7 +3146,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     ) {
                         assertExportMode(compiler, sqlExecutionContext, query, ParquetExportMode.TEMP_TABLE);
                         exportParquet(httpClient, sink, query);
-                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "computed_bin.parquet");
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "computed_bin.parquet", "ts");
                     }
                 });
     }

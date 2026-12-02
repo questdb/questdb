@@ -261,7 +261,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                         IndexReader.DIR_FORWARD,
                         null
                 );
-                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false)) {
+                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false, false)) {
                     // entity index
                     final IntList columnIndexes = new IntList();
                     final IntList columnSizes = new IntList();
@@ -1587,7 +1587,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 final IntList columnSizes = new IntList();
                 populateColumnTypes(metadata, columnIndexes, columnSizes);
 
-                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false)) {
+                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false, false)) {
                     PageFrameRowCursorFactory rowCursorFactory = new PageFrameRowCursorFactory(ORDER_ASC); // stub RowCursorFactory
                     try (PageFrameRecordCursorFactory factory = new PageFrameRecordCursorFactory(
                             configuration,
@@ -1658,7 +1658,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 tableToken = reader.getTableToken();
             }
             final RowCursorFactory rowFactory = new PageFrameRowCursorFactory(order);
-            try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), order, null, 0, false)) {
+            try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), order, null, 0, false, false)) {
                 // entity index
                 final IntList columnIndexes = new IntList();
                 final IntList columnSizes = new IntList();
@@ -1793,7 +1793,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                         IndexReader.DIR_FORWARD,
                         null
                 );
-                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false)) {
+                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false, false)) {
                     // entity index
                     final IntList columnIndexes = new IntList();
                     final IntList columnSizes = new IntList();
@@ -1907,7 +1907,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         );
         final RowCursorFactory rowFactory = new PageFrameRowCursorFactory(order);
         try (IntervalPartitionFrameCursorFactory frameFactory = new IntervalPartitionFrameCursorFactory(
-                tableToken, TableUtils.ANY_TABLE_VERSION, intervalModel, TestUtils.tableDescriptor(metadata), order, null, 0, false
+                tableToken, TableUtils.ANY_TABLE_VERSION, intervalModel, TestUtils.tableDescriptor(metadata), order, null, 0, false, false
         )) {
             final IntList columnIndexes = new IntList();
             final IntList columnSizes = new IntList();
@@ -1999,7 +1999,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 final IntList columnSizes = new IntList();
                 populateColumnTypes(metadata, columnIndexes, columnSizes);
 
-                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tt, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false)) {
+                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tt, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false, false)) {
                     PageFrameRowCursorFactory rowCursorFactory = new PageFrameRowCursorFactory(ORDER_ASC); // stub RowCursorFactory
                     try (PageFrameRecordCursorFactory factory = new PageFrameRecordCursorFactory(
                             configuration,

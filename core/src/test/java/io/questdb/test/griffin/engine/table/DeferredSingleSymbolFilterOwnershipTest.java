@@ -109,7 +109,7 @@ public class DeferredSingleSymbolFilterOwnershipTest extends AbstractCairoTest {
                 columnSizes.add(ColumnType.pow2SizeOf(metadata.getColumnType(i)));
             }
             final FullPartitionFrameCursorFactory frames = new FullPartitionFrameCursorFactory(
-                    reader.getTableToken(), TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false
+                    reader.getTableToken(), TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, 0, false, false
             ) {
                 @Override
                 public void close() {

@@ -1845,20 +1845,20 @@ public class CopyExportTest extends AbstractCairoTest {
             execute("ALTER TABLE fd DROP COLUMN a");
             final FilesFacade ff = configuration.getFilesFacade();
             final String[][] exports = {
-                    // query, file, export mode, field ids
-                    {"SELECT a, a a2, ts FROM fi", "repeated_int", "DIRECT_PAGE_FRAME", "0,1,3"},
-                    {"SELECT c, c c2 FROM fi", "repeated_double", "DIRECT_PAGE_FRAME", "2,1"},
-                    {"SELECT b, b b2, a FROM fi", "repeated_taken_position", "DIRECT_PAGE_FRAME", "1,2,0"},
-                    {"SELECT c, a, ts FROM fi", "reordered", "DIRECT_PAGE_FRAME", "2,0,3"},
-                    {"SELECT c, ts FROM fd", "after_drop", "DIRECT_PAGE_FRAME", "2,3"},
-                    {"SELECT b, a + 1 x FROM fi", "computed", "PAGE_FRAME_BACKED", "0,1"},
-                    {"SELECT b, count() n FROM fi ORDER BY b", "aggregated", "CURSOR_BASED", "0,1"}
+                    // query, file, export mode, field ids, designated timestamp
+                    {"SELECT a, a a2, ts FROM fi", "repeated_int", "DIRECT_PAGE_FRAME", "0,1,3", "ts"},
+                    {"SELECT c, c c2 FROM fi", "repeated_double", "DIRECT_PAGE_FRAME", "2,1", null},
+                    {"SELECT b, b b2, a FROM fi", "repeated_taken_position", "DIRECT_PAGE_FRAME", "1,2,0", null},
+                    {"SELECT c, a, ts FROM fi", "reordered", "DIRECT_PAGE_FRAME", "2,0,3", "ts"},
+                    {"SELECT c, ts FROM fd", "after_drop", "DIRECT_PAGE_FRAME", "2,3", "ts"},
+                    {"SELECT b, a + 1 x FROM fi", "computed", "PAGE_FRAME_BACKED", "0,1", null},
+                    {"SELECT b, count() n FROM fi ORDER BY b", "aggregated", "CURSOR_BASED", "0,1", null}
             };
             for (String[] export : exports) {
                 final String query = export[0];
                 assertExportMode(query, ParquetExportMode.valueOf(export[2]));
                 copyToParquet("COPY (" + query + ") TO '" + export[1] + "' WITH FORMAT PARQUET");
-                assertParquetMatchesQuery(query, parquetPath(export[1]));
+                assertParquetMatchesQuery(query, parquetPath(export[1]), export[4]);
                 ParquetTestUtils.assertColumnIds(parquetPath(export[1]), ff, export[3]);
             }
             copyToParquet("COPY fi TO 'table' WITH FORMAT PARQUET");
@@ -1891,7 +1891,7 @@ public class CopyExportTest extends AbstractCairoTest {
                     setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
                 }
                 if (Boolean.parseBoolean(export[3])) {
-                    assertParquetMatchesQuery(query, parquetPath("legacy_" + export[2]));
+                    assertParquetMatchesQuery(query, parquetPath("legacy_" + export[2]), "ts");
                 }
                 TestUtils.assertSqlCursors(
                         engine,
@@ -4201,10 +4201,9 @@ public class CopyExportTest extends AbstractCairoTest {
                                 .expectSize()
                                 .returns("export_path\tnum_exported_files\tstatus\n" +
                                         parquetPath + "\t1\tfinished\n");
-                        // A computed column makes the projection a VirtualRecord, which keeps the designated
-                        // timestamp only under its exact name. Over the join the projection names the column
-                        // <table>.ts, so neither the query nor its export has a designated timestamp.
-                        assertParquetMatchesQuery(query, parquetPath, null);
+                        // The cross join keeps the order of its first table, and the projection selects ts under
+                        // its own name next to the computed column, so the query and its export designate ts.
+                        assertParquetMatchesQuery(query, parquetPath, "ts");
                         ParquetTestUtils.assertColumnsUseDictionaryEncoding(
                                 parquetPath,
                                 configuration.getFilesFacade(),
@@ -4555,10 +4554,9 @@ public class CopyExportTest extends AbstractCairoTest {
                                 .expectSize()
                                 .returns("export_path\tnum_exported_files\tstatus\n" +
                                         parquetPath + "\t1\tfinished\n");
-                        // A computed column makes the projection a VirtualRecord, which keeps the designated
-                        // timestamp only under its exact name. Over the join the projection names the column
-                        // <table>.ts, so neither the query nor its export has a designated timestamp.
-                        assertParquetMatchesQuery(query, parquetPath, null);
+                        // The cross join keeps the order of its first table, and the projection selects ts under
+                        // its own name next to the computed column, so the query and its export designate ts.
+                        assertParquetMatchesQuery(query, parquetPath, "ts");
 
                         // Col 0 (label) stays SYMBOL, read back as VARCHAR, and uses RLE_DICTIONARY;
                         // col 2 (computed_label) is a computed expression and must not inherit it.
