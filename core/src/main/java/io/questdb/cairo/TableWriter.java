@@ -23819,7 +23819,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
 
         // The distress error carries the indexer's failure, so WAL apply reports it and sees an out-of-memory error
-        CairoException distressCause = null;
+        Throwable distressCause = null;
         for (int i = 0; i < indexCount && distressCause == null; i++) {
             distressCause = denseIndexers.getQuick(i).getDistressCause();
         }
@@ -23838,9 +23838,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         for (int i = 0, n = denseIndexers.size(); i < n; i++) {
             try {
                 denseIndexers.getQuick(i).refreshSourceAndIndex(lo, hi);
-            } catch (CairoException e) {
-                // this is pretty severe, we hit some sort of limit
-                throwDistressException(e);
+            } catch (Throwable th) {
+                // The index may hold part of the commit, so the writer must not go on with it
+                throwDistressException(th);
             }
         }
         LOG.debug().$("serial indexing done [table=").$(tableToken).I$();
@@ -24245,6 +24245,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         } catch (CairoException e) {
             indexer.distress(e);
             LOG.critical().$("index error [fd=").$(indexer.getFd()).$("]{").$((Sinkable) e).$('}').$();
+        } catch (Throwable th) {
+            // Any failure must reach the writer, which waits for the indexers it queued before it rethrows it
+            indexer.distress(th);
+            LOG.critical().$("index error [fd=").$(indexer.getFd()).$(", error=").$(th).I$();
         } finally {
             latch.countDown();
         }

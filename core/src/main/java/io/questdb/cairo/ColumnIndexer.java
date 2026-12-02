@@ -113,16 +113,16 @@ public interface ColumnIndexer extends QuietCloseable {
     }
 
     /**
-     * Marks the indexer broken by the failure that stopped it. The writer rethrows the failure once
-     * the parallel indexing of a commit finishes.
+     * Marks the indexer broken by the failure that stopped it, whatever it is. The writer rethrows the
+     * failure once the parallel indexing of a commit finishes.
      */
-    void distress(CairoException cause);
+    void distress(Throwable cause);
 
     /**
      * The failure that broke the indexer, or null while it works.
      */
     @Nullable
-    CairoException getDistressCause();
+    Throwable getDistressCause();
 
     long getFd();
 

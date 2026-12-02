@@ -29,6 +29,7 @@ import io.questdb.cairo.AlterTableContextException;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.ColumnIndexerJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.IndexType;
@@ -69,6 +70,7 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.LongObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -94,8 +96,8 @@ import java.io.RandomAccessFile;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.Supplier;
 
 import static io.questdb.cairo.ErrorTag.*;
 import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
@@ -969,7 +971,7 @@ public class WalTableFailureTest extends AbstractCairoTest {
     public void testIndexOomOnInOrderApplySuspendsTableWithItsError() throws Exception {
         // The server default: the writer indexes in-order rows of the last partition itself, without an O3 merge
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
-        final SymbolReadFailingFacade ff = new SymbolReadFailingFacade();
+        final SymbolReadHookFacade ff = new SymbolReadHookFacade();
         assertMemoryLeak(ff, () -> {
             final long backoffMicros = (configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000;
             long micros = 0;
@@ -984,9 +986,11 @@ public class WalTableFailureTest extends AbstractCairoTest {
                     execute("INSERT INTO " + table + " VALUES ('a', 'x', '2024-01-01T00:00'), ('b', 'y', '2024-01-01T01:00')");
                     drainWalQueue();
                     execute("INSERT INTO " + table + " VALUES ('a', 'y', '2024-01-01T02:00'), ('c', 'x', '2024-01-01T03:00')");
-                    ff.failure = () -> CairoException.nonCritical().setOutOfMemory(true).put("out of memory indexing symbols");
+                    ff.onRead = fileName -> {
+                        throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory indexing symbols");
+                    };
                     drainWalQueue();
-                    ff.failure = null;
+                    ff.onRead = null;
                     assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
                             .noLeakCheck()
                             .noRandomAccess()
@@ -1032,8 +1036,11 @@ public class WalTableFailureTest extends AbstractCairoTest {
     public void testIndexReadFailureOnInOrderApplySuspendsTableWithItsMessage() throws Exception {
         // A failure other than a CairoException suspends the table with its message, no tag and no memory pressure
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
-        final SymbolReadFailingFacade ff = new SymbolReadFailingFacade();
+        setProperty(PropertyKey.CAIRO_PARALLEL_INDEXING_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_PARALLEL_INDEX_THRESHOLD, 1);
+        final SymbolReadHookFacade ff = new SymbolReadHookFacade();
         assertMemoryLeak(ff, () -> {
+            final ColumnIndexerJob indexerJob = new ColumnIndexerJob(engine.getMessageBus());
             for (String indexType : new String[]{"BITMAP", "POSTING"}) {
                 for (int indexCount = 1; indexCount <= 2; indexCount++) {
                     final String table = "idx_failure_" + indexType.toLowerCase() + '_' + indexCount;
@@ -1043,15 +1050,19 @@ public class WalTableFailureTest extends AbstractCairoTest {
                     execute("INSERT INTO " + table + " VALUES ('a', 'x', '2024-01-01T00:00'), ('b', 'y', '2024-01-01T01:00')");
                     drainWalQueue();
                     execute("INSERT INTO " + table + " VALUES ('a', 'y', '2024-01-01T02:00'), ('c', 'x', '2024-01-01T03:00')");
-                    ff.failure = () -> new RuntimeException("symbol read failed");
+                    ff.onRead = fileName -> {
+                        throw new RuntimeException("symbol read failed");
+                    };
                     drainWalQueue();
-                    ff.failure = null;
+                    ff.onRead = null;
+                    // The writer waited for the indexer it queued before WAL apply closed it
+                    Assert.assertEquals(0, runIndexerJob(indexerJob));
                     assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
                             .noLeakCheck()
                             .noRandomAccess()
                             .returns("""
                                     suspended\terrorTag\terrorMessage\tmemoryPressure
-                                    true\t\tsymbol read failed\t0
+                                    true\t\tjava.lang.RuntimeException: symbol read failed\t0
                                     """);
 
                     execute("ALTER TABLE " + table + " RESUME WAL");
@@ -1070,6 +1081,65 @@ public class WalTableFailureTest extends AbstractCairoTest {
                                     2024-01-01T02:00:00.000000Z
                                     """);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testIndexerWorkerFailureSuspendsTable() throws Exception {
+        // An indexer worker that fails fails the commit, which must not publish an index that misses its rows
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_PARALLEL_INDEXING_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_PARALLEL_INDEX_THRESHOLD, 1);
+        final SymbolReadHookFacade ff = new SymbolReadHookFacade();
+        assertMemoryLeak(ff, () -> {
+            final ColumnIndexerJob indexerJob = new ColumnIndexerJob(engine.getMessageBus());
+            for (String indexType : new String[]{"BITMAP", "POSTING"}) {
+                final String table = "idx_worker_failure_" + indexType.toLowerCase();
+                execute("CREATE TABLE " + table + " (a_sym SYMBOL INDEX TYPE " + indexType + ", b_sym SYMBOL INDEX TYPE "
+                        + indexType + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO " + table + " VALUES ('a', 'x', '2024-01-01T00:00'), ('b', 'y', '2024-01-01T01:00')");
+                drainWalQueue();
+                // Consumes the queue slots of the tasks that the writer took back
+                Assert.assertEquals(0, runIndexerJob(indexerJob));
+
+                execute("INSERT INTO " + table + " VALUES ('a', 'y', '2024-01-01T02:00'), ('c', 'x', '2024-01-01T03:00')");
+                // The writer queues a_sym and indexes b_sym itself. While it reads b_sym, a worker runs the a_sym
+                // task, and fails.
+                final int[] workerTaskCount = {0};
+                ff.onRead = fileName -> {
+                    if (fileName.equals("a_sym.d")) {
+                        throw new RuntimeException("a_sym read failed");
+                    }
+                    workerTaskCount[0] += runIndexerJob(indexerJob);
+                };
+                drainWalQueue();
+                ff.onRead = null;
+                Assert.assertEquals(1, workerTaskCount[0]);
+                assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                suspended\terrorTag\terrorMessage\tmemoryPressure
+                                true\t\tjava.lang.RuntimeException: a_sym read failed\t0
+                                """);
+
+                execute("ALTER TABLE " + table + " RESUME WAL");
+                drainWalQueue();
+                assertQuery("SELECT suspended FROM wal_tables() WHERE name = '" + table + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("suspended\nfalse\n");
+                assertQuery("SELECT ts, a_sym FROM " + table + " WHERE a_sym IN ('a', 'c')")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Index forward scan on: a_sym")
+                        .returns("""
+                                ts\ta_sym
+                                2024-01-01T00:00:00.000000Z\ta
+                                2024-01-01T02:00:00.000000Z\ta
+                                2024-01-01T03:00:00.000000Z\tc
+                                """);
             }
         });
     }
@@ -2802,6 +2872,22 @@ public class WalTableFailureTest extends AbstractCairoTest {
     // applies the lag transaction on its own, keeps its rows in WAL lag and saves the lag in _txn. The
     // out-of-order row goes through a second WAL, so no later transaction shares the lag transaction's WAL
     // segment; the WAL purge that runs after the lag is saved must not take that segment.
+    // Runs the indexer job over every slot of the queue and returns how many indexing tasks it ran. Like an
+    // indexer worker, it counts and goes on past a task that fails.
+    private static int runIndexerJob(ColumnIndexerJob indexerJob) {
+        int taskCount = 0;
+        for (int i = 0, n = configuration.getColumnIndexerQueueCapacity(); i < n; i++) {
+            try {
+                if (indexerJob.run()) {
+                    taskCount++;
+                }
+            } catch (Throwable th) {
+                taskCount++;
+            }
+        }
+        return taskCount;
+    }
+
     private static TableToken saveWalLag(String committedValues) throws Exception {
         return saveWalLag(committedValues, false);
     }
@@ -3055,16 +3141,16 @@ public class WalTableFailureTest extends AbstractCairoTest {
         }
     }
 
-    // Throws the failure a test sets from every read of a symbol column of the 2024-01-01 partition,
-    // which is how the indexers read the rows of an in-order commit
-    private static class SymbolReadFailingFacade extends TestFilesFacadeImpl {
-        private final LongHashSet partitionSymbolFds = new LongHashSet();
-        private volatile Supplier<RuntimeException> failure;
+    // Calls the hook a test sets, with the file name, such as a_sym.d, before every read of a symbol column of
+    // the 2024-01-01 partition, which is how the indexers read the rows of an in-order commit
+    private static class SymbolReadHookFacade extends TestFilesFacadeImpl {
+        private final LongObjHashMap<String> partitionSymbolFiles = new LongObjHashMap<>();
+        private volatile Consumer<String> onRead;
 
         @Override
         public boolean close(long fd) {
-            synchronized (partitionSymbolFds) {
-                partitionSymbolFds.remove(fd);
+            synchronized (partitionSymbolFiles) {
+                partitionSymbolFiles.remove(fd);
             }
             return super.close(fd);
         }
@@ -3073,8 +3159,9 @@ public class WalTableFailureTest extends AbstractCairoTest {
         public long openRW(LPSZ name, int opts) {
             final long fd = super.openRW(name, opts);
             if (fd > -1 && Utf8s.endsWithAscii(name, "_sym.d") && Utf8s.containsAscii(name, Files.SEPARATOR + "2024-01-01")) {
-                synchronized (partitionSymbolFds) {
-                    partitionSymbolFds.add(fd);
+                final String path = Utf8s.stringFromUtf8Bytes(name);
+                synchronized (partitionSymbolFiles) {
+                    partitionSymbolFiles.put(fd, path.substring(path.lastIndexOf(Files.SEPARATOR) + 1));
                 }
             }
             return fd;
@@ -3082,12 +3169,14 @@ public class WalTableFailureTest extends AbstractCairoTest {
 
         @Override
         public long read(long fd, long buf, long len, long offset) {
-            final Supplier<RuntimeException> failure = this.failure;
-            if (failure != null) {
-                synchronized (partitionSymbolFds) {
-                    if (partitionSymbolFds.contains(fd)) {
-                        throw failure.get();
-                    }
+            final Consumer<String> onRead = this.onRead;
+            if (onRead != null) {
+                final String fileName;
+                synchronized (partitionSymbolFiles) {
+                    fileName = partitionSymbolFiles.get(fd);
+                }
+                if (fileName != null) {
+                    onRead.accept(fileName);
                 }
             }
             return super.read(fd, buf, len, offset);

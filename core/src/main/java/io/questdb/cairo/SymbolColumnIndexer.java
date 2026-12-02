@@ -46,7 +46,7 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
     private final IndexWriter writer;
     private long buffer;
     private long columnTop;
-    private volatile CairoException distressCause;
+    private volatile Throwable distressCause;
     private long fd = -1;
     private FilesFacade ff;
     @SuppressWarnings({"FieldCanBeLocal", "FieldMayBeFinal"})
@@ -179,12 +179,12 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
     }
 
     @Override
-    public void distress(CairoException cause) {
+    public void distress(Throwable cause) {
         distressCause = cause;
     }
 
     @Override
-    public @Nullable CairoException getDistressCause() {
+    public @Nullable Throwable getDistressCause() {
         return distressCause;
     }
 
