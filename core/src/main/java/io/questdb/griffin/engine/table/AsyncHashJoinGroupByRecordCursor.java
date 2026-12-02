@@ -179,6 +179,13 @@ final class AsyncHashJoinGroupByRecordCursor implements RecordCursor {
     private void buildResult() {
         if (!isBuilt) {
             try {
+                // The build's rounds and the probe's frames measure the query timeout from when the
+                // cursor opened, or from a later arm of the query's breaker: a PostgreSQL portal
+                // re-arms it at each Execute that resumes it, and the first demand for a result may
+                // come in a later Execute than the one that opened the cursor, as in a later branch of
+                // a UNION. The tasks then follow the latest arm, as the serial join follows the
+                // breaker's own timer.
+                frameSequence.refreshStartTime();
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 AsyncHashJoinGroupByAtom atom = frameSequence.getAtom();
                 // The build runs here, on first demand for a result, rather than when the cursor

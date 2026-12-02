@@ -29,12 +29,14 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.async.UnorderedPageFrameReducer;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.PerWorkerLockOwner;
 import io.questdb.griffin.engine.PerWorkerLocks;
@@ -44,6 +46,7 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.std.LongList;
 import io.questdb.std.Os;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.LimitedMemoryTracker;
@@ -186,6 +189,70 @@ public class UnorderedPageFrameSequenceRoundsTest extends AbstractCairoTest {
                 runRound(sequence, afterFrames, 2, false);
                 assertEveryTaskRanOnce(afterFrames, 2);
                 sequence.reset();
+            }
+        });
+    }
+
+    @Test
+    public void testRefreshStartTimeLetsRoundOfLaterArmRun() throws Exception {
+        // The breaker re-arms twice the timeout after the sequence opened. A round that the owner
+        // runs after a refresh measures the timeout from the arm and runs every task; one that it
+        // runs without a refresh measures it from the open and times out before any task runs.
+        final long start = 1_000_000;
+        final long timeout = 60_000;
+        circuitBreakerConfiguration = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+            @Override
+            public @NotNull MillisecondClock getClock() {
+                return () -> testMicrosClock.getTicks() / 1_000;
+            }
+
+            @Override
+            public long getQueryTimeout() {
+                return timeout;
+            }
+        };
+        assertMemoryLeak(() -> {
+            try (
+                    NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, circuitBreakerConfiguration);
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)
+                            .with(AllowAllSecurityContext.INSTANCE, null, null, -1, breaker);
+                    UnorderedPageFrameSequence<RoundAtom> sequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new RoundAtom(configuration, 1),
+                            FAILING_FRAME_REDUCER,
+                            1
+                    )
+            ) {
+                for (boolean isRefreshed : new boolean[]{true, false}) {
+                    setCurrentMicros(start * 1_000);
+                    breaker.resetTimer();
+                    sequence.ofRounds(context);
+                    try {
+                        Assert.assertEquals(start, sequence.getStartTime());
+                        setCurrentMicros((start + 2 * timeout) * 1_000);
+                        breaker.resetTimer();
+                        final RoundReducer reducer = new RoundReducer(3);
+                        if (isRefreshed) {
+                            sequence.refreshStartTime();
+                            Assert.assertEquals(start + 2 * timeout, sequence.getStartTime());
+                            runRound(sequence, reducer, 3, false);
+                            assertEveryTaskRanOnce(reducer, 3);
+                            Assert.assertTrue(sequence.isActive());
+                        } else {
+                            final CairoException error = Assert.assertThrows(
+                                    CairoException.class,
+                                    () -> runRound(sequence, reducer, 3, false)
+                            );
+                            Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, error.getInterruptionReason());
+                            TestUtils.assertEquals("timeout, query aborted", error.getFlyweightMessage());
+                            Assert.assertEquals(0, reducer.total.get());
+                        }
+                    } finally {
+                        sequence.reset();
+                    }
+                }
             }
         });
     }

@@ -49,6 +49,10 @@ abstract class AbstractPageFrameSequence {
     private final FiberEventWaitQueue progressWaitQueue =
             new FiberEventWaitQueue(FiberWaitCoordinator.REASON_PROGRESS);
     private FiberDispatchContext dispatchContext;
+    // The time, in milliseconds, that the tasks measure the query timeout from: when the owner bound
+    // the sequence, or a later arm of the query's circuit breaker that the owner followed, see
+    // refreshStartTime(). Volatile: the owner may move it while tasks that it published run.
+    private volatile long startTime;
 
     public CairoException buildInterruptionException() {
         final int reason = getCancelReason();
@@ -86,11 +90,36 @@ abstract class AbstractPageFrameSequence {
         return progressVersion.get();
     }
 
+    /**
+     * Returns the time, in milliseconds, that the sequence's tasks measure the query timeout from:
+     * when the owner bound the sequence, or a later arm of the query's circuit breaker that the
+     * owner followed; see {@link #refreshStartTime()}.
+     */
+    public long getStartTime() {
+        return startTime;
+    }
+
     public boolean isActive() {
         return cancelReason.get() == CANCEL_REASON_UNSET;
     }
 
     public abstract boolean isUninterruptible();
+
+    /**
+     * Moves the time that the sequence's tasks measure the query timeout from up to when the
+     * query's circuit breaker last armed its timer, if that is later. A PostgreSQL portal re-arms
+     * the breaker at each Execute that resumes it, and a cursor may first publish or check the
+     * sequence's tasks in any such Execute, so the owner calls this at the start of every call that
+     * publishes tasks or checks the start: the client's time between Execute messages then does not
+     * count, as it does not for a serial cursor, which checks the breaker's own timer. Only the
+     * owner calls it; the reducers read the start.
+     */
+    public void refreshStartTime() {
+        final long timerStart = getCircuitBreaker().getTimerStart();
+        if (timerStart > startTime) {
+            startTime = timerStart;
+        }
+    }
 
     private static boolean isCancelReasonTransitionAllowed(int current, int next) {
         return current == CANCEL_REASON_UNSET
@@ -268,6 +297,10 @@ abstract class AbstractPageFrameSequence {
         dispatchContext = Fiber.captureParallelDispatchContext();
         cancellationSignal.reopen();
         cancelReason.set(CANCEL_REASON_UNSET);
+    }
+
+    void setStartTime(long startTime) {
+        this.startTime = startTime;
     }
 
     void signalProgress() {

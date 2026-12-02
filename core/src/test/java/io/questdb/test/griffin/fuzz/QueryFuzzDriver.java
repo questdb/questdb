@@ -147,10 +147,12 @@ public final class QueryFuzzDriver {
     }
 
     /**
-     * Runs the campaign and returns its runner, whose counters tell what the run met.
+     * Runs the campaign and returns its runner, whose counters tell what the run met. The runner
+     * setup runs once, on the runner, before the first query.
      */
     public static QueryRunner run(CairoEngine engine, SqlExecutionContext sqlExecutionContext, FuzzConfig config, Rnd rnd,
-                                  ObjList<FuzzTable> tables, String queryWorkerNamePrefix, Phase phase, Consumer<Rnd> querySetup) throws Exception {
+                                  ObjList<FuzzTable> tables, String queryWorkerNamePrefix, Phase phase, Consumer<Rnd> querySetup,
+                                  Consumer<QueryRunner> runnerSetup) throws Exception {
         for (int i = 0; i < tables.size(); i++) {
             logSchema(tables.getQuick(i), config.getTableRows(i));
             if (tables.getQuick(i).getShadow() != null) {
@@ -171,6 +173,7 @@ public final class QueryFuzzDriver {
                 tables,
                 queryWorkerNamePrefix
         );
+        runnerSetup.accept(runner);
         // Snapshot the parallel-execution flags so the per-query serial
         // override can restore them. Snapshotting once outside the loop also
         // preserves any global override the user passed via system properties.
@@ -440,7 +443,14 @@ public final class QueryFuzzDriver {
                 .$(runner.getParallelJoinStepperCopySwappedStackedRuns()).$(" of them stacked), ")
                 .$(runner.getParallelJoinStepperSwitchRuns()).$(" of them defined after the compile (")
                 .$(runner.getParallelJoinStepperSwitchSwappedRuns()).$(" swapped, ")
-                .$(runner.getParallelJoinStepperFirstPassSwitchRuns()).$(" switched within the first pass)")
+                .$(runner.getParallelJoinStepperFirstPassSwitchRuns()).$(" switched within the first pass); ")
+                .$(runner.getParallelJoinTimerRearmChecks()).$(" reads paused past the query timeout (")
+                .$(runner.getParallelJoinTimerRearmFrames()).$(" dispatched frames after the pause, ")
+                .$(runner.getParallelJoinTimerRearmContinued()).$(" continued a frame, ")
+                .$(runner.getParallelJoinTimerRearmRounds()).$(" ran a build's round, ")
+                .$(runner.getParallelJoinTimerRearmFusedBuilds()).$(" built a fused GROUP BY; ")
+                .$(runner.getParallelJoinTimerRearmCrossJoinSlaves()).$(" as a CROSS JOIN slave, ")
+                .$(runner.getParallelJoinTimerRearmIntersectSides()).$(" as INTERSECT side A)")
                 .$();
         LOG.info().$("fuzz parallel join storage: ").$(runner.getParallelJoinOverColumnTopKeys()).$(" executions over a column top join key, ")
                 .$(runner.getParallelJoinOverParquetColumnTops()).$(" over column tops in Parquet tables, ")

@@ -28,20 +28,25 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -520,6 +525,81 @@ public class AsyncHashJoinPerformancePropertiesTest extends AbstractCairoTest {
                     // The native var-size payload, which the readers read through the address table.
                     "SELECT t.v, dv.str, dv.vc, dv.bin, dv.arr FROM t LEFT JOIN dv ON t.k = dv.k"
             );
+        });
+    }
+
+    @Test
+    public void testNoHeapAllocationPerRowWithRearmedBreaker() throws Exception {
+        // A PostgreSQL portal re-arms the query's breaker at each Execute, and the consumer moves the
+        // probe's start up to the arm before it dispatches a frame or runs a chunk. The breaker
+        // re-arms every 1,000 rows, a millisecond later each time, and the refreshes, which move the
+        // start, allocate nothing either.
+        final AtomicLong clockOffset = new AtomicLong();
+        final SqlExecutionCircuitBreakerConfiguration breakerConfiguration = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+            @Override
+            public @NotNull MillisecondClock getClock() {
+                return () -> testMicrosClock.getTicks() / 1_000 + clockOffset.get();
+            }
+
+            @Override
+            public long getQueryTimeout() {
+                return 60_000;
+            }
+        };
+        assertMemoryLeak(() -> {
+            createTables();
+            sqlExecutionContext.changePageFrameSizes(1_000, 1_000);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 4);
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            try (NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, breakerConfiguration)) {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                for (String sql : new String[]{
+                        // Unique matches, frame after frame.
+                        "SELECT t.k, t.v, u.w FROM t LEFT JOIN u ON t.k = u.k",
+                        // The continuations that the cap of one tuple per task leaves to the consumer.
+                        "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w > t.v % 100",
+                }) {
+                    try (
+                            RecordCursorFactory factory = select(sql);
+                            TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope()
+                    ) {
+                        final AsyncHashJoinRecordCursorFactory join = find(factory);
+                        Assert.assertNotNull(sql, join);
+                        final RecordMetadata metadata = factory.getMetadata();
+                        long minAllocated = Long.MAX_VALUE;
+                        long rows = 0;
+                        for (int attempt = 0; attempt < 12 && minAllocated > 0; attempt++) {
+                            breaker.resetTimer();
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(sql, cursor.hasNext());
+                                final Record record = cursor.getRecord();
+                                long checksum = readRow(record, metadata);
+                                final long openStart = join.getProbeStartTime();
+                                final long before = scope.getBean().getCurrentThreadAllocatedBytes();
+                                long count = 1;
+                                while (cursor.hasNext()) {
+                                    if (++count % 1_000 == 0) {
+                                        clockOffset.incrementAndGet();
+                                        breaker.resetTimer();
+                                    }
+                                    checksum += readRow(record, metadata);
+                                }
+                                final long allocated = scope.getBean().getCurrentThreadAllocatedBytes() - before;
+                                Assert.assertTrue(checksum != 0);
+                                // The start followed the arms.
+                                Assert.assertTrue(sql, join.getProbeStartTime() > openStart);
+                                rows = count;
+                                minAllocated = Math.min(minAllocated, allocated);
+                            }
+                        }
+                        Assert.assertTrue(sql + ": " + rows, rows > 10_000);
+                        Assert.assertEquals(sql, 0, minAllocated);
+                    }
+                }
+            } finally {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+            }
         });
     }
 

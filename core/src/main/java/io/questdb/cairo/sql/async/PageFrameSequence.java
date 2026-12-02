@@ -166,7 +166,6 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // so once the owner sees the lane free, a task still staged is the owner's: it publishes the task, reduces it itself
     // when it may not publish, or ends it without reducing it when it stops, see ownedStagedTask().
     private int[] stagedTasks = new int[0];
-    private long startTime;
     // Number of tasks (row-group runs) to dispatch; the unit of the dispatch/collect protocol.
     private int taskCount;
     private boolean uninterruptible;
@@ -550,10 +549,6 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     @TestOnly
     public int getStagedTask(int lane) {
         return Unsafe.arrayGetVolatile(stagedTasks, lane);
-    }
-
-    public long getStartTime() {
-        return startTime;
     }
 
     public SymbolTableSource getSymbolTableSource() {
@@ -1500,7 +1495,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         this.frameCursor = frameCursor;
         sqlExecutionContext = executionContext;
         this.memoryTracker = memoryTracker;
-        this.startTime = startTime;
+        setStartTime(startTime);
         uninterruptible = executionContext.isUninterruptible();
 
         final Rnd rnd = executionContext.getAsyncRandom();

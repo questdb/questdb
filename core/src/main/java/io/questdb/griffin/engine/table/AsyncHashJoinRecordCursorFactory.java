@@ -320,6 +320,16 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
     }
 
     /**
+     * The time, in milliseconds, that the probe tasks of the last execution measure the query timeout
+     * from: when its cursor opened, or a later arm of the query's circuit breaker that the cursor
+     * followed; see {@link PageFrameSequence#getStartTime()}.
+     */
+    @TestOnly
+    public long getProbeStartTime() {
+        return frameSequence.getStartTime();
+    }
+
+    /**
      * The probe frames whose tasks finished since the last execution's cursor opened or went back to
      * the top, on a worker, stolen by the owner or reduced locally.
      */

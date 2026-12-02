@@ -108,7 +108,6 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private MemoryTracker memoryTracker;
     private int queuedCount;
     private SqlExecutionContext sqlExecutionContext;
-    private long startTime;
     private SqlExecutionCircuitBreakerWrapper workStealCircuitBreaker;
 
     public UnorderedPageFrameSequence(
@@ -456,10 +455,6 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         return roundReducer != null ? roundReducer : reducer;
     }
 
-    public long getStartTime() {
-        return startTime;
-    }
-
     /**
      * Returns the frames' symbol tables, or null for a sequence bound with {@link #ofRounds}, which
      * has no frames.
@@ -496,7 +491,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         assert !isRoundsOnly : "a sequence bound by ofRounds() binds to frames only after reset()";
         sqlExecutionContext = executionContext;
         memoryTracker = executionContext.getMemoryTracker();
-        startTime = clock.getTicks();
+        setStartTime(clock.getTicks());
         isUninterruptible = executionContext.isUninterruptible();
 
         if (localRecord == null) {
@@ -542,7 +537,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         assert frameCursor == null && frameCount == 0 : "a sequence bound to frames runs rounds only after reset()";
         sqlExecutionContext = executionContext;
         memoryTracker = executionContext.getMemoryTracker();
-        startTime = clock.getTicks();
+        setStartTime(clock.getTicks());
         isUninterruptible = executionContext.isUninterruptible();
         if (localRecord == null) {
             localRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);

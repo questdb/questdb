@@ -32,6 +32,8 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -41,6 +43,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTable;
@@ -50,8 +53,10 @@ import io.questdb.cairo.sql.async.AdaptiveWorkStealingStrategy;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.log.Log;
@@ -61,6 +66,7 @@ import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -380,6 +386,116 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRefreshStartTimeFollowsLaterArmsOnly() throws Exception {
+        // The start that the tasks measure the timeout from moves up to the breaker's latest arm,
+        // never back, and stays while no timer runs.
+        final long start = 1_000_000;
+        setCurrentMicros(start * 1_000);
+        circuitBreakerConfiguration = newTestClockBreakerConfiguration();
+        assertMemoryLeak(() -> {
+            createAheadFramesTable(engine, sqlExecutionContext);
+            try (
+                    NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, circuitBreakerConfiguration);
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)
+                            .with(AllowAllSecurityContext.INSTANCE, null, null, -1, breaker);
+                    RecordCursorFactory factory = select("f");
+                    PageFrameSequence<StatefulAtom> sequence = newAheadFrameSequence(engine, new AtomicInteger())
+            ) {
+                breaker.resetTimer();
+                sequence.of(factory, context, new SCSequence(), ORDER_ASC);
+                try {
+                    Assert.assertEquals(start, sequence.getStartTime());
+                    setCurrentMicros((start + 10) * 1_000);
+                    breaker.resetTimer();
+                    sequence.refreshStartTime();
+                    Assert.assertEquals(start + 10, sequence.getStartTime());
+                    // The arm, not the time of the refresh.
+                    setCurrentMicros((start + 50) * 1_000);
+                    sequence.refreshStartTime();
+                    Assert.assertEquals(start + 10, sequence.getStartTime());
+                    setCurrentMicros((start - 5) * 1_000);
+                    breaker.resetTimer();
+                    sequence.refreshStartTime();
+                    Assert.assertEquals(start + 10, sequence.getStartTime());
+                    setCurrentMicros((start + 100) * 1_000);
+                    breaker.unsetTimer();
+                    sequence.refreshStartTime();
+                    Assert.assertEquals(start + 10, sequence.getStartTime());
+                    breaker.resetTimer();
+                    breaker.cancel();
+                    sequence.refreshStartTime();
+                    Assert.assertEquals(start + 10, sequence.getStartTime());
+                } finally {
+                    sequence.await();
+                    sequence.reset();
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testRefreshStartTimeLetsTaskOfLaterArmReduce() throws Exception {
+        // The breaker re-arms twice the timeout after the sequence opened. A frame that the owner
+        // reduces after a refresh measures the timeout from the arm and runs; one that it reduces
+        // without a refresh measures it from the open and times the sequence out.
+        final long start = 1_000_000;
+        final long timeout = 60_000;
+        circuitBreakerConfiguration = newTestClockBreakerConfiguration();
+        assertMemoryLeak(() -> {
+            createAheadFramesTable(engine, sqlExecutionContext);
+            final AtomicInteger ownerRuns = new AtomicInteger();
+            try (
+                    NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, circuitBreakerConfiguration);
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)
+                            .with(AllowAllSecurityContext.INSTANCE, null, null, -1, breaker);
+                    RecordCursorFactory factory = select("f");
+                    PageFrameSequence<StatefulAtom> sequence = newAheadFrameSequence(engine, ownerRuns);
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)
+            ) {
+                context.changePageFrameSizes(AHEAD_FRAME_ROWS, AHEAD_FRAME_ROWS);
+                Assert.assertEquals(timeout, breaker.getTimeout());
+                for (boolean isRefreshed : new boolean[]{true, false}) {
+                    ownerRuns.set(0);
+                    setCurrentMicros(start * 1_000);
+                    breaker.resetTimer();
+                    sequence.of(factory, context, new SCSequence(), ORDER_ASC);
+                    try {
+                        sequence.prepareForDispatch();
+                        setCurrentMicros((start + 2 * timeout) * 1_000);
+                        breaker.resetTimer();
+                        if (isRefreshed) {
+                            sequence.refreshStartTime();
+                            Assert.assertEquals(start + 2 * timeout, sequence.getStartTime());
+                            sequence.collect(nextFrame(sequence, 1, record, 0), false);
+                            Assert.assertTrue(sequence.isActive());
+                            Assert.assertEquals(1, ownerRuns.get());
+                        } else {
+                            Assert.assertEquals(start, sequence.getStartTime());
+                            long cursor;
+                            while ((cursor = sequence.next(1, false)) == -1) {
+                                Os.pause();
+                            }
+                            Assert.assertTrue(cursor > -1);
+                            sequence.collect(cursor, false);
+                            Assert.assertFalse(sequence.isActive());
+                            Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, sequence.getCancelReason());
+                            TestUtils.assertEquals("timeout, query aborted", sequence.buildInterruptionException().getFlyweightMessage());
+                            Assert.assertEquals(0, ownerRuns.get());
+                        }
+                    } finally {
+                        sequence.await();
+                        sequence.reset();
+                    }
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
     public void testOwnerConsultsStrategyBeforeStealingOwnFrame() throws Exception {
         // No worker pool consumes the reduce queue, so the owner publishes each frame and then
         // steals it back in the gang-steal loop of dispatch. A strategy that gates the owner on a
@@ -448,6 +564,22 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
             Assert.assertEquals((long) frameIndex * AHEAD_FRAME_ROWS + r + 1, record.getLong(0));
         }
         return cursor;
+    }
+
+    // A breaker configuration of the server's default query timeout, on the Cairo clock that the
+    // test sets, which the frame sequences take their open time from.
+    private static SqlExecutionCircuitBreakerConfiguration newTestClockBreakerConfiguration() {
+        return new DefaultSqlExecutionCircuitBreakerConfiguration() {
+            @Override
+            public @NotNull MillisecondClock getClock() {
+                return () -> testMicrosClock.getTicks() / 1_000;
+            }
+
+            @Override
+            public long getQueryTimeout() {
+                return 60_000;
+            }
+        };
     }
 
     private static int count(CharSequence text, String term) {

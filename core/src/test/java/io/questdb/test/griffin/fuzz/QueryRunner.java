@@ -33,11 +33,13 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.griffin.FunctionParser;
@@ -84,6 +86,7 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -363,6 +366,21 @@ public class QueryRunner {
     // Executions of the parallel hash join, on any axis, whose window ended narrower than it was when
     // the cursor returned its first row.
     private int parallelJoinNarrowedWindowRuns;
+    // Reads that checkParallelJoinTimerRearm paused past the query timeout, in all, and those that
+    // continued a frame, ran a probe frame's task, ran a build's round and built a fused GROUP BY
+    // after the pause; then the reads of the query as the slave of a CROSS JOIN and as side A of an
+    // INTERSECT.
+    private int parallelJoinTimerRearmChecks;
+    private int parallelJoinTimerRearmContinued;
+    private int parallelJoinTimerRearmCrossJoinSlaves;
+    private int parallelJoinTimerRearmFrames;
+    private int parallelJoinTimerRearmFusedBuilds;
+    private int parallelJoinTimerRearmIntersectSides;
+    private int parallelJoinTimerRearmRounds;
+    // The breaker that checkParallelJoinTimerRearm reads under, and the offset of its clock over the
+    // Cairo clock, which the pause moves; null without the pass, see enableTimerRearmPass().
+    private NetworkSqlExecutionCircuitBreaker timerRearmBreaker;
+    private AtomicLong timerRearmClockOffset;
     // Factories of a parallel hash join that checkParallelJoinReexecution executed again, in all,
     // and those whose second execution closed with rows unread.
     private int parallelJoinReexecutionAbandoned;
@@ -414,6 +432,8 @@ public class QueryRunner {
     private final StringSink rowsG = new StringSink();
     private final StringSink rowsH = new StringSink();
     private final StringSink rowsI = new StringSink();
+    // The rows of a query that checkParallelJoinTimerRearm wraps, read without a pause.
+    private final StringSink rowsTimerRearmWrapped = new StringSink();
     // Scratch sink for the toTop() re-iteration pass; compared against the
     // first pass to confirm the cursor reproduces its result set on rewind.
     private final StringSink rowsToTop = new StringSink();
@@ -520,6 +540,22 @@ public class QueryRunner {
             primaryHasAnyParquet = false;
             shadowHasAnyParquet = false;
         }
+    }
+
+    /**
+     * Reads each query whose only parallel operators are the parallel hash join and the fused GROUP BY
+     * over a hash join once more as a PostgreSQL portal whose client pauses past the query timeout
+     * between two batches, see {@link #checkParallelJoinTimerRearm}. The pass reads under a breaker of
+     * the given configuration, whose clock is the Cairo clock plus the given offset, which the pause
+     * moves. The run's query workers and the frame sequences' work-stealing breakers must take the same
+     * configuration, so that the run sets it before it builds its query pool, and no other owner may
+     * read under that clock while the pass runs. The run must have a query pool, whose tasks in flight
+     * the pass waits for before it pauses.
+     */
+    public void enableTimerRearmPass(AtomicLong clockOffset, SqlExecutionCircuitBreakerConfiguration configuration) {
+        assert cancelContext != null : "the pass swaps the breaker of a SqlExecutionContextImpl";
+        timerRearmClockOffset = clockOffset;
+        timerRearmBreaker = new NetworkSqlExecutionCircuitBreaker(engine, configuration);
     }
 
     /**
@@ -851,6 +887,61 @@ public class QueryRunner {
      */
     public int getParallelJoinStepperSwitchSwappedRuns() {
         return parallelJoinStepperSwitchSwappedRuns;
+    }
+
+    /**
+     * Reads that {@link #checkParallelJoinTimerRearm} paused past the query timeout.
+     */
+    public int getParallelJoinTimerRearmChecks() {
+        return parallelJoinTimerRearmChecks;
+    }
+
+    /**
+     * Of {@link #getParallelJoinTimerRearmChecks()}, the reads whose parallel hash join continued a
+     * frame after the pause.
+     */
+    public int getParallelJoinTimerRearmContinued() {
+        return parallelJoinTimerRearmContinued;
+    }
+
+    /**
+     * Reads paused past the query timeout of a query as the slave of a CROSS JOIN, which reads it
+     * again from the top for each master row.
+     */
+    public int getParallelJoinTimerRearmCrossJoinSlaves() {
+        return parallelJoinTimerRearmCrossJoinSlaves;
+    }
+
+    /**
+     * Of {@link #getParallelJoinTimerRearmChecks()}, the reads whose parallel hash join dispatched
+     * probe frames after the pause.
+     */
+    public int getParallelJoinTimerRearmFrames() {
+        return parallelJoinTimerRearmFrames;
+    }
+
+    /**
+     * Of {@link #getParallelJoinTimerRearmChecks()}, the reads whose fused GROUP BY over a hash join
+     * built its result after the pause, as a later UNION ALL branch does.
+     */
+    public int getParallelJoinTimerRearmFusedBuilds() {
+        return parallelJoinTimerRearmFusedBuilds;
+    }
+
+    /**
+     * Reads paused past the query timeout of a query as side A of an INTERSECT, which streams it
+     * after it hashed side B.
+     */
+    public int getParallelJoinTimerRearmIntersectSides() {
+        return parallelJoinTimerRearmIntersectSides;
+    }
+
+    /**
+     * Of {@link #getParallelJoinTimerRearmChecks()}, the reads whose parallel hash join ran a round of
+     * its builds after the pause, as a join that its parent reads first in a later Execute does.
+     */
+    public int getParallelJoinTimerRearmRounds() {
+        return parallelJoinTimerRearmRounds;
     }
 
     /**
@@ -1824,6 +1915,25 @@ public class QueryRunner {
     }
 
     /**
+     * True for a plan with a parallel hash join or a fused GROUP BY over a hash join and no other
+     * parallel operator: every operator that names its workers is one of the two, whose tasks follow
+     * the breaker's re-arms, see {@link #checkParallelJoinTimerRearm}. The plan sink keeps its lines
+     * in one text, so the check reads what precedes each worker count.
+     */
+    static boolean isTimerRearmPlan(CharSequence plan) {
+        final String text = plan.toString();
+        final String workers = " workers: ";
+        boolean hasOperator = false;
+        for (int i = text.indexOf(workers); i > -1; i = text.indexOf(workers, i + 1)) {
+            if (!text.startsWith("Hash Join", i - "Hash Join".length()) && !text.startsWith("Hash Join Group By", i - "Hash Join Group By".length())) {
+                return false;
+            }
+            hasOperator = true;
+        }
+        return hasOperator;
+    }
+
+    /**
      * The most joins that a parallel hash join of a rendered plan stacks, from the {@code stages}
      * attribute that only that operator prints, or 0 when the plan runs none.
      */
@@ -2497,6 +2607,212 @@ public class QueryRunner {
                 parallelJoinPartialReadHeadContinued++;
             }
         }
+    }
+
+    /**
+     * Runs the query once more as a PostgreSQL portal whose client pauses past the query timeout
+     * between two batches, see {@link #enableTimerRearmPass}: the cursor opens under the pass's
+     * breaker, armed as the first Execute arms it, and returns k rows, which the SQL text picks, from
+     * none to every row. Then the tasks in flight end, the breaker's clock moves by twice the timeout
+     * and the breaker re-arms, as the next Execute does, and the cursor returns the rest. The parallel
+     * hash join and the fused GROUP BY over a hash join measure their tasks' timeout from the latest
+     * arm, as the serial operators do, so the read returns the first pass's rows, in order, or as many
+     * of them when the query is not deterministic. A fused GROUP BY returns its groups in an order, and
+     * its floating-point sums with rounding, that may differ between executions, so the read of a
+     * plan with one returns the first pass's rows as a multiset, the floating-point columns within
+     * their tolerance. One in four deterministic queries without a fused GROUP BY also runs as the
+     * slave of a CROSS JOIN, which reads it again from the top for each master row, and one in four as
+     * side A of an INTERSECT, which streams it once it hashed side B: each read with the pause
+     * returns the rows of the same read without it, which runs first. A plan with another parallel
+     * operator never gets here, see {@link #isTimerRearmPlan}: its tasks measure the timeout from
+     * when its cursor opened, and a pause while it still dispatches times it out, at the PR's base
+     * too. The clock goes back once a read closes, so that the frame sequences, which take their open
+     * time from the Cairo clock, and the breaker agree again. A violation is a real bug and throws
+     * {@link CursorCheckException}; a per-row runtime error that the first pass did not raise is
+     * tolerated, as the other cursor checks tolerate it.
+     */
+    private void checkParallelJoinTimerRearm(
+            String sql,
+            RecordCursorFactory factory,
+            StringSink firstPass,
+            int firstRowsRead,
+            boolean deterministic,
+            boolean hasFusedHashJoin,
+            boolean[] fpColumnMask
+    ) {
+        final long hash = sql.hashCode() & 0x7fff_ffffL;
+        final int pauseAfter = (int) ((hash * 13 + 3) % (firstRowsRead + 1));
+        rowsToTop.clear();
+        final int rowsRead = readWithTimerRearm(sql, factory, pauseAfter, rowsToTop, true);
+        final boolean isSame;
+        if (!deterministic) {
+            isSame = rowsRead == firstRowsRead;
+        } else if (hasFusedHashJoin) {
+            isSame = rowsetEqualsWithFpTolerance(firstPass, rowsToTop, fpColumnMask);
+        } else {
+            isSame = Chars.equals(firstPass, rowsToTop);
+        }
+        if (!isSame) {
+            throw new CursorCheckException(cursorFailureMessage(
+                    "a read paused past the query timeout after row " + pauseAfter + " differs from the first pass"
+                            + (hasFusedHashJoin ? ", as a multiset" : ", in order"),
+                    sql, firstPass, firstRowsRead, rowsToTop, rowsRead), null);
+        }
+        parallelJoinTimerRearmChecks++;
+        if (deterministic && !hasFusedHashJoin && hash % 4 == 0) {
+            if (checkWrappedTimerRearm(sql, "SELECT * FROM long_sequence(2) CROSS JOIN (" + sql + ')', pauseAfter)) {
+                parallelJoinTimerRearmCrossJoinSlaves++;
+            }
+        } else if (deterministic && !hasFusedHashJoin && hash % 4 == 1) {
+            if (checkWrappedTimerRearm(sql, "SELECT * FROM (" + sql + ") INTERSECT SELECT * FROM (" + sql + ')', pauseAfter)) {
+                parallelJoinTimerRearmIntersectSides++;
+            }
+        }
+    }
+
+    // Reads the query that wraps the generated one without a pause, then with one after the given
+    // row, and compares the two reads, in order. Returns false, and reads nothing, when the wrapped
+    // query does not compile, or when its plan has a parallel operator that does not follow the
+    // breaker's re-arms; and when its read without a pause fails, which the comparisons of the
+    // generated query cover.
+    private boolean checkWrappedTimerRearm(String sql, String wrapped, int pauseAfter) {
+        try (RecordCursorFactory factory = engine.select(wrapped, executionContext)) {
+            planSink.of(factory, executionContext);
+            if (!isTimerRearmPlan(planSink.getSink())) {
+                return false;
+            }
+            rowsTimerRearmWrapped.clear();
+            final int expectedRows;
+            try (RecordCursor cursor = factory.getCursor(executionContext)) {
+                final RecordMetadata metadata = factory.getMetadata();
+                expectedRows = materialize(cursor, metadata, metadata.getColumnCount(), rowsTimerRearmWrapped);
+            } catch (Exception e) {
+                return false;
+            }
+            rowsToTop.clear();
+            final int rowsRead = readWithTimerRearm(wrapped, factory, pauseAfter, rowsToTop, false);
+            if (!Chars.equals(rowsTimerRearmWrapped, rowsToTop)) {
+                throw new CursorCheckException(cursorFailureMessage(
+                        "a read paused past the query timeout after row " + pauseAfter + " differs from the same read without the pause, in order: " + wrapped,
+                        sql, rowsTimerRearmWrapped, expectedRows, rowsToTop, rowsRead), null);
+            }
+            return true;
+        } catch (SqlException e) {
+            return false;
+        }
+    }
+
+    // Reads every row of the factory's cursor under the pass's breaker, with the client's pause after
+    // the given row, none being before the first. Counts what the paused execution ran after the pause
+    // when asked. Leaves the clock and the context's breaker as they were.
+    private int readWithTimerRearm(String sql, RecordCursorFactory factory, int pauseAfter, StringSink rows, boolean isCounted) {
+        final ObjList<AsyncHashJoinRecordCursorFactory> joins = isCounted
+                ? ParallelHashJoinTestUtils.findAll(factory, executionContext)
+                : new ObjList<>();
+        final ObjList<AsyncHashJoinGroupByRecordCursorFactory> fusedFactories = new ObjList<>();
+        if (isCounted) {
+            for (RecordCursorFactory current = factory; current != null; current = current.getBaseFactory()) {
+                if (current instanceof AsyncHashJoinGroupByRecordCursorFactory fused) {
+                    fusedFactories.add(fused);
+                }
+            }
+            final ObjList<AsyncHashJoinGroupByRecordCursorFactory> nested = ParallelHashJoinTestUtils.findAll(factory, executionContext, AsyncHashJoinGroupByRecordCursorFactory.class);
+            for (int i = 0, n = nested.size(); i < n; i++) {
+                if (fusedFactories.indexOf(nested.getQuick(i)) < 0) {
+                    fusedFactories.add(nested.getQuick(i));
+                }
+            }
+        }
+        final SqlExecutionCircuitBreaker contextBreaker = executionContext.getCircuitBreaker();
+        final RecordMetadata metadata = factory.getMetadata();
+        final int columnCount = metadata.getColumnCount();
+        final long[] beforePause = new long[3];
+        boolean isFusedBuiltBeforePause = true;
+        int rowsRead = 0;
+        timerRearmBreaker.resetTimer();
+        cancelContext.with(timerRearmBreaker);
+        try (RecordCursor cursor = factory.getCursor(executionContext)) {
+            final Record record = cursor.getRecord();
+            final StringSink cell = new StringSink();
+            boolean isPaused = false;
+            while (true) {
+                if (rowsRead == pauseAfter && !isPaused) {
+                    isPaused = true;
+                    countTimerRearmWork(joins, beforePause);
+                    isFusedBuiltBeforePause = isEveryFusedBuilt(fusedFactories);
+                    // The client's pause: once no task of the read runs, the clock moves past the
+                    // timeout, and the next Execute re-arms the breaker.
+                    executionContext.awaitPageFrameSequences();
+                    timerRearmClockOffset.addAndGet(2 * timerRearmBreaker.getTimeout());
+                    timerRearmBreaker.resetTimer();
+                }
+                if (!cursor.hasNext()) {
+                    break;
+                }
+                if (rowsRead == MAX_MATERIALIZED_ROWS) {
+                    throw new ResultTooLargeException();
+                }
+                for (int i = 0; i < columnCount; i++) {
+                    cell.clear();
+                    CursorPrinter.printColumn(record, metadata, i, cell, false);
+                    appendCell(rows, cell);
+                    rows.put('\t');
+                }
+                rows.put('\n');
+                rowsRead++;
+            }
+            if (isCounted && isPaused) {
+                final long[] afterPause = new long[3];
+                countTimerRearmWork(joins, afterPause);
+                if (afterPause[0] > beforePause[0]) {
+                    parallelJoinTimerRearmFrames++;
+                }
+                if (afterPause[1] > beforePause[1]) {
+                    parallelJoinTimerRearmContinued++;
+                }
+                if (afterPause[2] > beforePause[2]) {
+                    parallelJoinTimerRearmRounds++;
+                }
+                if (!isFusedBuiltBeforePause && fusedFactories.size() > 0 && isEveryFusedBuilt(fusedFactories)) {
+                    parallelJoinTimerRearmFusedBuilds++;
+                }
+            }
+        } catch (CursorCheckException e) {
+            throw e;
+        } catch (Exception e) {
+            if (isPerRowRuntimeError(e)) {
+                throw new CursorCheckException("a read paused past the query timeout after row " + pauseAfter + " surfaced " + e.getClass().getSimpleName()
+                        + " absent on the first pass (parallel-filter LIMIT non-determinism)", e, true);
+            }
+            throw new CursorCheckException("a read paused past the query timeout after row " + pauseAfter + " threw after a clean first pass:\n  sql: " + sql, e);
+        } finally {
+            timerRearmClockOffset.set(0);
+            cancelContext.with(contextBreaker);
+        }
+        return rowsRead;
+    }
+
+    // What the open executions of the joins ran so far: probe frames dispatched, frames continued,
+    // and rounds of their builds, concurrent ones included, in that order.
+    private static void countTimerRearmWork(ObjList<AsyncHashJoinRecordCursorFactory> joins, long[] counts) {
+        for (int i = 0, n = joins.size(); i < n; i++) {
+            final AsyncHashJoinRecordCursorFactory join = joins.getQuick(i);
+            counts[0] += join.getDispatchedFrameCount();
+            counts[1] += join.getAtom().getContinuationCount();
+            counts[2] += join.getBuildRoundAtom().getConcurrentBuildRoundCount();
+            for (int k = 0, m = join.getSpec().getStageCount(); k < m; k++) {
+                counts[2] += join.getAtom().getStage(k).getRoundCount();
+            }
+        }
+    }
+
+    private static boolean isEveryFusedBuilt(ObjList<AsyncHashJoinGroupByRecordCursorFactory> fusedFactories) {
+        for (int i = 0, n = fusedFactories.size(); i < n; i++) {
+            if (fusedFactories.getQuick(i).getAtom().getFrozenBuild() == null) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private AssertionError divergence(String diffName, Outcome a, Outcome b,
@@ -3288,6 +3604,11 @@ public class QueryRunner {
             // also runs again, as a cached query does, once everything they counted is read.
             if (verifyCursor && compiledJoin != null) {
                 checkParallelJoinReexecution(sql, factory, rows, rowsRead, deterministic, firstReadRows);
+            }
+            // A plan whose parallel operators follow the breaker's re-arms also runs again as a
+            // PostgreSQL portal whose client pauses past the query timeout between two batches.
+            if (verifyCursor && timerRearmBreaker != null && isTimerRearmPlan(plan)) {
+                checkParallelJoinTimerRearm(sql, factory, rows, rowsRead, deterministic, hasFusedHashJoin, fpColumnMask);
             }
             return Outcome.ok(
                     rowsRead,

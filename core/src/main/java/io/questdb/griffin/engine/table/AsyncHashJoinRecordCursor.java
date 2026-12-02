@@ -56,6 +56,13 @@ import io.questdb.std.Os;
  * task, and before it runs a chunk, the consumer checks that the execution was not cancelled, and
  * drops the frame if it was: the interruption then surfaces once the frames in flight are collected.
  * <p>
+ * The probe tasks, the builds' rounds and the consumer's checks measure the query timeout from when
+ * the cursor opened, or from a later arm of the query's circuit breaker: a PostgreSQL portal re-arms
+ * the breaker at each Execute that resumes it, and each call of the cursor that dispatches tasks or
+ * checks their start first follows the latest arm, see {@link #refreshStartTimes()}, so that the
+ * client's time between Execute messages does not count, as it does not for the serial join, which
+ * checks the breaker's own timer.
+ * <p>
  * The cursor passes every {@code next()} the execution's effective dispatch limit, the window of
  * the atom's tuple ring, which keeps frames in flight from sharing an entry; see
  * {@link HashJoinTupleRing}. Once {@code next()} handed it a frame, the cursor dispatches the frames
@@ -224,6 +231,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
      */
     @Override
     public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
+        refreshStartTimes();
         if (!isBuilt) {
             build();
         }
@@ -403,6 +411,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
 
     private void build() {
         try {
+            refreshStartTimes();
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             // The builds complete on this thread before the first probe task is published, which is
             // what publishes them to the workers.
@@ -461,6 +470,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
         if (atom.getRing().getResumePosition(frameIndex) < 0) {
             return false;
         }
+        refreshStartTimes();
         // The breaker is checked before each chunk, as the reduce jobs check it before each frame,
         // and the chunk checks it every so many pairs.
         if (!AsyncHashJoinAtom.isInterrupted(circuitBreaker, frameSequence)) {
@@ -591,6 +601,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     }
 
     private void fetchNextFrame() {
+        refreshStartTimes();
         do {
             if (frameIndex >= firstWindowEnd) {
                 // The next frame lies past the first window, whose frames the consumer collected.
@@ -763,6 +774,14 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
                 chainHeads[chainStageCount++] = head;
             }
         }
+    }
+
+    // Moves the start that the probe tasks, the builds' rounds and the consumer's checks measure the
+    // query timeout from up to the breaker's latest arm, before a call dispatches tasks or checks
+    // their start, which it may do in a later Execute than the one that opened the cursor.
+    private void refreshStartTimes() {
+        frameSequence.refreshStartTime();
+        buildRounds.refreshStartTime();
     }
 
     private void resetFrames() {

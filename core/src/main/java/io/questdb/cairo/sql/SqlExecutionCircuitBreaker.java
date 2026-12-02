@@ -217,6 +217,16 @@ public interface SqlExecutionCircuitBreaker extends ExecutionCircuitBreaker, Can
 
     long getTimeout();
 
+    /**
+     * Returns when the timer that {@link #getState()} measures the timeout from was last armed, in
+     * milliseconds of the breaker's clock, or {@link Long#MIN_VALUE} when no timer runs: before the
+     * first {@link #resetTimer()}, after {@link #unsetTimer()} or {@link #cancel()}, and for a
+     * breaker without a timeout.
+     */
+    default long getTimerStart() {
+        return Long.MIN_VALUE;
+    }
+
     boolean isThreadSafe();
 
     /**

@@ -31,6 +31,8 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -46,6 +48,7 @@ import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestListener;
@@ -56,12 +59,14 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
@@ -281,6 +286,23 @@ public class QueryFuzzTest extends AbstractCairoTest {
     private static final boolean[] SERIAL_FLAGS = new boolean[8];
     // Per-query chance, in percent, of running with parallel SQL execution disabled.
     private static final int SERIAL_PROBABILITY_PCT = 5;
+    // What the clock of the breakers of a run of one owner adds to the Cairo clock: the runner's
+    // timer re-arm pass moves it past the query timeout while a read pauses, see
+    // QueryRunner.enableTimerRearmPass().
+    private static final AtomicLong TIMER_REARM_CLOCK_OFFSET = new AtomicLong();
+    // The breakers of a run of one owner: the server's default query timeout, on the Cairo clock plus
+    // TIMER_REARM_CLOCK_OFFSET.
+    private static final SqlExecutionCircuitBreakerConfiguration TIMER_REARM_BREAKER_CONFIGURATION = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+        @Override
+        public @NotNull MillisecondClock getClock() {
+            return () -> testMicrosClock.getTicks() / 1_000 + TIMER_REARM_CLOCK_OFFSET.get();
+        }
+
+        @Override
+        public long getQueryTimeout() {
+            return 60_000;
+        }
+    };
 
     @Test
     public void testBinomialLowerTail() {
@@ -1081,6 +1103,45 @@ public class QueryFuzzTest extends AbstractCairoTest {
         );
     }
 
+    // Pins what the runner's timer re-arm pass meets: reads that a PostgreSQL client pauses past the
+    // query timeout between two batches, see QueryRunner.checkParallelJoinTimerRearm(). With frames of
+    // two rows, a cap of one tuple per task and builds in rounds, the pinned seed's parallel hash joins
+    // dispatch probe frames, continue frames and run their builds' rounds after the pause, its fused
+    // GROUP BYs build after it, and its queries run as the slave of a CROSS JOIN and as side A of an
+    // INTERSECT too; every such read returns the rows of the read without the pause.
+    @Test
+    public void testParallelJoinTimerRearmAxis() throws Exception {
+        withSystemProperties(
+                new String[][]{
+                        {FuzzConfig.QUERIES_PROP, "300"},
+                        {"questdb.fuzz.s0", "48514"},
+                        {"questdb.fuzz.s1", "630374"},
+                        {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
+                        {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
+                        {FuzzConfig.PARALLEL_JOIN_RING_PROP, "192"},
+                        {FuzzConfig.PARALLEL_JOIN_DISPATCH_PROP, "-1"},
+                        {FuzzConfig.PARALLEL_JOIN_CAP_PROP, "1"},
+                        {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
+                        {FuzzConfig.HASH_JOIN_BUILD_PROP, "parallel"},
+                },
+                () -> runQueryFuzz(runner -> {
+                    final String counts = "paused reads " + runner.getParallelJoinTimerRearmChecks()
+                            + " (frames after the pause " + runner.getParallelJoinTimerRearmFrames()
+                            + ", continued " + runner.getParallelJoinTimerRearmContinued()
+                            + ", build rounds " + runner.getParallelJoinTimerRearmRounds()
+                            + ", fused GROUP BY builds " + runner.getParallelJoinTimerRearmFusedBuilds()
+                            + ", CROSS JOIN slaves " + runner.getParallelJoinTimerRearmCrossJoinSlaves()
+                            + ", INTERSECT sides " + runner.getParallelJoinTimerRearmIntersectSides() + ")";
+                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmFrames() > 0);
+                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmContinued() > 0);
+                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmRounds() > 0);
+                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmFusedBuilds() > 0);
+                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmCrossJoinSlaves() > 0);
+                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmIntersectSides() > 0);
+                })
+        );
+    }
+
     // Pins the probe frames of the parallel hash join under its own cap of a probe frame's rows, two
     // rows, while the build scans keep the context's frames: the seed's probes have more frames than
     // the ring has entries, which the frames in flight then share, and the cursor-verify axis reads
@@ -1556,6 +1617,10 @@ public class QueryFuzzTest extends AbstractCairoTest {
             // SqlExecutionContext advertises the real pool width to the planner (the
             // default test context reports getSharedQueryWorkerCount()=1).
             final int workerCount = Integer.getInteger("questdb.fuzz.workers", 4);
+            // The query workers and the frame sequences' work-stealing breakers take the clock that
+            // the runner's timer re-arm pass moves, see runFuzz().
+            TIMER_REARM_CLOCK_OFFSET.set(0);
+            circuitBreakerConfiguration = TIMER_REARM_BREAKER_CONFIGURATION;
             // The pools' modes come from seeds of their own, which -Dfuzz.s0 and -Dfuzz.s1 replay, as
             // TestUtils.generateRandom(LOG) reads them; the log line below names both.
             final long modeS0 = Long.getLong("fuzz.s0", System.nanoTime());
@@ -1921,7 +1986,10 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
         return QueryFuzzDriver.run(engine, sqlExecutionContext, config, rnd, tables, queryWorkerNamePrefix,
                 QueryFuzzDriver.Phase.MIXED,
-                queryRnd -> setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, Boolean.toString(queryRnd.nextBoolean())));
+                queryRnd -> setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, Boolean.toString(queryRnd.nextBoolean())),
+                // The run's only owner reads every query, so the pass may move the clock that the
+                // query workers share.
+                runner -> runner.enableTimerRearmPass(TIMER_REARM_CLOCK_OFFSET, TIMER_REARM_BREAKER_CONFIGURATION));
     }
 
     @FunctionalInterface
