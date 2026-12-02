@@ -2513,7 +2513,8 @@ public class AlterTableChangeColumnTypeTest extends AbstractCairoTest {
                     bloomIndexes,
                     -1L,
                     tx.getSeqTxn(),
-                    ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET
+                    ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET,
+                    false
             );
             Assert.assertTrue("produceParquetFromNative must encode the partition", parquetLen > 0);
 

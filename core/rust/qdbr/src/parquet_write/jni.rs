@@ -791,6 +791,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
     dedup_sort_version: jlong,
     dedup_key_ids_ptr: *const jint,
     dedup_key_count: jint,
+    dedup_sort_checked: jboolean,
 ) -> jlong {
     let env = &mut env;
     let encode = || -> ParquetResult<i64> {
@@ -921,7 +922,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             .map(|i| i as i32)
             .unwrap_or(-1);
 
-        // The caller vouches that every row is in the key order of the dedup version, so every row group is.
+        // Either the caller vouches that every row is in the key order of the dedup version, so every row
+        // group is, or each row group checks its own rows.
         let dedup_sorts = if dedup_sort_version == DEDUP_SORT_VERSION_UNSET {
             Vec::new()
         } else {
@@ -930,13 +932,23 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             let mut row_lo = 0usize;
             for row_group in chunked.row_groups() {
                 let row_hi = row_lo + row_group.num_rows.max(0) as usize;
-                sorts.push(super::dedup_sort::row_group_dedup_sort(
-                    dedup_sort_version,
-                    &partition,
-                    &key_ids,
-                    row_lo,
-                    row_hi,
-                )?);
+                sorts.push(if dedup_sort_checked != 0 {
+                    super::dedup_sort::checked_row_group_dedup_sort(
+                        dedup_sort_version,
+                        &partition,
+                        &key_ids,
+                        row_lo,
+                        row_hi,
+                    )?
+                } else {
+                    super::dedup_sort::row_group_dedup_sort(
+                        dedup_sort_version,
+                        &partition,
+                        &key_ids,
+                        row_lo,
+                        row_hi,
+                    )?
+                });
                 row_lo = row_hi;
             }
             sorts
@@ -990,6 +1002,52 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             ));
             err.add_context("error in PartitionEncoder.encodePartition");
             err.into_cairo_exception().throw::<i64>(env)
+        }
+    }
+}
+
+/// Whether the rows of a partition, given as for `encodePartition`, are in the key order of a
+/// dedup version within each designated timestamp: its non-timestamp keys are the columns with
+/// the `key_count` ids at `key_ids_ptr`, in that order, see `dedup_sort::is_dedup_key_ordered`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEncoder_isDedupKeyOrdered(
+    mut env: JNIEnv,
+    _class: JClass,
+    table_name_ptr: *const u8,
+    table_name_size: jint,
+    col_count: jint,
+    col_names_ptr: *const u8,
+    col_names_len: jint,
+    col_data_ptr: *const i64,
+    col_data_len: jlong,
+    timestamp_index: jint,
+    row_count: jlong,
+    key_ids_ptr: *const jint,
+    key_count: jint,
+) -> jboolean {
+    let env = &mut env;
+    let check = || -> ParquetResult<bool> {
+        let partition = create_partition_descriptor(
+            table_name_ptr,
+            table_name_size,
+            col_count,
+            col_names_ptr,
+            col_names_len,
+            col_data_ptr,
+            col_data_len,
+            row_count,
+            timestamp_index,
+        )?;
+        let key_ids = dedup_key_ids_from(key_ids_ptr, key_count)?;
+        let rows = usize::try_from(row_count)
+            .map_err(|_| fmt_err!(InvalidLayout, "negative row count: {}", row_count))?;
+        super::dedup_sort::is_dedup_key_ordered(&[(&partition, 0, rows)], &key_ids)
+    };
+    match check() {
+        Ok(is_ordered) => is_ordered as jboolean,
+        Err(mut err) => {
+            err.add_context("error in PartitionEncoder.isDedupKeyOrdered");
+            err.into_cairo_exception().throw::<jboolean>(env)
         }
     }
 }
@@ -1623,6 +1681,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
     dedup_sort_version: jlong,
     dedup_key_ids_ptr: *const jint,
     dedup_key_count: jint,
+    dedup_sort_checked: jboolean,
 ) -> *mut PartitionFrameWriter {
     let env = &mut env;
     let create = || -> ParquetResult<PartitionFrameWriter> {
@@ -1715,6 +1774,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
             writer.set_dedup_sort(
                 dedup_sort_version,
                 dedup_key_ids_from(dedup_key_ids_ptr, dedup_key_count)?,
+                dedup_sort_checked != 0,
             );
         }
         Ok(writer)

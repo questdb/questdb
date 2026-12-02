@@ -1473,6 +1473,52 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
      * that file is itself shortened - the two-file coordination the fixed-column-only fixture above
      * cannot exercise.
      */
+    /**
+     * Same trigger as {@link #testMakePlainTrimsVarSizeColumnFiles}, on a table that deduplicates: the front's one
+     * piece claims the dedup key order of its rows, and the plain partition MAKE-PLAIN leaves takes it as the dedup
+     * sorted bit, see {@link TxReader#isPartitionDedupSorted}.
+     */
+    @Test
+    public void testMakePlainKeepsTheDedupKeyOrderOfTheFront() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            enableMergeAppend();
+            enableCompaction();
+            letPreSplitCut();
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1T");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
+            node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
+            node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 50);
+
+            execute("create table y (i int, ts timestamp) timestamp(ts) partition by DAY WAL dedup upsert keys(ts, i)");
+            execute("insert into y select cast(x as int) i, timestamp_sequence('2024-01-01', 1000000L) ts from long_sequence(20000)");
+            drainWalQueue();
+            // each pass adds keys of its own at the timestamps of the ones before
+            for (int i = 0; i < 3; i++) {
+                execute("insert into y select cast(x as int) + 500000 + " + i * 1000 + " i," +
+                        " timestamp_sequence('2024-01-01T05:00:00', 1000000L) ts from long_sequence(200)");
+                drainWalQueue();
+            }
+            final String expected = fingerprintOfDay("y", "2024-01-01");
+
+            pinPieceCap(2);
+            for (int i = 0; i < 6; i++) {
+                execute("insert into y (i, ts) select cast(x as int) + 800000, timestamp_sequence('" + nextPassDay() + "', 60*1000000L) from long_sequence(2)");
+                drainWalQueue();
+            }
+            engine.releaseInactive();
+
+            Assert.assertFalse("MAKE-PLAIN did not follow MOVE-TAIL", isComposite("y", "2024-01-01"));
+            Assert.assertEquals(0, deadRowsOfDay("y", "2024-01-01"));
+            Assert.assertEquals(expected, fingerprintOfDay("y", "2024-01-01"));
+            try (TableReader reader = engine.getReader(engine.verifyTableName("y"))) {
+                final TxReader txReader = reader.getTxFile();
+                Assert.assertTrue(txReader.isPartitionDedupSorted(txReader.getPartitionIndex(dayTimestamp(reader, "2024-01-01"))));
+            }
+            assertQuery("select count() from (select ts, i, lag(ts) over () pts, lag(i) over () pi from y where ts in '2024-01-01') where ts = pts and i < pi")
+                    .expectSize().noRandomAccess().returns("count\n0\n");
+        });
+    }
+
     @Test
     public void testMakePlainTrimsVarSizeColumnFiles() throws Exception {
         assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {

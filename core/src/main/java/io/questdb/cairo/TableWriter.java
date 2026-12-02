@@ -2973,6 +2973,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 partitionSeqTxn = 0;
             }
             txWriter.setPartitionNative(partitionTimestamp, partitionSeqTxn);
+            // After the stamp, which clears the bit.
+            txWriter.setPartitionDedupSorted(partitionTimestamp, isConvertedPartitionDedupSorted(partitionTimestamp, parquetRowCount));
             // The old dir's data.parquet is deleted below, so generated must not outlive it.
             txWriter.setPartitionParquetGenerated(partitionIndex, false);
             txWriter.bumpPartitionTableVersion();
@@ -3885,24 +3887,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * keys before they reach a partition. A piece that holds only such rows takes it as its dedup sort version
      * ({@link PartitionGeometry#addPiece}), a plain partition as {@link TxReader#PARTITION_DEDUP_SORTED_BIT}.
      * {@link PartitionGeometryFile#DEDUP_SORT_VERSION_UNSET} when this commit does not deduplicate, or when the order
-     * it sorts in is not the one the claim promises: dedup compares keys in writer index order, while the claim
-     * promises column id order, and a key whose type changed sits at a later writer index than its id.
+     * it sorts in is not the one the claim promises, see {@link #getDedupSortVersion()}.
      */
     public long getCommitDedupSortVersion() {
-        if (!isCommitDedupMode()) {
-            return PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
-        }
-        int lastColumnId = -1;
-        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            if (i != metadata.getTimestampIndex() && metadata.getColumnType(i) > 0 && metadata.isDedupKey(i)) {
-                final int columnId = metadata.getColumnMetadata(i).getOriginalWriterIndex();
-                if (columnId < lastColumnId) {
-                    return PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
-                }
-                lastColumnId = columnId;
-            }
-        }
-        return metadata.getDedupVersion();
+        return isCommitDedupMode() ? getDedupSortVersion() : PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
     }
 
     public long getDedupVersion() {
@@ -6027,10 +6015,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 .$(", aroundOpenTransaction=").$(isInTransaction)
                 .I$();
 
+        // The copy holds the pieces the stale check found unchanged, in order: it keeps their dedup key order.
+        final boolean isDedupSorted = isDedupSorted(partitionIndex, partitionIndex + 1);
         // Keeps the entry's flag bits, READ ONLY included, so a frozen partition stays frozen in this same commit.
         txWriter.updatePartitionSizeAndTxnByRawIndex(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, liveRows);
         // The new directory is one piece at row 0, the ordinary shape, so it publishes no geometry record.
         setPartitionGeometryRefTracked(partitionTimestamp, NO_GEOMETRY_REF);
+        txWriter.setPartitionDedupSorted(partitionTimestamp, isDedupSorted);
 
         ColumnTopSink sink = columnVersionWriter.asColumnTopSink(partitionTimestamp);
         columnTops.pushInto(sink);
@@ -8874,6 +8865,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
         final long partitionTs = txWriter.getPartitionTimestampByIndex(partitionIndex);
         final long srcNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
+        // The copy appends the pieces in order: the plain partition keeps their dedup key order.
+        final boolean isDedupSorted = isDedupSorted(partitionIndex, partitionIndex + 1);
 
         final long e = geometry.getE(partitionIndex);
         LOG.info().$("compacting partition, REWRITE [table=").$(tableToken)
@@ -8943,6 +8936,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         txWriter.updatePartitionSizeAndTxnByRawIndex(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, liveRows);
         // The new directory is one piece at row 0, the ordinary shape, so it publishes no geometry record.
         setPartitionGeometryRefTracked(partitionTs, NO_GEOMETRY_REF);
+        txWriter.setPartitionDedupSorted(partitionTs, isDedupSorted);
         partitionRemoveCandidates.add(partitionTs, srcNameTxn);
 
         try {
@@ -11977,6 +11971,31 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         return convertOperatorImpl;
     }
 
+    /**
+     * The dedup version that a claim of the dedup key order of this table's rows names: a composite piece
+     * ({@link PartitionGeometry#addPiece}), a plain partition ({@link TxReader#PARTITION_DEDUP_SORTED_BIT}) or a
+     * parquet row group. {@link PartitionGeometryFile#DEDUP_SORT_VERSION_UNSET} when the table does not deduplicate,
+     * or when WAL apply sorts in another order than the one the claim promises: dedup compares keys in writer index
+     * order, while the claim promises column id order, and a key whose type changed sits at a later writer index than
+     * its id.
+     */
+    private long getDedupSortVersion() {
+        if (!isDeduplicationEnabled()) {
+            return PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
+        }
+        int lastColumnId = -1;
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (i != metadata.getTimestampIndex() && metadata.getColumnType(i) > 0 && metadata.isDedupKey(i)) {
+                final int columnId = metadata.getColumnMetadata(i).getOriginalWriterIndex();
+                if (columnId < lastColumnId) {
+                    return PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
+                }
+                lastColumnId = columnId;
+            }
+        }
+        return metadata.getDedupVersion();
+    }
+
     private ObjectStackPool<PostingSealPurgeTask> getDeferredPostingSealPurgeTaskPool() {
         assert Thread.holdsLock(parquetSealPurgeLock);
         if (deferredPostingSealPurgeTaskPool == null) {
@@ -13000,6 +13019,72 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 && columnVersionWriter.isAreaIntact(columnVersion);
     }
 
+    /**
+     * Whether the rows that a conversion to native wrote for the partition, under the name txn of this transaction,
+     * are in the dedup key order of the table, see {@link TxReader#PARTITION_DEDUP_SORTED_BIT}. The conversion reads
+     * {@code data.parquet}, not {@code _pm}, so it checks the rows rather than trust the claims of the row groups.
+     * False, with the bit left clear, when the check cannot read the rows.
+     */
+    private boolean isConvertedPartitionDedupSorted(long partitionTimestamp, long partitionRowCount) {
+        if (partitionRowCount == 0
+                || getDedupSortVersion() == PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET
+                || configuration.isCommitModeAdaptiveDowngrade()) {
+            return false;
+        }
+        setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, getTxn());
+        try {
+            return TableUtils.isNativePartitionDedupKeyOrdered(ff, other, metadata, columnVersionWriter, partitionTimestamp, partitionRowCount);
+        } catch (CairoException e) {
+            LOG.error().$("could not check dedup key order of converted partition [path=").$substr(pathRootSize, other)
+                    .$(", msg=").$safe(e.getFlyweightMessage())
+                    .$(", errno=").$(e.getErrno())
+                    .I$();
+            return false;
+        } finally {
+            other.trimTo(pathSize);
+        }
+    }
+
+    /**
+     * Whether the rows of the partitions {@code [lo, hi)}, one after another and each in piece order, are in the dedup
+     * key order of the table: every plain one with rows has {@link TxReader#PARTITION_DEDUP_SORTED_BIT}, and in every
+     * composite one each piece with rows claims the table's dedup version, with no two of those pieces sharing a
+     * timestamp, as a JOIN requires. The partitions hold no timestamp in common, see the squash of split partitions.
+     * Read before they turn into one plain partition, which then holds that order.
+     */
+    private boolean isDedupSorted(int lo, int hi) {
+        final long dedupSortVersion = getDedupSortVersion();
+        if (dedupSortVersion == PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET) {
+            return false;
+        }
+        for (int partitionIndex = lo; partitionIndex < hi; partitionIndex++) {
+            if (txWriter.getPartitionSize(partitionIndex) == 0) {
+                continue;
+            }
+            if (!txWriter.isPartitionComposite(partitionIndex)) {
+                if (!txWriter.isPartitionDedupSorted(partitionIndex)) {
+                    return false;
+                }
+                continue;
+            }
+            final PartitionGeometry geometry = getGeometry();
+            boolean hasRows = false;
+            long previousTsHi = Numbers.LONG_NULL;
+            for (int p = 0, n = geometry.getPieceCount(partitionIndex); p < n; p++) {
+                if (geometry.getPieceRowCount(partitionIndex, p) == 0) {
+                    continue;
+                }
+                if (geometry.getPieceDedupSortVersion(partitionIndex, p) != dedupSortVersion
+                        || hasRows && (previousTsHi == Numbers.LONG_NULL || previousTsHi >= geometry.getPieceTimestampLo(partitionIndex, p))) {
+                    return false;
+                }
+                hasRows = true;
+                previousTsHi = geometry.getPieceTimestampHi(partitionIndex, p);
+            }
+        }
+        return true;
+    }
+
     private boolean isColdSquashPartition(int partitionIndex, long lastCommitTxn) {
         if (txWriter.isPartitionReadOnly(partitionIndex) || txWriter.isPartitionRemote(partitionIndex)
                 || txWriter.isPartitionParquet(partitionIndex)) {
@@ -13606,7 +13691,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (!trimPartitionFiles(partitionTs, partitionNameTxn, liveRows)) {
             return false;
         }
+        // The single piece's rows stay where they are: the plain partition keeps their dedup key order.
+        final boolean isDedupSorted = isDedupSorted(partitionIndex, partitionIndex + 1);
         setGeometryRefRetiringGenerations(partitionTs, NO_GEOMETRY_REF);
+        txWriter.setPartitionDedupSorted(partitionTs, isDedupSorted);
         commitTxWriterAndPublishPendingPostingSealPurges(effectiveCommitMode);
         return true;
     }
@@ -18353,10 +18441,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 parquetBloomFilterIndexes,
                 -1L,
                 partitionSeqTxn,
-                // the copy keeps the rows and their order, so the dedup key order the partition claims holds for it
-                isDeduplicationEnabled() && txWriter.isPartitionDedupSorted(partitionIndex)
-                        ? metadata.getDedupVersion()
-                        : ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET
+                TableUtils.getParquetDedupSortVersion(configuration, metadata, metadata.getDedupVersion()),
+                // the copy keeps the rows and their order, so the dedup key order the partition claims holds for it;
+                // without the claim, each row group checks its rows
+                !txWriter.isPartitionDedupSorted(partitionIndex)
         );
     }
 
@@ -18684,6 +18772,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 .$(", aroundOpenTransaction=").$(isInTransaction)
                 .I$();
 
+        // The merged directory holds the folders' rows in folder and piece order: it keeps their dedup key order.
+        final boolean isMergedDedupSorted = !isParquetConversion && isDedupSorted(firstIndex, firstIndex + folderCount);
         long mergedSeqTxn = 0;
         boolean isMergedReadOnly = false;
         boolean isMergedSealStamped = false;
@@ -18720,6 +18810,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
         } else {
             txWriter.setPartitionSeqTxn(firstIndex, mergedSeqTxn);
+            // After the stamp, which clears the bit.
+            txWriter.setPartitionDedupSorted(logicalPartitionTimestamp, isMergedDedupSorted);
         }
         if (isMergedReadOnly) {
             txWriter.setPartitionReadOnly(firstIndex, true);

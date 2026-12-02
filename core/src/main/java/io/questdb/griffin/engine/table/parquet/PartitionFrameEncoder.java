@@ -33,6 +33,13 @@ import io.questdb.std.Os;
  */
 public class PartitionFrameEncoder {
 
+    /**
+     * Creates the writer. With {@code dedupSortVersion}, every row group claims that dedup version in {@code _pm},
+     * with the keys of its first and last rows, see
+     * {@link io.questdb.cairo.ParquetMetaFileReader#getRowGroupDedupSortVersion}: the caller vouches that every row
+     * is in its key order, or, with {@code isDedupSortChecked}, only a row group whose rows are in that order claims
+     * it.
+     */
     public static native long create(
             int columnCount,
             long columnNamesPtr,
@@ -56,7 +63,8 @@ public class PartitionFrameEncoder {
             long seqTxn,
             long dedupSortVersion,
             long dedupKeyIdsPtr,
-            int dedupKeyCount
+            int dedupKeyCount,
+            boolean isDedupSortChecked
     ) throws CairoException;
 
     public static native void destroy(long writerPtr);

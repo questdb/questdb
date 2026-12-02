@@ -5018,45 +5018,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
      * The dedup version that a row group claims in {@code _pm} when it holds its rows in the dedup key order of the
      * commit, see {@link TableWriter#getCommitDedupSortVersion()} and
      * {@link ParquetMetaFileReader#getRowGroupDedupSortVersion}: the commit's dedup version, or no claim when the
-     * commit has none or when parquet does not keep that order.
-     * <p>
-     * The claim is for the rows as a reader decodes them, while the commit orders the values it holds in memory. The
-     * two orders are the same when the parquet encoder and decoder give every key back with the bytes it had, as
-     * they do for the types listed below: the NULL of each, if it has one, is a single value, which the decoder
-     * restores. FLOAT and DOUBLE are among them although the encoder stores every NaN as a NULL and the decoder gives
-     * one NaN for a NULL: WAL apply compares every NaN as that one NaN. A type that is not listed makes no claim.
-     * <p>
-     * A downgrade start ({@link CairoConfiguration#isCommitModeAdaptiveDowngrade()}) makes no claim either: an older
-     * release that does not know the {@code _pm} dedup sort section reads the index row map after it from the wrong
-     * offset, so that start drops the section from every local parquet partition and writes none itself.
+     * commit has none or when parquet does not keep that order, see {@link TableUtils#getParquetDedupSortVersion}.
      */
     private static long getParquetDedupSortVersion(TableWriter tableWriter) {
-        final long commitDedupSortVersion = tableWriter.getCommitDedupSortVersion();
-        if (commitDedupSortVersion == PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET
-                || tableWriter.getConfiguration().isCommitModeAdaptiveDowngrade()) {
-            return ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
-        }
-        final TableRecordMetadata metadata = tableWriter.getMetadata();
-        final int timestampIndex = metadata.getTimestampIndex();
-        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            final int columnType = metadata.getColumnType(i);
-            if (i != timestampIndex && columnType > 0 && metadata.isDedupKey(i)) {
-                final boolean isKeyOrderKept = switch (ColumnType.tagOf(columnType)) {
-                    case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
-                         ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DATE, ColumnType.TIMESTAMP,
-                         ColumnType.SYMBOL, ColumnType.IPv4, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
-                         ColumnType.GEOLONG,
-                         ColumnType.UUID, ColumnType.LONG256, ColumnType.STRING, ColumnType.VARCHAR,
-                         ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
-                         ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
-                    default -> false;
-                };
-                if (!isKeyOrderKept) {
-                    return ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
-                }
-            }
-        }
-        return commitDedupSortVersion;
+        return TableUtils.getParquetDedupSortVersion(tableWriter.getConfiguration(), tableWriter.getMetadata(), tableWriter.getCommitDedupSortVersion());
     }
 
     /**
@@ -8413,7 +8378,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     // the partition holds O3 rows only, in the dedup key order of the commit, see copyO3ToRowGroup()
                     dedupSortVersion,
                     dedupKeyIds.getAddress(),
-                    (int) dedupKeyIds.size()
+                    (int) dedupKeyIds.size(),
+                    false
             );
 
             parquetFileSize = ff.length(parquetPath.$());

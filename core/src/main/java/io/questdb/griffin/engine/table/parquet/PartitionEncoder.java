@@ -156,7 +156,8 @@ public class PartitionEncoder {
                 seqTxn,
                 ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET,
                 0,
-                0
+                0,
+                false
         );
     }
 
@@ -164,15 +165,17 @@ public class PartitionEncoder {
      * Encodes the partition, see {@link #encodeWithOptions(PartitionDescriptor, Path, long, boolean, boolean, long,
      * long, int, long, int, double, double, int, long, long)}.
      *
-     * @param dedupSortVersion the dedup version that {@code _pm} records for every row group, see
-     *                         {@link ParquetMetaFileReader#getRowGroupDedupSortVersion}: the caller vouches that the
-     *                         rows of the descriptor are in that order.
-     *                         {@link ParquetMetaFileReader#DEDUP_SORT_VERSION_UNSET} makes no claim. Without a
-     *                         {@code parquetMetaFd} nothing records it.
-     * @param dedupKeyIdsPtr   the descriptor column ids of the version's non-timestamp dedup keys, in column id order,
-     *                         see {@link io.questdb.cairo.TableUtils#collectDedupKeyIds}: {@code _pm} records the keys
-     *                         of the first and last row of every row group with the claim
-     * @param dedupKeyCount    the number of ids at {@code dedupKeyIdsPtr}
+     * @param dedupSortVersion   the dedup version that {@code _pm} records for every row group, see
+     *                           {@link ParquetMetaFileReader#getRowGroupDedupSortVersion}: the caller vouches that
+     *                           the rows of the descriptor are in that order, unless {@code isDedupSortChecked}.
+     *                           {@link ParquetMetaFileReader#DEDUP_SORT_VERSION_UNSET} makes no claim. Without a
+     *                           {@code parquetMetaFd} nothing records it.
+     * @param dedupKeyIdsPtr     the descriptor column ids of the version's non-timestamp dedup keys, in column id
+     *                           order, see {@link io.questdb.cairo.TableUtils#collectDedupKeyIds}: {@code _pm} records
+     *                           the keys of the first and last row of every row group with the claim
+     * @param dedupKeyCount      the number of ids at {@code dedupKeyIdsPtr}
+     * @param isDedupSortChecked whether each row group checks that its rows are in the key order of
+     *                           {@code dedupSortVersion}, see {@link #isDedupKeyOrdered}, and claims it only then
      */
     public static long encodeWithOptions(
             PartitionDescriptor descriptor,
@@ -192,7 +195,8 @@ public class PartitionEncoder {
             long seqTxn,
             long dedupSortVersion,
             long dedupKeyIdsPtr,
-            int dedupKeyCount
+            int dedupKeyCount,
+            boolean isDedupSortChecked
     ) {
         assert bloomFilterColumnCount >= 0;
         assert dedupKeyCount == 0 || dedupKeyIdsPtr != 0;
@@ -231,7 +235,8 @@ public class PartitionEncoder {
                     seqTxn,
                     dedupSortVersion,
                     dedupKeyIdsPtr,
-                    dedupKeyCount
+                    dedupKeyCount,
+                    isDedupSortChecked
             );
         } finally {
             descriptor.clear();
@@ -239,6 +244,35 @@ public class PartitionEncoder {
     }
 
     public static native long finishStreamingParquetWrite(long writerPtr) throws CairoException;
+
+    /**
+     * Whether the rows of the descriptor are in the key order of a dedup version within each designated timestamp:
+     * the timestamps ascend, and the rows of one timestamp ascend by the non-timestamp dedup keys, the descriptor
+     * columns with the given ids in that order, compared as WAL apply compares them. Equal keys may follow each
+     * other. A key column the descriptor does not hold fails the check. Reads only the timestamp and the keys, and
+     * the keys only of rows that share their timestamp with the row before them; leaves the descriptor as it is.
+     *
+     * @param keyIdsPtr the descriptor column ids of the non-timestamp dedup keys, in column id order, see
+     *                  {@link io.questdb.cairo.TableUtils#collectDedupKeyIds}
+     * @param keyCount  the number of ids at {@code keyIdsPtr}
+     */
+    public static boolean isDedupKeyOrdered(PartitionDescriptor descriptor, long keyIdsPtr, int keyCount) {
+        assert keyCount == 0 || keyIdsPtr != 0;
+        final Utf8Sequence tableName = descriptor.getTableName();
+        return isDedupKeyOrdered(
+                tableName.ptr(),
+                tableName.size(),
+                descriptor.getColumnCount(),
+                descriptor.getColumnNamesPtr(),
+                descriptor.getColumnNamesLen(),
+                descriptor.getColumnDataPtr(),
+                descriptor.getColumnDataLen(),
+                descriptor.getTimestampIndex(),
+                descriptor.getPartitionRowCount(),
+                keyIdsPtr,
+                keyCount
+        );
+    }
 
     public static void populateEmptyPartition(TableReader tableReader, PartitionDescriptor descriptor) throws CairoException {
         final TableReaderMetadata metadata = tableReader.getMetadata();
@@ -400,7 +434,22 @@ public class PartitionEncoder {
             long seqTxn,
             long dedupSortVersion,
             long dedupKeyIdsPtr,
-            int dedupKeyCount
+            int dedupKeyCount,
+            boolean isDedupSortChecked
+    ) throws CairoException;
+
+    private static native boolean isDedupKeyOrdered(
+            long tableNamePtr,
+            int tableNameSize,
+            int columnCount,
+            long columnNamesPtr,
+            int columnNamesSize,
+            long columnDataPtr,
+            long columnDataSize,
+            int timestampIndex,
+            long rowCount,
+            long keyIdsPtr,
+            int keyCount
     ) throws CairoException;
 
     static {
