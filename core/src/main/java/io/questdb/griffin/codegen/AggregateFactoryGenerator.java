@@ -98,6 +98,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.std.BytecodeAssembler;
@@ -841,12 +842,12 @@ public final class AggregateFactoryGenerator {
     /**
      * Reads the rows of the read's producer through the columns the read pairs: through a shared cursor of the factory
      * the frame holds for the producer, which the read builds when the generator has not reached the producer yet, or
-     * from a factory it builds for the producer's plan again, see {@link DomainReadPlan.Algorithm}.
+     * from a factory it builds for the producer's plan again, see {@link ReadPlan.Algorithm}.
      */
     RecordCursorFactory generateDomainRead(GenerationFrame frame, DomainReadPlan read, SqlExecutionContext executionContext) throws SqlException {
         final AggregatePlan producer = read.getProducer();
         final RecordCursorFactory base;
-        if (read.getAlgorithm() == DomainReadPlan.Algorithm.REGENERATED) {
+        if (read.getAlgorithm() == ReadPlan.Algorithm.REGENERATED) {
             base = codeGenerator.generateOperator(frame, producer, executionContext);
         } else {
             int entry = frame.sharedEntry(producer);
@@ -861,20 +862,20 @@ public final class AggregateFactoryGenerator {
             }
             base = frame.shareCursor(entry);
         }
-        return selectPaired(base, producer.getOutput(), read.getOutput(), read.getProducerColumnIds());
+        return selectPaired(base, producer.getOutput(), read.getOutput(), read.getTargetColumnIds());
     }
 
     /**
      * Reads the rows of the read's source through the columns the read pairs: through a shared cursor of the factory
      * the frame holds for the source, which the generator built before the read, or from a factory it builds for the
-     * source's plan again, see {@link SourceReadPlan.Algorithm}. That build reads the head of the source's set
+     * source's plan again, see {@link ReadPlan.Algorithm}. That build reads the head of the source's set
      * operations through a shared cursor of the factory the frame holds for the head, see
      * {@link PhysicalProperties#sharedHead}.
      */
     RecordCursorFactory generateSourceRead(GenerationFrame frame, SourceReadPlan read, SqlExecutionContext executionContext) throws SqlException {
         final LogicalPlan source = read.getSource().getInput();
         final RecordCursorFactory base;
-        if (read.getAlgorithm() == SourceReadPlan.Algorithm.REGENERATED) {
+        if (read.getAlgorithm() == ReadPlan.Algorithm.REGENERATED) {
             final LogicalPlan head = PhysicalProperties.sharedHead(source);
             final int headEntry = head != null ? frame.sharedEntry(head) : -1;
             if (headEntry >= 0) {
@@ -894,7 +895,7 @@ public final class AggregateFactoryGenerator {
             final RecordCursorFactory emptied = frame.emptiedSource(entry);
             base = emptied != null ? emptied : frame.shareSourceCursor(entry, read.getSource().getBindingAlias());
         }
-        return selectPaired(base, source.getOutput(), read.getOutput(), read.getSourceColumnIds());
+        return selectPaired(base, source.getOutput(), read.getOutput(), read.getTargetColumnIds());
     }
 
     /**

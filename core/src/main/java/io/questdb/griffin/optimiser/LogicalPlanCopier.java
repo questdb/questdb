@@ -49,6 +49,7 @@ import io.questdb.griffin.plan.logical.PlanFactRecorder;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
@@ -281,13 +282,13 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             case DistinctPlan distinct -> planNodes.distincts.next().of(distinct.getChild(), distinct.getPosition());
             case DomainReadPlan read -> {
                 final DomainReadPlan readClone = planNodes.domainReads.next().of(read.getProducer(), read.getPosition());
-                readClone.getProducerColumnIds().addAll(read.getProducerColumnIds());
+                readClone.getTargetColumnIds().addAll(read.getTargetColumnIds());
                 copiedReads.add(readClone);
                 yield readClone;
             }
             case SourceReadPlan read -> {
                 final SourceReadPlan readClone = planNodes.sourceReads.next().of(read.getSource(), read.getPosition());
-                readClone.getSourceColumnIds().addAll(read.getSourceColumnIds());
+                readClone.getTargetColumnIds().addAll(read.getTargetColumnIds());
                 copiedSourceReads.add(readClone);
                 planNodes.recordSharedSource();
                 yield readClone;
@@ -539,7 +540,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final int columnId = output.getColumnId(i);
             read.getOutput().add(remapColumnId(columnId, columnIds), output.getColumnName(i), output.getColumnType(i), output.isVisible(i));
-            read.getSourceColumnIds().add(columnId);
+            read.getTargetColumnIds().add(columnId);
         }
         planNodes.recordSharedSource();
         return read;
@@ -567,8 +568,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                 remapColumnIds(project.getRequestedOrder().getColumnIds(), columnIds);
                 project.setRequestedOrderColumnId(remapColumnId(project.getRequestedOrderColumnId(), columnIds));
             }
-            case DomainReadPlan read -> remapColumnIds(read.getProducerColumnIds(), columnIds);
-            case SourceReadPlan read -> remapColumnIds(read.getSourceColumnIds(), columnIds);
+            case ReadPlan read -> remapColumnIds(read.getTargetColumnIds(), columnIds);
             case WindowPlan window -> {
                 remapColumnIds(window.getFunctionColumnIds(), columnIds);
                 remapColumnIds(window.getQueryOrder().getColumnIds(), columnIds);

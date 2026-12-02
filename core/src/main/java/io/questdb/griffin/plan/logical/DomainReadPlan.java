@@ -22,41 +22,25 @@
  *
  ******************************************************************************/
 
-
 package io.questdb.griffin.plan.logical;
 
-import io.questdb.std.IntList;
 import io.questdb.std.ObjectFactory;
 
 /**
- * A further consumer of a decorrelation domain the same LATERAL step built once: a leaf that reads the rows of the
- * producer domain instead of a copy of it. It defines its own output columns, one for each outer column, each paired
- * with the producer's column for the same outer column, see {@link #getProducerColumnIds()}. It has no inputs, so tree
- * walks and rewrites stop at it and never reach the producer through it: the producer stays at its own place in the
- * tree, where they reach it once. Only a pass that relates the read to its producer follows {@link #getProducer()}:
- * access path planning, which plans the producer where it first reaches it, operator planning and physical properties,
- * which read the producer's planned facts, the plan copier, the verifiers and the generator.
+ * A further consumer of a decorrelation domain the same LATERAL step built once, see {@link ReadPlan}: it defines one
+ * output column for each outer column, each paired with the producer's column for the same outer column. Only a pass
+ * that relates the read to its producer follows {@link #getProducer()}: access path planning, which plans the
+ * producer where it first reaches it, operator planning and physical properties, which read the producer's planned
+ * facts, the plan copier, the verifiers and the generator.
  */
-public final class DomainReadPlan extends LogicalPlan {
+public final class DomainReadPlan extends ReadPlan {
     public static final ObjectFactory<DomainReadPlan> FACTORY = DomainReadPlan::new;
-    private final IntList producerColumnIds = new IntList();
-    private Algorithm algorithm;
     private AggregatePlan producer;
 
     @Override
     public void clear() {
         super.clear();
-        producerColumnIds.clear();
-        algorithm = null;
         producer = null;
-    }
-
-    /**
-     * How the generator reads the producer's rows, which operator planning records; null before planning.
-     */
-    public Algorithm getAlgorithm() {
-        checkPhysicalRead("DomainReadPlan.algorithm");
-        return algorithm;
     }
 
     public AggregatePlan getProducer() {
@@ -64,35 +48,17 @@ public final class DomainReadPlan extends LogicalPlan {
     }
 
     /**
-     * The output column of the producer each output column of the read reads, in output order.
+     * The producer domain.
      */
-    public IntList getProducerColumnIds() {
-        return producerColumnIds;
-    }
-
     @Override
-    public LogicalPlan inputAt(int index) {
-        throw new IndexOutOfBoundsException("domain read has no input: " + index);
-    }
-
-    @Override
-    public int inputCount() {
-        return 0;
+    public LogicalPlan getTarget() {
+        return producer;
     }
 
     public DomainReadPlan of(AggregatePlan producer, int position) {
         this.producer = producer;
         setPosition(position);
         return this;
-    }
-
-    @Override
-    public void replaceInput(int index, LogicalPlan input) {
-        throw new IndexOutOfBoundsException("domain read has no input: " + index);
-    }
-
-    public void setAlgorithm(Algorithm algorithm) {
-        this.algorithm = algorithm;
     }
 
     /**
@@ -106,25 +72,6 @@ public final class DomainReadPlan extends LogicalPlan {
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
-        visitor.columnIds("producerColumnIds", producerColumnIds);
-        visitor.fact("algorithm", algorithm);
         visitor.reference("producer", producer);
-    }
-
-    /**
-     * How the generator reads the rows of the producer, as operator planning records it.
-     */
-    public enum Algorithm {
-        /**
-         * From a factory the generator builds for the producer's plan again, when the producer serves no shared
-         * cursors, such as a posting-index distinct: the producer's plan then reads no shared factory and holds no
-         * decorrelation domain, so building it again is free of side effects.
-         */
-        REGENERATED,
-        /**
-         * Through a shared cursor of the factory the generator builds once for the producer, whose GROUP BY serves
-         * them.
-         */
-        SHARED
     }
 }

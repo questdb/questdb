@@ -61,6 +61,7 @@ import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationCasts;
@@ -536,7 +537,7 @@ public final class PlanVerifier {
     private void domainRead(DomainReadPlan read) {
         final OutputSchema output = read.getOutput();
         final OutputSchema producerOutput = read.getProducer().getOutput();
-        final IntList producerIds = read.getProducerColumnIds();
+        final IntList producerIds = read.getTargetColumnIds();
         if (producerIds.size() != output.getColumnCount()) {
             fail(DOMAIN_READ_COLUMNS);
         }
@@ -558,7 +559,7 @@ public final class PlanVerifier {
     private void sourceRead(SourceReadPlan read) {
         final OutputSchema output = read.getOutput();
         final JoinInput source = read.getSource();
-        final IntList sourceIds = read.getSourceColumnIds();
+        final IntList sourceIds = read.getTargetColumnIds();
         if (source == null || source.getInput() == null) {
             fail(SOURCE_READ_SOURCE);
         }
@@ -1233,7 +1234,7 @@ public final class PlanVerifier {
     }
 
     private int sharedSource(LogicalPlan plan) {
-        if (plan instanceof SourceReadPlan || plan instanceof DomainReadPlan) {
+        if (plan instanceof ReadPlan) {
             node = plan;
             fail(SHARED_SOURCE_UNRECORDED);
         }

@@ -59,7 +59,7 @@ public enum RowCopy {
     JOIN_RANDOM_ACCESS(true, true, false, false),
     /**
      * As {@link #RANDOM_ACCESS}, for a join input whose rows decorrelation domains read too, see
-     * {@link SourceReadPlan.Algorithm#SHARED}: the copy holds the rows once per execution and serves them to the join
+     * {@link ReadPlan.Algorithm#SHARED}: the copy holds the rows once per execution and serves them to the join
      * and to each domain through shared cursors. It serves every read any other copy serves its consumer.
      */
     SHARED(true, false, false, true);

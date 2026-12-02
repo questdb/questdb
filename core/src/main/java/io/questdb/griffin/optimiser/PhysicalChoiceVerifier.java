@@ -47,6 +47,7 @@ import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -531,7 +532,7 @@ final class PhysicalChoiceVerifier {
      * {@link #isRegenerable}.
      */
     static String domainRead(DomainReadPlan read, boolean isPlanned) {
-        final DomainReadPlan.Algorithm algorithm = read.getAlgorithm();
+        final ReadPlan.Algorithm algorithm = read.getAlgorithm();
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
@@ -854,7 +855,7 @@ final class PhysicalChoiceVerifier {
      * which only a plan the generator may build again for it allows, see {@link LogicalPlans#isRebuildableForSourceRead}.
      */
     static String sourceRead(SourceReadPlan read, boolean isPlanned) {
-        final SourceReadPlan.Algorithm algorithm = read.getAlgorithm();
+        final ReadPlan.Algorithm algorithm = read.getAlgorithm();
         if (algorithm == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }

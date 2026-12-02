@@ -130,7 +130,7 @@ final class ColumnReads implements Mutable {
             case ScanPlan _, FunctionSourcePlan _, DomainReadPlan _, LimitPlan _ -> {
             }
             // A source read reads every column it pairs: a decorrelation domain groups by all of them.
-            case SourceReadPlan read -> readColumnIds.addAll(read.getSourceColumnIds());
+            case SourceReadPlan read -> readColumnIds.addAll(read.getTargetColumnIds());
             case SampleByPlan sample -> sample.visitReads(planReads);
             case AggregatePlan aggregate -> {
                 // A count reads no column: the rows it counts are those of its input, whatever the input computes.

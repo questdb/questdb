@@ -53,7 +53,7 @@ public final class LogicalPlans {
     private static final PlanVisitor EXTERNAL_SOURCES = plan -> plan instanceof FunctionSourcePlan source && source.hasExternalDataSource()
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final PlanVisitor ONCE_BUILT = plan -> plan instanceof DomainReadPlan
-            || plan instanceof SourceReadPlan read && (read.getAlgorithm() != SourceReadPlan.Algorithm.REGENERATED
+            || plan instanceof SourceReadPlan read && (read.getAlgorithm() != ReadPlan.Algorithm.REGENERATED
             || PhysicalProperties.sharedHead(read.getSource().getInput()) != null)
             || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final int ORDER_STABLE = 2;
@@ -830,7 +830,7 @@ public final class LogicalPlans {
     /**
      * Whether the plan holds a node the generator builds once: a decorrelation domain that domain reads read, a domain
      * read, or a source read that takes a shared cursor of its source's factory, see
-     * {@link SourceReadPlan.Algorithm#SHARED}, or of the head of its source's set operations, see
+     * {@link ReadPlan.Algorithm#SHARED}, or of the head of its source's set operations, see
      * {@link PhysicalProperties#sharedHead}, or that operator planning has not planned yet.
      */
     public static boolean holdsOnceBuiltNode(LogicalPlan plan) {
@@ -839,7 +839,7 @@ public final class LogicalPlans {
 
     /**
      * Whether the generator may build the plan again for a source read of its rows, see
-     * {@link SourceReadPlan.Algorithm#REGENERATED}: the plan holds no node the generator builds once, see
+     * {@link ReadPlan.Algorithm#REGENERATED}: the plan holds no node the generator builds once, see
      * {@link #holdsOnceBuiltNode}, and no source read. A source read that builds its source again would build the
      * source reads of the source again too, so the builds would double with each LATERAL join nested in the source.
      */

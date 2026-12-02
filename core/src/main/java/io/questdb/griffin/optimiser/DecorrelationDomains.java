@@ -214,7 +214,7 @@ final class DecorrelationDomains implements Mutable {
             final int index = producer.outerIds.indexOf(outerId, 0, producer.outerIds.size());
             final int columnId = context.newColumnId();
             read.getOutput().add(columnId, ctx.outerRefName(outerId), producerOutput.getColumnType(index), false);
-            read.getProducerColumnIds().add(producerOutput.getColumnId(index));
+            read.getTargetColumnIds().add(producerOutput.getColumnId(index));
             mapping.push(outerId, columnId);
         }
         producer.domain.addReader();
@@ -234,7 +234,7 @@ final class DecorrelationDomains implements Mutable {
             final int sourceColumnId = ctx.masterColumn(outerId);
             final int index = sourceOutput.getColumnIndexById(sourceColumnId);
             read.getOutput().add(context.newColumnId(), sourceOutput.getColumnName(index), sourceOutput.getColumnType(index), false);
-            read.getSourceColumnIds().add(sourceColumnId);
+            read.getTargetColumnIds().add(sourceColumnId);
         }
         planNodes.recordSharedSource();
         return read;

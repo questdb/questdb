@@ -726,7 +726,7 @@ public final class PhysicalProperties {
     /**
      * The head of the set operations under the column projections of a source read's source, see
      * {@link LogicalPlans#leadingBranch}, when its factory serves shared cursors: the generator builds the head once and
-     * a build of the set operations again for the read, see {@link SourceReadPlan.Algorithm#REGENERATED}, reads it
+     * a build of the set operations again for the read, see {@link ReadPlan.Algorithm#REGENERATED}, reads it
      * through a shared cursor. Null when the source is no set operation or its head serves no shared cursor.
      */
     public static @Nullable LogicalPlan sharedHead(LogicalPlan source) {
@@ -934,8 +934,7 @@ public final class PhysicalProperties {
             case DistinctPlan distinct -> distinct.getChild();
             case SortPlan sort -> sort.getChild();
             case WindowPlan window -> window.getChild();
-            case DomainReadPlan read -> read.getProducer();
-            case SourceReadPlan read -> read.getSource().getInput();
+            case ReadPlan read -> read.getTarget();
             case LimitPlan limit -> limit.getChild();
             default -> null;
         };
@@ -1807,14 +1806,9 @@ public final class PhysicalProperties {
         }
         return switch (plan) {
             case AggregatePlan aggregate when isStream(aggregate) -> Capability.YES;
-            case DomainReadPlan domainRead -> switch (domainRead.getAlgorithm()) {
+            case ReadPlan targetRead -> switch (targetRead.getAlgorithm()) {
                 case SHARED -> Capability.NO;
-                case REGENERATED -> streamInput(domainRead.getProducer(), read);
-                case null -> Capability.UNKNOWN;
-            };
-            case SourceReadPlan sourceRead -> switch (sourceRead.getAlgorithm()) {
-                case SHARED -> Capability.NO;
-                case REGENERATED -> streamInput(sourceRead.getSource().getInput(), read);
+                case REGENERATED -> streamInput(targetRead.getTarget(), read);
                 case null -> Capability.UNKNOWN;
             };
             default -> {
@@ -1859,16 +1853,10 @@ public final class PhysicalProperties {
             return Capability.NO;
         }
         return switch (plan) {
-            case DomainReadPlan read -> switch (read.getAlgorithm()) {
+            case ReadPlan read -> switch (read.getAlgorithm()) {
                 case SHARED -> Capability.NO;
-                case REGENERATED -> supportsLongTopK(read.getProducer(), null,
-                        read.getProducer().getOutput().getColumnIndexById(read.getProducerColumnIds().getQuick(columnIndex)));
-                case null -> Capability.UNKNOWN;
-            };
-            case SourceReadPlan read -> switch (read.getAlgorithm()) {
-                case SHARED -> Capability.NO;
-                case REGENERATED -> supportsLongTopK(read.getSource().getInput(), null,
-                        read.getSource().getInput().getOutput().getColumnIndexById(read.getSourceColumnIds().getQuick(columnIndex)));
+                case REGENERATED -> supportsLongTopK(read.getTarget(), null,
+                        read.getTarget().getOutput().getColumnIndexById(read.getTargetColumnIds().getQuick(columnIndex)));
                 case null -> Capability.UNKNOWN;
             };
             case AggregatePlan aggregate -> {
@@ -2030,7 +2018,7 @@ public final class PhysicalProperties {
             case WindowJoinPlan windowJoin -> forwarded(timestamp(windowJoin.getMaster(), null, false), isSource);
             case JoinPlan join -> forwarded(joinTimestamp(join, join.getOrderedInputs().size()), isSource);
             case AggregatePlan aggregate -> isSource ? -1 : aggregateTimestampIndex(aggregate);
-            case DomainReadPlan _, SourceReadPlan _ -> -1;
+            case ReadPlan _ -> -1;
             case ScanPlan scan -> isSource ? -1 : scanTimestampIndex(scan);
             case DistinctPlan _, FillPlan _ -> forwarded(plan.getOutput().getTimestampIndex(), isSource);
             case HorizonJoinPlan horizon -> forwarded(timestamp(horizon.getMaster(), null, false), isSource);

@@ -65,6 +65,7 @@ import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -481,10 +482,10 @@ final class OperatorPlanning implements Mutable {
     private static void planDomainRead(DomainReadPlan read) {
         final AggregatePlan producer = read.getProducer();
         if (PhysicalProperties.supportsSharedCursors(producer) == PhysicalProperties.Capability.YES) {
-            read.setAlgorithm(DomainReadPlan.Algorithm.SHARED);
+            read.setAlgorithm(ReadPlan.Algorithm.SHARED);
             producer.setSharedConsumerCount(producer.getSharedConsumerCount() + 1);
         } else {
-            read.setAlgorithm(DomainReadPlan.Algorithm.REGENERATED);
+            read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
         }
     }
 
@@ -1494,9 +1495,9 @@ final class OperatorPlanning implements Mutable {
         final LogicalPlan input = source.getInput();
         final boolean isGenerated = isGenerated(source);
         if (isGenerated && PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES) {
-            read.setAlgorithm(SourceReadPlan.Algorithm.SHARED);
+            read.setAlgorithm(ReadPlan.Algorithm.SHARED);
         } else if (LogicalPlans.isRereadable(input, context.getExecutionContext().isParallelGroupByEnabled())) {
-            read.setAlgorithm(SourceReadPlan.Algorithm.REGENERATED);
+            read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
         } else if (!isGenerated) {
             throw new IllegalStateException("source read precedes its source");
         } else {
@@ -1505,7 +1506,7 @@ final class OperatorPlanning implements Mutable {
                 throw copyRejection(input, rejectedIndex, "share");
             }
             input.setOutputCopy(RowCopy.SHARED);
-            read.setAlgorithm(SourceReadPlan.Algorithm.SHARED);
+            read.setAlgorithm(ReadPlan.Algorithm.SHARED);
         }
     }
 

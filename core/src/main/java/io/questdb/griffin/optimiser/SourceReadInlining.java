@@ -112,7 +112,7 @@ final class SourceReadInlining implements OptimiserPass {
         final ProjectPlan project = planNodes.projects.next().of(copy, read.getPosition());
         final OutputSchema output = read.getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-            final int index = sourceOutput.getColumnIndexById(read.getSourceColumnIds().getQuick(i));
+            final int index = sourceOutput.getColumnIndexById(read.getTargetColumnIds().getQuick(i));
             final int type = output.getColumnType(i);
             project.getExpressions().add(planNodes.columns.next().of(copy.getOutput().getColumnId(index), type, read.getPosition()));
             project.getOutput().add(output.getColumnId(i), output.getColumnName(i), type, false);

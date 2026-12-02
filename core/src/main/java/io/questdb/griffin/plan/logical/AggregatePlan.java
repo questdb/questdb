@@ -108,7 +108,7 @@ public final class AggregatePlan extends GroupingPlan {
      * The number of consumers that read the rows the generator computes once for the aggregate through shared
      * cursors, which {@code OperatorPlanning} counts: the source reads of the query level whose source the aggregate
      * is, under column projections, see {@link SourceReadPlan}, and the domain reads of a decorrelation domain that
-     * read it through a shared cursor, see {@link DomainReadPlan.Algorithm#SHARED}. A read that builds the plan again
+     * read it through a shared cursor, see {@link ReadPlan.Algorithm#SHARED}. A read that builds the plan again
      * reads none.
      */
     public int getSharedConsumerCount() {
