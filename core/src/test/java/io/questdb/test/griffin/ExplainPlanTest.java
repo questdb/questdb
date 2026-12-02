@@ -853,6 +853,121 @@ public class ExplainPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConditionalScanFilterOverIndexedAndCompiledBasePlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table t0 (c int, k int, s symbol index, ts timestamp) timestamp(ts) partition by day");
+            execute("create table t1 (k int)");
+            execute("create table t2 (k int)");
+            execute("create table tl (c int, k symbol index, ts timestamp) timestamp(ts) partition by day");
+            execute("create table tr (k symbol)");
+
+            // Serial Conditional Filter over indexed DeferredSingleSymbolFilterPageFrame base
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(
+                    "select t0.k, t1.k, t2.k from t0 join t1 on t1.k = t0.k and t0.s = 'a'"
+                            + " right join t2 on t2.k = t0.k where t0.c = $1"
+            )
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: t0.c=$0::int
+                                    Hash Right Outer Join Light
+                                      condition: t2.k=t0.k
+                                        Hash Join Light
+                                          condition: t1.k=t0.k
+                                            Conditional Filter filter: c=$0::int guard: c=$0::int
+                                                DeferredSingleSymbolFilterPageFrame
+                                                    Index forward scan on: s deferred: true
+                                                      filter: s='a'
+                                                    Frame forward scan on: t0
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t1
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
+                            """);
+
+            // Two-branch Conditional Filter switching between indexed DeferredSingleSymbolFilterPageFrame and full PageFrame
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a");
+            assertQuery("select t0.k, t2.k from t0 right join t2 on t2.k = t0.k where t0.s = $1")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: t0.s=$0::string
+                                    Hash Right Outer Join Light
+                                      condition: t2.k=t0.k
+                                        Conditional Filter guard: s=$0::string
+                                            DeferredSingleSymbolFilterPageFrame
+                                                Index forward scan on: s deferred: true
+                                                  filter: s=$0::string
+                                                Frame forward scan on: t0
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t0
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
+                            """);
+
+            // Serial Conditional Filter over indexed LatestByAllIndexed base
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(
+                    "select tl.c, tl.k, tr.k from (select * from tl latest on ts partition by k) tl"
+                            + " right join tr on tr.k = tl.k where tl.c = $1"
+            )
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: tl.c=$0::int
+                                    Hash Right Outer Join Light
+                                      condition: tr.k=tl.k
+                                      symbolKeyJoin: true
+                                        Conditional Filter filter: c=$0::int guard: c=$0::int
+                                            LatestByAllIndexed
+                                                Async index backward scan on: k workers: 2
+                                                Frame backward scan on: tl
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tr
+                            """);
+
+            // Serial Conditional Filter over JIT-compiled subquery base
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            assertQuery(
+                    "select sub.k, t2.k from (select * from t0 where c > 0) sub"
+                            + " right join t2 on t2.k = sub.k where sub.k = $1"
+            )
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: sub.k=$0::int
+                                    Hash Right Outer Join Light
+                                      condition: t2.k=sub.k
+                                        Conditional Filter filter: k=$0::int guard: k=$0::int
+                                            SelectedRecord
+                                                Async JIT Filter workers: 1
+                                                  filter: 0<c
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t0
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
+                            """);
+        });
+    }
+
+    @Test
     public void testConstantReassociationBindVariable() throws Exception {
         assertQuery("select * from tab where d + $1 + 4 > 10")
                 .ddl("create table tab (d double, ts timestamp);")

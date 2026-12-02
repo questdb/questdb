@@ -371,6 +371,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 Assert.assertTrue(cond.supportsPageFrameCursor());
                 Assert.assertTrue(cond.producesMaterializedPageFrames());
                 Assert.assertFalse(cond.usesCompiledFilter());
+                Assert.assertFalse(cond.usesIndex());
                 cond.changePageFrameSizes(16, 64);
                 try (PageFrameCursor pfc = cond.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
                     Assert.assertNotNull(pfc);
@@ -389,6 +390,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 Assert.assertFalse(cond.supportsPageFrameCursor());
                 Assert.assertFalse(cond.producesMaterializedPageFrames());
                 Assert.assertFalse(cond.usesCompiledFilter());
+                Assert.assertFalse(cond.usesIndex());
                 Assert.assertNull(cond.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC));
             }
 
@@ -402,6 +404,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 Assert.assertFalse(cond.supportsTimeFrameCursor());
                 Assert.assertFalse(cond.supportsPageFrameCursor());
                 Assert.assertEquals(JitUtil.isJitSupported(), cond.usesCompiledFilter());
+                Assert.assertFalse(cond.usesIndex());
                 Assert.assertNull(cond.getTableToken());
             }
 
@@ -416,11 +419,112 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     Assert.assertFalse(cond.supportsTimeFrameCursor());
                     Assert.assertFalse(cond.supportsPageFrameCursor());
                     Assert.assertFalse(cond.usesCompiledFilter());
+                    Assert.assertFalse(cond.usesIndex());
                     Assert.assertNull(cond.getTableToken());
                 }
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(origParallel);
             }
+
+            // 5) Two-branch non-covering indexed symbol scan: usesIndex == true, usesCompiledFilter == false.
+            execute("CREATE TABLE t0_idx (c INT, k INT, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t0_idx VALUES (1, 0, 'a', '2024-01-05T01:00:00.000000Z'), (2, 1, 'b', '2024-01-06T01:00:00.000000Z')");
+            execute("CREATE TABLE t1 (k INT)");
+            execute("INSERT INTO t1 VALUES (0), (1)");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a");
+            try (RecordCursorFactory root = select("SELECT t0_idx.k, t2.k FROM t0_idx RIGHT JOIN t2 ON t2.k = t0_idx.k WHERE t0_idx.s = $1")) {
+                final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
+                Assert.assertNotNull(cond);
+                Assert.assertFalse(cond.supportsFilterStealing());
+                Assert.assertFalse(cond.supportsTimeFrameCursor());
+                Assert.assertFalse(cond.supportsPageFrameCursor());
+                Assert.assertFalse(cond.usesCompiledFilter());
+                Assert.assertTrue(cond.usesIndex());
+                Assert.assertNull(cond.getTableToken());
+            }
+
+            // 6) Serial conditional scan over indexed DeferredSingleSymbolFilterPageFrame base
+            //    (INNER JOIN ON pushes t0_idx.s = 'a' into t0_idx.whereClause, so conditional WHERE
+            //    wraps the indexed base in serial mode with filtered == null): must report usesIndex == true.
+            final String serialIndexedOnSql = "SELECT t0_idx.k, t1.k, t2.k FROM t0_idx JOIN t1 ON t1.k = t0_idx.k AND t0_idx.s = 'a'"
+                    + " RIGHT JOIN t2 ON t2.k = t0_idx.k WHERE t0_idx.c = $1 ORDER BY t2.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            final String serialIndexedOnPlan = explainPlan(serialIndexedOnSql);
+            Assert.assertTrue(serialIndexedOnPlan, serialIndexedOnPlan.contains("Conditional Filter"));
+            Assert.assertTrue(serialIndexedOnPlan, serialIndexedOnPlan.contains("DeferredSingleSymbolFilterPageFrame"));
+            try (RecordCursorFactory root = select(serialIndexedOnSql)) {
+                final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
+                Assert.assertNotNull(cond);
+                Assert.assertFalse(cond.supportsFilterStealing());
+                Assert.assertFalse(cond.supportsTimeFrameCursor());
+                Assert.assertFalse(cond.supportsPageFrameCursor());
+                Assert.assertFalse(cond.usesCompiledFilter());
+                Assert.assertTrue(cond.usesIndex());
+                Assert.assertNull(cond.getTableToken());
+            }
+            assertQuery(serialIndexedOnSql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("1", "k\tk1\tk2\n0\t0\t0\n", s -> s.setInt(0, 1)),
+                            BindVarTuple.ok("NULL", "k\tk1\tk2\nnull\tnull\t1\nnull\tnull\t9\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                            BindVarTuple.ok("1 again", "k\tk1\tk2\n0\t0\t0\n", s -> s.setInt(0, 1))
+                    ));
+
+            // 7) Serial conditional scan over indexed IN-list (FilterOnValues) and indexed LATEST ON bases.
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            try (RecordCursorFactory root = select(
+                    "SELECT sub.k, t2.k FROM (SELECT * FROM t0_idx WHERE s IN ('a', 'b')) sub"
+                            + " RIGHT JOIN t2 ON t2.k = sub.k WHERE sub.c = $1"
+            )) {
+                final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
+                Assert.assertNotNull(cond);
+                Assert.assertFalse(cond.supportsPageFrameCursor());
+                Assert.assertFalse(cond.usesCompiledFilter());
+                Assert.assertTrue(cond.usesIndex());
+            }
+
+            execute("CREATE TABLE tl_idx (c INT, k SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tl_idx VALUES (1, 'a', '2024-01-05T01:00:00.000000Z'), (2, 'b', '2024-01-05T02:00:00.000000Z')");
+            execute("CREATE TABLE tr_idx (k SYMBOL)");
+            execute("INSERT INTO tr_idx VALUES ('a'), ('b'), ('z')");
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            try (RecordCursorFactory root = select(
+                    "SELECT tl.c, tl.k, tr.k FROM (SELECT * FROM tl_idx LATEST ON ts PARTITION BY k) tl"
+                            + " RIGHT JOIN tr_idx tr ON tr.k = tl.k WHERE tl.c = $1"
+            )) {
+                final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
+                Assert.assertNotNull(cond);
+                Assert.assertFalse(cond.supportsPageFrameCursor());
+                Assert.assertFalse(cond.usesCompiledFilter());
+                Assert.assertTrue(cond.usesIndex());
+            }
+
+            // 8) Serial conditional scan over JIT-compiled subquery base: must propagate unfiltered.usesCompiledFilter().
+            final String serialJitSubSql = "SELECT sub.k, t2.k FROM (SELECT * FROM t0_idx WHERE c > 0) sub"
+                    + " RIGHT JOIN t2 ON t2.k = sub.k WHERE sub.k = $1 ORDER BY t2.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            try (RecordCursorFactory root = select(serialJitSubSql)) {
+                final ConditionalScanFilterRecordCursorFactory cond = findConditionalFactory(root);
+                Assert.assertNotNull(cond);
+                Assert.assertFalse(cond.supportsFilterStealing());
+                Assert.assertFalse(cond.supportsTimeFrameCursor());
+                Assert.assertFalse(cond.supportsPageFrameCursor());
+                Assert.assertEquals(JitUtil.isJitSupported(), cond.usesCompiledFilter());
+                Assert.assertFalse(cond.usesIndex());
+                Assert.assertNull(cond.getTableToken());
+            }
+            assertQuery(serialJitSubSql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("0", "k\tk1\n0\t0\n", s -> s.setInt(0, 0)),
+                            BindVarTuple.ok("NULL", "k\tk1\nnull\t9\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                            BindVarTuple.ok("0 again", "k\tk1\n0\t0\n", s -> s.setInt(0, 0))
+                    ));
         });
     }
 

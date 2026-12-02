@@ -265,7 +265,7 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
 
     @Override
     public boolean usesCompiledFilter() {
-        return filtered != null && filtered.usesCompiledFilter();
+        return unfiltered.usesCompiledFilter() || (filtered != null && filtered.usesCompiledFilter());
     }
 
     @Override
@@ -275,7 +275,7 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
 
     @Override
     public boolean usesIndex() {
-        return filtered != null && filtered.usesIndex();
+        return unfiltered.usesIndex() || (filtered != null && filtered.usesIndex());
     }
 
     private boolean shouldFilter(SqlExecutionContext executionContext) throws SqlException {
