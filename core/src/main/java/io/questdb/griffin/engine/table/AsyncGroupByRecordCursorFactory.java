@@ -50,6 +50,7 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
@@ -149,8 +150,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (cursor.isOpenedByShared()) {
-            cursor.setOpenedByShared(false);
+        if (cursor.getHandover().takeOver()) {
             return cursor;
         }
         return openCursor(executionContext);
@@ -180,7 +180,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         final boolean isPrimaryOpened = !cursor.isOpen();
         if (isPrimaryOpened) {
             openCursor(executionContext);
-            cursor.setOpenedByShared(true);
+            cursor.getHandover().open(shared);
         }
         try {
             for (int i = 0, n = recordFunctions.size(); i < n; i++) {

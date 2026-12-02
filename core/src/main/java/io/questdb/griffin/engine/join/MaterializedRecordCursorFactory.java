@@ -43,6 +43,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitOverflowException;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -66,11 +67,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
     private RecordCursorFactory base;
     private DelegatingRecordCursor cursor;
     // Set while a shared cursor opened the cursor and getCursor() has not handed it over yet.
-    /**
-     * The shared reader that opened the cursor before getCursor() did, see {@link #getSharedCursor}; null once
-     * getCursor() takes the cursor over, and while nobody opened it.
-     */
-    private SharedRecordCursor sharedOpener;
+    private final SharedCursorHandover handover = new SharedCursorHandover();
     private ObjList<SharedRecordCursor> sharedCursors;
 
     /**
@@ -133,8 +130,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (sharedOpener != null) {
-            sharedOpener = null;
+        if (handover.takeOver()) {
             return cursor;
         }
         final RecordCursor baseCursor = base.getCursor(executionContext);
@@ -174,7 +170,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         }
         if (!primary.isOpen()) {
             getCursor(executionContext);
-            sharedOpener = shared;
+            handover.open(shared);
         }
         shared.toTop();
         return shared;
@@ -226,7 +222,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         this.cursor = null;
         // Shared cursors hold no native memory: the copy belongs to the cursor.
         sharedCursors = null;
-        sharedOpener = null;
+        handover.clear();
         Throwable failure = Misc.freeBestEffort(null, base);
         failure = Misc.freeBestEffort(failure, cursor);
         CairoException.rethrowCleanupFailure(failure);
@@ -712,8 +708,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
         @Override
         public void close() {
-            if (sharedOpener == this) {
-                sharedOpener = null;
+            if (handover.release(this)) {
                 primary.close();
             }
         }

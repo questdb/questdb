@@ -63,7 +63,7 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     public void close() {
         mapCursor = Misc.free(mapCursor);
         Function.cursorClosed(recordFunctions);
-        if (primaryCursor.isOpenedByShared()) {
+        if (primaryCursor.getHandover().release(this)) {
             primaryCursor.close();
         }
     }

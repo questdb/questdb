@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
@@ -44,11 +45,11 @@ import io.questdb.std.ObjList;
 class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
     private final ObjList<GroupByFunction> groupByFunctions;
     private final VirtualRecord recordA;
+    private final SharedCursorHandover handover = new SharedCursorHandover();
     private SqlExecutionCircuitBreaker circuitBreaker;
     private UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom> frameSequence;
     private boolean isExhausted;
     private boolean isOpen;
-    private boolean isOpenedByShared;
     private boolean isValueBuilt;
 
     public AsyncGroupByNotKeyedRecordCursor(ObjList<GroupByFunction> groupByFunctions) {
@@ -71,7 +72,7 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public void close() {
-        isOpenedByShared = false;
+        handover.clear();
         if (isOpen) {
             try {
                 if (frameSequence != null) {
@@ -168,10 +169,10 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
     }
 
     /**
-     * True when a shared cursor opened this cursor before the factory handed it out.
+     * The hand-over of this cursor when a shared cursor opens it before the factory hands it out.
      */
-    boolean isOpenedByShared() {
-        return isOpenedByShared;
+    SharedCursorHandover getHandover() {
+        return handover;
     }
 
     void of(UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom> frameSequence, SqlExecutionContext executionContext) throws SqlException {
@@ -190,9 +191,5 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
         // here would re-run stateful initialization, such as a cursor comparison re-executing its
         // scalar sub-query, and could diverge from the state the workers observe.
         toTop();
-    }
-
-    void setOpenedByShared(boolean isOpenedByShared) {
-        this.isOpenedByShared = isOpenedByShared;
     }
 }
