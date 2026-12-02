@@ -24,7 +24,6 @@
 
 package io.questdb.cutlass.parquet;
 
-import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
@@ -36,9 +35,7 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
-import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameCursor;
-import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
@@ -55,17 +52,22 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.columns.SymbolColumn;
+import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.engine.groupby.MapSymbolColumn;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
+import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.BoolList;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Long256;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -77,10 +79,12 @@ import static io.questdb.cairo.SymbolMapWriter.HEADER_SIZE;
 
 /**
  * Materializes computed columns into native memory buffers for Parquet export.
- * Pass-through columns (simple column references) of a native page frame use its page pointers
- * directly (zero-copy); a Parquet page frame has none, so the materializer decodes its pass-through
- * columns and copies them like computed columns. Computed columns (expressions) are evaluated
- * row-by-row and written to allocated buffers.
+ * Pass-through columns (simple column references) use page frame pointers directly (zero-copy).
+ * Computed columns (expressions) are evaluated row-by-row and written to allocated buffers.
+ * <p>
+ * A page frame of a Parquet partition, or of {@code read_parquet()}, has no page addresses: its
+ * row group is decoded into {@link RowGroupBuffers} in the native column layout, and the frame
+ * is then read like a native one.
  * <p>
  * Also supports cursor-based mode (no page frame backing) where all columns are materialized
  * from a RecordCursor. A SYMBOL column whose cursor passes a table column's symbol keys through
@@ -89,6 +93,23 @@ import static io.questdb.cairo.SymbolMapWriter.HEADER_SIZE;
  */
 public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     private static final long DEFAULT_PAGE_SIZE = 1024 * 1024L;
+    // Test-only observability for the reuse of decode buffers: decodeParquetFrame() counts the
+    // RowGroupBuffers it allocates when decodeBufferPool has none to reuse. The export frees the
+    // native memory of every buffer it releases and reuses the objects, so the count is the most
+    // decoded frames an export holds at once. Tests read it on the thread that ran the export and
+    // assert on deltas.
+    private static long decodeBufferAllocationCount;
+
+    /**
+     * Returns the number of decode buffers that materializers allocated since class load. The
+     * counter is monotonic: capture it before an export and assert on the delta afterwards.
+     *
+     * @return count of decode buffer allocations
+     */
+    @TestOnly
+    public static long getDecodeBufferAllocationCountForTesting() {
+        return decodeBufferAllocationCount;
+    }
 
     private static void addColumnData(DirectLongList columnData, MemoryCARWImpl dataBuf, MemoryCARWImpl auxBuf, int columnType) {
         columnData.add(0L); // no col top
@@ -96,10 +117,10 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         columnData.add(dataBuf.getAppendOffset());
         if (auxBuf != null) {
             columnData.add(auxBuf.addressOf(0));
-            // For STRING and BINARY columns, the aux buffer has N+1 entries. Discard the
-            // last entry, which refers to the offset of the yet-unwritten value.
+            // For STRING columns, the aux buffer has N+1 entries. Discard the
+            // last entry, which refers to the offset of the yet-unwritten string.
             long auxSize = auxBuf.getAppendOffset();
-            if (hasOffsetAux(columnType)) {
+            if (ColumnType.tagOf(columnType) == ColumnType.STRING) {
                 auxSize -= Long.BYTES;
             }
             columnData.add(auxSize);
@@ -109,26 +130,6 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         }
         columnData.add(0L);
         columnData.add(0L);
-    }
-
-    private static void addSymbolTable(DirectLongList columnData, PageFrameCursor cursor, int baseColIdx) {
-        SymbolMapReader symbolMapReader = (SymbolMapReader) cursor.getSymbolTable(baseColIdx);
-        final MemoryR symbolValuesMem = symbolMapReader.getSymbolValuesColumn();
-        final MemoryR symbolOffsetsMem = symbolMapReader.getSymbolOffsetsColumn();
-        columnData.add(symbolValuesMem.addressOf(0));
-        columnData.add(symbolValuesMem.size());
-        columnData.add(symbolOffsetsMem.addressOf(HEADER_SIZE));
-        columnData.add(symbolMapReader.getSymbolCount());
-    }
-
-    private static boolean hasOffsetAux(int columnType) {
-        final int tag = ColumnType.tagOf(columnType);
-        return tag == ColumnType.STRING || tag == ColumnType.BINARY;
-    }
-
-    private static boolean isTypePreservingParquetPassThrough(int sourceColumnType, int outputColumnType) {
-        return sourceColumnType == outputColumnType
-                && outputColumnType == toExportColumnType(outputColumnType);
     }
 
     // The layout of a pass-through SYMBOL column, with the keys from the materialization buffer
@@ -190,8 +191,16 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         }
     }
 
+    private static boolean isTypePreservingParquetPassThrough(int sourceColumnType, int outputColumnType) {
+        return sourceColumnType == outputColumnType
+                && outputColumnType == toExportColumnType(outputColumnType);
+    }
+
+    // A bare NULL has no column type of its own: it exports as a STRING column of NULLs, the
+    // type /exec reports for it. An export through a temp table does the same, see
+    // CreateTableOperationImpl.
     private static int toExportColumnType(int columnType) {
-        if (ColumnType.isSymbol(columnType)) {
+        if (ColumnType.isSymbol(columnType) || ColumnType.isNull(columnType)) {
             return ColumnType.STRING;
         }
         if (columnType == ColumnType.VARCHAR_SLICE) {
@@ -207,13 +216,11 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     private final IntList baseColumnMap = new IntList();
     // Reuse pool for MemoryCARWImpl instances released by releasePinnedBuffers()
     private final ObjList<MemoryCARWImpl> bufferPool = new ObjList<>();
-    // Per buffer slot: the export column type the slot holds
-    private final IntList bufferTypes = new IntList();
     // Per output col: index into buffer lists, or -1 if pass-through
     private final IntList computedBufferIdx = new IntList();
     // Dense array of output column indices that are computed (not pass-through)
     private final IntList computedColumnIndices = new IntList();
-    // Pre-computed per-column: Function instances (page-frame path only)
+    // Pre-computed per-column: Function instances, NullConstant.NULL for a NULL-typed one (page-frame path only)
     private final ObjList<Function> computedFunctions = new ObjList<>();
     // Pre-computed per-column: isSymbol(srcType) && outputType == STRING (page-frame path only)
     private final BoolList computedIsSymbolToString = new BoolList();
@@ -226,26 +233,32 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     private final ObjList<SymbolMapReader> cursorSymbolMaps = new ObjList<>();
     // Per computed col: data memory
     private final ObjList<MemoryCARWImpl> dataBuffers = new ObjList<>();
+    // Reuse pool for RowGroupBuffers released by releasePinnedBuffers() and releaseFrameBuffers(),
+    // which free their native memory: decodeParquetFrame() reopens a pooled buffer for the next frame
+    private final ObjList<RowGroupBuffers> decodeBufferPool = new ObjList<>();
+    // Per Parquet frame: the [parquetIdx, columnType] pairs of the base columns the file holds
+    private final DirectIntList decodeColumns = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_EXPORTER, true);
+    // Per Parquet frame: the file column of each base column, see ParquetExportColumnResolver
+    private final DirectIntList decodeParquetColumns = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_EXPORTER, true);
     private final Decimal128 decimal128A = new Decimal128();
     private final Decimal256 decimal256A = new Decimal256();
     private final HybridSymbolTableSource hybridSymbolTableSource = new HybridSymbolTableSource();
     private final ReusablePageFrameMemory pageFrameMemory = new ReusablePageFrameMemory();
     private final PageFrameMemoryRecord pageFrameRecord = new PageFrameMemoryRecord();
-    // Per output col: buffer slot that holds a pass-through column copied from a Parquet frame, or -1
-    private final IntList passThroughBufferIdx = new IntList();
-    // Dense array of output column indices that are pass-through (page-frame path only)
-    private final IntList passThroughColumnIndices = new IntList();
+    private final ParquetExportColumnResolver parquetColumnResolver = new ParquetExportColumnResolver();
     // Buffers that Rust still references (pending_partitions). Freed after row group flush.
     private final ObjList<MemoryCARWImpl> pinnedAuxBuffers = new ObjList<>();
     private final ObjList<MemoryCARWImpl> pinnedDataBuffers = new ObjList<>();
+    private final ObjList<RowGroupBuffers> pinnedDecodeBuffers = new ObjList<>();
+    private RecordMetadata baseMetadata;
     private int computedCount;
-    private CairoConfiguration configuration;
+    // The decoded row group of the current Parquet frame; pinned when the next frame starts, unless
+    // releaseFrameBuffers() returned it
+    private @Nullable RowGroupBuffers decodeBuffers;
+    private @Nullable MemoryTracker decodeMemoryTracker;
     private VirtualFunctionRecord functionRecord;
     private ObjList<Function> functions;
     private int outputColumnCount;
-    // A Parquet frame carries no page addresses; these decode it the way a query scan does
-    private PageFrameAddressCache parquetFrameAddressCache;
-    private PageFrameMemoryPool parquetFrameMemoryPool;
     private VirtualRecordCursorFactory virtualFactory;
 
     /**
@@ -291,10 +304,8 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
 
     /**
      * Builds the mixed 7-longs column data array for a page frame (page-frame-backed path).
-     * Pass-through columns of a native frame get their data from the page frame directly;
-     * a Parquet frame has no page addresses, so this method decodes its pass-through columns
-     * and copies them into materialization buffers. Computed columns get their data from
-     * materialization buffers.
+     * Pass-through columns get their data from the page frame directly.
+     * Computed columns get their data from materialization buffers.
      *
      * @param cursor     page frame cursor for symbol tables
      * @param frame      current page frame
@@ -304,55 +315,59 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     public long buildColumnDataFromPageFrame(PageFrameCursor cursor, PageFrame frame, DirectLongList columnData) {
         CopyExportRequestTask.checkRawPageFrame(frame);
         final long frameRowCount = frame.getPartitionHi() - frame.getPartitionLo();
-        final boolean isParquet = frame.getFormat() == PartitionFormat.PARQUET;
-        if (isParquet) {
+        pinDecodeBuffers();
+        if (frame.getFormat() == PartitionFormat.PARQUET) {
             decodeParquetFrame(cursor, frame);
         } else {
-            populatePageFrameRecord(frame);
+            pageFrameMemory.of(frame);
         }
-        materializeColumns(frameRowCount, isParquet);
+        pageFrameRecord.init(pageFrameMemory);
+        pageFrameRecord.setRowIndex(0);
+        materializeComputedColumns(frameRowCount);
 
         columnData.clear();
         for (int i = 0; i < outputColumnCount; i++) {
             final int baseColIdx = baseColumnMap.getQuick(i);
             final int adjustedType = adjustedMetadata.getColumnType(i);
 
-            if (baseColIdx >= 0 && !isParquet) {
-                // Pass-through column: read directly from page frame.
+            if (baseColIdx >= 0) {
+                // Pass-through column: read directly from page frame, or from the decoded row
+                // group of a Parquet frame.
                 // Var-size columns may have an empty .d file when all values are inlined into
                 // the aux vector (see FwdTableReaderPageFrameCursor for the producer contract);
                 // use the aux address as the column-top detector to avoid materialising live
                 // rows as NULL.
-                final long pageAddress = frame.getPageAddress(baseColIdx);
+                final long pageAddress = pageFrameMemory.getPageAddress(baseColIdx);
                 final long localColTop;
                 if (ColumnType.isVarSize(adjustedType)) {
-                    localColTop = frame.getAuxPageAddress(baseColIdx) > 0 ? 0 : frameRowCount;
+                    localColTop = pageFrameMemory.getAuxPageAddress(baseColIdx) > 0 ? 0 : frameRowCount;
                 } else {
                     localColTop = pageAddress > 0 ? 0 : frameRowCount;
                 }
 
                 columnData.add(localColTop);
                 columnData.add(pageAddress);
-                columnData.add(frame.getPageSize(baseColIdx));
+                columnData.add(pageFrameMemory.getPageSize(baseColIdx));
                 if (ColumnType.isSymbol(adjustedType)) {
-                    addSymbolTable(columnData, cursor, baseColIdx);
+                    SymbolMapReader symbolMapReader = (SymbolMapReader) cursor.getSymbolTable(baseColIdx);
+                    final MemoryR symbolValuesMem = symbolMapReader.getSymbolValuesColumn();
+                    final MemoryR symbolOffsetsMem = symbolMapReader.getSymbolOffsetsColumn();
+                    columnData.add(symbolValuesMem.addressOf(0));
+                    columnData.add(symbolValuesMem.size());
+                    columnData.add(symbolOffsetsMem.addressOf(HEADER_SIZE));
+                    columnData.add(symbolMapReader.getSymbolCount());
                 } else {
-                    columnData.add(frame.getAuxPageAddress(baseColIdx));
-                    columnData.add(frame.getAuxPageSize(baseColIdx));
+                    columnData.add(pageFrameMemory.getAuxPageAddress(baseColIdx));
+                    columnData.add(pageFrameMemory.getAuxPageSize(baseColIdx));
                     columnData.add(0L);
                     columnData.add(0L);
                 }
             } else {
-                final int bufIdx = baseColIdx >= 0 ? passThroughBufferIdx.getQuick(i) : computedBufferIdx.getQuick(i);
-                final MemoryCARWImpl dataBuf = dataBuffers.getQuick(bufIdx);
-                if (ColumnType.isSymbol(adjustedType)) {
-                    columnData.add(0L);
-                    columnData.add(dataBuf.addressOf(0));
-                    columnData.add(dataBuf.getAppendOffset());
-                    addSymbolTable(columnData, cursor, baseColIdx);
-                } else {
-                    addColumnData(columnData, dataBuf, auxBuffers.getQuick(bufIdx), adjustedType);
-                }
+                // Computed column: use materialization buffers
+                int bufIdx = computedBufferIdx.getQuick(i);
+                MemoryCARWImpl dataBuf = dataBuffers.getQuick(bufIdx);
+                MemoryCARWImpl auxBuf = auxBuffers.getQuick(bufIdx);
+                addColumnData(columnData, dataBuf, auxBuf, adjustedType);
             }
         }
         return frameRowCount;
@@ -366,11 +381,18 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
      */
     @Override
     public void clear() {
+        pinDecodeBuffers();
         releasePinnedBuffers();
         for (int i = 0, n = bufferPool.size(); i < n; i++) {
             Misc.free(bufferPool.getQuick(i));
         }
         bufferPool.clear();
+        // Closing the decode buffers credits the memory tracker before its owner recycles it.
+        Misc.freeObjListAndClear(decodeBufferPool);
+        Misc.free(decodeColumns);
+        Misc.free(decodeParquetColumns);
+        decodeMemoryTracker = null;
+        baseMetadata = null;
         for (int i = 0, n = dataBuffers.size(); i < n; i++) {
             Misc.free(dataBuffers.getQuick(i));
         }
@@ -379,10 +401,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
             Misc.free(auxBuffers.getQuick(i));
         }
         auxBuffers.clear();
-        bufferTypes.clear();
         pageFrameMemory.clear();
-        Misc.clear(parquetFrameAddressCache);
-        Misc.clear(parquetFrameMemoryPool);
         baseColumnMap.clear();
         computedBufferIdx.clear();
         computedColumnIndices.clear();
@@ -390,9 +409,6 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         computedIsSymbolToString.clear();
         computedOutputTypes.clear();
         computedSourceTypes.clear();
-        passThroughBufferIdx.clear();
-        passThroughColumnIndices.clear();
-        configuration = null;
         cursorSymbolMaps.clear();
         functions = null;
         functionRecord = null;
@@ -406,8 +422,6 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     public void close() {
         clear();
         Misc.free(pageFrameMemory);
-        parquetFrameMemoryPool = Misc.free(parquetFrameMemoryPool);
-        parquetFrameAddressCache = Misc.free(parquetFrameAddressCache);
         pageFrameRecord.close();
     }
 
@@ -429,6 +443,19 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     }
 
     /**
+     * Returns the current frame's buffers for the next frame to reuse: the decoded row group, freed,
+     * to the pool, and the computed values, truncated in place. Call it once the writer holds none of
+     * the frame's rows.
+     */
+    public void releaseFrameBuffers() {
+        if (decodeBuffers != null) {
+            releaseDecodeBuffers(decodeBuffers);
+            decodeBuffers = null;
+        }
+        truncateComputedBuffers();
+    }
+
+    /**
      * Frees all pinned buffers that were being held for Rust's pending_partitions.
      * Call after a row group flush when all pinned partitions have been drained.
      */
@@ -437,6 +464,10 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
             bufferPool.add(pinnedDataBuffers.getQuick(i));
         }
         pinnedDataBuffers.clear();
+        for (int i = 0, n = pinnedDecodeBuffers.size(); i < n; i++) {
+            releaseDecodeBuffers(pinnedDecodeBuffers.getQuick(i));
+        }
+        pinnedDecodeBuffers.clear();
         for (int i = 0, n = pinnedAuxBuffers.size(); i < n; i++) {
             MemoryCARWImpl buf = pinnedAuxBuffers.getQuick(i);
             if (buf != null) {
@@ -560,14 +591,13 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         this.functions = vf.getFunctions();
         RecordMetadata outputMeta = vf.getMetadata();
         RecordMetadata baseMeta = vf.getBaseFactory().getMetadata();
+        this.baseMetadata = baseMeta;
+        this.decodeMemoryTracker = ctx.getMemoryTracker();
         this.outputColumnCount = outputMeta.getColumnCount();
         this.baseColumnMap.setPos(outputColumnCount);
         this.computedBufferIdx.setPos(outputColumnCount);
-        this.passThroughBufferIdx.setAll(outputColumnCount, -1);
-        this.passThroughColumnIndices.clear();
         this.adjustedMetadata.clear();
         this.computedCount = 0;
-        this.configuration = ctx.getCairoEngine().getConfiguration();
         cursorSymbolMaps.clear();
 
         for (int i = 0; i < outputColumnCount; i++) {
@@ -590,7 +620,6 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
             if (baseColIdx >= 0) {
                 // Pass-through
                 computedBufferIdx.setQuick(i, -1);
-                passThroughColumnIndices.add(i);
                 TableColumnMetadata passThrough;
                 if (ColumnType.isSymbol(columnType)) {
                     // SYMBOL columns require the extended constructor
@@ -631,7 +660,11 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         for (int k = 0; k < computedCount; k++) {
             int i = computedColumnIndices.getQuick(k);
             Function func = functions.getQuick(i);
-            computedFunctions.setQuick(k, func);
+            // A NULL-typed function, such as a CASE whose branches are all NULL, holds no value and
+            // need not implement getters: NullCaseFunction throws. Read its column through
+            // NullConstant, which returns the NULL of any type, as
+            // SqlCodeGenerator.generateCastFunctions() does for a NULL-typed column.
+            computedFunctions.setQuick(k, ColumnType.isNull(func.getType()) ? NullConstant.NULL : func);
             computedIsSymbolToString.setQuick(k, ColumnType.isSymbol(func.getType())
                     && computedOutputTypes.getQuick(k) == ColumnType.STRING);
         }
@@ -692,7 +725,6 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     private void allocateBuffer(int columnType) {
         dataBuffers.add(obtainBuffer());
         auxBuffers.add(ColumnType.isVarSize(columnType) ? obtainBuffer() : null);
-        bufferTypes.add(columnType);
     }
 
     private void buildComputedColumnIndices() {
@@ -708,25 +740,48 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         }
     }
 
+    // Decodes the row group of a Parquet frame into fresh buffers and points pageFrameMemory at
+    // them. The encoder reads the pass-through columns from these buffers, so they stay pinned
+    // until the writer has written their last row.
     private void decodeParquetFrame(PageFrameCursor cursor, PageFrame frame) {
-        if (parquetFrameMemoryPool == null) {
-            parquetFrameAddressCache = new PageFrameAddressCache();
-            parquetFrameMemoryPool = new PageFrameMemoryPool(configuration);
-        }
-        for (int k = 0, n = passThroughColumnIndices.size(); k < n; k++) {
-            final int i = passThroughColumnIndices.getQuick(k);
-            if (passThroughBufferIdx.getQuick(i) < 0) {
-                passThroughBufferIdx.setQuick(i, dataBuffers.size());
-                allocateBuffer(adjustedMetadata.getColumnType(i));
+        final ParquetDecoder decoder = frame.getParquetDecoder();
+        decodeParquetColumns.reopen();
+        decodeParquetColumns.clear();
+        parquetColumnResolver.resolve(cursor, baseMetadata, decoder, decodeParquetColumns);
+        decodeColumns.reopen();
+        decodeColumns.clear();
+        for (int i = 0, n = (int) decodeParquetColumns.size(); i < n; i++) {
+            final int parquetColumn = decodeParquetColumns.get(i);
+            if (parquetColumn != ParquetExportColumnResolver.ABSENT) {
+                // The query's column type, not the file's: read_parquet() reads a SYMBOL
+                // column of a QuestDB file as VARCHAR. Materialized column types only (never
+                // VARCHAR_SLICE): the buffers hold the native layout and outlive the decode
+                // resource, released below.
+                decodeColumns.add(parquetColumn);
+                decodeColumns.add(baseMetadata.getColumnType(i));
             }
         }
-        parquetFrameAddressCache.of(virtualFactory.getBaseFactory().getMetadata(), cursor);
-        parquetFrameAddressCache.add(0, frame);
-        parquetFrameMemoryPool.of(parquetFrameAddressCache);
-        parquetFrameMemoryPool.navigateTo(0, pageFrameRecord);
+        RowGroupBuffers buffers = decodeBufferPool.size() > 0 ? decodeBufferPool.popLast() : null;
+        if (buffers == null) {
+            buffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_EXPORTER, true);
+            decodeBufferAllocationCount++;
+            // The tracker binds at allocation, so set it before reopen().
+            buffers.setMemoryTracker(decodeMemoryTracker);
+        }
+        decodeBuffers = buffers;
+        buffers.reopen();
+        decoder.decodeRowGroup(
+                buffers,
+                decodeColumns,
+                frame.getParquetRowGroup(),
+                frame.getParquetRowGroupLo(),
+                frame.getParquetRowGroupHi()
+        );
+        decoder.releaseDecodeResource(decoder.takeDecodeResource());
+        pageFrameMemory.of(buffers, decodeParquetColumns, frame.getPartitionLo());
     }
 
-    private void materializeColumns(long frameRowCount, boolean isParquet) {
+    private void materializeComputedColumns(long frameRowCount) {
         resetBuffers();
         for (long row = 0; row < frameRowCount; row++) {
             pageFrameRecord.setRowIndex(row);
@@ -740,19 +795,6 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
                     StringTypeDriver.appendValue(auxBuf, dataBuf, sym);
                 } else {
                     writeComputedValue(computedFunctions.getQuick(k), functionRecord.getInternalJoinRecord(), computedOutputTypes.getQuick(k), dataBuf, auxBuf);
-                }
-            }
-            if (isParquet) {
-                for (int k = 0, n = passThroughColumnIndices.size(); k < n; k++) {
-                    final int i = passThroughColumnIndices.getQuick(k);
-                    final int bufIdx = passThroughBufferIdx.getQuick(i);
-                    final int columnType = adjustedMetadata.getColumnType(i);
-                    final int baseColIdx = baseColumnMap.getQuick(i);
-                    if (ColumnType.isSymbol(columnType)) {
-                        dataBuffers.getQuick(bufIdx).putInt(pageFrameRecord.getInt(baseColIdx));
-                    } else {
-                        writeColumnValue(pageFrameRecord, baseColIdx, columnType, dataBuffers.getQuick(bufIdx), auxBuffers.getQuick(bufIdx));
-                    }
                 }
             }
         }
@@ -770,38 +812,70 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         return new MemoryCARWImpl(DEFAULT_PAGE_SIZE, Integer.MAX_VALUE, MemoryTag.NATIVE_PARQUET_EXPORTER);
     }
 
-    private void populatePageFrameRecord(PageFrame frame) {
-        pageFrameMemory.of(frame);
-        pageFrameRecord.init(pageFrameMemory);
-        pageFrameRecord.setRowIndex(0);
+    private void pinDecodeBuffers() {
+        if (decodeBuffers != null) {
+            pinnedDecodeBuffers.add(decodeBuffers);
+            decodeBuffers = null;
+        }
+    }
+
+    // Frees the native memory of a decoded row group that the writer no longer reads, and pools the
+    // object for a later frame. A buffer would otherwise keep the capacity of the largest row group
+    // it decoded, charged to the query's memory tracker, whatever frame it holds next.
+    private void releaseDecodeBuffers(RowGroupBuffers buffers) {
+        buffers.close();
+        decodeBufferPool.add(buffers);
     }
 
     private void resetBuffers() {
-        for (int i = 0, n = dataBuffers.size(); i < n; i++) {
-            final MemoryCARWImpl dataBuf = dataBuffers.getQuick(i);
+        // Check if any buffer holds rows that Rust may still reference. A VARCHAR value of at most
+        // 9 bytes, a NULL VARCHAR and a NULL array take bytes in the aux buffer alone.
+        boolean hasRows = false;
+        for (int i = 0; i < computedCount; i++) {
             final MemoryCARWImpl auxBuf = auxBuffers.getQuick(i);
-            final boolean hasOffsetAux = hasOffsetAux(bufferTypes.getQuick(i));
-            if (dataBuf.getAppendOffset() > 0 || (auxBuf != null && auxBuf.getAppendOffset() > (hasOffsetAux ? Long.BYTES : 0))) {
-                // Pin the buffer (Rust still references it via pending_partitions)
-                // and allocate a fresh one for the next frame.
-                pinnedDataBuffers.add(dataBuf);
-                pinnedAuxBuffers.add(auxBuf);
-                dataBuffers.setQuick(i, obtainBuffer());
-                if (auxBuf != null) {
-                    auxBuffers.setQuick(i, obtainBuffer());
-                }
-            } else {
-                // First call or empty buffer: truncate in place.
-                dataBuf.truncate();
-                if (auxBuf != null) {
-                    auxBuf.truncate();
-                }
+            if (dataBuffers.getQuick(i).getAppendOffset() > 0 || (auxBuf != null && auxBuf.getAppendOffset() > 0)) {
+                hasRows = true;
+                break;
             }
-            // Write the zero offset of the first value in a STRING or BINARY data column.
-            // The appenders then append the offset of the first available byte after each
-            // written value (start offset of the next, yet unwritten value).
-            if (hasOffsetAux) {
-                auxBuffers.getQuick(i).putLong(0);
+        }
+
+        if (hasRows) {
+            // Pin current buffers (Rust still references them via pending_partitions)
+            // and allocate fresh ones for the next frame.
+            for (int i = 0; i < computedCount; i++) {
+                pinnedDataBuffers.add(dataBuffers.getQuick(i));
+                pinnedAuxBuffers.add(auxBuffers.getQuick(i));
+            }
+            dataBuffers.clear();
+            auxBuffers.clear();
+            int savedComputedCount = computedCount;
+            computedCount = 0;
+            for (int k = 0; k < savedComputedCount; k++) {
+                computedBufferIdx.setQuick(computedColumnIndices.getQuick(k), computedCount);
+                allocateBuffer(computedOutputTypes.getQuick(k));
+                computedCount++;
+            }
+        } else {
+            // First call or empty buffers: truncate in place.
+            truncateComputedBuffers();
+        }
+
+        // Write the zero offset of the first string in a STRING data column.
+        // StringTypeDriver will then append the offset of the first available byte
+        // after each written string (start offset of the next, yet unwritten string).
+        for (int k = 0; k < computedCount; k++) {
+            if (ColumnType.tagOf(computedOutputTypes.getQuick(k)) == ColumnType.STRING) {
+                auxBuffers.getQuick(computedBufferIdx.getQuick(computedColumnIndices.getQuick(k))).putLong(0);
+            }
+        }
+    }
+
+    private void truncateComputedBuffers() {
+        for (int i = 0; i < computedCount; i++) {
+            dataBuffers.getQuick(i).truncate();
+            MemoryCARWImpl auxBuf = auxBuffers.getQuick(i);
+            if (auxBuf != null) {
+                auxBuf.truncate();
             }
         }
     }
@@ -826,6 +900,9 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
                 CharSequence sym = record.getSymA(col);
                 StringTypeDriver.appendValue(auxBuf, dataBuf, sym);
             }
+            // Exported as STRING. A row that a sort copies keeps no bytes for a NULL column, and
+            // a getter would read the next column: write NULL without reading.
+            case ColumnType.NULL -> StringTypeDriver.INSTANCE.appendNull(auxBuf, dataBuf);
             case ColumnType.LONG256 -> {
                 Long256 val = record.getLong256A(col);
                 dataBuf.putLong256(val);
@@ -855,7 +932,12 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
                 dataBuf.putLong(iv.getHi());
             }
             case ColumnType.ARRAY -> ArrayTypeDriver.appendValue(auxBuf, dataBuf, record.getArray(col, columnType));
-            case ColumnType.BINARY -> auxBuf.putLong(dataBuf.putBin(record.getBin(col)));
+            // Native layout: one aux offset per row, pointing at [length][bytes] in data.
+            // A zero-copy export over custom (Delta) frames falls back here with BINARY.
+            case ColumnType.BINARY -> {
+                auxBuf.putLong(dataBuf.getAppendOffset());
+                dataBuf.putBin(record.getBin(col));
+            }
             default ->
                     throw new UnsupportedOperationException("unsupported column type: " + ColumnType.nameOf(columnType));
         }
