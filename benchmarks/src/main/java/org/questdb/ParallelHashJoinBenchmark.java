@@ -42,11 +42,13 @@ import io.questdb.griffin.engine.table.HashJoinBuildFrames;
 import io.questdb.griffin.engine.table.HashJoinTupleRing;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -123,8 +125,17 @@ import java.util.concurrent.locks.LockSupport;
  *       decode the dimension's row groups, which the consumer reads, and {@code PARQUET_VAR_RESIDUAL}
  *       reads it for a LEFT join's ON residual, which keeps the ordinary plan with the operator on:
  *       the probe tasks would read it. {@code SMALL_SINGLE} and {@code SMALL_STAR} join the
- *       first {@code probeRows} rows of the fact table with the small dimensions: one and two
- *       joins. {@code COUNT_FANOUT_50} and {@code COUNT_FANOUT_1000} count, through the cursor's
+ *       first {@code probeRows} rows of the fact table, or of the copy that
+ *       {@code probePartitionRows} names, with the small dimensions: one and two joins.
+ *       {@code SMALL_LEFT_TINY} LEFT joins those rows with {@code dtiny}, 500 rows over 50 daily
+ *       partitions, whose keys 63 of k1's thousand values meet, {@code SMALL_LEFT_TINY_FILTER} the
+ *       nine in ten of them that a JIT-compiled filter keeps, which the operator runs in its probe
+ *       tasks and the ordinary plan in an {@code Async JIT Filter}, and {@code SMALL_LEFT_TINY_LIMIT}
+ *       the whole table under a LIMIT of {@code probeRows}, a full scan. Run these five shapes with
+ *       {@code pageFrameMinRows} and {@code pageFrameMaxRows} at the server's 100,000 and 1,000,000 as
+ *       well: a probe of up to 100,000 rows in one partition is then one page frame, and since a page
+ *       frame never spans partitions, a probe over smaller partitions is one frame per partition.
+ *       {@code COUNT_FANOUT_50} and {@code COUNT_FANOUT_1000} count, through the cursor's
  *       {@code calculateSize()}, the rows of the fact table joined with a dimension of a thousand keys
  *       of 50 and of 1,000 rows each, {@code COUNT_TINY_PROBE} those of the fact table's first
  *       2,500 rows, an interval scan, joined with a dimension of {@code largeDimRows} rows of two
@@ -147,8 +158,15 @@ import java.util.concurrent.locks.LockSupport;
  *       matches per probe row, where each meets one, which cuts the probe's frames to their
  *       smallest. {@code FANOUT_1000_RESIDUAL_ALL} joins the fact table's first {@code probeRows}
  *       rows, an interval scan, with a dimension of a thousand keys of 1,000 rows each under the
- *       same cheap residual. Run them with {@code pageFrameMinRows} and {@code pageFrameMaxRows} at
- *       the server's defaults, 100,000 and 1,000,000.
+ *       same cheap residual. {@code FANOUT_MISESTIMATE_LEFT} LEFT joins the fact table's first
+ *       {@code probeRows} rows with {@code dneg10}, one row for each of keys 0 to 9, which 1 in 100 fact
+ *       rows meet, and 1,991 rows of a key that no fact row has, under the same residual: its 182 rows
+ *       per key cut the probe's frames to 1,000 rows, whatever rows the scan keeps or keys it meets.
+ *       {@code FANOUT_MISESTIMATE_LEFT_WHERE_SOME} and {@code FANOUT_MISESTIMATE_LEFT_WHERE_NONE} add a
+ *       WHERE on the fact table that keeps 1 in 100 of those rows, and none, and
+ *       {@code FANOUT_200_SMALL_WHERE_NONE} joins the same rows with {@code dup200s}, 200 rows of each
+ *       of keys 0 to 9, under the WHERE that keeps none. Run them with {@code pageFrameMinRows} and
+ *       {@code pageFrameMaxRows} at the server's defaults, 100,000 and 1,000,000.
  *       {@code SYMBOL_10M_*} join on a SYMBOL key a table whose SYMBOL column holds 10,000,000 texts,
  *       one per row over January and February 2024, and 3,000 more rows in the first hour of March,
  *       with dimensions of 1,000 and 50,000 of its texts: {@code SYMBOL_10M_INTERVAL_D1K} and
@@ -179,6 +197,8 @@ import java.util.concurrent.locks.LockSupport;
  *       {@code FULL_VARCHAR} read every row of those joins.
  *       </li>
  *   <li>{@code workers}: the size of the query worker pool, and the context's worker count.</li>
+ *   <li>{@code poolMode}: {@code legacy} runs the reducers on the worker threads; {@code fiber} runs
+ *       them on the fibers of a fiber host pool, as the server does by default.</li>
  *   <li>{@code factRows}, {@code largeDimRows}: table sizes. The fact table holds a million rows
  *       per hourly partition.</li>
  *   <li>{@code factPartitionBy}: the partitioning of the fact table and its Parquet copies,
@@ -199,8 +219,15 @@ import java.util.concurrent.locks.LockSupport;
  *       in bytes, 0 to never copy a payload; -1 keeps the default.</li>
  *   <li>{@code isFreshCompile}: true compiles the query in every operation, so that each operation
  *       runs a factory of its own, whose per-factory classes start cold.</li>
- *   <li>{@code probeRows}: the fact rows that the {@code SMALL_*} and {@code PARQUET_VAR_BUILD_*}
- *       shapes join, and the fsym rows that the {@code SYMBOL_10M_PREFIX_*} shapes join.</li>
+ *   <li>{@code probeRows}: the fact rows that the {@code SMALL_*}, {@code PARQUET_VAR_BUILD_*},
+ *       {@code FANOUT_1000_RESIDUAL_ALL}, {@code FANOUT_MISESTIMATE_LEFT*} and
+ *       {@code FANOUT_200_SMALL_WHERE_NONE} shapes join, and the fsym rows that the
+ *       {@code SYMBOL_10M_PREFIX_*} shapes join.</li>
+ *   <li>{@code probePartitionRows}: 0 runs {@code SMALL_SINGLE}, {@code SMALL_STAR} and the
+ *       {@code SMALL_LEFT_TINY*} shapes over the fact table, whose hourly partitions hold a million
+ *       rows; P over {@code fact_daily_<P>_<probeRows>}, a copy of the fact table's first
+ *       {@code probeRows} + P rows with P rows per daily partition, which the trial creates on first
+ *       use.</li>
  *   <li>{@code parquetCacheSize}: {@code cairo.sql.parquet.cache.memory.size} in bytes, the Parquet
  *       decode cache budget; -1 keeps the default.</li>
  *   <li>{@code warmUpRows}: the probe rows after which a factory switches from the shared stepper
@@ -244,7 +271,7 @@ public class ParallelHashJoinBenchmark {
     // The rows that a count after a page reads first, as an HTTP request for a page of 1,000 rows
     // reads one row past it.
     private static final long COUNT_PAGE_ROWS = 1_001;
-    // The fact rows that the FANOUT_*_ALL, FANOUT_50_* and FANOUT_MISESTIMATE shapes join.
+    // The fact rows that the FANOUT_5_ to FANOUT_50_ shapes and FANOUT_MISESTIMATE join.
     private static final long FAN_OUT_PROBE_ROWS = 3_000_000;
     // The rows that a JDBC client of fetch size 1,000 reads first, those of each Execute.
     private static final long FETCH_ROWS = 1_000;
@@ -267,7 +294,7 @@ public class ParallelHashJoinBenchmark {
     private static final String SYMBOL_10M_JOIN = "SELECT f.ts, f.sym, d.v FROM fsym f JOIN d1k d ON f.sym = d.sym";
     // fsym's first timestamp, 2024-01-01T00:00:00Z.
     private static final long SYMBOL_10M_START_MICROS = 1_704_067_200_000_000L;
-    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn"};
+    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn", "dneg10", "dup200s"};
 
     @Param({"HOUR"})
     public String factPartitionBy;
@@ -299,8 +326,14 @@ public class ParallelHashJoinBenchmark {
     @Param({"ORDINARY", "OPERATOR"})
     public String plan;
 
+    @Param({"legacy"})
+    public String poolMode;
+
     @Param({"-1"})
     public int probeFrameMaxRows;
+
+    @Param({"0"})
+    public int probePartitionRows;
 
     // The rows that the client of a PAGE_ or FETCH_ shape reads first, -1 for 1,001 and 1,000.
     @Param({"-1"})
@@ -337,13 +370,15 @@ public class ParallelHashJoinBenchmark {
             "FANOUT_50_BUILD_ONLY_RESIDUAL", "FANOUT_50_BUILD_ONLY_RESIDUAL_ALL",
             "SWAP_STACK_100K", "SWAP_STACK_LARGE",
             "PARQUET_VAR_BUILD_1", "PARQUET_VAR_BUILD_2", "PARQUET_VAR_BUILD_4", "PARQUET_VAR_RESIDUAL",
-            "SMALL_SINGLE", "SMALL_STAR",
+            "SMALL_SINGLE", "SMALL_STAR", "SMALL_LEFT_TINY", "SMALL_LEFT_TINY_FILTER", "SMALL_LEFT_TINY_LIMIT",
             "COUNT_FANOUT_50", "COUNT_FANOUT_50_AFTER_PAGE", "COUNT_FANOUT_1000", "COUNT_FANOUT_1000_AFTER_PAGE",
             "COUNT_TINY_PROBE", "COUNT_TINY_PROBE_AFTER_PAGE", "COUNT_FANOUT_2_LARGE", "COUNT_FANOUT_2_LARGE_AFTER_PAGE",
             "SMALL_BUILD_REGEX", "SMALL_BUILD_LIKE_TINY",
             "FANOUT_5_RESIDUAL_ALL", "FANOUT_10_RESIDUAL_ALL", "FANOUT_20_RESIDUAL_ALL", "FANOUT_50_RESIDUAL_ALL",
             "FANOUT_50_POST_FILTER_ALL", "FANOUT_50_RESIDUAL_SELECTIVE", "FANOUT_MISESTIMATE",
             "FANOUT_1000_RESIDUAL_ALL",
+            "FANOUT_MISESTIMATE_LEFT", "FANOUT_MISESTIMATE_LEFT_WHERE_SOME", "FANOUT_MISESTIMATE_LEFT_WHERE_NONE",
+            "FANOUT_200_SMALL_WHERE_NONE",
             "SYMBOL_10M_INTERVAL_D1K", "SYMBOL_10M_INTERVAL_D50K", "SYMBOL_10M_LIMIT_10", "SYMBOL_10M_LIMIT_1001",
             "SYMBOL_10M_BOUNDARY_BELOW", "SYMBOL_10M_BOUNDARY_AT", "SYMBOL_10M_FULL",
             "SYMBOL_10M_PREFIX_D1K", "SYMBOL_10M_PREFIX_D50K",
@@ -465,9 +500,13 @@ public class ParallelHashJoinBenchmark {
 
     // The timestamp of the fact table's row after its first rows: timestamps step by 3,600 micros.
     private static String probeBound(long rows) {
+        return timestampLiteral(rows * 3_600);
+    }
+
+    private static String timestampLiteral(long micros) {
         final StringSink sink = new StringSink();
         sink.put('\'');
-        MicrosFormatUtils.appendDateTimeUSec(sink, rows * 3_600);
+        MicrosFormatUtils.appendDateTimeUSec(sink, micros);
         sink.put('\'');
         return sink.toString();
     }
@@ -481,6 +520,25 @@ public class ParallelHashJoinBenchmark {
 
     private String smallProbeBound() {
         return probeBound(probeRows);
+    }
+
+    // A LEFT join of the fact table's first probeRows rows, an interval scan, with a table of keys 0
+    // to 9 under an ON residual over both inputs that every pair passes, and a WHERE on the fact table.
+    private String fanOutSmallSql(String dimension, String where) {
+        return "SELECT f.id, f.v, x.w FROM fact f LEFT JOIN " + dimension + " x ON f.k1 = x.k AND x.w + f.v >= 0 WHERE f.ts < "
+                + smallProbeBound() + where;
+    }
+
+    // The table that SMALL_SINGLE, SMALL_STAR and the SMALL_LEFT_TINY* shapes scan, see probePartitionRows.
+    private String smallProbeTable() {
+        return probePartitionRows > 0 ? "fact_daily_" + probePartitionRows + '_' + probeRows : "fact";
+    }
+
+    // The timestamp of the row after smallProbeTable()'s first probeRows rows.
+    private String smallProbeTableBound() {
+        return probePartitionRows > 0
+                ? timestampLiteral(probeRows * (Micros.DAY_MICROS / probePartitionRows))
+                : smallProbeBound();
     }
 
     // Ten rows of a SHORT_ shape's join under an operator that the LIMIT does not reach. EXCEPT and
@@ -528,21 +586,44 @@ public class ParallelHashJoinBenchmark {
                 "(x * 7 % 1_000) / 1000.0 w, ('name' || x)::VARCHAR name FROM long_sequence(" + rows + "))", ctx);
     }
 
-    // The dimensions of the SHORT_* and FULL_* shapes: ds, the fact table's 64 SYMBOL texts, and dn,
-    // its thousand VARCHAR texts. createTables() creates them with a new data set, and in a data
-    // directory of an earlier revision of the benchmark, which lacks them.
-    private void createShortReadDimensions() throws SqlException {
+    // The tables that later revisions of the benchmark added: ds, the fact table's 64 SYMBOL texts,
+    // and dn, its thousand VARCHAR texts, which the SHORT_* and FULL_* shapes join; dneg10 and
+    // dup200s, which the FANOUT_MISESTIMATE_LEFT* and FANOUT_200_SMALL_* shapes join. createTables()
+    // creates them with a new data set, and in a data directory of an earlier revision of the
+    // benchmark, which lacks them, so that the large tables need not regenerate.
+    private void createLateTables() throws SqlException {
         if (engine.getTableTokenIfExists("ds") == null) {
             engine.execute("CREATE TABLE ds AS (SELECT ('s' || (x - 1))::SYMBOL sym, (x * 7 % 1_000) / 1000.0 w FROM long_sequence(64))", ctx);
         }
         if (engine.getTableTokenIfExists("dn") == null) {
             engine.execute("CREATE TABLE dn AS (SELECT ('note' || (x - 1))::VARCHAR note, (x * 7 % 1_000) / 1000.0 w FROM long_sequence(1_000))", ctx);
         }
+        if (engine.getTableTokenIfExists("dneg10") == null) {
+            // One row for each of keys 0 to 9, which 1 in 100 fact rows meet, and 1,991 rows of key -1,
+            // which none meets: 2,001 rows over 11 keys.
+            engine.execute("CREATE TABLE dneg10 AS (SELECT CASE WHEN x <= 10 THEN (x - 1)::INT ELSE -1 END k, " +
+                    "(x * 7 % 1_000) / 1000.0 w FROM long_sequence(2_001))", ctx);
+        }
+        if (engine.getTableTokenIfExists("dup200s") == null) {
+            // 200 rows of each of keys 0 to 9, which 1 in 100 fact rows meet: 2,000 rows over 10 keys.
+            engine.execute("CREATE TABLE dup200s AS (SELECT ((x - 1) % 10)::INT k, (x * 7 % 1_000) / 1000.0 w FROM long_sequence(2_000))", ctx);
+        }
+    }
+
+    // The copy of the fact table that probePartitionRows names: its first probeRows rows, which the SMALL_
+    // shapes read, and one daily partition past them.
+    private void createSmallProbeTable() throws SqlException {
+        final String table = smallProbeTable();
+        if (probePartitionRows > 0 && engine.getTableTokenIfExists(table) == null) {
+            engine.execute("CREATE TABLE " + table + " AS (SELECT id, k1, k2, k3, sel, v, sym, note, timestamp_sequence(0, "
+                    + Micros.DAY_MICROS / probePartitionRows + ") ts FROM fact LIMIT " + (probeRows + probePartitionRows)
+                    + ") TIMESTAMP(ts) PARTITION BY DAY", ctx);
+        }
     }
 
     private void createTables(Path root) throws SqlException {
         if (engine.getTableTokenIfExists("ready") != null) {
-            createShortReadDimensions();
+            createLateTables();
             return;
         }
         System.out.println("creating benchmark tables in " + root);
@@ -598,8 +679,8 @@ public class ParallelHashJoinBenchmark {
         engine.execute("CREATE TABLE dtiny AS (SELECT ((x - 1) * 16)::INT k, (x * 7 % 1_000) / 1000.0 w, rnd_str(8, 16, 0)::VARCHAR s, " +
                 "timestamp_sequence(0, 8_640_000_000) ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
         createSymbolTables(engine, ctx);
-        // After the drops above, which take ds and dn as well.
-        createShortReadDimensions();
+        // After the drops above, which take the late tables as well.
+        createLateTables();
         engine.execute("CREATE TABLE ready (x INT)", ctx);
     }
 
@@ -693,6 +774,13 @@ public class ParallelHashJoinBenchmark {
         Files.createDirectories(root);
         final int queueCapacity = Numbers.ceilPow2(Math.min(4 * workers, 256));
         final CairoConfiguration configuration = new DefaultCairoConfiguration(root.toString()) {
+            // The server default. The test default, 128, makes each execution over more partitions
+            // reopen those past the 128th.
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 10_000;
+            }
+
             @Override
             public int getPageFrameReduceQueueCapacity() {
                 return queueCapacity;
@@ -739,6 +827,11 @@ public class ParallelHashJoinBenchmark {
             }
         };
         engine = new CairoEngine(configuration);
+        final WorkerPoolMode workerPoolMode = switch (poolMode) {
+            case "legacy" -> WorkerPoolMode.LEGACY;
+            case "fiber" -> WorkerPoolMode.FIBER_HOST;
+            default -> throw new IllegalArgumentException("unknown pool mode: " + poolMode);
+        };
         workerPool = new WorkerPool(new WorkerPoolConfiguration() {
             @Override
             public String getPoolName() {
@@ -749,14 +842,20 @@ public class ParallelHashJoinBenchmark {
             public int getWorkerCount() {
                 return workers;
             }
+
+            @Override
+            public WorkerPoolMode getWorkerPoolMode() {
+                return workerPoolMode;
+            }
         });
-        WorkerPoolUtils.setupQueryJobs(workerPool, engine);
+        WorkerPoolUtils.setupQueryJobs(workerPool, engine, true);
         workerPool.start();
         workerThreadIds = findWorkerThreads();
 
         ctx = new SqlExecutionContextImpl(engine, workers);
         ctx.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), null, null, -1, null);
         createTables(root);
+        createSmallProbeTable();
 
         final boolean isOperator = switch (plan) {
             case "ORDINARY" -> false;
@@ -784,8 +883,11 @@ public class ParallelHashJoinBenchmark {
         if ((isOperator && !"PARQUET_VAR_RESIDUAL".equals(shape)) != planText.contains(OPERATOR_NODE)) {
             throw new IllegalStateException("routing drift: plan=" + plan + " shape=" + shape + '\n' + planText);
         }
-        if ((shape.startsWith("SMALL_") || shape.startsWith("PARQUET_VAR_") || shape.startsWith("COUNT_TINY_PROBE")
-                || "FANOUT_1000_RESIDUAL_ALL".equals(shape)
+        // SMALL_LEFT_TINY_LIMIT scans its whole table under the LIMIT.
+        if ((shape.startsWith("SMALL_") && !"SMALL_LEFT_TINY_LIMIT".equals(shape)
+                || shape.startsWith("PARQUET_VAR_") || shape.startsWith("COUNT_TINY_PROBE")
+                || "FANOUT_1000_RESIDUAL_ALL".equals(shape) || shape.startsWith("FANOUT_MISESTIMATE_LEFT")
+                || "FANOUT_200_SMALL_WHERE_NONE".equals(shape)
                 || !symbol10mPredicate(shape).isEmpty()) && !planText.contains("Interval forward scan")) {
             throw new IllegalStateException("the probe is not an interval scan: shape=" + shape + '\n' + planText);
         }
@@ -817,6 +919,7 @@ public class ParallelHashJoinBenchmark {
         line.append("HASHJOIN-REPORT shape=").append(shape)
                 .append(" plan=").append(plan)
                 .append(" workers=").append(workers)
+                .append(" poolMode=").append(poolMode)
                 .append(" factRows=").append(factRows)
                 .append(" largeDimRows=").append(largeDimRows)
                 .append(" pageFrameMinRows=").append(pageFrameMinRows)
@@ -828,6 +931,7 @@ public class ParallelHashJoinBenchmark {
                 .append(" payloadCopyMaxSize=").append(payloadCopyMaxSize)
                 .append(" isFreshCompile=").append(isFreshCompile)
                 .append(" probeRows=").append(probeRows)
+                .append(" probePartitionRows=").append(probePartitionRows)
                 .append(" parquetCacheSize=").append(parquetCacheSize)
                 .append(" warmUpRows=").append(warmUpRows)
                 .append(" hasFirstReadHint=").append(hasFirstReadHint)
@@ -1009,12 +1113,20 @@ public class ParallelHashJoinBenchmark {
             case "PARQUET_VAR_RESIDUAL" ->
                     "SELECT f.id, a.w FROM fact f LEFT JOIN d3_pq a ON f.k3 = a.k AND a.name <> f.note " +
                             "WHERE f.ts < " + smallProbeBound();
-            // The fact table's first probeRows rows, an interval scan: timestamps step by 3,600 micros.
-            case "SMALL_SINGLE" ->
-                    "SELECT f.id, f.v, d1.w FROM fact f JOIN d1 ON f.k1 = d1.k WHERE f.ts < " + smallProbeBound();
-            case "SMALL_STAR" ->
-                    "SELECT f.id, f.v, d1.w w1, d2.w w2 FROM fact f JOIN d1 ON f.k1 = d1.k JOIN d2 ON f.k2 = d2.k WHERE f.ts < "
-                            + smallProbeBound();
+            // The first probeRows rows of smallProbeTable(), an interval scan.
+            case "SMALL_SINGLE" -> "SELECT f.id, f.v, d1.w FROM " + smallProbeTable()
+                    + " f JOIN d1 ON f.k1 = d1.k WHERE f.ts < " + smallProbeTableBound();
+            case "SMALL_STAR" -> "SELECT f.id, f.v, d1.w w1, d2.w w2 FROM " + smallProbeTable()
+                    + " f JOIN d1 ON f.k1 = d1.k JOIN d2 ON f.k2 = d2.k WHERE f.ts < " + smallProbeTableBound();
+            // dtiny's keys are 0, 16, ..., 7,984, which 63 of k1's thousand values meet.
+            case "SMALL_LEFT_TINY" -> "SELECT f.id, f.v, d.w FROM " + smallProbeTable()
+                    + " f LEFT JOIN dtiny d ON f.k1 = d.k WHERE f.ts < " + smallProbeTableBound();
+            // sel is x * 31 % 100, so the filter keeps nine in ten rows.
+            case "SMALL_LEFT_TINY_FILTER" -> "SELECT f.id, f.v, d.w FROM " + smallProbeTable()
+                    + " f LEFT JOIN dtiny d ON f.k1 = d.k WHERE f.ts < " + smallProbeTableBound() + " AND f.sel < 90";
+            // smallProbeTable() whole under a LIMIT of probeRows, a full scan.
+            case "SMALL_LEFT_TINY_LIMIT" -> "SELECT f.id, f.v, d.w FROM " + smallProbeTable()
+                    + " f LEFT JOIN dtiny d ON f.k1 = d.k LIMIT " + probeRows;
             // The fact rows meet 50 and 1,000 rows of their key: 500 million and 10 billion rows.
             case "COUNT_FANOUT_50", "COUNT_FANOUT_50_AFTER_PAGE" ->
                     "SELECT f.id, x.w FROM fact f JOIN dup50 x ON f.k1 = x.k";
@@ -1055,6 +1167,14 @@ public class ParallelHashJoinBenchmark {
             case "FANOUT_MISESTIMATE" ->
                     "SELECT f.id, f.v, h.w FROM fact f JOIN dhot h ON f.k1 = h.k WHERE h.w + f.v >= 0 AND f.ts < "
                             + probeBound(FAN_OUT_PROBE_ROWS);
+            // The fact table's first probeRows rows, of which 1 in 100 meets one row of dneg10, whose
+            // 2,001 rows over 11 keys cut the probe's frames to 1,000 rows; sel lies in 0 to 99, so the
+            // WHERE keeps 1 in 100 of the rows, or none.
+            case "FANOUT_MISESTIMATE_LEFT" -> fanOutSmallSql("dneg10", "");
+            case "FANOUT_MISESTIMATE_LEFT_WHERE_SOME" -> fanOutSmallSql("dneg10", " AND f.sel = 0");
+            case "FANOUT_MISESTIMATE_LEFT_WHERE_NONE" -> fanOutSmallSql("dneg10", " AND f.sel < 0");
+            // The same rows, of which 1 in 100 meets 200 rows of dup200s, under the WHERE that keeps none.
+            case "FANOUT_200_SMALL_WHERE_NONE" -> fanOutSmallSql("dup200s", " AND f.sel < 0");
             // A SYMBOL key over a dictionary of 10,000,000 texts, see createSymbolTables().
             case "SYMBOL_10M_INTERVAL_D1K", "SYMBOL_10M_BOUNDARY_BELOW", "SYMBOL_10M_BOUNDARY_AT", "SYMBOL_10M_FULL" ->
                     SYMBOL_10M_JOIN + symbol10mPredicate(shape);
