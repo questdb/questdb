@@ -69,6 +69,7 @@ import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.engine.table.ShowColumnsRecordCursorFactory;
 import io.questdb.griffin.engine.table.ShowPartitionsRecordCursorFactory;
+import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.HorizonJoinContext;
 import io.questdb.griffin.model.IQueryModel;
@@ -141,6 +142,8 @@ public class SqlOptimiser implements Mutable {
     public static final int REWRITE_STATUS_USE_WINDOW_MODEL = 2;
     static final String LATERAL_COUNT_MARKER_PREFIX = "__qdb_count_marker__";
     static final String NULL_REJECTING_PROBE_COLUMN = "__qdb_null_probe";
+    // The capacity of the maps of the memo of resolveComputedQueryColumnType(), see clearComputedColumnTypes()
+    private static final int COMPUTED_COLUMN_TYPES_CAPACITY = 16;
     // states of a join model in deferralStates, see isDeferredJoinModel
     private static final int DEFERRAL_NONE = 0;
     private static final int DEFERRAL_PENDING = 1;
@@ -185,6 +188,8 @@ public class SqlOptimiser implements Mutable {
                     | REWRITE_STATUS_USE_WINDOW_MODEL;
     private static final Log LOG = LogFactory.getLog(SqlOptimiser.class);
     private static final String LONG_MAX_VALUE_STR = "" + Long.MAX_VALUE;
+    // Recursion cap for resolveComputedQueryColumnType() to fail closed on pathological nesting
+    private static final int MAX_COMPUTED_COLUMN_TYPE_DEPTH = 128;
     // Maximum depth of nested window functions (e.g., sum(sum(row_number() OVER ()) OVER ()) OVER () is 3 levels)
     private static final int MAX_WINDOW_FUNCTION_NESTING_DEPTH = 8;
     private static final int NOT_OP_AND = 2;
@@ -521,6 +526,16 @@ public class SqlOptimiser implements Mutable {
     // the query's own text that it reads as a call to a zero-argument function; see setBareNoArgCallSink().
     private ObjList<String> bareNoArgCallNames;
     private IntList bareNoArgCallPositions;
+    // Per-type-query memo for resolveComputedQueryColumnType(): maps individual computed columns
+    // (VIRTUAL / GROUP_BY / WINDOW / WINDOW_JOIN / HORIZON_JOIN) to their resolved type (including -1),
+    // kept separate from computedUnionColumnTypes so a union head model and its first operand never collide.
+    private ObjObjHashMap<QueryColumn, IQueryModel> computedColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
+    // Number of functionParser.parseFunction() calls made by parseComputedColumnType() over the life
+    // of the optimiser. clear() keeps it, so tests read the delta around a compile.
+    private long computedColumnTypeParses;
+    private ObjIntHashMap<QueryColumn> computedColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
+    private ObjObjHashMap<QueryColumn, IQueryModel> computedUnionColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
+    private ObjIntHashMap<QueryColumn> computedUnionColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
     private int defaultAliasCount = 0;
     // the origin that resolveConflictingKeys gives the next key it derives, see keyOrigins
     private int derivedKeyOrigin;
@@ -556,6 +571,8 @@ public class SqlOptimiser implements Mutable {
     private boolean hasOptimiserAndOffsets;
     // True when the execution-order anchors are valid (ordered join models are a full permutation).
     private boolean isNullingExecOrderValid;
+    // True while resolveComputedQueryColumnType() answers a deep type query, see there
+    private boolean isTypingComputedColumn;
     // True while getSetOperationColumnType() answers a type query, see there
     private boolean isTypingSetOperationColumn;
     // Whether the optimiser optimises a sub-query nested in a PIVOT IN subquery that derives an ordinary
@@ -752,7 +769,9 @@ public class SqlOptimiser implements Mutable {
         hasNonEquiNullingJoin = false;
         hasOptimiserAndOffsets = false;
         isNullingExecOrderValid = false;
+        isTypingComputedColumn = false;
         isViewMetadataCheckDeferred = false;
+        clearComputedColumnTypes();
         nullingAnchorByExecPos.clear();
         nullingAnchorByModelPos.clear();
         nullingExecPosByModel.clear();
@@ -840,6 +859,31 @@ public class SqlOptimiser implements Mutable {
         constNameToToken.clear();
         tempExprs.clear();
         tempIntList.clear();
+    }
+
+    @TestOnly
+    public int getComputedColumnTypeModelsCapacityForTesting() {
+        return computedColumnTypeModels.capacity();
+    }
+
+    @TestOnly
+    public long getComputedColumnTypeParsesForTesting() {
+        return computedColumnTypeParses;
+    }
+
+    @TestOnly
+    public int getComputedColumnTypesCapacityForTesting() {
+        return computedColumnTypes.capacity();
+    }
+
+    @TestOnly
+    public int getComputedUnionColumnTypeModelsCapacityForTesting() {
+        return computedUnionColumnTypeModels.capacity();
+    }
+
+    @TestOnly
+    public int getComputedUnionColumnTypesCapacityForTesting() {
+        return computedUnionColumnTypes.capacity();
     }
 
     @TestOnly
@@ -1440,6 +1484,10 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return false;
+    }
+
+    private static boolean isKnownNonTimestamp(int type) {
+        return type >= 0 && !ColumnType.isTimestamp(type) && type != ColumnType.NULL;
     }
 
     // Returns true for the join that LateralJoinRewriter.terminateHere() inserts for the outer references
@@ -3192,7 +3240,8 @@ public class SqlOptimiser implements Mutable {
                         final CharSequence token = constNameToToken.get(tmpStringSink);
                         final IQueryModel sourceModel = joinModels.getQuick(sourceIndex);
                         final IQueryModel targetModel = joinModels.getQuick(jc.slaveIndex);
-                        if (mayBeTimestampPrecisionMismatch(sourceModel, name, targetModel, jc.aNames.getQuick(k))) {
+                        if (joinOps.get(token) == JOIN_OP_EQUAL
+                                && mayBeTimestampPrecisionMismatch(sourceModel, name, targetModel, jc.aNames.getQuick(k))) {
                             // Never clone a constant filter across a TIMESTAMP / TIMESTAMP_NS boundary:
                             // numeric epoch literals and INT8 binds shift by 1000x, uncast sub-us ISO
                             // strings truncate under JIT on TIMESTAMP only, and typed/out-of-range
@@ -3247,22 +3296,42 @@ public class SqlOptimiser implements Mutable {
     // no column of the nested model, but one of the projection, or a node is one that the function parser must not
     // parse here, such as a sub-query, which it would compile, or a bind variable, whose type it may assign.
     private boolean addVirtualColumnInputTypes(IQueryModel model, ExpressionNode node, GenericRecordMetadata metadata) {
+        return addVirtualColumnInputTypes(model, node, metadata, false, 0);
+    }
+
+    private boolean addVirtualColumnInputTypes(
+            IQueryModel model,
+            ExpressionNode node,
+            GenericRecordMetadata metadata,
+            boolean resolveComputed,
+            int depth
+    ) {
         switch (node.type) {
             case CONSTANT:
                 return true;
+            case MEMBER_ACCESS:
+                return resolveComputed;
             case LITERAL: {
                 final CharSequence token = node.token;
                 if (metadata.getColumnIndexQuiet(token) > -1) {
                     return true;
                 }
                 final IQueryModel nested = model.getNestedModel();
-                final QueryColumn input = nested.getAliasToColumnMap().get(token);
-                if (input == null) {
+                if (nested == null) {
                     return false;
                 }
-                final int type = nested.getUnionModel() != null
-                        ? getSetOperationColumnType(nested, input)
-                        : getQueryColumnType(nested, input);
+                final int type;
+                if (resolveComputed) {
+                    type = resolveNestedColumnType(nested, token, depth);
+                } else {
+                    final QueryColumn input = nested.getAliasToColumnMap().get(token);
+                    if (input == null) {
+                        return false;
+                    }
+                    type = nested.getUnionModel() != null
+                            ? getSetOperationColumnType(nested, input)
+                            : getQueryColumnType(nested, input);
+                }
                 if (type < 0) {
                     return false;
                 }
@@ -3274,12 +3343,12 @@ public class SqlOptimiser implements Mutable {
             case FUNCTION:
             case OPERATION:
                 for (int i = 0, n = node.args.size(); i < n; i++) {
-                    if (!addVirtualColumnInputTypes(model, node.args.getQuick(i), metadata)) {
+                    if (!addVirtualColumnInputTypes(model, node.args.getQuick(i), metadata, resolveComputed, depth)) {
                         return false;
                     }
                 }
-                return (node.lhs == null || addVirtualColumnInputTypes(model, node.lhs, metadata))
-                        && (node.rhs == null || addVirtualColumnInputTypes(model, node.rhs, metadata));
+                return (node.lhs == null || addVirtualColumnInputTypes(model, node.lhs, metadata, resolveComputed, depth))
+                        && (node.rhs == null || addVirtualColumnInputTypes(model, node.rhs, metadata, resolveComputed, depth));
             default:
                 return false;
         }
@@ -4500,6 +4569,27 @@ public class SqlOptimiser implements Mutable {
             return qc;
         }
         return null;
+    }
+
+    // Empties the memos of resolveComputedQueryColumnType() at the end of a deep type query,
+    // replacing maps that grew past their initial capacity (matching clearSetOperationColumnTypes()).
+    private void clearComputedColumnTypes() {
+        final int size = computedColumnTypes.size();
+        if (size >= COMPUTED_COLUMN_TYPES_CAPACITY) {
+            computedColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
+            computedColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
+        } else if (size > 0) {
+            computedColumnTypeModels.clear();
+            computedColumnTypes.clear();
+        }
+        final int unionSize = computedUnionColumnTypes.size();
+        if (unionSize >= COMPUTED_COLUMN_TYPES_CAPACITY) {
+            computedUnionColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
+            computedUnionColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
+        } else if (unionSize > 0) {
+            computedUnionColumnTypeModels.clear();
+            computedUnionColumnTypes.clear();
+        }
     }
 
     // Empties nullProbeMetadata and replaces it when a wide predicate grew it past the initial capacity,
@@ -8311,6 +8401,67 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Resolves the type of a computed column (VIRTUAL, GROUP_BY/SAMPLE BY, WINDOW, WINDOW_JOIN,
+    // HORIZON_JOIN, or constant-in-CHOOSE/NONE) during a scoped resolveComputedQueryColumnType()
+    // query, memoising each (column, model) pair (including -1) so diamond DAGs stay linear.
+    private int getComputedColumnType(IQueryModel model, QueryColumn column, int depth) {
+        if (depth > MAX_COMPUTED_COLUMN_TYPE_DEPTH) {
+            return -1;
+        }
+        final SqlExecutionContext executionContext = virtualColumnTypeContext;
+        if (executionContext == null) {
+            return -1;
+        }
+        final int selectModelType = model.getSelectModelType();
+        final boolean isWindowColumn;
+        switch (selectModelType) {
+            case SELECT_MODEL_VIRTUAL:
+            case SELECT_MODEL_GROUP_BY:
+            case SELECT_MODEL_WINDOW_JOIN:
+            case SELECT_MODEL_HORIZON_JOIN:
+                isWindowColumn = false;
+                break;
+            case SELECT_MODEL_WINDOW:
+                isWindowColumn = column.isWindowExpression();
+                if (isWindowColumn && ((WindowExpression) column).getPendingSubsample() != null) {
+                    return -1;
+                }
+                break;
+            case SELECT_MODEL_CHOOSE:
+            case SELECT_MODEL_NONE:
+                if (column.getAst().type != CONSTANT) {
+                    return -1;
+                }
+                isWindowColumn = false;
+                break;
+            default:
+                return -1;
+        }
+        if (computedColumnTypeModels.get(column) == model) {
+            return computedColumnTypes.get(column);
+        }
+        final int type = parseComputedColumnType(model, column, isWindowColumn, executionContext, depth);
+        computedColumnTypeModels.put(column, model);
+        computedColumnTypes.put(column, type);
+        return type;
+    }
+
+    // Widens a set-operation column during a scoped resolveComputedQueryColumnType() query, memoising
+    // in computedUnionColumnTypes (separate from computedColumnTypes so a union head and its first
+    // operand never collide on the same (column, model) pair).
+    private int getComputedSetOperationColumnType(IQueryModel model, QueryColumn column, int depth) {
+        if (depth > MAX_COMPUTED_COLUMN_TYPE_DEPTH) {
+            return -1;
+        }
+        if (computedUnionColumnTypeModels.get(column) == model) {
+            return computedUnionColumnTypes.get(column);
+        }
+        final int type = widenSetOperationColumnType(model, column, true, depth);
+        computedUnionColumnTypeModels.put(column, model);
+        computedUnionColumnTypes.put(column, type);
+        return type;
+    }
+
     // Returns the key type of key k of the join context, see getJoinKeyEncoding(int, int).
     private int getJoinKeyEncoding(IQueryModel parent, JoinContext jc, int k) {
         final IQueryModel aModel = parent.getJoinModels().getQuick(jc.aIndexes.getQuick(k));
@@ -8526,19 +8677,10 @@ public class SqlOptimiser implements Mutable {
     // b.v of SELECT b.v FROM a JOIN b, reads the column of the table that its prefix names: the first table
     // a may hold a column v of another type.
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
-        return getQueryColumnType(model, column, false);
-    }
-
-    private int getQueryColumnType(IQueryModel model, QueryColumn column, boolean resolveVirtual) {
         while (column != null && column.getColumnType() < 0) {
             final ExpressionNode ast = column.getAst();
-            if (ast == null) {
+            if (ast == null || ast.type != LITERAL) {
                 return -1;
-            }
-            if (ast.type != LITERAL) {
-                return resolveVirtual && model.getSelectModelType() == SELECT_MODEL_VIRTUAL
-                        ? getVirtualColumnType(model, column)
-                        : -1;
             }
             model = model.getNestedModel();
             if (model == null) {
@@ -8564,6 +8706,50 @@ public class SqlOptimiser implements Mutable {
             }
             if (column != null && model.getUnionModel() != null) {
                 return getSetOperationColumnType(model, column);
+            }
+        }
+        return column != null ? column.getColumnType() : -1;
+    }
+
+    // Walks LITERAL references down to a typed column or resolves computed expressions recursively
+    // (VIRTUAL / GROUP_BY / SAMPLE BY / WINDOW / WINDOW_JOIN / HORIZON_JOIN / set operations)
+    // within an active resolveComputedQueryColumnType() memo scope.
+    private int getQueryColumnTypeComputed(IQueryModel model, QueryColumn column, int depth) {
+        if (depth > MAX_COMPUTED_COLUMN_TYPE_DEPTH) {
+            return -1;
+        }
+        while (column != null && column.getColumnType() < 0) {
+            final ExpressionNode ast = column.getAst();
+            if (ast == null) {
+                return -1;
+            }
+            if (ast.type != LITERAL) {
+                return getComputedColumnType(model, column, depth + 1);
+            }
+            model = model.getNestedModel();
+            if (model == null) {
+                return -1;
+            }
+            column = model.getAliasToColumnMap().get(ast.token);
+            if (column == null) {
+                final int dot = Chars.indexOfLastUnquoted(ast.token, '.');
+                if (dot > -1) {
+                    final int index = model.getModelAliasIndex(ast.token, 0, dot);
+                    if (index > -1) {
+                        model = model.getJoinModels().getQuick(index);
+                        column = model.getAliasToColumnMap().get(ast.token, dot + 1, ast.token.length());
+                    }
+                }
+            }
+            if (column == null) {
+                // a projection maps the names that it reads, qualified or not, to its own
+                final CharSequence alias = model.getColumnNameToAliasMap().get(ast.token);
+                if (alias != null) {
+                    column = model.getAliasToColumnMap().get(alias);
+                }
+            }
+            if (column != null && model.getUnionModel() != null) {
+                return getComputedSetOperationColumnType(model, column, depth + 1);
             }
         }
         return column != null ? column.getColumnType() : -1;
@@ -10583,10 +10769,11 @@ public class SqlOptimiser implements Mutable {
 
     // Returns true when pushing a transitive constant equality from sourceModel.sourceName onto
     // targetModel.targetName could cross a TIMESTAMP / TIMESTAMP_NS boundary.
-    // Fast path: if either side is a known non-timestamp column, no mixed timestamp join is possible
-    // (SqlCodeGenerator rejects mismatched non-timestamp joins). Otherwise, resolve a single-level
-    // virtual column (e.g. timestamp_floor / dateadd / cast) via getVirtualColumnType() so same-precision
-    // virtual joins keep transitive pushdown, and fail closed if precision equality still cannot be proved.
+    // Fast path: if either side is a known non-timestamp column (excluding untyped NULL), no mixed
+    // timestamp join is possible (SqlCodeGenerator rejects mismatched non-timestamp joins). Otherwise,
+    // recursively resolve computed columns (multi-level virtual, GROUP BY / SAMPLE BY, window,
+    // WINDOW/HORIZON JOIN, set operations) with per-query memoisation via FunctionParser, and fail
+    // closed if precision equality still cannot be proved.
     private boolean mayBeTimestampPrecisionMismatch(
             IQueryModel sourceModel,
             CharSequence sourceName,
@@ -10594,31 +10781,35 @@ public class SqlOptimiser implements Mutable {
             CharSequence targetName
     ) {
         final QueryColumn sourceCol = getModelColumn(sourceModel, sourceName);
-        int sourceType = getQueryColumnType(sourceModel, sourceCol);
-        if (sourceType >= 0 && !ColumnType.isTimestamp(sourceType)) {
+        int sourceType = sourceModel.getUnionModel() != null ? -1 : getQueryColumnType(sourceModel, sourceCol);
+        if (isKnownNonTimestamp(sourceType)) {
             return false;
         }
         final QueryColumn targetCol = getModelColumn(targetModel, targetName);
-        int targetType = getQueryColumnType(targetModel, targetCol);
-        if (targetType >= 0 && !ColumnType.isTimestamp(targetType)) {
+        int targetType = targetModel.getUnionModel() != null ? -1 : getQueryColumnType(targetModel, targetCol);
+        if (isKnownNonTimestamp(targetType)) {
             return false;
         }
-        if (sourceType >= 0 && targetType >= 0) {
+        if (sourceType >= 0 && targetType >= 0 && sourceType != ColumnType.NULL && targetType != ColumnType.NULL) {
             return sourceType != targetType;
         }
         if (sourceType < 0) {
-            sourceType = getQueryColumnType(sourceModel, sourceCol, true);
-            if (sourceType >= 0 && !ColumnType.isTimestamp(sourceType)) {
+            sourceType = resolveComputedQueryColumnType(sourceModel, sourceCol);
+            if (isKnownNonTimestamp(sourceType)) {
                 return false;
             }
         }
         if (targetType < 0) {
-            targetType = getQueryColumnType(targetModel, targetCol, true);
-            if (targetType >= 0 && !ColumnType.isTimestamp(targetType)) {
+            targetType = resolveComputedQueryColumnType(targetModel, targetCol);
+            if (isKnownNonTimestamp(targetType)) {
                 return false;
             }
         }
-        return sourceType < 0 || targetType < 0 || sourceType != targetType;
+        return sourceType < 0
+                || targetType < 0
+                || sourceType == ColumnType.NULL
+                || targetType == ColumnType.NULL
+                || sourceType != targetType;
     }
 
     private void mergeConstIntoPostJoinWhereClause(IQueryModel model) {
@@ -12213,6 +12404,72 @@ public class SqlOptimiser implements Mutable {
                     isTsOrderPushed ? OrderByMnemonic.ORDER_BY_REQUIRED : orderByMnemonic,
                     coveredDirectionForSibling
             );
+        }
+    }
+
+    // Types a computed column expression using FunctionParser over recursively resolved input column
+    // types. Window expressions push a minimal unpartitioned, unordered, default-frame WindowContext
+    // so aggregate/value/ranking window factories select their zero-allocation paths while resolving
+    // overloads and timestamp precision identically to SqlCodeGenerator. Non-window expressions push
+    // an empty WindowContext if an outer window context is active so they never resolve to window
+    // overloads. Any function allocated is always freed in finally.
+    private int parseComputedColumnType(
+            IQueryModel model,
+            QueryColumn column,
+            boolean isWindowColumn,
+            SqlExecutionContext executionContext,
+            int depth
+    ) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        if (!addVirtualColumnInputTypes(model, column.getAst(), metadata, true, depth)) {
+            return -1;
+        }
+        computedColumnTypeParses++;
+        Function function = null;
+        if (isWindowColumn) {
+            executionContext.pushWindowContext();
+            try {
+                executionContext.configureWindowContext(
+                        null, null, null,
+                        false, RecordCursorFactory.SCAN_DIRECTION_OTHER, 0,
+                        false, WindowExpression.FRAMING_RANGE,
+                        Long.MIN_VALUE, (char) 0, 0, 0,
+                        Long.MAX_VALUE, (char) 0, 0, 0,
+                        WindowExpression.EXCLUDE_NO_OTHERS, 0,
+                        -1, ColumnType.UNDEFINED,
+                        false, 0
+                );
+                function = functionParser.parseFunction(column.getAst(), metadata, executionContext);
+                if (!(function instanceof WindowFunction)) {
+                    return -1;
+                }
+                final int type = function.getType();
+                return type == ColumnType.CURSOR || ColumnType.isUndefined(type) ? -1 : type;
+            } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException e) {
+                return -1;
+            } finally {
+                Misc.free(function);
+                executionContext.popWindowContext();
+            }
+        }
+        final boolean pushedEmptyWindowContext = !executionContext.getWindowContext().isEmpty();
+        if (pushedEmptyWindowContext) {
+            executionContext.pushWindowContext();
+        }
+        try {
+            function = functionParser.parseFunction(column.getAst(), metadata, executionContext);
+            if (function instanceof WindowFunction) {
+                return -1;
+            }
+            final int type = function.getType();
+            return type == ColumnType.CURSOR || ColumnType.isUndefined(type) ? -1 : type;
+        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException e) {
+            return -1;
+        } finally {
+            Misc.free(function);
+            if (pushedEmptyWindowContext) {
+                executionContext.popWindowContext();
+            }
         }
     }
 
@@ -14006,6 +14263,24 @@ public class SqlOptimiser implements Mutable {
         return n;
     }
 
+    // Opens a scoped memo and resolves the type of model.column recursively across multi-level
+    // virtual, GROUP BY / SAMPLE BY, window, WINDOW/HORIZON JOIN, and set-operation models.
+    private int resolveComputedQueryColumnType(IQueryModel model, QueryColumn column) {
+        if (column == null || virtualColumnTypeContext == null) {
+            return -1;
+        }
+        assert !isTypingComputedColumn;
+        isTypingComputedColumn = true;
+        try {
+            return model.getUnionModel() != null
+                    ? getComputedSetOperationColumnType(model, column, 0)
+                    : getQueryColumnTypeComputed(model, column, 0);
+        } finally {
+            isTypingComputedColumn = false;
+            clearComputedColumnTypes();
+        }
+    }
+
     private void resolveJoinColumns(IQueryModel model) throws SqlException {
         if (model == null || !model.isOptimisable()) {
             return;
@@ -14278,6 +14553,37 @@ public class SqlOptimiser implements Mutable {
                 resolveNamedWindowsInExpr(node.args.getQuick(i), model);
             }
         }
+    }
+
+    private int resolveNestedColumnType(IQueryModel nested, CharSequence token, int depth) {
+        IQueryModel owner = nested;
+        QueryColumn input = nested.getAliasToColumnMap().get(token);
+        if (input == null) {
+            final int dot = Chars.indexOfLastUnquoted(token, '.');
+            if (dot > -1) {
+                final int index = nested.getModelAliasIndex(token, 0, dot);
+                if (index > -1) {
+                    final IQueryModel joinModel = nested.getJoinModels().getQuick(index);
+                    final QueryColumn joinCol = joinModel.getAliasToColumnMap().get(token, dot + 1, token.length());
+                    if (joinCol != null) {
+                        owner = joinModel;
+                        input = joinCol;
+                    }
+                }
+            }
+        }
+        if (input == null) {
+            final CharSequence alias = nested.getColumnNameToAliasMap().get(token);
+            if (alias != null) {
+                input = nested.getAliasToColumnMap().get(alias);
+            }
+        }
+        if (input == null) {
+            return -1;
+        }
+        return owner.getUnionModel() != null
+                ? getComputedSetOperationColumnType(owner, input, depth)
+                : getQueryColumnTypeComputed(owner, input, depth);
     }
 
     private void resolveWindowInheritance(IQueryModel model) throws SqlException {
@@ -20645,8 +20951,14 @@ public class SqlOptimiser implements Mutable {
     // Folds the types that the operands of the set operation give the column, see getSetOperationColumnType(),
     // which memoises the result
     private int widenSetOperationColumnType(IQueryModel model, QueryColumn column) {
+        return widenSetOperationColumnType(model, column, false, 0);
+    }
+
+    private int widenSetOperationColumnType(IQueryModel model, QueryColumn column, boolean resolveComputed, int depth) {
         final int index = model.getColumns().indexOf(column);
-        final int firstType = getSetOperationOperandColumnType(model, column);
+        final int firstType = resolveComputed
+                ? getQueryColumnTypeComputed(model, column, depth)
+                : getSetOperationOperandColumnType(model, column);
         if (index < 0 || firstType < 0) {
             return -1;
         }
@@ -20659,7 +20971,9 @@ public class SqlOptimiser implements Mutable {
             if (index >= rightColumns.size()) {
                 return -1;
             }
-            final int rightType = getSetOperationOperandColumnType(right, rightColumns.getQuick(index));
+            final int rightType = resolveComputed
+                    ? getQueryColumnTypeComputed(right, rightColumns.getQuick(index), depth)
+                    : getSetOperationOperandColumnType(right, rightColumns.getQuick(index));
             if (rightType < 0) {
                 return -1;
             }
