@@ -6,7 +6,7 @@ description: Review a GitHub pull request, a local Git range, or a PR's local co
 
 # Review a QuestDB pull request
 
-**Version 4.1.** Each PR that changes this file raises it.
+**Version 4.2.** Each PR that changes this file raises it.
 
 **Usage:** `/review-pr [PR number or URL] [--range=<base>..<head>] [--level=0..3] [--block-at=critical|high|medium|low] [--body=<file>] [--prior=<file>,...]`
 
