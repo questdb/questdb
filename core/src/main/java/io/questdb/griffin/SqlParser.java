@@ -329,6 +329,8 @@ public class SqlParser {
     // The body parseViewSql() last parsed, for a caller that inspects it before the statement runs.
     // Pooled, so it is valid only until clear().
     private QueryModel viewSqlModel;
+    // The position in the statement of the text parseViewSql() last returned.
+    private int viewSqlPosition;
     // The length of the bodies of the views the statement has expanded, each counted once, for its
     // parse budget, see checkParseBudget().
     private int viewTextLength;
@@ -10387,6 +10389,14 @@ public class SqlParser {
         return viewSqlModel;
     }
 
+    /**
+     * Returns the position in the statement of the view body text {@link #parseViewSql} last returned, which a position
+     * in that text is relative to.
+     */
+    int getViewSqlPosition() {
+        return viewSqlPosition;
+    }
+
     ExecutionModel parse(GenericLexer lexer, SqlExecutionContext executionContext, SqlParserCallback sqlParserCallback) throws SqlException {
         recordStatementTextLength(lexer);
         // CairoEngine.createLiveView compiles the SELECT a live view stores in the caller's context, with the
@@ -10481,6 +10491,7 @@ public class SqlParser {
         final int endOfQuery = enclosedInParentheses ? lexer.getPosition() - 1 : lexer.getPosition();
 
         final String viewSql = Chars.toString(lexer.getContent(), startOfQuery, endOfQuery);
+        viewSqlPosition = startOfQuery;
 
         if (enclosedInParentheses) {
             expectTok(lexer, ')');

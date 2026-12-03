@@ -429,8 +429,7 @@ final class ScanFactoryGenerator {
         try {
             filter = residual == null ? null : functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext);
             if (filter != null && scan.getIndexRead() == ScanPlan.IndexRead.NONE) {
-                filter = filterGenerator.compileLatestBy(frame, filter, residual, scan.getOutput(), metadata, table, indexes,
-                        scan.isUpdate(), executionContext);
+                filter = filterGenerator.compileLatestBy(frame, filter, residual, scan.getOutput(), metadata, scan.isUpdate(), executionContext);
             }
             instantiateKeys(scan.getIndexKeys(), keys, scan, metadata, executionContext);
             instantiateKeys(scan.getExcludedKeys(), excludedKeys, scan, metadata, executionContext);

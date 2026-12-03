@@ -25,7 +25,6 @@
 package io.questdb.griffin.bind;
 
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.MetadataCache;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
@@ -94,7 +93,6 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.bind.BindContext.*;
 import static io.questdb.griffin.bind.OrderBinder.*;
@@ -119,8 +117,6 @@ public final class SqlBinder implements Mutable {
     private final IntHashSet tmpIds;
     private final IntList tmpOutputColumns;
     private final UpdateBinder updateBinder;
-    // the dependencies of a view, from the plan of its SELECT, see collectViewDependencies()
-    private final ViewReads viewReads = new ViewReads();
     private final WildcardReads wildcardReads = new WildcardReads();
     private final WindowBinder windowBinder;
     private int consumedSubqueryDepth;
@@ -217,7 +213,7 @@ public final class SqlBinder implements Mutable {
 
     /**
      * Finds the tables the bound SELECT of a view definition reads every column of, whatever columns they have, see
-     * {@link WildcardReads}, for {@link #collectViewDependencies}. Reads the bound plan, before any pass prunes its
+     * {@link WildcardReads}, for {@link #getEveryColumnReadTables}. Reads the bound plan, before any pass prunes its
      * columns. Does nothing for any other statement.
      */
     public void markWildcardReads(LogicalPlan root) {
@@ -227,40 +223,27 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
-     * Adds to {@code dependencies} the dependencies of the view whose SELECT the binder bound, see {@link ViewReads},
-     * from the optimised plan of the SELECT.
+     * Returns the names of the tables the bound SELECT of a view definition reads every column of, which
+     * {@link #markWildcardReads} found, see {@link WildcardReads}. A view records {@code *} as the columns of each.
      */
-    public void collectViewDependencies(
-            CairoEngine engine,
-            LogicalPlan root,
-            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
-    ) {
-        assert ctx.isViewDefinitionCompile;
-        viewReads.collect(engine, root, ctx.planTables, ctx.namedObjects, wildcardReads.getEveryColumnReadTables(), dependencies);
+    public LowerCaseCharSequenceHashSet getEveryColumnReadTables() {
+        return wildcardReads.getEveryColumnReadTables();
     }
 
     /**
-     * Returns how many nodes of optimised plans the walks that record the columns a view reads have visited over the
-     * life of this binder. Tests check with it that the walks visit each node a bounded number of times, see
-     * {@link ViewReads}.
+     * Returns the objects the SELECT of a view definition names besides the tables it binds, each as the statement
+     * writes it: the views it expands, the objects its table-name functions and SHOW statements name, and a name in a
+     * FROM clause that a function rather than a table answers. A view records each as a dependency with no columns.
      */
-    @TestOnly
-    public long getViewDependencyVisitCount() {
-        return viewReads.getVisitCount();
-    }
-
-    /**
-     * Whether the statement binding is the SELECT of a view definition, see {@link #setViewDefinitionCompile}.
-     */
-    public boolean isViewDefinitionCompile() {
-        return ctx.isViewDefinitionCompile;
+    public ObjList<String> getNamedObjects() {
+        return ctx.namedObjects;
     }
 
     /**
      * Marks the statements the binder binds, until the caller resets it, as the SELECT of a view definition, which
      * CREATE VIEW, ALTER VIEW and CREATE OR REPLACE VIEW record with the dependencies of its plan: the binder records
      * the objects the statement names and the columns its wildcards expand to only for such a statement, see
-     * {@link #collectViewDependencies}, and the compiler checks that the principal may read what its plan reads.
+     * {@link #getNamedObjects} and {@link #getEveryColumnReadTables}.
      * {@link #clear()} leaves it as it is.
      */
     public void setViewDefinitionCompile(boolean isViewDefinitionCompile) {

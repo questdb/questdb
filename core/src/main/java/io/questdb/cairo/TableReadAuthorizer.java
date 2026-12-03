@@ -24,12 +24,14 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.view.ViewGraph;
 import io.questdb.cairo.view.ViewRead;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.FiberLocal;
+import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.ReadOnlyObjList;
@@ -37,10 +39,11 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * Checks that the principal of a read may read what a scan reads of its table. The frames of a scan check it as its
- * cursor opens, and the view statements, which open no cursor of their SELECT, check it for each scan of each query
- * level of the SELECT, so the principal that records a view may read what the SELECT itself reads.
+ * cursor opens, and the view statements and CREATE LIVE VIEW, which open no cursor of their SELECT, check it for each
+ * scan of each query level of the SELECT, so the principal that records a view may read what the SELECT itself reads.
  */
 public final class TableReadAuthorizer {
+    private static final FiberLocal<ObjList<CharSequence>> tlColumnNames = new FiberLocal<>(ObjList::new);
     private static final FiberLocal<LowerCaseCharSequenceHashSet> tlLentColumns = new FiberLocal<>(LowerCaseCharSequenceHashSet::new);
 
     private TableReadAuthorizer() {
@@ -80,6 +83,34 @@ public final class TableReadAuthorizer {
             securityContext.authorizeSelect(tableToken, columnNames);
         } else if (!isUpdate) {
             securityContext.authorizeSelectOnAnyColumn(tableToken);
+        }
+    }
+
+    /**
+     * Checks the principal on the read of the columns of the table at {@code columnIndexes}, which {@code table} names,
+     * as {@link #authorizeSelect(SqlExecutionContext, TableToken, ViewRead, ObjList, boolean)} does with their names.
+     *
+     * @param viewRead      the read's view, or null for a read of the table itself
+     * @param columnIndexes the indexes of the columns of the table the read reads, in the table's column order
+     * @param table         the table at the metadata version of the read, which names its columns
+     */
+    public static void authorizeSelect(
+            SqlExecutionContext executionContext,
+            TableToken tableToken,
+            @Nullable ViewRead viewRead,
+            IntList columnIndexes,
+            TableDescriptor table,
+            boolean isUpdate
+    ) throws SqlException {
+        final ObjList<CharSequence> columnNames = tlColumnNames.get();
+        columnNames.clear();
+        try {
+            for (int i = 0, n = columnIndexes.size(); i < n; i++) {
+                columnNames.add(table.getColumnName(columnIndexes.getQuick(i)));
+            }
+            authorizeSelect(executionContext, tableToken, viewRead, columnNames, isUpdate);
+        } finally {
+            columnNames.clear();
         }
     }
 
