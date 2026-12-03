@@ -29,32 +29,35 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
 /**
  * The last bind variable slot of a JIT filter with an IN over a date variable expression that the
- * filter checks with more than one range: 1 when each such expression yields one interval at most
- * at this execution, and 0 otherwise. Where it holds 1, the ranges after the first one of each such
- * IN hold the padding of {@link CompiledFilterTickBounds}, which matches no row, so
- * {@link io.questdb.jit.CompiledFilter} runs its lean function, which checks the first range only,
- * see {@link io.questdb.jit.CompiledFilterIRSerializer#writeLeanFilter}. The IR reads no slot of
- * it.
+ * filter checks with more ranges than its normal-day count: 1 when each such expression yields at
+ * most its lean interval limit at this execution, and 0 otherwise. Where it holds 1, the ranges
+ * after each IN's lean limit hold the padding of {@link CompiledFilterTickBounds}, which matches no
+ * row, so {@link io.questdb.jit.CompiledFilter} runs its lean function, see
+ * {@link io.questdb.jit.CompiledFilterIRSerializer#writeLeanFilter}. The IR reads no slot of it.
  */
 public class CompiledFilterLeanSelector extends LongFunction {
     private final ObjList<CompiledFilterTickBounds> bounds;
+    private final IntList limits;
 
     /**
-     * @param bounds the bounds of each IN that the filter checks with more than one range
+     * @param bounds the bounds of each IN whose lean filter leaves out trailing padded ranges
+     * @param limits the maximum live interval count each corresponding IN allows in the lean filter
      */
-    public CompiledFilterLeanSelector(ObjList<CompiledFilterTickBounds> bounds) {
-        assert bounds.size() > 0;
+    public CompiledFilterLeanSelector(ObjList<CompiledFilterTickBounds> bounds, IntList limits) {
+        assert bounds.size() > 0 && bounds.size() == limits.size();
         this.bounds = new ObjList<>(bounds);
+        this.limits = new IntList(limits);
     }
 
     @Override
     public long getLong(Record rec) {
         for (int i = 0, n = bounds.size(); i < n; i++) {
-            if (bounds.getQuick(i).getIntervalCount() > 1) {
+            if (bounds.getQuick(i).getIntervalCount() > limits.getQuick(i)) {
                 return 0;
             }
         }

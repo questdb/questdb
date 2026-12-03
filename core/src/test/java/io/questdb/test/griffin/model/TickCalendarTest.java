@@ -2026,16 +2026,20 @@ public class TickCalendarTest {
             ) {
                 Assert.assertTrue(noIr, noIrCompiled.isParsedOnEvaluation());
                 Assert.assertEquals(noIr, -1, noIrCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
-                Assert.assertFalse(noIr, noIrCompiled.hasSingleIntervalNormalCase());
+                Assert.assertEquals(noIr, -1, noIrCompiled.getNormalIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(noIr, 2, noIrCompiled.getLeanIntervalCount(2));
                 Assert.assertTrue(parsesFirst, parsesFirstCompiled.isParsedOnEvaluation());
                 Assert.assertEquals(parsesFirst, -1, parsesFirstCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
-                Assert.assertFalse(parsesFirst, parsesFirstCompiled.hasSingleIntervalNormalCase());
+                Assert.assertEquals(parsesFirst, -1, parsesFirstCompiled.getNormalIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(parsesFirst, 2, parsesFirstCompiled.getLeanIntervalCount(2));
                 Assert.assertFalse(weekends, weekendsCompiled.isParsedOnEvaluation());
                 Assert.assertEquals(weekends, -1, weekendsCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
-                Assert.assertFalse(weekends, weekendsCompiled.hasSingleIntervalNormalCase());
+                Assert.assertEquals(weekends, -1, weekendsCompiled.getNormalIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(weekends, 2, weekendsCompiled.getLeanIntervalCount(2));
                 Assert.assertFalse(bareRange, bareRangeCompiled.isParsedOnEvaluation());
                 Assert.assertEquals(bareRange, 1, bareRangeCompiled.getMaxIntervalCount(Integer.MAX_VALUE));
-                Assert.assertTrue(bareRange, bareRangeCompiled.hasSingleIntervalNormalCase());
+                Assert.assertEquals(bareRange, 1, bareRangeCompiled.getNormalIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(bareRange, 1, bareRangeCompiled.getLeanIntervalCount(1));
             }
         }
     }

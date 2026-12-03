@@ -1544,11 +1544,11 @@ public class TickExprTest {
     }
 
     @Test
-    public void testHasSingleIntervalNormalCase() throws SqlException {
+    public void testGetLeanIntervalCount() throws SqlException {
         final TimestampDriver driver = timestampType.getDriver();
         final boolean isMicros = timestampType.getTimestampType() == ColumnType.TIMESTAMP_MICRO;
 
-        // No IR or non-contiguous / business-day range -> false (no JIT bound).
+        // No IR or non-contiguous / business-day range -> unbounded (-1) and no lean reduction.
         final String[] unboundExprs = {
                 "[$today#Mon]",
                 "[$today]T[09..10]:00",
@@ -1561,14 +1561,17 @@ public class TickExprTest {
         for (String expr : unboundExprs) {
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
                 Assert.assertEquals(expr, -1, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
-                Assert.assertFalse(expr, compiled.hasSingleIntervalNormalCase());
+                Assert.assertEquals(expr, -1, compiled.getNormalIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(expr, 2, compiled.getLeanIntervalCount(2));
             }
         }
 
         // Single-interval normal cases (DST splits, adjacent/overlapping fixed elements, partial
-        // day filters, variable offsets/durations, mixed anchors, bridgeable statics, mixed named
-        // DST per-slot zones, zero duration in named zones, and overflow fallback).
-        final String[] leanEligibleExprs = {
+        // day filters without DST inflation, variable offsets/durations without DST inflation,
+        // mixed anchors without DST inflation, bridgeable statics without DST inflation, mixed
+        // named DST per-slot zones without DST inflation, zero duration in named zones, and
+        // overflow fallback) -> lean count 1.
+        final String[] singleLeanExprs = {
                 "$todayT01:30@Europe/London",
                 "$todayT02:30@Europe/London;84d",
                 "$today@America/St_Johns",
@@ -1582,6 +1585,7 @@ public class TickExprTest {
                 "[$yesterday, $today]T09:00;24h",
                 "[$today]T[09:00,09:00]",
                 "[$today]T[09:00,09:01]",
+                "[$today]T[01:00,01:01]@Europe/London",
                 "[$today]T[09:00,09:30];1h",
                 "[$today]T[09:00,14:00];-5h",
                 "[$today]T[09:00,14:00]@Europe/London;0m",
@@ -1617,32 +1621,31 @@ public class TickExprTest {
                 "[$today]T[09:00@Europe/London,10:00@UTC]",
                 "[$today - 200000000d, $today]"
         };
-        for (String expr : leanEligibleExprs) {
+        for (String expr : singleLeanExprs) {
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
-                Assert.assertTrue(expr, compiled.hasSingleIntervalNormalCase());
+                final int max = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                Assert.assertTrue(expr + " max=" + max, max >= 1);
+                Assert.assertEquals(expr, 1, compiled.getLeanIntervalCount(max));
             }
         }
 
-        // Structurally multi-interval on every normal day -> false.
-        final String[] multiIntervalExprs = {
+        // Structurally multi-interval expressions with NO DST inflation or merges: lean == max
+        // (skip dead lean compilation).
+        final String[] noLeanMultiExprs = {
                 "[$today]T[09:00,10:00,11:00,12:00]@Europe/London",
                 "[$today]T[09:00,14:00]",
                 "[$today]T[09:30,14:30];1h",
                 "[$today]T[09:00,14:00];-4h",
                 "[$today]T[09:00,14:00];0m",
                 "[$today]T[09:00,14:00]#Mon,Tue,Wed,Thu,Fri,Sat,Sun",
-                "[$today]T[09:00,10:00,11:00,12:00]@America/Juneau",
-                "[$today]T[01:10,01:20,01:30,01:40]@Europe/London",
                 "[$today - 2d, $today]",
                 "[$today - 2D, $today]",
                 "[$today - 1w, $today]",
                 "[$yesterday, $today]T09:00",
-                "[$yesterday, $today]T01:30@Europe/London",
-                "[$today - 21d, $today - 14d, $today - 7d, $today]@America/Phoenix",
+                "[$yesterday + 9h, $today + 9h]@America/New_York;1h",
                 "[$now - 2h, $now]",
                 "[$today + 2h, $today + 4h]",
                 "[$today..$today+5d, $today+7d]",
-                "[$today+2d..$today, $today-2d, $today]",
                 "[$now-2h..$now-1h, $now]",
                 "[$today..$today+1h, $today+3h]",
                 "[$today, 2020-01]#workday",
@@ -1655,28 +1658,84 @@ public class TickExprTest {
                 "[$today]T[09:00@+01:00,10:00]",
                 "[$today]T[09:00@+01:00,10:00]@UTC",
                 "[$today]T[09:00@UTC,10:00@Etc/GMT+5]",
-                "[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]",
                 "[$today]T[09:00@Europe/London,10:00]@Europe/London"
         };
         final LongList evalOut = new LongList();
         final long normalNoon = driver.parseFloorLiteral("2024-06-15T12:00:00.000000Z");
-        for (String expr : multiIntervalExprs) {
+        for (String expr : noLeanMultiExprs) {
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
-                Assert.assertTrue(expr + " bound", compiled.getMaxIntervalCount(Integer.MAX_VALUE) > 1);
-                Assert.assertFalse(expr, compiled.hasSingleIntervalNormalCase());
-                // Skip reversed-range strict error and verify every other expression emits >= 2 intervals.
-                if (!expr.contains("$today+2d..$today")) {
-                    evalOut.clear();
+                final int max = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                final int normal = compiled.getNormalIntervalCount(Integer.MAX_VALUE);
+                Assert.assertTrue(expr + " bound", max > 1);
+                Assert.assertEquals(expr + " normal==max", max, normal);
+                Assert.assertEquals(expr + " lean==max", max, compiled.getLeanIntervalCount(max));
+                evalOut.clear();
+                compiled.evaluate(evalOut, normalNoon);
+                Assert.assertTrue(expr + " intervals=" + (evalOut.size() / 2), evalOut.size() / 2 >= 2);
+            }
+        }
+
+        // Multi-interval expressions whose maxIntervalCount exceeds their normal-day count (DST
+        // repeat doubling, partial merge, or static + DST-doubled var) -> exact lean count k < max.
+        final Object[][] multiLeanCases = {
+                // expr, expectedNormal, expectedMax, expectedLean
+                {"[$today]T[01:10,01:20,01:30,01:40]@Europe/London", 4, 8, 4},
+                {"[$today]T[01:10,01:20,01:30,01:40,01:50]@Europe/London", 5, 10, 5},
+                {"[$today]T[01:05,01:15,01:25,01:35,01:45,01:55]@Europe/London", 6, 12, 6},
+                {"[$yesterday, $today]T01:30@Europe/London", 2, 4, 2},
+                {"[$now - 2h, $now - 1h]@Europe/London;30m", 2, 4, 2},
+                {"[$today]T[00:30,00:40,00:50,01:00]@Asia/Tokyo", 4, 7, 4},
+                {"[$yesterday, $today]T12:00@America/New_York", 2, 4, 2},
+                {"[$today]T[09:00,10:00,11:00,12:00]@America/Juneau", 4, 8, 4},
+                {"[$today - 21d, $today - 14d, $today - 7d, $today]@America/Phoenix", 4, 8, 4},
+                {"[$today]T[01:10@Europe/London,01:20@Europe/London,01:30@Europe/London,01:40@Europe/London]", 4, 8, 4},
+                // Partial weekday filter + DST doubling cuts at 4 (not 1) so weekdays stay lean.
+                {"[$today]T[01:10,01:20,01:30,01:40]@Europe/London#workday", 4, 8, 4},
+                // Variable offset / mixed $now+day / mixed DST per-slot zones with DST doubling.
+                {"[$today - 1M, $today]T01:30@Europe/London", 2, 4, 2},
+                {"[$now - 1h, $today + 9h]@Europe/London", 2, 3, 2},
+                {"[$today]T[01:30@Europe/London,01:30@America/New_York]", 2, 4, 2},
+                {"[$today]T[01:30@Europe/London,09:00@UTC]", 2, 3, 2},
+                // Static + DST-doubled dynamic var cuts at staticCount + 1 (not 1).
+                {"[2024-01-01, 2024-06-01, $today + 90m]@Europe/London", 3, 4, 3},
+                {"[2024-01-01, 2024-06-01, $today]@America/Phoenix", 3, 4, 3},
+                // Fixed-anchor partial merge: 3 elements merge into 2 disjoint intervals on every day.
+                {"[$yesterday, $today, $today + 2d]", 3, 3, 2},
+                // Reversed range drops to 0, leaving 2 disjoint days.
+                {"[$today+2d..$today, $today-2d, $today]", 3, 3, 2}
+        };
+        for (Object[] tc : multiLeanCases) {
+            final String expr = (String) tc[0];
+            final int expectedNormal = (Integer) tc[1];
+            final int expectedMax = (Integer) tc[2];
+            final int expectedLean = (Integer) tc[3];
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertEquals(expr + " normal", expectedNormal, compiled.getNormalIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(expr + " normal cap", -1, compiled.getNormalIntervalCount(expectedNormal - 1));
+                Assert.assertEquals(expr + " max", expectedMax, compiled.getMaxIntervalCount(Integer.MAX_VALUE));
+                Assert.assertEquals(expr + " lean", expectedLean, compiled.getLeanIntervalCount(expectedMax));
+                evalOut.clear();
+                if (expr.contains("$today+2d..$today")) {
+                    try {
+                        compiled.evaluate(evalOut, normalNoon);
+                        Assert.fail("expected reversed range to fail: " + expr);
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "Invalid date range: start is after end");
+                    }
+                } else {
                     compiled.evaluate(evalOut, normalNoon);
-                    Assert.assertTrue(expr + " intervals=" + (evalOut.size() / 2), evalOut.size() / 2 >= 2);
+                    Assert.assertTrue(
+                            expr + " normal eval=" + (evalOut.size() / 2) + " > lean=" + expectedLean,
+                            evalOut.size() / 2 <= expectedLean
+                    );
                 }
             }
         }
 
-        // Sub-microsecond offset collapses to 0 in MICRO (1 interval) and stays distinct in NANO (2 intervals).
+        // Sub-microsecond offset collapses to 0 in MICRO (lean 1) and stays distinct in NANO (no lean).
         final String subMicroExpr = "[$now - 500n, $now]";
         try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, subMicroExpr, 0, subMicroExpr.length(), 0)) {
-            Assert.assertEquals(subMicroExpr, isMicros, compiled.hasSingleIntervalNormalCase());
+            Assert.assertEquals(subMicroExpr, isMicros ? 1 : 2, compiled.getLeanIntervalCount(2));
             evalOut.clear();
             compiled.evaluate(evalOut, normalNoon);
             Assert.assertEquals(subMicroExpr, isMicros ? 1 : 2, evalOut.size() / 2);
@@ -4143,13 +4202,14 @@ public class TickExprTest {
 
     @Test
     public void testCompiledTickExprMaxIntervalCountOfPointsInTime() throws SqlException {
-        // $now and an offset below a day yield one interval, whatever the time overrides, which can
-        // start and end at any time of day. A named zone splits it in two where one of its ends, or
-        // both, fall inside the local times that a clock change repeats, and in three only where its
-        // ends fall inside those of two clock changes, which an interval no longer than the gap
-        // between them cannot reach. The shortest gap of London was 2015 hours, from the end of its
-        // repeat of 1945-07-15 to the start of that of 1945-10-07, and the bound keeps two weeks of
-        // slack for the week days of its rules.
+        // $now yields one interval, whatever the time overrides, which can start and end at any
+        // time of day. A named zone splits it in two where one of its ends, or both, fall inside
+        // the local times that a clock change repeats, and in three only where its ends fall inside
+        // those of two clock changes, which an interval no longer than the gap between them cannot
+        // reach. A fixed-day variable shifted by a sub-day unit ($today + 3h) lands at a constant
+        // local time of day and checks its exact endpoints instead. The shortest gap of London was
+        // 2015 hours, from the end of its repeat of 1945-07-15 to the start of that of 1945-10-07,
+        // and the bound keeps two weeks of slack for the week days of its rules.
         assertMaxIntervalCount("$now", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("[$now]T[09:00,14:30]", Integer.MAX_VALUE, 1);
         assertMaxIntervalCount("$now@Europe/London", Integer.MAX_VALUE, 2);
@@ -4157,7 +4217,8 @@ public class TickExprTest {
         assertMaxIntervalCount("$now - 1h@Europe/London;1h", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$now@Europe/London;-1h", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$now@Europe/London;0h", Integer.MAX_VALUE, 2);
-        assertMaxIntervalCount("$today + 3h@Europe/London", Integer.MAX_VALUE, 2);
+        assertMaxIntervalCount("$today + 3h@Europe/London", Integer.MAX_VALUE, 1);
+        assertMaxIntervalCount("$today + 90m@Europe/London", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$now@Europe/London;60d", Integer.MAX_VALUE, 2);
         assertMaxIntervalCount("$now@Europe/London;70d", Integer.MAX_VALUE, 3);
         assertMaxIntervalCount("$now@Europe/London;-70d", Integer.MAX_VALUE, 3);
@@ -4250,6 +4311,106 @@ public class TickExprTest {
         // most zones moved their clocks back at some point, from local mean time if not later
         Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
         Assert.assertTrue(String.valueOf(evaluationCount), evaluationCount > 1_000_000);
+    }
+
+    @Test
+    public void testCompiledTickExprMaxIntervalCountOfFixedSubDayOffsets() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long second = timestampDriver.fromSeconds(1);
+        final long day = timestampDriver.fromDays(1);
+
+        // Fixed-day variables shifted by sub-day units always land at a constant local time of day,
+        // so non-repeated daytime hours count 1 instead of falling back to $now's repeat bound.
+        assertMaxIntervalCount("$today + 9h@America/New_York", 10, 1);
+        assertMaxIntervalCount("$today + 9h@America/New_York;1h", 10, 1);
+        assertMaxIntervalCount("[$yesterday + 9h, $today + 9h]@America/New_York;1h", 10, 2);
+        assertMaxIntervalCount("$tomorrow - 15h@America/New_York;1h", 10, 1);
+        assertMaxIntervalCount("$today + 33h@Europe/London;1h", 10, 1);
+        assertMaxIntervalCount("$today + 540m@Europe/London;30m", 10, 1);
+        assertMaxIntervalCount("$today + 32400s@Europe/London;30m", 10, 1);
+        assertMaxIntervalCount("$today + 32400000T@Europe/London;30m", 10, 1);
+        assertMaxIntervalCount("$today + 540000000u@Asia/Tokyo", 10, 2); // 00:09:00 is repeated in Tokyo (1951)
+        assertMaxIntervalCount("$today + 1800000000u@Europe/London", 10, 1); // 00:30:00 is not repeated in London
+        // Sub-microsecond 'n' truncates to 0 in MICRO (00:00:00) and stays 500ns in NANO; in
+        // America/St_Johns both 00:00:00 and 00:00:00.000000500 lie strictly inside (23:01, 00:01).
+        assertMaxIntervalCount("$today + 500n@Europe/London", 10, 1);
+        assertMaxIntervalCount("$today + 500n@America/St_Johns", 10, 2);
+        assertMaxIntervalCount("$today - 500n@Europe/London", 10, 1);
+        // -500n in MICRO truncates to 0 (00:00:00 -> repeated in Asia/Tokyo because end 00:00:00.000001
+        // is inside (00:00, 01:00)); in NANO it is 23:59:59.999999500 (end 00:00:00 is not inside (00:00, 01:00)).
+        assertMaxIntervalCount("$today - 500n@Asia/Tokyo", 10, isNano ? 1 : 2);
+
+        // Large signed 32-bit offsets compute modulo 1 day without overflow:
+        // -2_147_483_647 % 24 == -7 -> 17:00, +2_147_483_647 % 24 == 7 -> 07:00 (non-repeated in London).
+        assertMaxIntervalCount("$today - 2147483647h@Europe/London", 10, 1);
+        assertMaxIntervalCount("$today + 2147483647h@Europe/London", 10, 1);
+
+        // Repeated local times still get exact repeat bounds (2 within minRepeatGap, 3 across gap / >1y / calendar).
+        assertMaxIntervalCount("$today + 1h@Europe/London", 10, 2); // [01:00, 01:00] -> end 01:00+1tick repeats
+        assertMaxIntervalCount("$today + 90m@Europe/London", 10, 2);
+        assertMaxIntervalCount("$today + 12h@America/New_York", 10, 2); // 1883: (12:00, 12:03:58)
+        assertMaxIntervalCount("$today + 30m@Asia/Tokyo", 10, 2);
+        assertMaxIntervalCount("$today + 1h@Europe/London;-1h", 10, 1); // [00:00, 01:00) -> neither endpoint strictly inside
+        assertMaxIntervalCount("$today + 2h@Europe/London;-1h", 10, 1); // [01:00, 02:00) -> neither endpoint strictly inside
+        assertMaxIntervalCount("$today + 90m@Europe/London;84d", 10, 3);
+        assertMaxIntervalCount("$today + 90m@Europe/London;1M", 10, 3);
+        assertMaxIntervalCount("$today + 9h@Europe/London;400d", 10, 3);
+        assertMaxIntervalCount("$today + 9h@Europe/London;-400d", 10, 3);
+        assertMaxIntervalCount("$today + 9h@Europe/London;0m", 10, 1);
+        // Distinct sub-day offsets in one list must not share a single cached count; $now stays conservative.
+        assertMaxIntervalCount("[$today + 9h, $today + 1h]@Europe/London", 10, 3);
+        assertMaxIntervalCount("[$today + 1h, $today + 9h]@Europe/London", 10, 3);
+        assertMaxIntervalCount("[$now - 1h, $today + 9h]@Europe/London;1h", 10, 3);
+        assertMaxIntervalCount("[$today + 9h, $today + 10h, $today + 11h, $today + 12h, $today + 13h, $today + 14h]@America/New_York;1h", 10, 6);
+
+        // Soundness check across all repeating IANA zones at their historical and rule clock changes.
+        final String[] durations = {"", ";1h", ";-1h"};
+        final LongList intervals = new LongList();
+        final StringSink expression = new StringSink();
+        int zoneCount = 0;
+        long evaluationCount = 0;
+        for (String zone : new TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            final LongList repeats = RepeatedTimesOfDayOracle.repeatedLocalTimes(ZoneId.of(zone).getRules(), second);
+            if (repeats.size() == 0) {
+                continue;
+            }
+            zoneCount++;
+            final TreeSet<Long> offsetSeconds = new TreeSet<>();
+            for (int i = 0, n = repeats.size(); i < n; i++) {
+                final long edgeSec = Math.floorMod(repeats.getQuick(i), day) / second;
+                offsetSeconds.add(Math.floorMod(edgeSec - 1, 86_400L));
+                offsetSeconds.add(edgeSec);
+                offsetSeconds.add(Math.floorMod(edgeSec + 1, 86_400L));
+            }
+            for (long offsetSec : offsetSeconds) {
+                for (String duration : durations) {
+                    expression.clear();
+                    expression.put("$today + ").put(offsetSec).put("s@").put(zone).put(duration);
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                            timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+                        final int bound = compiled.getMaxIntervalCount(Integer.MAX_VALUE);
+                        Assert.assertTrue(expression.toString(), bound > 0);
+                        for (int i = 0, n = repeats.size(); i < n; i += 2) {
+                            final long firstDay = Math.floorDiv(repeats.getQuick(i), day) * day - day;
+                            final long lastDay = Math.floorDiv(repeats.getQuick(i + 1), day) * day + day;
+                            for (long dayStart = firstDay; dayStart <= lastDay; dayStart += day) {
+                                intervals.clear();
+                                compiled.evaluate(intervals, dayStart + day / 2);
+                                evaluationCount++;
+                                final int count = intervals.size() / 2;
+                                if (count > bound) {
+                                    Assert.fail(expression + " yields " + count + " intervals, above its bound of " + bound
+                                            + ", on " + timestampDriver.toMSecString(dayStart));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
+        Assert.assertTrue(String.valueOf(evaluationCount), evaluationCount > 500_000);
     }
 
     @Test

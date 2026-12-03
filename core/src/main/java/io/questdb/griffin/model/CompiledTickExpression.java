@@ -40,6 +40,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.DateLocale;
 import io.questdb.std.datetime.TimeZoneRules;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -788,6 +789,110 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     /**
+     * Returns the interval count that a lean JIT filter should check on normal (non-DST-fall-back)
+     * executions, in {@code [1, maxIntervalCount]}, or {@code maxIntervalCount} when no lean filter
+     * helps.
+     * <p>
+     * Expressions whose normal-day count is already {@code maxIntervalCount} and that never collapse
+     * to one interval return {@code maxIntervalCount}, skipping lean JIT compilation and avoiding
+     * dead native functions. Expressions whose {@code maxIntervalCount} grows above their normal-day
+     * count under DST repeat bounds return their normal-day count {@code k} (at most
+     * {@code getNormalIntervalCount()}), so the lean filter checks {@code k} ranges on normal days
+     * while the full filter handles clock-change splits.
+     */
+    public int getLeanIntervalCount(int maxIntervalCount) {
+        if (maxIntervalCount <= 1 || ir == null || isParseFirst || exchangeSchedule != null) {
+            return maxIntervalCount;
+        }
+        final boolean isContiguousRange = timeOverrideCount == 0
+                && durationPartCount == 0
+                && dayFilterMask == 0
+                && tzRules == null;
+        int dayVarCount = 0;
+        int pointVarCount = 0;
+        int rangeCount = 0;
+        boolean hasFixedDayBase = false;
+        boolean hasNowBase = false;
+        boolean hasVariableOffset = false;
+        LongList staticIntervals = null;
+        int pos = elemOff;
+        for (int i = 0; i < elemCount; i++) {
+            final long word = ir.getQuick(pos);
+            final long tag = word & TAG_MASK;
+            if (tag == TAG_SINGLE_VAR) {
+                if (DateVariableExpr.isDayLevel(word)) {
+                    dayVarCount++;
+                } else {
+                    pointVarCount++;
+                }
+                if (((word >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW) {
+                    hasNowBase = true;
+                } else {
+                    hasFixedDayBase = true;
+                }
+                if (!isFixedOffsetExpr(word)) {
+                    hasVariableOffset = true;
+                }
+                pos++;
+            } else if (tag == TAG_STATIC) {
+                if (staticIntervals == null) {
+                    staticIntervals = new LongList();
+                }
+                staticIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
+                pos += 3;
+            } else {
+                if (!isContiguousRange || (word & RANGE_BD_BIT) != 0) {
+                    return maxIntervalCount;
+                }
+                final long endWord = ir.getQuick(pos + 1);
+                rangeCount++;
+                final boolean isStartNow = ((word >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
+                final boolean isEndNow = ((endWord >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
+                if (isStartNow || isEndNow) {
+                    hasNowBase = true;
+                }
+                if (!isStartNow || !isEndNow) {
+                    hasFixedDayBase = true;
+                }
+                if (!isFixedOffsetExpr(word) || !isFixedOffsetExpr(endWord)) {
+                    hasVariableOffset = true;
+                }
+                pos += 2;
+            }
+        }
+        final int perDayCount = Math.max(1, timeOverrideCount);
+        final long dynamicUpper = (long) dayVarCount * perDayCount + pointVarCount + rangeCount;
+        if (staticIntervals != null) {
+            final int emptyCount = compactAndUnionStaticIntervals(staticIntervals);
+            final long totalNormal = dynamicUpper + staticIntervals.size() / 2 + emptyCount;
+            if (totalNormal < maxIntervalCount) {
+                return (int) Math.max(1L, totalNormal);
+            }
+            return hasBridgeableStaticIntervals(staticIntervals, emptyCount, dayVarCount + pointVarCount, rangeCount)
+                    ? 1
+                    : maxIntervalCount;
+        }
+        // Fast path: a single dynamic element with at most one time slot only exceeds one interval
+        // when a DST fall-back splits it, so normal executions yield at most one interval.
+        final int dynamicCount = dayVarCount + pointVarCount + rangeCount;
+        if (dynamicCount <= 1 && (dayVarCount == 0 || timeOverrideCount <= 1)) {
+            return 1;
+        }
+        // Partial weekday filters, variable offsets/durations, and mixed $now/day anchors:
+        // when DST repeat bounds inflate maxIntervalCount above dynamicUpper, cut at dynamicUpper so
+        // active weekdays and typical hours stay on the lean filter instead of running padded checks.
+        final boolean isPartialDayFilter = dayFilterMask != 0 && dayFilterMask != HDR_DAY_MASK;
+        if (isPartialDayFilter || hasVariableOffset || (hasFixedDayBase && hasNowBase) || hasVariableLengthDuration()) {
+            return dynamicUpper < maxIntervalCount ? (int) dynamicUpper : 1;
+        }
+        final int refCount = countReferenceIntervals();
+        if (refCount < 0) {
+            return dynamicUpper < maxIntervalCount ? (int) dynamicUpper : 1;
+        }
+        return (int) Math.min(Math.min(dynamicUpper, refCount), maxIntervalCount);
+    }
+
+    /**
      * Returns an upper bound on the number of intervals {@link #evaluate} yields for any "now", or
      * -1 when this method knows no bound or the bound exceeds {@code cap}. The JIT filter compiles a
      * fixed number of range checks for the expression and fills them on every execution, so the
@@ -828,11 +933,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      *     midnight (a repeated hour that starts or ends at midnight, or holds no midnight, leaves
      *     the days whole), two where a clock change repeats midnight (such as a fall-back across
      *     midnight or a full-day fall-back), or three where two such clock changes can lie within a
-     *     day of each other, see {@link TimeZoneRules#getMinRepeatGap}. $now and an offset below a
-     *     day yield one
-     *     interval, whatever the time overrides, which can start and end at any time of day, so it
-     *     counts two, one more for its ends inside the local times that one clock change repeats, or
-     *     three where it can reach those that two clock changes repeat, see
+     *     day of each other, see {@link TimeZoneRules#getMinRepeatGap}. A fixed-day variable shifted
+     *     by a sub-day unit ({@code $today + 9h}) lands at a constant local time of day on every
+     *     date and uses the same endpoint repeat check via {@link #countIntervals}. {@code $now}
+     *     yields one interval, whatever the time overrides, which can start and end at any time of
+     *     day, so it counts two, one more for its ends inside the local times that one clock change
+     *     repeats, or three where it can reach those that two clock changes repeat, see
      *     {@link TimeZoneRules#getMinRepeatGap}, or where its duration holds months or years, which
      *     vary in length.</li>
      *     <li>RANGE: 1 when the range is contiguous, that is, it has no business-day walk, and the
@@ -845,79 +951,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * An exchange calendar splits intervals into sessions, so it gets no bound.
      */
     public int getMaxIntervalCount(int cap) {
-        if (ir == null || isParseFirst || exchangeSchedule != null) {
-            return -1;
-        }
-        final int perDayCount = Math.max(1, timeOverrideCount);
-        // a named timezone whose clocks went back turns a local interval into up to three where an
-        // end falls inside the local times that the clocks repeat
-        final boolean hasRepeatedTimes = tzRules != null && tzRules.hasRepeatedTimesOfDay();
-        // a bound-only IR with time overrides can carry per-slot timezones even when tzRules is null
-        final boolean hasDayZoneBounds = hasRepeatedTimes || (isBoundOnly && timeOverrideCount > 0);
-        final boolean isContiguousRange = timeOverrideCount == 0
-                && durationPartCount == 0
-                && dayFilterMask == 0
-                && tzRules == null;
-        long count = 0;
-        // the count of a day-aligned element, the same for every such element
-        long dayElementCount = -1;
-        // the count of an element that is not day-aligned, the same for every such element
-        long pointElementCount = -1;
-        LongList staticIntervals = null;
-        int pos = elemOff;
-        for (int i = 0; i < elemCount; i++) {
-            final long word = ir.getQuick(pos);
-            final long tag = word & TAG_MASK;
-            if (tag == TAG_SINGLE_VAR) {
-                assert DateVariableExpr.hasKnownOffsetUnit(timestampDriver, word);
-                if (!DateVariableExpr.isDayLevel(word)) {
-                    // emitSingleVar() emits one interval for $now and an offset below a day, whatever
-                    // the time overrides
-                    if (!hasRepeatedTimes) {
-                        count++;
-                    } else {
-                        if (pointElementCount < 0) {
-                            pointElementCount = countPointElementIntervals();
-                        }
-                        count += pointElementCount;
-                    }
-                } else if (!hasDayZoneBounds) {
-                    // a zone whose clocks never went back
-                    count += perDayCount;
-                } else {
-                    if (dayElementCount < 0) {
-                        dayElementCount = countDayElementIntervals(cap);
-                    }
-                    count += dayElementCount;
-                }
-                pos++;
-            } else if (tag == TAG_STATIC) {
-                if (staticIntervals == null) {
-                    staticIntervals = new LongList();
-                }
-                staticIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
-                pos += 3;
-            } else {
-                assert DateVariableExpr.hasKnownOffsetUnit(timestampDriver, word);
-                assert DateVariableExpr.hasKnownOffsetUnit(timestampDriver, ir.getQuick(pos + 1));
-                if (!isContiguousRange || (word & RANGE_BD_BIT) != 0) {
-                    return -1;
-                }
-                count++;
-                pos += 2;
-            }
-            if (count > cap) {
-                return -1;
-            }
-        }
-        if (staticIntervals != null) {
-            final int emptyCount = compactAndUnionStaticIntervals(staticIntervals);
-            count += staticIntervals.size() / 2 + emptyCount;
-            if (count > cap) {
-                return -1;
-            }
-        }
-        return (int) count;
+        return countBoundIntervals(cap, true);
     }
 
     /**
@@ -929,96 +963,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     /**
-     * Returns whether this expression can yield at most one interval on a normal (non-DST-gap)
-     * execution, so a 1-range lean JIT filter can run instead of the padded multi-range filter.
-     * <p>
-     * Conservative: returns {@code true} whenever the expression may collapse or filter down to
-     * zero or one interval (a single element split by DST fall-back, adjacent or overlapping
-     * fixed-offset intervals, a partial weekday filter, variable-length offsets or durations, mixed
-     * {@code $now} and day-based elements, bridgeable static intervals, or mixed named DST per-slot
-     * timezones). Returns {@code false} only when the expression has no JIT interval bound or
-     * structurally emits at least two disjoint intervals on every normal day, ignoring rare DST
-     * spring-forward gaps that drop or join otherwise-disjoint slots on one transition day per year.
+     * Returns an upper bound on the number of intervals {@link #evaluate} yields on a normal
+     * (non-DST-fall-back) execution, or -1 when this method knows no bound or the bound exceeds
+     * {@code cap}. This counts the same bounded elements as {@link #getMaxIntervalCount(int)}
+     * without timezone repeat multipliers, so the JIT filter can gate the IN list threshold on the
+     * normal-day interval count while compiling the full worst-case bound alongside a lean filter.
      */
-    public boolean hasSingleIntervalNormalCase() {
-        if (ir == null || isParseFirst || exchangeSchedule != null) {
-            return false;
-        }
-        final boolean isContiguousRange = timeOverrideCount == 0
-                && durationPartCount == 0
-                && dayFilterMask == 0
-                && tzRules == null;
-        int dayVarCount = 0;
-        int pointVarCount = 0;
-        int rangeCount = 0;
-        boolean hasFixedDayBase = false;
-        boolean hasNowBase = false;
-        boolean hasVariableOffset = false;
-        LongList staticIntervals = null;
-        int pos = elemOff;
-        for (int i = 0; i < elemCount; i++) {
-            final long word = ir.getQuick(pos);
-            final long tag = word & TAG_MASK;
-            if (tag == TAG_SINGLE_VAR) {
-                if (DateVariableExpr.isDayLevel(word)) {
-                    dayVarCount++;
-                } else {
-                    pointVarCount++;
-                }
-                if (((word >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW) {
-                    hasNowBase = true;
-                } else {
-                    hasFixedDayBase = true;
-                }
-                if (!isFixedOffsetExpr(word)) {
-                    hasVariableOffset = true;
-                }
-                pos++;
-            } else if (tag == TAG_STATIC) {
-                if (staticIntervals == null) {
-                    staticIntervals = new LongList();
-                }
-                staticIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
-                pos += 3;
-            } else {
-                if (!isContiguousRange || (word & RANGE_BD_BIT) != 0) {
-                    return false;
-                }
-                final long endWord = ir.getQuick(pos + 1);
-                rangeCount++;
-                final boolean isStartNow = ((word >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
-                final boolean isEndNow = ((endWord >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW;
-                if (isStartNow || isEndNow) {
-                    hasNowBase = true;
-                }
-                if (!isStartNow || !isEndNow) {
-                    hasFixedDayBase = true;
-                }
-                if (!isFixedOffsetExpr(word) || !isFixedOffsetExpr(endWord)) {
-                    hasVariableOffset = true;
-                }
-                pos += 2;
-            }
-        }
-        if (staticIntervals != null) {
-            return hasBridgeableStaticIntervals(staticIntervals, dayVarCount + pointVarCount, rangeCount);
-        }
-        // Fast path: a single dynamic element with at most one time slot only exceeds one interval
-        // when a DST fall-back splits it, so normal executions yield one interval.
-        final int dynamicCount = dayVarCount + pointVarCount + rangeCount;
-        if (dynamicCount <= 1 && (dayVarCount == 0 || timeOverrideCount <= 1)) {
-            return true;
-        }
-        // A partial weekday filter drops all dynamic intervals on excluded weekdays (0 <= 1).
-        if (dayFilterMask != 0 && dayFilterMask != HDR_DAY_MASK) {
-            return true;
-        }
-        // Variable offsets (bd, M, y), variable durations (M, y), or mixed $now and day anchors
-        // can overlap on some dates or times of day.
-        if (hasVariableOffset || (hasFixedDayBase && hasNowBase) || hasVariableLengthDuration()) {
-            return true;
-        }
-        return emitsAtMostOneReferenceInterval();
+    public int getNormalIntervalCount(int cap) {
+        return countBoundIntervals(cap, false);
     }
 
     /**
@@ -1266,6 +1218,86 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return result;
     }
 
+    private int countBoundIntervals(int cap, boolean includeDstRepeats) {
+        if (ir == null || isParseFirst || exchangeSchedule != null) {
+            return -1;
+        }
+        final int perDayCount = Math.max(1, timeOverrideCount);
+        // a named timezone whose clocks went back turns a local interval into up to three where an
+        // end falls inside the local times that the clocks repeat
+        final boolean hasRepeatedTimes = includeDstRepeats && tzRules != null && tzRules.hasRepeatedTimesOfDay();
+        // a bound-only IR always comes from a time list with per-slot timezones, so it can carry
+        // per-slot rules even when tzRules is null
+        assert !isBoundOnly || timeOverrideCount > 0;
+        final boolean hasDayZoneBounds = hasRepeatedTimes || (includeDstRepeats && isBoundOnly);
+        final boolean isContiguousRange = timeOverrideCount == 0
+                && durationPartCount == 0
+                && dayFilterMask == 0
+                && tzRules == null;
+        long count = 0;
+        // the count of a day-aligned element, the same for every such element
+        long dayElementCount = -1;
+        // the count of a $now element, the same for every such element
+        long nowElementCount = -1;
+        LongList staticIntervals = null;
+        int pos = elemOff;
+        for (int i = 0; i < elemCount; i++) {
+            final long word = ir.getQuick(pos);
+            final long tag = word & TAG_MASK;
+            if (tag == TAG_SINGLE_VAR) {
+                assert DateVariableExpr.hasKnownOffsetUnit(timestampDriver, word);
+                if (!DateVariableExpr.isDayLevel(word)) {
+                    // emitSingleVar() emits one interval for $now and an offset below a day, whatever
+                    // the time overrides
+                    if (!hasRepeatedTimes) {
+                        count++;
+                    } else if (((word >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW) {
+                        if (nowElementCount < 0) {
+                            nowElementCount = countPointElementIntervals();
+                        }
+                        count += nowElementCount;
+                    } else {
+                        count += countFixedPointElementIntervals(word);
+                    }
+                } else if (!hasDayZoneBounds) {
+                    // a zone whose clocks never went back, or normal-day count without DST splits
+                    count += perDayCount;
+                } else {
+                    if (dayElementCount < 0) {
+                        dayElementCount = countDayElementIntervals(cap);
+                    }
+                    count += dayElementCount;
+                }
+                pos++;
+            } else if (tag == TAG_STATIC) {
+                if (staticIntervals == null) {
+                    staticIntervals = new LongList();
+                }
+                staticIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
+                pos += 3;
+            } else {
+                assert DateVariableExpr.hasKnownOffsetUnit(timestampDriver, word);
+                assert DateVariableExpr.hasKnownOffsetUnit(timestampDriver, ir.getQuick(pos + 1));
+                if (!isContiguousRange || (word & RANGE_BD_BIT) != 0) {
+                    return -1;
+                }
+                count++;
+                pos += 2;
+            }
+            if (count > cap) {
+                return -1;
+            }
+        }
+        if (staticIntervals != null) {
+            final int emptyCount = compactAndUnionStaticIntervals(staticIntervals);
+            count += staticIntervals.size() / 2 + emptyCount;
+            if (count > cap) {
+                return -1;
+            }
+        }
+        return (int) count;
+    }
+
     // The intervals that the timezone step makes at most of those of a day-aligned element, see
     // getMaxIntervalCount(). The element starts at a local midnight, as emitDayInterval() receives
     // it, so each interval starts and ends at the same times of day on every date. Each time slot
@@ -1301,6 +1333,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         }
         return count;
+    }
+
+    // The intervals that the timezone step makes at most of a fixed-day variable shifted by a
+    // sub-day unit ($today + 9h, $yesterday - 30m, ...), which always lands at the same local time
+    // of day on every date, see getMaxIntervalCount().
+    private long countFixedPointElementIntervals(long encoded) {
+        final long startTod = fixedSubDayTimeOfDay(encoded);
+        final long end = durationPartCount > 0 ? applyDuration(startTod) : startTod + 1;
+        return countIntervals(startTod, end, tzRules);
     }
 
     // The intervals that the timezone step makes at most of a local interval of a day-aligned
@@ -1759,7 +1800,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 .put(DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
     }
 
-    private boolean emitsAtMostOneReferenceInterval() {
+    // Evaluates fixed-anchor elements at a reference epoch without DST splits and returns their
+    // unioned interval count (>= 1), or -1 when mixed named DST per-slot zones or arithmetic
+    // overflow prevent a fixed reference layout.
+    private int countReferenceIntervals() {
         long[] slotFixedOffsets = null;
         boolean allSlotsNamedZone = tzRules != null;
         if (isBoundOnly) {
@@ -1773,7 +1817,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         sharedDstRules = slotRules;
                     } else if (sharedDstRules != slotRules) {
                         // Distinct named DST zones can overlap during part of the year or DST skew.
-                        return true;
+                        return -1;
                     }
                 }
             }
@@ -1796,7 +1840,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 // Verify every slot uses that same DST zone rather than mixing with a fixed offset.
                 for (int j = 0; j < timeOverrideCount; j++) {
                     if (resolveSlotRules(ir.getQuick(toOff + j * 3 + 2)) != sharedDstRules) {
-                        return true;
+                        return -1;
                     }
                 }
                 allSlotsNamedZone = true;
@@ -1847,12 +1891,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 }
             }
         } catch (ArithmeticException e) {
-            return true;
+            return -1;
         }
         if (tmp.size() > 2) {
             IntervalUtils.unionBracketExpandedIntervals(tmp, 0);
         }
-        return tmp.size() / 2 <= 1;
+        return Math.max(1, tmp.size() / 2);
     }
 
     private long evaluateFixedExprAtZero(long encoded) {
@@ -1867,8 +1911,25 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return addFixedPeriodExact(base, offsetUnit, offsetValue);
     }
 
-    private boolean hasBridgeableStaticIntervals(LongList staticIntervals, int singleVarCount, int rangeCount) {
-        final int emptyCount = compactAndUnionStaticIntervals(staticIntervals);
+    private long fixedSubDayTimeOfDay(long encoded) {
+        final char unit = (char) ((encoded >>> DateVariableExpr.UNIT_SHIFT) & 0xFFFF);
+        final int offsetValue = (int) (encoded & DateVariableExpr.OFFSET_MASK);
+        return switch (unit) {
+            case 'n' -> ColumnType.isTimestampNano(timestampDriver.getTimestampType())
+                    ? Math.floorMod((long) offsetValue, timestampDriver.fromDays(1))
+                    : Math.floorMod(offsetValue / 1000L, timestampDriver.fromDays(1));
+            case 'u' -> Math.floorMod((long) offsetValue, Micros.DAY_MICROS) * timestampDriver.fromMicros(1);
+            case 'T' -> Math.floorMod((long) offsetValue, 86_400_000L) * timestampDriver.fromMillis(1);
+            case 's' -> Math.floorMod((long) offsetValue, 86_400L) * timestampDriver.fromSeconds(1);
+            case 'm' -> Math.floorMod((long) offsetValue, 1_440L) * timestampDriver.fromMinutes(1);
+            default -> {
+                assert unit == 'h' : "unexpected sub-day unit: " + unit;
+                yield Math.floorMod((long) offsetValue, 24L) * timestampDriver.fromHours(1);
+            }
+        };
+    }
+
+    private boolean hasBridgeableStaticIntervals(LongList staticIntervals, int emptyCount, int singleVarCount, int rangeCount) {
         final int runCount = staticIntervals.size() / 2;
         if (emptyCount > 0 || runCount <= 1 || rangeCount > 0 || durationPartCount > 0) {
             return true;

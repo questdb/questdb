@@ -657,6 +657,146 @@ public class CompiledFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateVariableMultiSlotLeanFilterFollowsClock() throws Exception {
+        // Multi-element zoned TICK expressions that double under DST repeat bounds compile a k-slot
+        // lean filter for normal days and run the full filter only when clock changes split them.
+        // Expressions with 6..10 normal-day intervals also stay on JIT by gating the IN list
+        // threshold on the normal-day count.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x
+                    SELECT k, t::DATE, t, t::TIMESTAMP_NS, timestamp_sequence('2024-01-01T00:00:00.000000Z'::TIMESTAMP, 1000)
+                    FROM (
+                        -- 2024-10-26 normal day in Europe/London (BST = UTC+1)
+                        SELECT 1 k, '2024-10-26T00:10:00.000000Z'::TIMESTAMP t UNION ALL
+                        SELECT 2,   '2024-10-26T00:20:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 3,   '2024-10-26T00:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 4,   '2024-10-26T00:40:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 5,   '2024-10-26T00:55:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 6,   '2024-10-26T13:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 7,   '2024-10-26T16:00:00.000000Z'::TIMESTAMP UNION ALL
+                        -- 2024-10-27 fall-back day in Europe/London (01:00-02:00 occurs at 00:xxZ and 01:xxZ)
+                        SELECT 8,   '2024-10-27T00:10:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 9,   '2024-10-27T01:10:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 10,  '2024-10-27T00:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 11,  '2024-10-27T01:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 12,  '2024-10-27T00:55:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 13,  '2024-10-27T01:55:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 14,  '2024-10-27T13:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 15,  '2024-10-27T16:00:00.000000Z'::TIMESTAMP UNION ALL
+                        -- 2024-02-05 normal winter day (London=UTC, NY=UTC-5, Tokyo=UTC+9)
+                        SELECT 16,  '2024-02-04T15:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 17,  '2024-02-04T16:00:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 18,  '2024-02-04T17:00:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 19,  '2024-02-05T14:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 20,  '2024-02-05T17:00:00.000000Z'::TIMESTAMP UNION ALL
+                        -- 1951-09-09 Asia/Tokyo last historical fall-back (00:00-01:00 repeats at 14:xxZ and 15:xxZ on Sep 8)
+                        SELECT 21,  '1951-09-08T14:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 22,  '1951-09-08T15:30:00.000000Z'::TIMESTAMP UNION ALL
+                        SELECT 23,  '1951-09-08T16:00:00.000000Z'::TIMESTAMP
+                    )
+                    """);
+            final long oct26 = Micros.toMicros(2024, 10, 26, 12, 0);
+            final long oct27 = Micros.toMicros(2024, 10, 27, 12, 0);
+            final long oct26Now = Micros.toMicros(2024, 10, 26, 2, 10);
+            final long oct27Now = Micros.toMicros(2024, 10, 27, 2, 10);
+            final long feb05 = Micros.toMicros(2024, 2, 5, 12, 0);
+            final long sep09_1951 = Micros.toMicros(1951, 9, 9, 12, 0);
+
+            for (String c : new String[]{"dt", "tm", "tn"}) {
+                // 4-slot repeated-hour list (4 -> 8 checks): lean on Oct 26, full on Oct 27.
+                final String fourSlots = c + " IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'";
+                assertFilterFollowsClock(fourSlots, true, oct26, keys(1, 2, 3, 4), oct27, keys(8, 9, 10, 11));
+                assertLeanSelectionFollowsClock(fourSlots, oct26, true, oct27, false);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + fourSlots, true, oct26, 4, oct27, 4);
+
+                // 2-day repeated-hour list (2 -> 4 checks): lean on Oct 26, full on Oct 27.
+                final String twoDaysSlot = c + " IN '[$yesterday, $today]T01:30@Europe/London'";
+                assertFilterFollowsClock(twoDaysSlot, true, oct26, keys(3), oct27, keys(3, 10, 11));
+                assertLeanSelectionFollowsClock(twoDaysSlot, oct26, true, oct27, false);
+
+                // Multi-element $now list (2 -> 4 checks): lean on Oct 26, full on Oct 27.
+                final String nowList = c + " IN '[$now - 2h, $now - 1h]@Europe/London;30m'";
+                assertFilterFollowsClock(nowList, true, oct26Now, keys(1, 2, 3), oct27Now, keys(8, 9, 10, 11));
+                assertLeanSelectionFollowsClock(nowList, oct26Now, true, oct27Now, false);
+
+                // Asia/Tokyo historical-only DST (4 -> 7 checks): lean in 2024, full on 1951-09-09.
+                final String tokyoSlots = c + " IN '[$today]T[00:30,00:40,00:50,01:00]@Asia/Tokyo'";
+                assertFilterFollowsClock(tokyoSlots, true, feb05, keys(16, 17), sep09_1951, keys(21, 22, 23));
+                assertLeanSelectionFollowsClock(tokyoSlots, feb05, true, sep09_1951, false);
+
+                // America/New_York 12:00 (1883 repeat, 2 -> 4 checks): lean on modern days.
+                final String nyNoon = c + " IN '[$yesterday, $today]T12:00@America/New_York'";
+                assertFilterFollowsClock(nyNoon, true, feb05, keys(18, 20), oct27, keys(7, 15));
+                assertLeanSelectionFollowsClock(nyNoon, feb05, true, oct27, true);
+
+                // Fixed sub-day shift ($today + 9h;1h): exact bound 2, no lean filter needed.
+                final String nyPlus9h = c + " IN '[$yesterday + 9h, $today + 9h]@America/New_York;1h'";
+                assertFilterFollowsClock(nyPlus9h, true, feb05, keys(19), oct27, keys(6, 14));
+                assertLeanSelectionFollowsClock(nyPlus9h, feb05, false, oct27, false);
+
+                // 6-slot repeated-hour list (normal=6 <= 10, max=12): stays on JIT with 6-slot lean!
+                final String sixSlots = c + " IN '[$today]T[01:05,01:10,01:20,01:30,01:40,01:55]@Europe/London'";
+                assertFilterFollowsClock(sixSlots, true, oct26, keys(1, 2, 3, 4, 5), oct27, keys(8, 9, 10, 11, 12, 13));
+                assertLeanSelectionFollowsClock(sixSlots, oct26, true, oct27, false);
+                assertCountFollowsClock("SELECT count() FROM x WHERE " + sixSlots, true, oct26, 5, oct27, 6);
+
+                // Composite WHERE with 6-slot repeated-hour IN keeps Async JIT Filter for the whole clause.
+                final String compositeSix = "(k > 0 AND k < 100) AND " + sixSlots;
+                assertFilterFollowsClock(compositeSix, true, oct26, keys(1, 2, 3, 4, 5), oct27, keys(8, 9, 10, 11, 12, 13));
+                assertLeanSelectionFollowsClock(compositeSix, oct26, true, oct27, false);
+
+                // 10-slot repeated-hour list (normal=10 <= 10, max=20): stays on JIT with 10-slot lean.
+                final String tenSlots = c + " IN '[$today]T[01:05,01:10,01:15,01:20,01:25,01:30,01:35,01:40,01:45,01:55]@Europe/London'";
+                assertFilterFollowsClock(tenSlots, true, oct26, keys(1, 2, 3, 4, 5), oct27, keys(8, 9, 10, 11, 12, 13));
+                assertLeanSelectionFollowsClock(tenSlots, oct26, true, oct27, false);
+
+                // Mixed multi-IN with distinct lean limits (1 and 4) plus a non-lean IN (2).
+                final String multiLean = c + " IN '$todayT01:30@Europe/London' OR "
+                        + fourSlots + " OR " + c + " IN '[$today]T[09:00,11:00]@Europe/London'";
+                assertFilterFollowsClock(multiLean, true, oct26, keys(1, 2, 3, 4), oct27, keys(8, 9, 10, 11));
+                assertLeanSelectionFollowsClock(multiLean, oct26, true, oct27, false);
+
+                // Partial weekday filter combined with DST doubling stays lean on active normal days
+                // (4 <= 4) and switches to full on the fall-back Sunday (8 > 4); excluded days (0 <= 4)
+                // also stay lean.
+                final String weekendSlots = c + " IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London#Sat,Sun'";
+                assertFilterFollowsClock(weekendSlots, true, oct26, keys(1, 2, 3, 4), oct27, keys(8, 9, 10, 11));
+                assertLeanSelectionFollowsClock(weekendSlots, oct26, true, oct27, false);
+                assertCountFollowsClock(
+                        "SELECT count() FROM x WHERE " + c + " IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London#Sun'",
+                        true, oct26, 0, oct27, 4
+                );
+            }
+
+            // Native JIT allocation check: fixed sub-day non-repeated list compiles only 2 functions
+            // (no lean pair), while multi-slot repeated-hour list compiles 4 (full + lean pair).
+            setCurrentMicros(feb05);
+            final long jitBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+            try (RecordCursorFactory factory = select("SELECT k FROM x WHERE tm IN '[$yesterday + 9h, $today + 9h]@America/New_York;1h'")) {
+                Assert.assertTrue(factory.usesCompiledFilter());
+                Assert.assertEquals(2, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBefore);
+            }
+            Assert.assertEquals(jitBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+
+            try (RecordCursorFactory factory = select("SELECT k FROM x WHERE tm IN '[$today]T[01:05,01:10,01:20,01:30,01:40,01:55]@Europe/London'")) {
+                Assert.assertTrue(factory.usesCompiledFilter());
+                Assert.assertEquals(4, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBefore);
+            }
+            Assert.assertEquals(jitBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+
+            // Extreme threshold values: Integer.MAX_VALUE must not overflow threshold * 3, and
+            // threshold = 1 still allows a single DST-splitting slot while declining 2-slot lists.
+            setProperty(PropertyKey.CAIRO_SQL_JIT_MAX_IN_LIST_SIZE_THRESHOLD, Integer.MAX_VALUE);
+            assertFilterFollowsClock("tm IN '[$today]T[01:10,01:20,01:30,01:40]@Europe/London'", true, oct26, keys(1, 2, 3, 4), oct27, keys(8, 9, 10, 11));
+            setProperty(PropertyKey.CAIRO_SQL_JIT_MAX_IN_LIST_SIZE_THRESHOLD, 1);
+            assertFilterFollowsClock("tm IN '$todayT01:30@Europe/London'", true, oct26, keys(3), oct27, keys(10, 11));
+            assertFilterFollowsClock("tm IN '[$yesterday, $today]T01:30@Europe/London'", false, oct26, keys(3), oct27, keys(3, 10, 11));
+        });
+    }
+
+    @Test
     public void testDateVariableStructurallyMultiIntervalSkipsDeadLeanFilter() throws Exception {
         // Structurally disjoint multi-interval expressions always emit >= 2 intervals on normal
         // days, so JIT compilation skips dead lean functions (2 NATIVE_JIT functions for

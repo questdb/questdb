@@ -34,6 +34,7 @@ import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBoundBindVaria
 import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBounds;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.test.AbstractCairoTest;
@@ -133,18 +134,22 @@ public class CompiledFilterTickBoundsTest extends AbstractCairoTest {
 
     @Test
     public void testLeanSelectorFollowsTheClock() throws Exception {
-        // The selector holds 1 while each of its expressions yields one interval at most, so that the
-        // padding fills every check of them but the first. London repeats 01:00 to 02:00 on
-        // 2024-10-27, which splits the slot at 01:30 in two, and $today merges with 2024-10-28 on
-        // that day and on the next.
+        // The selector holds 1 while each of its expressions yields at most its lean limit, so that
+        // the padding fills every check after each IN's lean limit. London repeats 01:00 to 02:00
+        // on 2024-10-27, which splits the slot at 01:30 in two, and $today merges with 2024-10-28
+        // on that day and on the next.
         final CompiledFilterTickBounds slot = newBounds("$todayT01:30@Europe/London", ColumnType.TIMESTAMP, 2, false);
         final CompiledFilterTickBounds days = newBounds("[$today, 2024-10-28]", ColumnType.TIMESTAMP, 2, false);
         final ObjList<CompiledFilterTickBounds> bounds = new ObjList<>();
+        final IntList limits = new IntList();
         bounds.add(slot);
+        limits.add(1);
         bounds.add(days);
-        final CompiledFilterLeanSelector selector = new CompiledFilterLeanSelector(bounds);
-        // the selector keeps the bounds it got
+        limits.add(1);
+        final CompiledFilterLeanSelector selector = new CompiledFilterLeanSelector(bounds, limits);
+        // the selector keeps its own copies of bounds and limits
         bounds.clear();
+        limits.clear();
 
         // The selector evaluates the expressions itself, whatever order the factory initializes the
         // bind variables in.
@@ -155,11 +160,25 @@ public class CompiledFilterTickBoundsTest extends AbstractCairoTest {
         // the same "now" again
         assertLeanSelector(selector, Micros.toMicros(2024, 10, 29, 12, 0), 1, slot, 1, days, 1);
 
+        // Multi-slot lean limit (4) alongside a 1-slot limit: returns 1 when 4 <= 4 and 1 <= 1, and
+        // 0 when 2024-10-27 splits the four slots into 8 > 4.
+        final CompiledFilterTickBounds fourSlots = newBounds("[$today]T[01:10,01:20,01:30,01:40]@Europe/London", ColumnType.TIMESTAMP, 8, false);
+        bounds.add(fourSlots);
+        limits.add(4);
+        bounds.add(slot);
+        limits.add(1);
+        final CompiledFilterLeanSelector multiSelector = new CompiledFilterLeanSelector(bounds, limits);
+        bounds.clear();
+        limits.clear();
+        assertLeanSelector(multiSelector, Micros.toMicros(2024, 10, 26, 12, 0), 1, fourSlots, 4, slot, 1);
+        assertLeanSelector(multiSelector, Micros.toMicros(2024, 10, 27, 12, 0), 0, fourSlots, 8, slot, 2);
+
         // An expression without an interval leaves the lean filter its padding too: 2024-10-27 is a
         // Sunday.
         final CompiledFilterTickBounds weekdays = newBounds("[$yesterday, $today]#workday", ColumnType.TIMESTAMP, 2, false);
         bounds.add(weekdays);
-        assertLeanSelector(new CompiledFilterLeanSelector(bounds), Micros.toMicros(2024, 10, 27, 12, 0), 1, weekdays, 0);
+        limits.add(1);
+        assertLeanSelector(new CompiledFilterLeanSelector(bounds, limits), Micros.toMicros(2024, 10, 27, 12, 0), 1, weekdays, 0);
 
         // It resolves before the execution starts, and does not change while it runs.
         Assert.assertEquals(ColumnType.LONG, selector.getType());

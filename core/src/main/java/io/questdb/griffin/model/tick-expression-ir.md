@@ -300,11 +300,21 @@ counts one);
 a whole day stays whole (bound 1) when the zone never repeats local midnight,
 counts 2 where a clock change falls back across midnight (or repeats a full day),
 and counts 3 only if two such clock changes can lie within a day of each other
-(`getMinRepeatGap() < 1 day`). Phase 5 only
-joins intervals. The method returns -1 (no bound) for an expression without
-IR or with `parseFirst`, for an exchange calendar, for any other range, and
-when the sum exceeds `cap`. A list with `boundOnly` gets the bound of its IR:
-the parse yields no more intervals than the IR bound.
+(`getMinRepeatGap() < 1 day`). A fixed-day variable shifted by a sub-day unit
+(`$today + 9h`) always lands at a constant local time of day and checks its
+exact endpoints via `countIntervals()`; only `$now` assumes an arbitrary time of
+day. Phase 5 only joins intervals. The method returns -1 (no bound) for an
+expression without IR or with `parseFirst`, for an exchange calendar, for any
+other range, and when the sum exceeds `cap`. A list with `boundOnly` gets the
+bound of its IR: the parse yields no more intervals than the IR bound.
+
+`getNormalIntervalCount(cap)` computes the same bound without timezone repeat
+multipliers so `CompiledFilterIRSerializer` gates `cairo.sql.jit.max.in.list.size.threshold`
+on the normal-day interval count while compiling the worst-case fallback up to
+`3 * threshold`. `getLeanIntervalCount(maxIntervalCount)` returns each IN's
+normal-day check count `k` (`1 <= k <= maxIntervalCount`); when `k < maxIntervalCount`,
+`writeLeanFilter()` trims the trailing padded checks and `CompiledFilterLeanSelector`
+selects the lean function whenever every lean-eligible IN emits at most its limit `k`.
 
 ## Compile-Time Construction
 
