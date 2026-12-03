@@ -182,6 +182,20 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             if (stride == Numbers.INT_NULL) {
                 return NONE;
             }
+            final long minTimestamp = shiftInputFloor();
+            final long maxTimestamp = shiftInputCeiling(getType());
+            final boolean isCalendar = period == 'M' || period == 'y';
+            final long rawShift = isCalendar ? 0L : periodAddFunction.add(0, stride);
+            if (!isCalendar) {
+                if (addOverflows(0, rawShift, stride)) {
+                    return NONE;
+                }
+                // A fixed-offset zone cancels out identically across 64-bit wraparound:
+                // ((x + c) + k) - c == x + k for every non-null timestamp x.
+                if (timeZoneRules.hasFixedOffset()) {
+                    return MonotonicTimestampFunction.invertConstantShift(io, rawShift, minTimestamp, maxTimestamp);
+                }
+            }
             // a positive local add near the domain max overflows the long boundary and wraps to a
             // low value; with an open lower but finite upper bound that wrapped value matches and
             // splits the preimage. Even with stride <= 0, the initial +offset to local time can wrap
@@ -189,16 +203,15 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             // 48h bounds any zone offset difference (e.g. Samoa's 2011 date-line shift);
             // calendar units add a further +/-1 unit of day-clamping slack.
             final long margin = timestampDriver.fromDays(2);
-            final long minTimestamp = shiftInputFloor();
-            final long maxTimestamp = shiftInputCeiling(getType());
-            final boolean isCalendar = period == 'M' || period == 'y';
-            final long rawShift = isCalendar ? 0L : periodAddFunction.add(0, stride);
-            final long fixedShift = !isCalendar && !addOverflows(0, rawShift, stride) ? rawShift : 0L;
+            final long fixedShift = isCalendar ? 0L : rawShift;
             final boolean isLowerNearMin = isLowerNearMin(minTimestamp, maxTimestamp, fixedShift, margin);
+            final boolean canOverflow = !isCalendar && fixedShift > 0 && maxTimestamp >= Long.MAX_VALUE - fixedShift - margin;
             // Even with stride <= 0, the initial +offset to local time or a DST fall-back
             // (offset(x) - localOffset(added)) can yield a positive forward shift near Long.MAX_VALUE.
+            // When fixedShift > 0 can wrap local time past Long.MAX_VALUE into historic LMT, bound
+            // the zone delta by margin so finite intervals near Long.MIN_VALUE + fixedShift decline.
             final long zoneMaxPos = maxZonePosForwardShift(margin, isLowerNearMin);
-            final long maxPosForwardShift = maxPosForwardShift(fixedShift, zoneMaxPos);
+            final long maxPosForwardShift = maxPosForwardShift(fixedShift, canOverflow ? margin : zoneMaxPos);
             final long maxNegForwardShift = maxNegForwardShift(fixedShift, margin, isLowerNearMin);
             if ((stride > 0 && io.getLo() == Numbers.LONG_NULL && io.getHi() != Long.MAX_VALUE)
                     || (stride < 0 && (minTimestamp < 0 || isLowerNearMin) && io.getLo() != Numbers.LONG_NULL && io.getHi() == Long.MAX_VALUE)
@@ -207,7 +220,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
                 return NONE;
             }
             // a fixed unit is a constant local shift, exact when no transition splits source and target
-            if (!isCalendar && tryExactShift(io, margin, zoneMaxPos, maxTimestamp, isLowerNearMin)) {
+            if (!isCalendar && tryExactShift(io, fixedShift, margin, zoneMaxPos, maxTimestamp, isLowerNearMin, canOverflow)) {
                 return EXACT;
             }
             long lo = io.getLo();
@@ -330,20 +343,24 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
                     : Math.max(timeZoneRules.getMaxTailOffset(), timeZoneRules.getMaxTailOffset() - timeZoneRules.getMinTailOffset());
         }
 
-        private boolean tryExactShift(Interval io, long margin, long maxPosForwardShift, long maxTimestamp, boolean isLowerNearMin) {
-            final long k = periodAddFunction.add(0, stride);
-            if (addOverflows(0, k, stride)) {
-                return false;
-            }
+        private boolean tryExactShift(
+                Interval io,
+                long k,
+                long margin,
+                long maxPosForwardShift,
+                long maxTimestamp,
+                boolean isLowerNearMin,
+                boolean canOverflow
+        ) {
             final long lo = io.getLo();
             final long hi = io.getHi();
             final boolean isLoFinite = lo != Numbers.LONG_NULL;
             final boolean isHiFinite = hi != Long.MAX_VALUE;
-            if ((!isHiFinite && maxPosForwardShift > 0 && maxPosForwardShift > Long.MAX_VALUE - maxTimestamp)
+            if ((!isHiFinite && (canOverflow || (maxPosForwardShift > 0 && maxPosForwardShift > Long.MAX_VALUE - maxTimestamp)))
                     || (!isLoFinite && k < 0 && isLowerNearMin)) {
                 return false;
             }
-            long newLo = k < 0 ? Long.MIN_VALUE - k : Numbers.LONG_NULL;
+            long newLo = k < 0 ? Long.MIN_VALUE - k + 1 : Numbers.LONG_NULL;
             long newHi = k > 0 ? Long.MAX_VALUE - k : Long.MAX_VALUE;
             long spanLo = Long.MAX_VALUE;
             long spanHi = Long.MIN_VALUE;

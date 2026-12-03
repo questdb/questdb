@@ -486,6 +486,347 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateAddTimezoneFixedOffsetBoundaryExact() throws Exception {
+        assertMemoryLeak(() -> {
+            // Nanosecond boundary: ts = '1970-01-01T00:12:43.145224192Z' (763_145_224_192L) shifted
+            // by -106749d then -3d hits Long.MIN_VALUE (SQL NULL) and must not satisfy <=, < or IN.
+            execute("CREATE TABLE t_ns (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY;");
+            execute("""
+                    INSERT INTO t_ns VALUES
+                        (1, '1970-01-01T00:12:43.145224191Z', '1970-01-01T00:12:43.145224191Z'),
+                        (2, '1970-01-01T00:12:43.145224192Z', '1970-01-01T00:12:43.145224192Z'),
+                        (3, '1970-01-01T00:12:43.145224193Z', '1970-01-01T00:12:43.145224193Z')
+                    """);
+            final String expectedNsRow3 = """
+                    id\tts
+                    3\t1970-01-01T00:12:43.145224193Z
+                    """;
+            for (String tz : new String[]{"UTC", "Etc/UTC", "-05:00", "+05:00"}) {
+                final String sql = "SELECT id, ts FROM t_ns WHERE dateadd('d', -3, dateadd('d', -106749, ts), '" + tz + "') <= -9000000000000000000L::TIMESTAMP_NS";
+                assertSqlCursors(
+                        "SELECT id, ts FROM t_ns WHERE dateadd('d', -3, dateadd('d', -106749, ts2), '" + tz + "') <= -9000000000000000000L::TIMESTAMP_NS",
+                        sql
+                );
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_ns")
+                        .withPlanNotContaining("filter:")
+                        .returns(expectedNsRow3);
+            }
+            assertQuery("SELECT id, ts FROM t_ns WHERE dateadd('d', -3, dateadd('d', -106749, ts), 'UTC') < -9000000000000000000L::TIMESTAMP_NS")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_ns")
+                    .withPlanNotContaining("filter:")
+                    .returns(expectedNsRow3);
+            assertQuery("SELECT id, ts FROM t_ns WHERE timestamp_floor('1d', dateadd('d', -3, dateadd('d', -106749, ts), 'UTC'), '1969-01-01T00:00:00.000000000Z') IN '1969-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_ns")
+                    .withPlanNotContaining("filter:")
+                    .returns(expectedNsRow3);
+            // Direct TIMESTAMP_NS with a positive fixed offset and negative stride cancels identically
+            // and keeps filter-free pruning; an overflowing stride declines safely.
+            assertQuery("SELECT id, ts FROM t_ns WHERE dateadd('d', -3, ts, '+05:00') <= '2025-01-05T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_ns")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            id\tts
+                            1\t1970-01-01T00:12:43.145224191Z
+                            2\t1970-01-01T00:12:43.145224192Z
+                            3\t1970-01-01T00:12:43.145224193Z
+                            """);
+            // 2_000_000_000 * WEEK_NANOS wraps signed 64-bit to -8_349_145_356_428_115_968, so all 3 rows <= 2025.
+            assertSqlCursors(
+                    "SELECT id, ts FROM t_ns WHERE dateadd('w', 2000000000, ts2, 'UTC') <= '2025-01-05T00:00:00.000000000Z'",
+                    "SELECT id, ts FROM t_ns WHERE dateadd('w', 2000000000, ts, 'UTC') <= '2025-01-05T00:00:00.000000000Z'"
+            );
+            assertQuery("SELECT id, ts FROM t_ns WHERE dateadd('w', 2000000000, ts, 'UTC') <= '2025-01-05T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            1\t1970-01-01T00:12:43.145224191Z
+                            2\t1970-01-01T00:12:43.145224192Z
+                            3\t1970-01-01T00:12:43.145224193Z
+                            """);
+
+            // Microsecond equivalent: ts = '1970-01-01T19:59:05.224192Z' shifted by -106751989d
+            // then -3d hits Long.MIN_VALUE (SQL NULL).
+            execute("CREATE TABLE t_us (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY;");
+            execute("""
+                    INSERT INTO t_us VALUES
+                        (1, '1970-01-01T19:59:05.224191Z', '1970-01-01T19:59:05.224191Z'),
+                        (2, '1970-01-01T19:59:05.224192Z', '1970-01-01T19:59:05.224192Z'),
+                        (3, '1970-01-01T19:59:05.224193Z', '1970-01-01T19:59:05.224193Z')
+                    """);
+            final String expectedUsRow3 = """
+                    id\tts
+                    3\t1970-01-01T19:59:05.224193Z
+                    """;
+            for (String tz : new String[]{"UTC", "-05:00", "+05:00"}) {
+                final String sql = "SELECT id, ts FROM t_us WHERE dateadd('d', -3, dateadd('d', -106751989, ts), '" + tz + "') <= -9000000000000000000L::TIMESTAMP";
+                assertSqlCursors(
+                        "SELECT id, ts FROM t_us WHERE dateadd('d', -3, dateadd('d', -106751989, ts2), '" + tz + "') <= -9000000000000000000L::TIMESTAMP",
+                        sql
+                );
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_us")
+                        .withPlanNotContaining("filter:")
+                        .returns(expectedUsRow3);
+            }
+            // Direct microsecond column with a small positive shift stays exact for fixed offsets;
+            // sub-microsecond 'n' stride and calendar 'M' stay filtered.
+            assertQuery("SELECT id, ts FROM t_us WHERE dateadd('d', 1, ts, 'UTC') <= '1970-01-03T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_us")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            id\tts
+                            1\t1970-01-01T19:59:05.224191Z
+                            2\t1970-01-01T19:59:05.224192Z
+                            3\t1970-01-01T19:59:05.224193Z
+                            """);
+            assertQuery("SELECT id, ts FROM t_us WHERE dateadd('n', 500, ts, 'UTC') >= '1970-01-01T19:59:05.224192Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            2\t1970-01-01T19:59:05.224192Z
+                            3\t1970-01-01T19:59:05.224193Z
+                            """);
+            assertQuery("SELECT id, ts FROM t_us WHERE dateadd('M', 1, ts, 'UTC') >= '1970-02-01T19:59:05.224192Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            2\t1970-01-01T19:59:05.224192Z
+                            3\t1970-01-01T19:59:05.224193Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testDateAddTimezoneNamedZoneUpperOverflowBoundaries() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Named non-DST negative-tail zones whose historic LMT differs from their tail offset:
+            //    America/Phoenix wraps rows into year 2262 and shifts the NULL point;
+            //    America/Costa_Rica keeps 00:00:00Z in 1677. Normal direct queries stay exact.
+            execute("CREATE TABLE t_lmt (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY;");
+            execute("""
+                    INSERT INTO t_lmt VALUES
+                        (1, '1970-01-01T00:00:00.000000000Z', '1970-01-01T00:00:00.000000000Z'),
+                        (2, '1970-01-01T00:12:43.145224192Z', '1970-01-01T00:12:43.145224192Z'),
+                        (3, '1970-01-01T00:12:43.145224193Z', '1970-01-01T00:12:43.145224193Z'),
+                        (4, '1970-01-01T00:30:00.000000000Z', '1970-01-01T00:30:00.000000000Z'),
+                        (5, '1970-01-01T00:41:01.145224192Z', '1970-01-01T00:41:01.145224192Z'),
+                        (6, '1970-01-01T01:00:00.000000000Z', '1970-01-01T01:00:00.000000000Z')
+                    """);
+            final String phoenixSql = "SELECT id, ts FROM t_lmt WHERE dateadd('d', -3, dateadd('d', -106749, ts), 'America/Phoenix') <= -9000000000000000000L::TIMESTAMP_NS";
+            assertSqlCursors(
+                    "SELECT id, ts FROM t_lmt WHERE dateadd('d', -3, dateadd('d', -106749, ts2), 'America/Phoenix') <= -9000000000000000000L::TIMESTAMP_NS",
+                    phoenixSql
+            );
+            assertQuery(phoenixSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_lmt")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            6\t1970-01-01T01:00:00.000000000Z
+                            """);
+
+            final String costaRicaSql = "SELECT id, ts FROM t_lmt WHERE dateadd('d', -3, dateadd('d', -106749, ts), 'America/Costa_Rica') <= -9000000000000000000L::TIMESTAMP_NS";
+            assertSqlCursors(
+                    "SELECT id, ts FROM t_lmt WHERE dateadd('d', -3, dateadd('d', -106749, ts2), 'America/Costa_Rica') <= -9000000000000000000L::TIMESTAMP_NS",
+                    costaRicaSql
+            );
+            assertQuery(costaRicaSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_lmt")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            1\t1970-01-01T00:00:00.000000000Z
+                            2\t1970-01-01T00:12:43.145224192Z
+                            3\t1970-01-01T00:12:43.145224193Z
+                            4\t1970-01-01T00:30:00.000000000Z
+                            5\t1970-01-01T00:41:01.145224192Z
+                            6\t1970-01-01T01:00:00.000000000Z
+                            """);
+
+            assertQuery("SELECT id, ts FROM t_lmt WHERE dateadd('d', -3, ts, 'America/Phoenix') <= '2025-01-05T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_lmt")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            id\tts
+                            1\t1970-01-01T00:00:00.000000000Z
+                            2\t1970-01-01T00:12:43.145224192Z
+                            3\t1970-01-01T00:12:43.145224193Z
+                            4\t1970-01-01T00:30:00.000000000Z
+                            5\t1970-01-01T00:41:01.145224192Z
+                            6\t1970-01-01T01:00:00.000000000Z
+                            """);
+            assertQuery("SELECT id, ts FROM t_lmt WHERE dateadd('h', 0, ts, 'America/Phoenix') <= '2025-01-05T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_lmt")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            id\tts
+                            1\t1970-01-01T00:00:00.000000000Z
+                            2\t1970-01-01T00:12:43.145224192Z
+                            3\t1970-01-01T00:12:43.145224193Z
+                            4\t1970-01-01T00:30:00.000000000Z
+                            5\t1970-01-01T00:41:01.145224192Z
+                            6\t1970-01-01T01:00:00.000000000Z
+                            """);
+            assertQuery("SELECT id, ts FROM t_lmt WHERE dateadd('d', -3, ts, 'America/Phoenix') >= '1969-12-29T00:30:00.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_lmt")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            id\tts
+                            4\t1970-01-01T00:30:00.000000000Z
+                            5\t1970-01-01T00:41:01.145224192Z
+                            6\t1970-01-01T01:00:00.000000000Z
+                            """);
+            assertQuery("SELECT id, ts FROM t_lmt WHERE dateadd('s', -1, ts, 'Pacific/Kiritimati') >= '1970-01-01T00:59:59.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_lmt")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            6\t1970-01-01T01:00:00.000000000Z
+                            """);
+
+            // 2. Direct TIMESTAMP (micros) extreme positive stride: local time wraps past Long.MAX
+            //    into historic LMT; Asia/Tokyo keeps 04:10:00Z above 9e18 while Pacific/Kiritimati
+            //    wraps all rows negative. Both must keep the residual filter.
+            execute("CREATE TABLE tu_hi (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO tu_hi VALUES
+                        (1, '9999-12-31T00:00:00.000000Z', '9999-12-31T00:00:00.000000Z'),
+                        (2, '9999-12-31T03:50:00.000000Z', '9999-12-31T03:50:00.000000Z'),
+                        (3, '9999-12-31T04:10:00.000000Z', '9999-12-31T04:10:00.000000Z'),
+                        (4, '9999-12-31T05:00:00.000000Z', '9999-12-31T05:00:00.000000Z')
+                    """);
+            final String tokyoSql = "SELECT id, ts FROM tu_hi WHERE dateadd('d', 103819095, ts, 'Asia/Tokyo') >= 9000000000000000000L::TIMESTAMP";
+            assertSqlCursors(
+                    "SELECT id, ts FROM tu_hi WHERE dateadd('d', 103819095, ts2, 'Asia/Tokyo') >= 9000000000000000000L::TIMESTAMP",
+                    tokyoSql
+            );
+            assertQuery(tokyoSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: tu_hi")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            1\t9999-12-31T00:00:00.000000Z
+                            2\t9999-12-31T03:50:00.000000Z
+                            3\t9999-12-31T04:10:00.000000Z
+                            """);
+
+            final String kiritimatiHiSql = "SELECT id, ts FROM tu_hi WHERE dateadd('d', 103819095, ts, 'Pacific/Kiritimati') >= 9000000000000000000L::TIMESTAMP";
+            assertSqlCursors(
+                    "SELECT id, ts FROM tu_hi WHERE dateadd('d', 103819095, ts2, 'Pacific/Kiritimati') >= 9000000000000000000L::TIMESTAMP",
+                    kiritimatiHiSql
+            );
+            assertQuery(kiritimatiHiSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: tu_hi")
+                    .withPlanContaining("filter:")
+                    .returns("id\tts\n");
+
+            // Benign direct microsecond positive shift stays exact; overflowing non-fixed stride
+            // and calendar 'y' keep the filter.
+            assertQuery("SELECT id, ts FROM tu_hi WHERE dateadd('h', 5, ts, 'Europe/London') >= '9999-12-31T09:10:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: tu_hi")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            id\tts
+                            3\t9999-12-31T04:10:00.000000Z
+                            4\t9999-12-31T05:00:00.000000Z
+                            """);
+            assertSqlCursors(
+                    "SELECT id, ts FROM tu_hi WHERE dateadd('w', 2000000000, ts2, 'Europe/London') >= '2025-01-01T00:00:00.000000Z'",
+                    "SELECT id, ts FROM tu_hi WHERE dateadd('w', 2000000000, ts, 'Europe/London') >= '2025-01-01T00:00:00.000000Z'"
+            );
+            assertQuery("SELECT id, ts FROM tu_hi WHERE dateadd('w', 2000000000, ts, 'Europe/London') >= '2025-01-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("id\tts\n");
+            assertQuery("SELECT id, ts FROM tu_hi WHERE dateadd('y', -1, ts, 'Europe/London') >= '9998-12-31T04:10:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            3\t9999-12-31T04:10:00.000000Z
+                            4\t9999-12-31T05:00:00.000000Z
+                            """);
+
+            // 3. Zero-tail zone with positive historic LMT (Africa/Sao_Tome: tail 0, LMT +00:26:56)
+            //    and finite BETWEEN near Long.MIN + k (Pacific/Kiritimati) on ts::TIMESTAMP_NS.
+            execute("CREATE TABLE t_sao (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_sao VALUES
+                        (1, '2262-04-10T23:47:00.000000Z', '2262-04-10T23:47:00.000000Z'),
+                        (2, '2262-04-10T23:48:00.000000Z', '2262-04-10T23:48:00.000000Z'),
+                        (3, '2262-04-11T23:47:00.000000Z', '2262-04-11T23:47:00.000000Z')
+                    """);
+            final String saoTomeSql = "SELECT id, ts FROM t_sao WHERE dateadd('d', 1, ts::TIMESTAMP_NS, 'Africa/Sao_Tome') >= '2025-01-01T00:00:00.000000000Z'";
+            assertSqlCursors(
+                    "SELECT id, ts FROM t_sao WHERE dateadd('d', 1, ts2::TIMESTAMP_NS, 'Africa/Sao_Tome') >= '2025-01-01T00:00:00.000000000Z'",
+                    saoTomeSql
+            );
+            assertQuery(saoTomeSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            1\t2262-04-10T23:47:00.000000Z
+                            2\t2262-04-10T23:48:00.000000Z
+                            """);
+
+            final String kiritimatiBetweenSql = "SELECT id, ts FROM t_sao WHERE dateadd('d', 1, ts::TIMESTAMP_NS, 'Pacific/Kiritimati') BETWEEN -9223200000000000000L::TIMESTAMP_NS AND -9223190000000000000L::TIMESTAMP_NS";
+            assertSqlCursors(
+                    "SELECT id, ts FROM t_sao WHERE dateadd('d', 1, ts2::TIMESTAMP_NS, 'Pacific/Kiritimati') BETWEEN -9223200000000000000L::TIMESTAMP_NS AND -9223190000000000000L::TIMESTAMP_NS",
+                    kiritimatiBetweenSql
+            );
+            assertQuery(kiritimatiBetweenSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id\tts
+                            3\t2262-04-11T23:47:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testDateAddTimezoneSpringForwardSuperset() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tz (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY;");
