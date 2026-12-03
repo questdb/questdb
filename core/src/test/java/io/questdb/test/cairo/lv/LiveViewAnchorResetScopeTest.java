@@ -101,6 +101,29 @@ import static io.questdb.cairo.lv.LiveViewRefreshStats.SEGMENT_REPAIR_COUNT;
  * {@link #testANonMonotoneZoneAnchorResetsPerRunNotPerBucket()} is that case.
  */
 public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
+    protected static final String DECREASING_ANCHOR_BASE_DDL =
+            "CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, y DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR WAL";
+    protected static final String DECREASING_ANCHOR_VIEW_SQL = """
+            CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS
+            SELECT ts, sym,
+                   count(y) OVER w AS c,
+                   sum(y) OVER w AS s
+            FROM base
+            WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION
+                CASE WHEN ts < '2026-10-25T00:30:00.000000Z'::timestamp THEN 1
+                     WHEN ts < '2026-10-25T01:00:00.000000Z'::timestamp THEN 2
+                     WHEN ts < '2026-10-25T01:30:00.000000Z'::timestamp THEN 1
+                     ELSE 3 END)""";
+    protected static final String GEOHASH_CASE_ANCHOR_VIEW_SQL = """
+            CREATE LIVE VIEW lv_g FLUSH EVERY 100ms START FROM NOW AS
+            SELECT ts, sym, x, g, sum(x) OVER w AS s FROM base
+            WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION CASE WHEN g::geohash(5c) = #u33d8 THEN 1 ELSE 2 END)""";
+    protected static final String SEARCHED_CASE_ANCHOR_BASE_DDL =
+            "CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG, g VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL";
+    protected static final String SEARCHED_CASE_ANCHOR_VIEW_SQL = """
+            CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS
+            SELECT ts, sym, x, l, sum(x) OVER w AS s FROM base
+            WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION CASE WHEN x > 0 THEN ts::long ELSE l END)""";
     // A zone-less DAILY anchor at a non-midnight wall time desugars to the three-argument
     // timestamp_floor, which floors every row below 1970-01-01T02:30 to that origin. So those
     // rows and the whole first aligned bucket, up to 1970-01-02T02:30, carry ONE anchor value
@@ -336,18 +359,8 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
         // because the anchor changed there - even though it changed downwards, to a value the
         // first run already carried.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, y DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR WAL");
-            execute("""
-                    CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS
-                    SELECT ts, sym,
-                           count(y) OVER w AS c,
-                           sum(y) OVER w AS s
-                    FROM base
-                    WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION
-                        CASE WHEN ts < '2026-10-25T00:30:00.000000Z'::timestamp THEN 1
-                             WHEN ts < '2026-10-25T01:00:00.000000Z'::timestamp THEN 2
-                             WHEN ts < '2026-10-25T01:30:00.000000Z'::timestamp THEN 1
-                             ELSE 3 END)""");
+            execute(DECREASING_ANCHOR_BASE_DDL);
+            execute(DECREASING_ANCHOR_VIEW_SQL);
 
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 execute("""
@@ -804,15 +817,9 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
         // refresh parse that text again: a searched CASE and a cast to GEOHASH render as text that parses
         // back, so both views take their anchor and restart s where its value changes.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG, g VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("""
-                    CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS
-                    SELECT ts, sym, x, l, sum(x) OVER w AS s FROM base
-                    WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION CASE WHEN x > 0 THEN ts::long ELSE l END)""");
-            execute("""
-                    CREATE LIVE VIEW lv_g FLUSH EVERY 100ms START FROM NOW AS
-                    SELECT ts, sym, x, g, sum(x) OVER w AS s FROM base
-                    WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION CASE WHEN g::geohash(5c) = #u33d8 THEN 1 ELSE 2 END)""");
+            execute(SEARCHED_CASE_ANCHOR_BASE_DDL);
+            execute(SEARCHED_CASE_ANCHOR_VIEW_SQL);
+            execute(GEOHASH_CASE_ANCHOR_VIEW_SQL);
 
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 execute("""
