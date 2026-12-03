@@ -31,6 +31,8 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -3721,6 +3723,43 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testSymbolConstantWithoutSymbolTableDeclines() throws Exception {
+        // a page frame cursor can serve no symbol table for a column, and the filter then has no key to compare
+        final SymbolTableSource noSymbolTables = new SymbolTableSource() {
+            @Override
+            public SymbolTable getSymbolTable(int columnIndex) {
+                return null;
+            }
+
+            @Override
+            public SymbolTable newSymbolTable(int columnIndex) {
+                return null;
+            }
+        };
+        final String filter = "asymbol = '" + KNOWN_SYMBOL_1 + "'";
+        try {
+            serialize(noSymbolTables, filter);
+            Assert.fail("expected JIT compilation to be declined for: " + filter);
+        } catch (SqlException e) {
+            // JitFilterBinding binds the filter as the WHERE clause of a SELECT of x
+            Assert.assertEquals("SELECT * FROM x WHERE ".length() + filter.indexOf('\''), e.getPosition());
+            TestUtils.assertEquals("reader or column index is missing for symbol constant: '" + KNOWN_SYMBOL_1 + "'", e.getFlyweightMessage());
+        }
+    }
+
+    @Test
+    public void testSymbolConstantWithSymbolTableOfEveryColumn() throws Exception {
+        // A LATEST BY filter runs on the cursor of a table reader, which serves the symbol table of every SYMBOL
+        // column, and its compile passes no symbol table source.
+        serialize(null, "asymbol = '" + KNOWN_SYMBOL_1 + "' or anothersymbol = '" + KNOWN_SYMBOL_2 + "'");
+        assertIR("(i32 :0)(i32 anothersymbol)(=)(i32 :1)(i32 asymbol)(=)(||)(ret)");
+
+        Assert.assertEquals(2, bindVarFunctions.size());
+        Assert.assertEquals(KNOWN_SYMBOL_2, bindVarFunctions.get(0).getStrA(null));
+        Assert.assertEquals(KNOWN_SYMBOL_1, bindVarFunctions.get(1).getStrA(null));
+    }
+
+    @Test
     public void testSymbolConstantSpelling() throws Exception {
         serialize("asymbol = 'TRUE' or asymbol = '''x'''");
         assertIR("(i32 :0)(i32 asymbol)(=)(i32 :1)(i32 asymbol)(=)(||)(ret)");
@@ -4614,6 +4653,17 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
     private void serialize(CharSequence seq) throws SqlException {
         serialize(seq, false, false, true);
+    }
+
+    private void serialize(SymbolTableSource symbolTableSource, CharSequence seq) throws SqlException {
+        irMemory.truncate();
+        serializer.clear();
+        bindVarFunctions.clear();
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            final FilterPlan filter = JitFilterBinding.bind(compiler, sqlExecutionContext, "x", seq);
+            serializer.of(irMemory, sqlExecutionContext, metadata, filter.getChild().getOutput(), symbolTableSource, bindVarFunctions)
+                    .serialize(filter.getPredicate(), false, false, true);
+        }
     }
 
     private enum OptionsHint {

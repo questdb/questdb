@@ -27,13 +27,10 @@ package io.questdb.griffin.codegen;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
-import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
@@ -60,7 +57,6 @@ import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.OutputSchema;
-import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.jit.CompiledCountOnlyFilter;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.CompiledFilterIRSerializer;
@@ -72,7 +68,6 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
-import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
@@ -87,7 +82,6 @@ final class FilterFactoryGenerator {
     private final MemoryCARW jitIRMem;
     private final CompiledFilterIRSerializer jitIRSerializer;
     private final IntHashSet latestByColumns = new IntHashSet();
-    private final ReaderSymbolTables readerSymbolTables = new ReaderSymbolTables();
     private final PageFrameReduceTaskFactory reduceTaskFactory;
     private boolean enableJitNullChecks = true;
 
@@ -143,12 +137,12 @@ final class FilterFactoryGenerator {
     }
 
     /**
-     * Compiles a page-frame filter and its count-only variant, or a LATEST BY filter whose symbol tables come from
-     * the table reader. Throws the JIT's decline, leaving what it compiled in the prepared filter.
+     * Compiles a page-frame filter of the base and its count-only variant, or, with no base, a LATEST BY filter, which
+     * runs on the cursor of a table reader: that cursor has the symbol table of every SYMBOL column. Throws the JIT's
+     * decline, leaving what it compiled in the prepared filter.
      */
     private void compileJit(GenerationFrame frame, PreparedFilter target, @Nullable RecordCursorFactory base, BoundExpression predicate,
-                            OutputSchema input, RecordMetadata metadata, @Nullable PlanTable table, @Nullable IntList columnIndexes,
-                            SqlExecutionContext executionContext) throws SqlException {
+                            OutputSchema input, RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<Function> bindVarFunctions = frame.functions;
         bindVarFunctions.clear();
         CompiledFilter compiledFilter = null;
@@ -164,11 +158,8 @@ final class FilterFactoryGenerator {
                         jitOptions = jitIRSerializer.serialize(predicate, forceScalar, enableJitDebug, enableJitNullChecks);
                     }
                 } else {
-                    assert table != null && columnIndexes != null;
-                    try (TableReader reader = executionContext.getReader(table.getTableToken(), table.getMetadataVersion())) {
-                        jitIRSerializer.of(jitIRMem, executionContext, metadata, input, readerSymbolTables.of(reader, columnIndexes), bindVarFunctions);
-                        jitOptions = jitIRSerializer.serialize(predicate, forceScalar, enableJitDebug, enableJitNullChecks);
-                    }
+                    jitIRSerializer.of(jitIRMem, executionContext, metadata, input, null, bindVarFunctions);
+                    jitOptions = jitIRSerializer.serialize(predicate, forceScalar, enableJitDebug, enableJitNullChecks);
                 }
                 compiledFilter = new CompiledFilter();
                 compiledFilter.compile(jitIRMem, jitOptions);
@@ -180,7 +171,6 @@ final class FilterFactoryGenerator {
                 cleanupFailure = th;
                 throw th;
             } finally {
-                readerSymbolTables.clear();
                 clearJitScratch(cleanupFailure);
             }
             target.setJit(compiledFilter, compiledCountOnlyFilter, new ObjList<>(bindVarFunctions));
@@ -275,10 +265,9 @@ final class FilterFactoryGenerator {
      * Java filter; a failure to free it fails with the decline.
      */
     private boolean tryCompileJit(GenerationFrame frame, PreparedFilter target, @Nullable RecordCursorFactory base, BoundExpression predicate,
-                                  OutputSchema input, RecordMetadata metadata, @Nullable PlanTable table, @Nullable IntList columnIndexes,
-                                  SqlExecutionContext executionContext) throws SqlException {
+                                  OutputSchema input, RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
         try {
-            compileJit(frame, target, base, predicate, input, metadata, table, columnIndexes, executionContext);
+            compileJit(frame, target, base, predicate, input, metadata, executionContext);
             return true;
         } catch (SqlException | LimitOverflowException decline) {
             final Throwable cleanup = target.freeJit();
@@ -318,8 +307,7 @@ final class FilterFactoryGenerator {
 
     /**
      * Wraps the filter of a LATEST BY scan in a {@link LatestByCompiledFilter}, which adopts it, when the JIT compiles
-     * the predicate over the columns of {@code table}; otherwise returns the filter. A reader of the table serves the
-     * serializer's symbol tables while it serializes the predicate.
+     * the predicate over the columns of the scan; otherwise returns the filter.
      */
     Function compileLatestBy(
             GenerationFrame frame,
@@ -327,8 +315,6 @@ final class FilterFactoryGenerator {
             BoundExpression predicate,
             OutputSchema input,
             RecordMetadata metadata,
-            PlanTable table,
-            IntList columnIndexes,
             boolean isUpdate,
             SqlExecutionContext executionContext
     ) throws SqlException {
@@ -339,7 +325,7 @@ final class FilterFactoryGenerator {
         final PreparedFilter jit = frame.pushPreparedFilter();
         Throwable failure = null;
         try {
-            if (!tryCompileJit(frame, jit, null, predicate, input, metadata, table, columnIndexes, executionContext)) {
+            if (!tryCompileJit(frame, jit, null, predicate, input, metadata, executionContext)) {
                 return filter;
             }
             latestByColumns.clear();
@@ -599,7 +585,7 @@ final class FilterFactoryGenerator {
         final IntHashSet columns = new IntHashSet();
         collectColumnIndexes(predicate, input, columns);
         target.setColumns(columns);
-        if (target.isJitAllowed() && tryCompileJit(frame, target, leaf, predicate, input, leaf.getMetadata(), null, null, executionContext)) {
+        if (target.isJitAllowed() && tryCompileJit(frame, target, leaf, predicate, input, leaf.getMetadata(), executionContext)) {
             final CompiledCountOnlyFilter countOnlyFilter = target.getCompiledCountOnlyFilter();
             target.setJit(target.getCompiledFilter(), null, target.getBindVarFunctions());
             Misc.free(countOnlyFilter);
@@ -643,7 +629,7 @@ final class FilterFactoryGenerator {
         final PreparedFilter jit = frame.pushPreparedFilter();
         final boolean isCompiled;
         try {
-            isCompiled = tryCompileJit(frame, jit, base, predicate, input, base.getMetadata(), null, null, executionContext);
+            isCompiled = tryCompileJit(frame, jit, base, predicate, input, base.getMetadata(), executionContext);
         } catch (Throwable th) {
             frame.popPreparedFilter(th);
             Misc.free(filter, th);
@@ -682,32 +668,5 @@ final class FilterFactoryGenerator {
                 base, resources, reduceTaskFactory, limit, limitPosition,
                 executionContext.getSharedQueryWorkerCount(), enablePreTouch
         );
-    }
-
-    private static final class ReaderSymbolTables implements SymbolTableSource, Mutable {
-        private IntList columnIndexes;
-        private TableReader reader;
-
-        @Override
-        public void clear() {
-            columnIndexes = null;
-            reader = null;
-        }
-
-        @Override
-        public SymbolTable getSymbolTable(int columnIndex) {
-            return reader.getSymbolTable(columnIndexes.getQuick(columnIndex));
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            return reader.newSymbolTable(columnIndexes.getQuick(columnIndex));
-        }
-
-        ReaderSymbolTables of(TableReader reader, IntList columnIndexes) {
-            this.reader = reader;
-            this.columnIndexes = columnIndexes;
-            return this;
-        }
     }
 }

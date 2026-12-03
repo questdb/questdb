@@ -34,7 +34,6 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.CharacterStore;
@@ -359,7 +358,8 @@ public class CompiledFilterIRSerializer implements Mutable {
     private MemoryCARW memory;
     private OutputSchema input;
     private RecordMetadata metadata;
-    private SymbolTableSource symbolTableSource;
+    // the symbol tables of the cursor that runs the filter, null when it serves one for every SYMBOL column
+    private @Nullable SymbolTableSource symbolTableSource;
 
     /**
      * The temporary lists are borrowed from the generator: serialize() is a leaf window (it never
@@ -433,12 +433,19 @@ public class CompiledFilterIRSerializer implements Mutable {
         traverseNodes.clear();
     }
 
+    /**
+     * Prepares the serializer for a filter of the rows of {@code input}.
+     *
+     * @param symbolTableSource the symbol tables of the cursor that runs the filter, or null when that cursor serves
+     *                          the symbol table of every SYMBOL column, as the cursor of a table reader does: a
+     *                          constant compared with a SYMBOL column that has none declines the JIT
+     */
     public CompiledFilterIRSerializer of(
             MemoryCARW memory,
             SqlExecutionContext executionContext,
             RecordMetadata metadata,
             OutputSchema input,
-            SymbolTableSource symbolTableSource,
+            @Nullable SymbolTableSource symbolTableSource,
             ObjList<Function> bindVarFunctions
     ) {
         this.memory = memory;
@@ -5792,7 +5799,7 @@ public class CompiledFilterIRSerializer implements Mutable {
     }
 
     private void serializeSymbol(long offset, int position, CharSequence token, @Nullable CharSequence symbol) throws SqlException {
-        if (predicateContext.symbolTable == null || predicateContext.symbolColumnIndex == -1) {
+        if (!predicateContext.hasSymbolTable) {
             throw SqlException.position(position).put("reader or column index is missing for symbol constant: ").put(token);
         }
         final SymbolConstant function = SymbolConstant.fromValue(symbol);
@@ -6458,8 +6465,9 @@ public class CompiledFilterIRSerializer implements Mutable {
         boolean hasSymbolColumn;
         int shortCircuitMode = SC_NONE; // short-circuit evaluation mode
         boolean singleBooleanColumn;
+        // whether symbolColumnIndex names a column and the cursor that runs the filter has its symbol table
+        boolean hasSymbolTable;
         int symbolColumnIndex; // used for symbol deferred constants and bind variables
-        SymbolTable symbolTable;
         private boolean currentInSerialization = false;
         private boolean handledShortCircuitExit = false; // true if predicate emitted its own AND_SC/OR_SC exit
         private BoundExpression inOperationNode = null;
@@ -6610,7 +6618,7 @@ public class CompiledFilterIRSerializer implements Mutable {
                             .put("operators on different symbol columns are not supported by JIT: ")
                             .put(token(node));
                 }
-                symbolTable = symbolTableSource.getSymbolTable(columnIndex);
+                hasSymbolTable = symbolTableSource == null || symbolTableSource.getSymbolTable(columnIndex) != null;
                 symbolColumnIndex = columnIndex;
             }
 
@@ -6641,7 +6649,7 @@ public class CompiledFilterIRSerializer implements Mutable {
         private void reset() {
             rootNode = null;
             columnType = ColumnType.UNDEFINED;
-            symbolTable = null;
+            hasSymbolTable = false;
             symbolColumnIndex = -1;
             singleBooleanColumn = false;
             arithmeticNode = null;

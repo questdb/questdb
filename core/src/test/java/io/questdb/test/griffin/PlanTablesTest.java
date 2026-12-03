@@ -473,7 +473,10 @@ public class PlanTablesTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMetadataChangeBeforeLatestByJitRebindsStatement() throws Exception {
+    public void testMetadataChangeAfterRefreshOutdatesLatestByJitFactory() throws Exception {
+        // Generation reads the table facts again, then compiles the LATEST BY JIT filter from them alone: an ALTER
+        // that commits once that read took its reader leaves a factory of the columns the read saw, which its cursor
+        // reports out of date, as it does for an ALTER after the compile.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL, k SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -481,6 +484,7 @@ public class PlanTablesTest extends AbstractCairoTest {
                     ('a', 'x', 1, '2024-01-01T00:00:00.000000Z'),
                     ('b', 'x', 2, '2024-01-01T00:00:01.000000Z')
                     """);
+            final String sql = "SELECT * FROM t WHERE k = 'x' AND v > 0 LATEST ON ts PARTITION BY s";
             final AtomicInteger acquisitions = new AtomicInteger();
             final AtomicBoolean isAltered = new AtomicBoolean();
             final AtomicInteger acquisitionsAfterAlter = new AtomicInteger();
@@ -502,15 +506,30 @@ public class PlanTablesTest extends AbstractCairoTest {
             });
             try (
                     SqlCompiler compiler = engine.getSqlCompiler();
-                    RecordCursorFactory factory = select(compiler, "SELECT * FROM t WHERE k = 'x' AND v > 0 LATEST ON ts PARTITION BY s",
-                            sqlExecutionContext)
+                    RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)
             ) {
+                Assert.assertTrue(isAltered.get());
+                Assert.assertEquals(0, acquisitionsAfterAlter.get());
                 Assert.assertEquals(0, engine.getBusyReaderCount());
-                Assert.assertEquals("w", factory.getMetadata().getColumnName(4));
-                Assert.assertEquals(4, acquisitionsAfterAlter.get());
+                Assert.assertTrue(factory.usesCompiledFilter());
+                Assert.assertEquals(4, factory.getMetadata().getColumnCount());
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("the cursor must report the table out of date");
+                } catch (TableReferenceOutOfDateException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "table schema has changed [table=t");
+                }
             } finally {
                 engine.setPoolListener(null);
             }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            s\tk\tv\tts\tw
+                            a\tx\t1\t2024-01-01T00:00:00.000000Z\tnull
+                            b\tx\t2\t2024-01-01T00:00:01.000000Z\tnull
+                            """);
         });
     }
 
