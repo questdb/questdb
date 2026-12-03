@@ -67,9 +67,11 @@ import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
  * <p>
  * {@code keyOrder} picks the key of each row from {@code keyCount} symbol keys: {@code ASCENDING} cycles through them
  * in order, {@code RANDOM} draws it from all of them, {@code EVERY_16TH} from every sixteenth key, as a partition does
- * that holds few of the symbols of a large table, and {@code EVERY_5TH} from every fifth key, which leaves a batch
- * just too sparse to index by key. Below {@code PostingIndexWriter.DIRECT_KEY_FLOOR} keys the writer indexes either
- * sparse order by key anyway. The score is the cost of one row.
+ * that holds few of the symbols of a large table, {@code EVERY_5TH} from every fifth key, which leaves a batch just
+ * too sparse to index by key, and {@code EVERY_3RD} from every third key, which turns the batch dense late.
+ * {@code TOP_FIFTH_ASC} cycles in order through the newest fifth of the keys, as a symbol with growing IDs does. Below
+ * {@code PostingIndexWriter.DIRECT_KEY_FLOOR} keys the writer indexes the sparse orders by key anyway. The score is
+ * the cost of one row.
  * <p>
  * Build and run (note {@code -am} so the benchmark links the in-tree core):
  * <pre>
@@ -125,7 +127,7 @@ public class PostingIndexWriterBatchBenchmark {
     public static class Batch {
         @Param({"100000", "1000000", "10000000"})
         public int keyCount;
-        @Param({"ASCENDING", "RANDOM", "EVERY_16TH", "EVERY_5TH"})
+        @Param({"ASCENDING", "RANDOM", "EVERY_16TH", "EVERY_5TH", "EVERY_3RD", "TOP_FIFTH_ASC"})
         public KeyOrder keyOrder;
         private CairoConfiguration configuration;
         private int[] keys;
@@ -142,6 +144,8 @@ public class PostingIndexWriterBatchBenchmark {
                     case RANDOM -> rnd.nextInt(keyCount);
                     case EVERY_16TH -> 16 * rnd.nextInt(keyCount / 16);
                     case EVERY_5TH -> 5 * rnd.nextInt(keyCount / 5);
+                    case EVERY_3RD -> 3 * rnd.nextInt(keyCount / 3);
+                    case TOP_FIFTH_ASC -> keyCount - keyCount / 5 + row % (keyCount / 5);
                 };
             }
             root = Files.createTempDirectory("posting-index-writer-bench").toString();
@@ -172,7 +176,7 @@ public class PostingIndexWriterBatchBenchmark {
     }
 
     public enum KeyOrder {
-        ASCENDING, RANDOM, EVERY_16TH, EVERY_5TH
+        ASCENDING, RANDOM, EVERY_16TH, EVERY_5TH, EVERY_3RD, TOP_FIFTH_ASC
     }
 
     @State(Scope.Thread)

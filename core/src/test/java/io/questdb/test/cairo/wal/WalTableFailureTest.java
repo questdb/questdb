@@ -43,6 +43,7 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.idx.BitmapIndexUtils;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.InsertOperation;
@@ -55,6 +56,7 @@ import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.MetadataService;
 import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.TableWriterPressureControlImpl;
 import io.questdb.cutlass.line.udp.DefaultLineUdpReceiverConfiguration;
 import io.questdb.cutlass.line.udp.LineUdpLexer;
 import io.questdb.cutlass.line.udp.LineUdpParserImpl;
@@ -1528,6 +1530,110 @@ public class WalTableFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOomOpeningWriterSuspendsTable() throws Exception {
+        AtomicBoolean failWriterOpen = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failWriterOpen.get() && Utf8s.endsWithAscii(name, SEPARATOR + TableUtils.TXN_FILE_NAME)) {
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening table writer");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setCurrentMicros(0);
+            execute("CREATE TABLE oom_open (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO oom_open VALUES (1, '2024-01-01T00:00')");
+            execute("INSERT INTO oom_open VALUES (2, '2024-01-01T01:00')");
+            execute("INSERT INTO oom_open VALUES (3, '2024-01-01T02:00')");
+            drainWalQueue();
+            engine.releaseAllWriters();
+            execute("INSERT INTO oom_open VALUES (4, '2024-01-01T03:00')");
+            // The last apply ran a block of three transactions, but the apply that cannot open the writer has
+            // nothing in flight to reduce
+            failWriterOpen.set(true);
+            drainWalQueue();
+            failWriterOpen.set(false);
+            assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = 'oom_open'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            suspended\terrorTag\terrorMessage\tmemoryPressure
+                            true\tOUT OF MEMORY\tout of memory opening table writer\t2
+                            """);
+
+            setCurrentMicros((configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000);
+            execute("ALTER TABLE oom_open RESUME WAL");
+            drainWalQueue();
+            assertQuery("SELECT suspended, memoryPressure FROM wal_tables() WHERE name = 'oom_open'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\tmemoryPressure\nfalse\t1\n");
+            assertQuery("SELECT v FROM oom_open")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n1\n2\n3\n4\n");
+        });
+    }
+
+    @Test
+    public void testOomReducesBlockWhenAnotherApplyStarts() throws Exception {
+        AtomicBoolean failNextOpen = new AtomicBoolean();
+        AtomicBoolean isOomThrown = new AtomicBoolean();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.endsWithAscii(name, "v.d") && failNextOpen.compareAndSet(true, false)) {
+                    isOomThrown.set(true);
+                    throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory opening column");
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE oom_race (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY WEEK WAL");
+            execute("INSERT INTO oom_race VALUES (0, '2024-01-01'), (1, '2024-01-22')");
+            drainWalQueue();
+            execute("INSERT INTO oom_race SELECT x, timestamp_sequence('2024-01-08', 1) FROM long_sequence(259)");
+            execute("INSERT INTO oom_race SELECT x, timestamp_sequence('2024-01-08T00:01', 1) FROM long_sequence(259)");
+            final TableWriterPressureControlImpl pressureControl = engine.getTableSequencerAPI()
+                    .getTxnTracker(engine.verifyTableName("oom_race"))
+                    .getMemPressureControl();
+            // Once the failed apply returns the writer, another apply of the table can take it and start with
+            // nothing in flight. The block of two transactions that failed still has to be reduced.
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (factoryType == PoolListener.SRC_WRITER && event == PoolListener.EV_RETURN && isOomThrown.compareAndSet(true, false)) {
+                    pressureControl.onApplyStart();
+                }
+            });
+            try (
+                    ApplyWal2TableJob apply = createWalApplyJob();
+                    CheckWalTransactionsJob check = new CheckWalTransactionsJob(engine)
+            ) {
+                failNextOpen.set(true);
+                apply.run();
+                engine.setPoolListener(null);
+                Assert.assertFalse(failNextOpen.get());
+                Assert.assertFalse(isOomThrown.get());
+                assertQuery("SELECT suspended, memoryPressure FROM wal_tables() WHERE name = 'oom_race'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("suspended\tmemoryPressure\nfalse\t1\n");
+                check.run();
+                apply.drain(0);
+            } finally {
+                engine.setPoolListener(null);
+            }
+            assertQuery("SELECT count(), sum(v) FROM oom_race")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tsum\n520\t" + (1 + 2 * 259 * 260 / 2) + "\n");
+        });
+    }
+
+    @Test
     public void testOomSuspendsTableAfterEveryBackoff() throws Exception {
         AtomicBoolean failOpen = new AtomicBoolean();
         FilesFacade ff = new TestFilesFacadeImpl() {
@@ -2867,11 +2973,6 @@ public class WalTableFailureTest extends AbstractCairoTest {
         });
     }
 
-    // The lag transaction holds the table's lag limit of rows (maxUncommittedRows=50 times the lag
-    // multiplier, 20) and the out-of-order row sorts below them, so one apply pass with a zero time quota
-    // applies the lag transaction on its own, keeps its rows in WAL lag and saves the lag in _txn. The
-    // out-of-order row goes through a second WAL, so no later transaction shares the lag transaction's WAL
-    // segment; the WAL purge that runs after the lag is saved must not take that segment.
     // Runs the indexer job over every slot of the queue and returns how many indexing tasks it ran. Like an
     // indexer worker, it counts and goes on past a task that fails.
     private static int runIndexerJob(ColumnIndexerJob indexerJob) {
@@ -2888,6 +2989,11 @@ public class WalTableFailureTest extends AbstractCairoTest {
         return taskCount;
     }
 
+    // The lag transaction holds the table's lag limit of rows (maxUncommittedRows=50 times the lag
+    // multiplier, 20) and the out-of-order row sorts below them, so one apply pass with a zero time quota
+    // applies the lag transaction on its own, keeps its rows in WAL lag and saves the lag in _txn. The
+    // out-of-order row goes through a second WAL, so no later transaction shares the lag transaction's WAL
+    // segment; the WAL purge that runs after the lag is saved must not take that segment.
     private static TableToken saveWalLag(String committedValues) throws Exception {
         return saveWalLag(committedValues, false);
     }

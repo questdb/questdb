@@ -311,6 +311,17 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         }
     }
 
+    // A distressed writer wraps the failure that distressed it in a CairoError; returns that failure
+    @Nullable
+    private static CairoException findCairoException(Throwable throwable) {
+        for (Throwable t = throwable; t != null; t = t.getCause()) {
+            if (t instanceof CairoException e) {
+                return e;
+            }
+        }
+        return null;
+    }
+
     private static boolean matchesWalLock(Utf8Sequence name) {
         if (Utf8s.endsWithAscii(name, ".lock")) {
             for (int i = name.size() - ".lock".length() - 1; i > 0; i--) {
@@ -791,7 +802,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         TelemetryWalTask.store(walTelemetry, event, tableToken.getTableId(), walId, seqTxn, rowCount, physicalRowCount, latencyUs, minTimestamp, maxTimestamp);
     }
 
-    private void handleWalApplyFailure(TableToken tableToken, Throwable throwable, SeqTxnTracker txnTracker) {
+    /**
+     * @param isOomCounted true when the apply passed its out-of-memory error to the pressure control while it
+     *                     held the table writer
+     */
+    private void handleWalApplyFailure(TableToken tableToken, Throwable throwable, SeqTxnTracker txnTracker, boolean isOomCounted) {
         // Every apply path ends here: a failed data sync that no handler below has seen stops the engine instead
         // of suspending the table, so a resumed apply cannot build on pages the kernel dropped
         engine.handleDataSyncFailure(throwable);
@@ -808,18 +823,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             return;
         }
 
-        // A distressed writer wraps the failure that distressed it in a CairoError; report that failure
-        CairoException cairoException = null;
-        for (Throwable t = throwable; t != null; t = t.getCause()) {
-            if (t instanceof CairoException e) {
-                cairoException = e;
-                break;
-            }
-        }
+        final CairoException cairoException = findCairoException(throwable);
         if (cairoException != null) {
             if (cairoException.isOutOfMemory()) {
                 if (txnTracker != null) {
-                    txnTracker.getMemPressureControl().onOutOfMemory();
+                    if (!isOomCounted) {
+                        txnTracker.getMemPressureControl().onOutOfMemoryWithoutWriter();
+                    }
                     if (txnTracker.getMemPressureControl().isReadyToProcess()) {
                         engine.notifyWalTxnRepublisher(tableToken);
                         return;
@@ -1321,6 +1331,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     ) {
         final Path tempPath = Path.PATH.get();
         SeqTxnTracker txnTracker = null;
+        boolean isOomCounted = false;
         this.isLastApplyStoppedByDeltaPressure = false;
         this.lastAttemptSeqTxn = -1;
         try {
@@ -1408,6 +1419,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // It is safer to create new TableWriter after exceptions.
                     if (writer != null) {
                         writer.markDistressed();
+                        final CairoException cairoException = findCairoException(th);
+                        if (cairoException != null && cairoException.isOutOfMemory()) {
+                            // Once the writer is back in the pool, another apply of the table can take it and
+                            // reset the in-flight counts, so this apply counts its error first
+                            pressureControl.onOutOfMemory();
+                            isOomCounted = true;
+                        }
                     }
                     throw th;
                 } finally {
@@ -1425,7 +1443,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 }
             }
         } catch (Throwable ex) {
-            handleWalApplyFailure(tableToken, ex, txnTracker);
+            handleWalApplyFailure(tableToken, ex, txnTracker, isOomCounted);
         }
     }
 
