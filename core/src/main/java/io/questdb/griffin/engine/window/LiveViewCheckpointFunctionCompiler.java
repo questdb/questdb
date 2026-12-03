@@ -707,6 +707,69 @@ public final class LiveViewCheckpointFunctionCompiler {
     }
 
     /**
+     * Rejects at CREATE a window call whose out-of-order repair the refresh cannot bound. The
+     * caller runs this before binding the function, so the reject, rather than an error of the
+     * function's own factory, names the call. In order:
+     * <ul>
+     *     <li>a named window must ORDER BY the designated timestamp, see
+     *     {@link #validateNamedWindowOrder};</li>
+     *     <li>an unanchored window over the default frame with a PARTITION BY keeps per-partition
+     *     state for a partition count that grows without bound, so it needs an ANCHOR, unless the
+     *     window orders its rows and the call is {@link #hasStatelessCurrentRowShape stateless}; an
+     *     unordered default RANGE frame makes every row a peer of every other and compiles to the
+     *     whole-partition {@code last_value}, which keeps a map after all;</li>
+     *     <li>{@code lead()} reads rows the refresh has not seen yet;</li>
+     *     <li>unanchored, a ranking function has no finite out-of-order influence: a late row shifts
+     *     the rank of every row after it;</li>
+     *     <li>unanchored, a frame starting at UNBOUNDED PRECEDING has none either: a late row joins
+     *     the frame of every row after it. {@code last_value} respecting nulls is the exception
+     *     when the frame end bounds its state, see {@link #hasLaggingRowsEnd} and
+     *     {@link #hasStatelessCurrentRowShape}.</li>
+     * </ul>
+     * An anchored window resets at each segment end, which bounds both of the last two. The
+     * rules read the bound frame, so a named window reads as its definition, and an inherited one
+     * as the frame it inherits.
+     *
+     * @param window       the bound window of the call
+     * @param functionName the name of the call, as the statement spells it
+     * @param input        the input of the window
+     * @param position     the position of the call
+     */
+    public static void validateCall(
+            @NotNull WindowSpec window,
+            @NotNull CharSequence functionName,
+            @NotNull OutputSchema input,
+            int position
+    ) throws SqlException {
+        if (window.getWindowName() != null) {
+            validateNamedWindowOrder(window, input, positionOfWindow(window, position));
+        }
+        if (!window.isAnchored() && window.getPartitionBy().size() > 0 && isDefaultFrame(window)
+                && (window.getOrderByColumnIds().size() == 0 || !hasStatelessCurrentRowShape(functionName, window))) {
+            throw bareUnboundedWindow(positionOfWindow(window, position));
+        }
+        if (Chars.equalsIgnoreCase(functionName, "lead")) {
+            throw SqlException.$(position, "lead() is not supported in live views; use lag() for lookback");
+        }
+        if (window.isAnchored()) {
+            return;
+        }
+        if (isRanking(functionName)) {
+            throw SqlException.$(position, "live view select cannot use ").put(functionName)
+                    .put("() without an anchored WINDOW; it has no finite out-of-order influence boundary. ")
+                    .put("Add an ANCHOR to reset per segment, e.g. WINDOW w AS (PARTITION BY <key> ORDER BY <ts> ANCHOR EXPRESSION timestamp_floor('1d', <ts>))");
+        }
+        if (window.getRowsLoKind() == WindowExpression.PRECEDING && window.getRowsLo() == Long.MIN_VALUE
+                && !hasLaggingRowsEnd(functionName, window) && !hasStatelessCurrentRowShape(functionName, window)) {
+            throw SqlException.$(position, "live view select cannot use ").put(functionName)
+                    .put("() over a frame starting at UNBOUNDED PRECEDING; it has no finite out-of-order influence boundary, ")
+                    .put("so a late row would replay the whole history. ")
+                    .put("Bound the frame, e.g. ROWS BETWEEN 1000 PRECEDING AND CURRENT ROW, or add an ANCHOR to reset per segment, ")
+                    .put("e.g. WINDOW w AS (PARTITION BY <key> ORDER BY <ts> ANCHOR EXPRESSION timestamp_floor('1d', <ts>))");
+        }
+    }
+
+    /**
      * Rejects at CREATE a {@code RANGE W PRECEDING} frame ending at or below the current row that
      * is not ordered by the designated timestamp ascending, since its width would not bound a
      * repair. Other RANGE shapes produce no finite RANGE descriptor and keep their behavior. The
@@ -726,6 +789,46 @@ public final class LiveViewCheckpointFunctionCompiler {
             throw SqlException.$(window.getOrderByPositions().size() > 0 ? window.getOrderByPositions().getQuick(0) : position,
                             "live view RANGE window function must ORDER BY the designated timestamp ASC [function=")
                     .put(functionName).put("()]");
+        }
+    }
+
+    /**
+     * Rejects at CREATE a named window no window call reads. Its ORDER BY answers to the rule of
+     * the named windows calls read, see {@link #validateNamedWindowOrder}.
+     * An ANCHOR bounds the state of the calls over its window, so an anchored window no call reads
+     * anchors nothing: the refresh would find no function to reset and fail every cycle until the
+     * flush-retry budget invalidated the view. A window inheriting from it does not carry its ANCHOR.
+     * An unanchored window over the default frame with a PARTITION BY keeps the bare-unbounded
+     * reject: only a call can show that it keeps no per-partition state.
+     *
+     * @param name           the name the WINDOW clause gives the window
+     * @param window         the frame of the window and its ORDER BY columns, resolved against
+     *                       {@code input}; neither its PARTITION BY nor its ANCHOR binds, since
+     *                       no call reads them
+     * @param isAnchored     whether the window has an ANCHOR
+     * @param partitionCount the number of the window's PARTITION BY expressions
+     * @param position       the position of the window's ANCHOR, else of its first PARTITION BY or
+     *                       ORDER BY expression, else 0
+     * @param input          the input of the window
+     */
+    public static void validateUnreadWindow(
+            @NotNull CharSequence name,
+            @NotNull WindowSpec window,
+            boolean isAnchored,
+            int partitionCount,
+            int position,
+            @NotNull OutputSchema input
+    ) throws SqlException {
+        validateNamedWindowOrder(window, input, position);
+        if (isAnchored) {
+            throw SqlException.$(position, "live view anchored WINDOW '").put(name)
+                    .put("' is not referenced by any window function; an ANCHOR bounds the state of the calls over its window, so it has nothing to reset. A window inheriting from it, e.g. WINDOW w2 AS (")
+                    .put(name)
+                    .put(" ORDER BY ts), does not carry its ANCHOR either - the call has to name it directly, e.g. OVER ")
+                    .put(name);
+        }
+        if (partitionCount > 0 && isDefaultFrame(window)) {
+            throw bareUnboundedWindow(position);
         }
     }
 
@@ -811,6 +914,11 @@ public final class LiveViewCheckpointFunctionCompiler {
      * Points a frame-bound error at the unit token the user wrote, falling back to the window
      * function itself for a bound whose unit position the parser did not record.
      */
+    private static SqlException bareUnboundedWindow(int position) {
+        return SqlException.$(position, "live view unbounded window must have an ANCHOR clause; bare unbounded windows are not supported. " +
+                "Add an ANCHOR to bound per-partition state, e.g. ANCHOR EXPRESSION timestamp_floor('1d', ts)");
+    }
+
     private static int boundPosition(int position, int unitPosition) {
         return unitPosition > 0 ? unitPosition : position;
     }
@@ -973,6 +1081,36 @@ public final class LiveViewCheckpointFunctionCompiler {
     }
 
     /**
+     * Whether {@code function} is {@code last_value} respecting nulls over a ROWS frame ending
+     * below the current row: it emits the single row its frame end names and accumulates nothing,
+     * so its state is the rows between that end and the current row however far back the frame
+     * starts, and a late row moves only the outputs those rows reach. {@code EXCLUDE CURRENT ROW}
+     * is the same shape with the smallest lag: the runtime moves the frame end one row below the
+     * current one. {@code IGNORE NULLS} scans back to the frame start like an accumulator, and a
+     * RANGE end is a timestamp offset, which names no row for the state to be. {@code 0 PRECEDING}
+     * passes and compiles to the {@link #hasStatelessCurrentRowShape stateless} family.
+     */
+    private static boolean hasLaggingRowsEnd(CharSequence functionName, WindowSpec window) {
+        return isLastValueRespectingNulls(functionName, window)
+                && window.getFramingMode() == WindowExpression.FRAMING_ROWS
+                && (window.getRowsHiKind() == WindowExpression.PRECEDING && window.getRowsHi() != Long.MIN_VALUE
+                || window.getRowsHiKind() == WindowExpression.CURRENT && window.getExclusionKind() == WindowExpression.EXCLUDE_CURRENT_ROW);
+    }
+
+    /**
+     * Whether {@code function} is {@code last_value} respecting nulls over a frame ending at the
+     * current row: it reads the argument off the row it is handed, so it keeps no state and a
+     * late row moves no output but its own, however far back the frame starts. {@code EXCLUDE
+     * CURRENT ROW} moves the frame end one row back, which {@link #hasLaggingRowsEnd} admits
+     * instead.
+     */
+    private static boolean hasStatelessCurrentRowShape(CharSequence functionName, WindowSpec window) {
+        return isLastValueRespectingNulls(functionName, window)
+                && window.getRowsHiKind() == WindowExpression.CURRENT
+                && window.getExclusionKind() != WindowExpression.EXCLUDE_CURRENT_ROW;
+    }
+
+    /**
      * Whether the frame exclusion is one the window runtime implements: {@code EXCLUDE NO OTHERS}
      * or {@code EXCLUDE CURRENT ROW}, which {@link #effectiveRowsHi} has already folded into the
      * high bound. {@code WindowContextImpl.validate()} rejects the other two.
@@ -1077,6 +1215,14 @@ public final class LiveViewCheckpointFunctionCompiler {
     }
 
     /**
+     * Whether the frame is the default one, {@code RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT
+     * ROW}, spelled out or left implicit.
+     */
+    private static boolean isDefaultFrame(WindowSpec window) {
+        return window.getFramingMode() == WindowExpression.FRAMING_RANGE && window.isAnchorReset();
+    }
+
+    /**
      * Whether the window is ordered by the designated timestamp ascending - the order the replay's
      * cursor produces and both repair bounds are expressed in.
      */
@@ -1141,6 +1287,10 @@ public final class LiveViewCheckpointFunctionCompiler {
         return LiveViewCheckpointContracts.isInlineableStateLength(function.checkpointStateFixedLength());
     }
 
+    private static boolean isLastValueRespectingNulls(CharSequence functionName, WindowSpec window) {
+        return !window.isIgnoreNulls() && Chars.equalsIgnoreCase(functionName, "last_value");
+    }
+
     private static boolean isRanking(CharSequence name) {
         return Chars.equalsIgnoreCase(name, "row_number")
                 || Chars.equalsIgnoreCase(name, "rank")
@@ -1201,6 +1351,23 @@ public final class LiveViewCheckpointFunctionCompiler {
      * nonzero bound finer than the timestamp's resolution, which the runtime would round to zero
      * and a repair would then be bounded by.
      */
+    /**
+     * Where a reject of the whole window points: at its ANCHOR, else at its first PARTITION BY or
+     * ORDER BY expression, else at the call.
+     */
+    private static int positionOfWindow(WindowSpec window, int callPosition) {
+        if (window.getAnchorPosition() > 0) {
+            return window.getAnchorPosition();
+        }
+        if (window.getPartitionBy().size() > 0) {
+            return window.getPartitionBy().getQuick(0).getPosition();
+        }
+        if (window.getOrderByPositions().size() > 0) {
+            return window.getOrderByPositions().getQuick(0);
+        }
+        return callPosition;
+    }
+
     private static long rangeFrameBound(
             CharSequence functionName,
             int position,
@@ -1306,6 +1473,37 @@ public final class LiveViewCheckpointFunctionCompiler {
             }
         }
         return null;
+    }
+
+    /**
+     * Rejects at CREATE a named window that does not order its rows by the designated timestamp
+     * ascending, the order in which the refresh reads the WAL rows. The rule reads the column the
+     * ORDER BY binds to, so an alias or a qualified name of the designated timestamp passes; an
+     * expression binds to no column and does not. Over an input without a designated timestamp the
+     * rule passes, and the check of the view's designated timestamp names what is missing.
+     *
+     * @param position where to report a window without ORDER BY
+     */
+    private static void validateNamedWindowOrder(WindowSpec window, OutputSchema input, int position) throws SqlException {
+        final int timestampIndex = input.getTimestampIndex();
+        if (timestampIndex < 0) {
+            return;
+        }
+        final CharSequence timestampName = input.getColumnName(timestampIndex);
+        final IntList positions = window.getOrderByPositions();
+        if (positions.size() == 0) {
+            throw SqlException.$(position, "live view named WINDOW must ORDER BY ").put(timestampName);
+        }
+        if (positions.size() > 1) {
+            throw SqlException.$(positions.getQuick(1), "live view named WINDOW must ORDER BY a single column (")
+                    .put(timestampName).put(')');
+        }
+        if (window.getOrderByColumnIds().getQuick(0) != input.getTimestampColumnId()) {
+            throw SqlException.$(positions.getQuick(0), "live view named WINDOW must ORDER BY ").put(timestampName);
+        }
+        if (window.getOrderByDirections().getQuick(0) != SortDirection.ASCENDING) {
+            throw SqlException.$(positions.getQuick(0), "live view named WINDOW must ORDER BY ").put(timestampName).put(" ASC");
+        }
     }
 
     /**

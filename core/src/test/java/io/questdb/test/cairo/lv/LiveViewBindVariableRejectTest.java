@@ -378,8 +378,8 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
     @Test
     public void testBindVariableInWindowIsRejected() throws Exception {
         // A window function's arguments, its PARTITION BY keys, its ORDER BY and its frame bounds, written inline
-        // or in a named WINDOW. The live view validator of a named WINDOW's ORDER BY runs on the CREATE
-        // statement's own parse, before createLiveView compiles anything, so it keeps its message.
+        // or in a named WINDOW. The live view rule on a named WINDOW's ORDER BY reads the bound window, so the
+        // refusal of the variable, which the parse of the stored SELECT makes, comes first.
         assertMemoryLeak(() -> {
             createTables();
             final String frame = "PARTITION BY sym ORDER BY ts ROWS 10 PRECEDING";
@@ -410,11 +410,7 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
             );
             assertSelectRejected("SELECT ts, sym, sum(x) OVER w s FROM base WINDOW w AS (PARTITION BY $1 ORDER BY ts ROWS 10 PRECEDING)", "$1", abc);
             assertSelectRejected("SELECT ts, sym, sum(x) OVER w s FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ROWS $1 PRECEDING)", "$1", oneRow);
-
-            final String namedOrderBy = PREFIX + "SELECT ts, sym, sum(x) OVER w s FROM base WINDOW w AS (PARTITION BY sym ORDER BY $1 ROWS 10 PRECEDING)";
-            bindVariableService.setStr(0, "abc");
-            assertCreateRejected("lv", namedOrderBy, positionOf(namedOrderBy, "$1"), "live view named WINDOW must ORDER BY ts");
-            bindVariableService.clear();
+            assertSelectRejected("SELECT ts, sym, sum(x) OVER w s FROM base WINDOW w AS (PARTITION BY sym ORDER BY $1 ROWS 10 PRECEDING)", "$1", abc);
         });
     }
 

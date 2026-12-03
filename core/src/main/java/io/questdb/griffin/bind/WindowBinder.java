@@ -641,6 +641,21 @@ final class WindowBinder {
         return ast.type != ExpressionNode.LITERAL && findWindowFunctionPosition(ast) < 0 && !ctx.hasAggregate(ast) && !ctx.isCursorCall(ast);
     }
 
+    /**
+     * Whether a window call of the block reads the named window: names it in its OVER clause, rather than inheriting
+     * from it.
+     */
+    private boolean isWindowRead(CharSequence name) {
+        final BindScope scope = ctx.scope();
+        for (int i = 0, n = scope.windowNodes.size(); i < n; i++) {
+            final CharSequence readName = scope.windowNodes.getQuick(i).windowExpression.getResolvedWindowName();
+            if (readName != null && Chars.equalsIgnoreCase(readName, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private WindowExpression lookupWindow(QueryModel model, CharSequence name) {
         while (model != null) {
             final WindowExpression window = model.getNamedWindows().get(name);
@@ -1222,6 +1237,9 @@ final class WindowBinder {
                 final ExpressionNode node = bindScope.windowNodes.getQuick(i);
                 final WindowSpec spec = bindScope.windowLevelSpecs.getQuick(specIndex++);
                 if (spec.isCheckpointed()) {
+                    if (isLiveViewCreateQuery(executionContext)) {
+                        LiveViewCheckpointFunctionCompiler.validateCall(spec, node.token, bindScope.windowInput.getOutput(), node.position);
+                    }
                     LiveViewCheckpointFunctionCompiler.validateRange(spec, node.token, bindScope.windowInput.getOutput(), node.position);
                 }
                 final FunctionExpression function = bindWindowFunction(replaceWindowCallReferences(node), spec, bindScope.windowInput.getOutput(), windowInputScope(),
@@ -1241,6 +1259,9 @@ final class WindowBinder {
             } else if (level == 1) {
                 bottomWindow = null;
             }
+        }
+        if (isLiveViewCreateQuery(executionContext)) {
+            validateUnreadLiveViewWindows(model, input.getOutput(), true, executionContext);
         }
         resolveWindowAliasReferences(source, executionContext);
         for (int i = 0, n = bindScope.windowSelectExpressions.size(); i < n; i++) {
@@ -1390,6 +1411,15 @@ final class WindowBinder {
     }
 
     /**
+     * Whether the block binding now is the SELECT a live view refreshes, in the compile CREATE checks it in, see
+     * {@link SqlExecutionContext#isLiveViewCreateCompile()}: the window calls the refresh keeps state for are its own.
+     * A sub-query of an expression runs whole each time the refresh evaluates the expression.
+     */
+    boolean isLiveViewCreateQuery(SqlExecutionContext executionContext) {
+        return executionContext.isLiveViewCreateCompile() && ctx.isStatementQuery();
+    }
+
+    /**
      * The spec of the window, keys aside. A live view records the window part of the identity of its functions'
      * checkpoint state as the window is written, as the checkpoints its earlier compiles wrote carry it.
      */
@@ -1464,6 +1494,44 @@ final class WindowBinder {
         for (int i = 0, n = names.size(); i < n; i++) {
             windowInheritancePositions.clear();
             resolveWindow(model.getNamedWindows().get(names.getQuick(i)), model);
+        }
+    }
+
+    /**
+     * Rejects, at the CREATE of a live view, a named window of the block that no window call reads, see
+     * {@link LiveViewCheckpointFunctionCompiler#validateUnreadWindow}. Its PARTITION BY and ANCHOR do not bind, since
+     * nothing reads them, and its ORDER BY resolves by name among the columns of the window input.
+     *
+     * @param hasWindowCalls whether the block has window calls, which {@link #bindWindows} bound
+     */
+    void validateUnreadLiveViewWindows(QueryModel model, OutputSchema input, boolean hasWindowCalls, SqlExecutionContext executionContext)
+            throws SqlException {
+        final ObjList<CharSequence> names = model.getNamedWindows().keys();
+        for (int i = 0, n = names.size(); i < n; i++) {
+            final CharSequence name = names.getQuick(i);
+            if (hasWindowCalls && isWindowRead(name)) {
+                continue;
+            }
+            final WindowExpression syntax = resolveWindowSyntax(model.getNamedWindows().get(name), model, executionContext);
+            final WindowSpec spec = newSpec(syntax, executionContext);
+            for (int k = 0, m = syntax.getOrderBy().size(); k < m; k++) {
+                final ExpressionNode order = syntax.getOrderBy().getQuick(k);
+                final int index = order.type == ExpressionNode.LITERAL ? getColumnIndexQuiet(input, order.token) : -1;
+                spec.addOrderBy(index < 0 ? -1 : input.getColumnId(index), SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)),
+                        order.token, order.position);
+            }
+            final int position;
+            if (syntax.getAnchorPosition() > 0) {
+                position = syntax.getAnchorPosition();
+            } else if (syntax.getPartitionBy().size() > 0) {
+                position = syntax.getPartitionBy().getQuick(0).position;
+            } else if (syntax.getOrderBy().size() > 0) {
+                position = syntax.getOrderBy().getQuick(0).position;
+            } else {
+                position = 0;
+            }
+            LiveViewCheckpointFunctionCompiler.validateUnreadWindow(name, spec, syntax.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE,
+                    syntax.getPartitionBy().size(), position, input);
         }
     }
 

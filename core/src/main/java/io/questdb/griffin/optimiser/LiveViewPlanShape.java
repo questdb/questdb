@@ -68,11 +68,8 @@ public final class LiveViewPlanShape {
      * Rejects the plan, whose tables {@code tables} holds, when it is a live view's and the refresh cannot drive it.
      */
     public void reject(LogicalPlan root, PlanTables tables, SqlExecutionContext executionContext) throws SqlException {
-        // Only the compile CREATE runs on the SELECT text it stores, see CairoEngine.createLiveView, which is also the
-        // one that refuses non-deterministic calls. The compile of the CREATE statement itself, EXPLAIN's included,
-        // plans the SELECT without creating anything, and a refresh compiles what CREATE accepted.
-        if (!executionContext.isLiveViewCompile() || executionContext.isLiveViewRefresh()
-                || executionContext.allowNonDeterministicFunctions()) {
+        // EXPLAIN plans the SELECT without creating anything, and a refresh compiles what CREATE accepted.
+        if (!executionContext.isLiveViewCreateCompile()) {
             return;
         }
         LogicalPlan node = root;
