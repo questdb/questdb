@@ -40,8 +40,10 @@ import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -171,30 +173,24 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 assertMatchesReference(sql);
             }
 
-            // Runtime-constant ON predicate ($1) on downgraded RIGHT and FULL joins, re-executed across true/false/null
+            // Runtime-constant ON predicate ($1) on downgraded RIGHT and FULL joins, re-executed across true/false/true
             for (String joinType : new String[]{"RIGHT", "FULL"}) {
                 final String rtSql = "SELECT a.id, b.k FROM a " + joinType + " JOIN b ON a.id = b.k AND $1 WHERE a.id > 0 ORDER BY a.id, b.k";
-                final String refSql = "SELECT a.id, b.k FROM (SELECT * FROM a LIMIT 1000000) a " + joinType + " JOIN b ON a.id = b.k AND $1 WHERE a.id > 0 ORDER BY a.id, b.k";
-                bindVariableService.clear();
-                bindVariableService.setBoolean(0, true);
-                try (RecordCursorFactory factory = select(rtSql)) {
-                    for (Boolean val : new Boolean[]{Boolean.TRUE, Boolean.FALSE, null, Boolean.TRUE}) {
-                        if (val == null) {
-                            bindVariableService.setBoolean(0, false);
-                        } else {
-                            bindVariableService.setBoolean(0, val);
-                        }
-                        sink.clear();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            println(factory, cursor);
-                        }
-                        final String actual = sink.toString();
-                        sink.clear();
-                        printSql(refSql);
-                        Assert.assertEquals(joinType + " val=" + val, sink.toString(), actual);
-                    }
-                }
+                final String expectedTrue = joinType.equals("RIGHT")
+                        ? "id\tk\n1\t1\n2\t2\n"
+                        : "id\tk\n1\t1\n2\t2\n3\tnull\n4\tnull\n";
+                final String expectedFalse = joinType.equals("RIGHT")
+                        ? "id\tk\n"
+                        : "id\tk\n1\tnull\n2\tnull\n3\tnull\n4\tnull\n";
+                assertQuery(rtSql)
+                        .noLeakCheck()
+                        .assertBinds(cases(
+                                BindVarTuple.ok(joinType + " true", expectedTrue, s -> s.setBoolean(0, true)),
+                                BindVarTuple.ok(joinType + " false", expectedFalse, s -> s.setBoolean(0, false)),
+                                BindVarTuple.ok(joinType + " true again", expectedTrue, s -> s.setBoolean(0, true))
+                        ));
             }
+            bindVariableService.clear();
 
             // Mixed cheap + expensive (md5 and replace): cheap elided post-join, expensive kept post-join only
             for (String mixedSql : new String[]{
@@ -252,13 +248,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "array_sort(arr_a.arr, true, true)[1] >= 0",
             }) {
                 final String directSql = "SELECT arr_a.id, b.k FROM arr_a RIGHT JOIN b ON arr_a.id = b.k WHERE " + where + " ORDER BY arr_a.id, b.k";
-                final String refSql = "SELECT arr_a.id, b.k FROM (SELECT * FROM arr_a LIMIT 1000000) arr_a RIGHT JOIN b ON arr_a.id = b.k WHERE " + where + " ORDER BY arr_a.id, b.k";
-                sink.clear();
-                printSql(directSql);
-                final String actual = sink.toString();
-                sink.clear();
-                printSql(refSql);
-                Assert.assertEquals(directSql, sink.toString(), actual);
+                assertQuery(directSql)
+                        .noLeakCheck()
+                        .returns("id\tk\n1\t1\n2\t2\n");
                 final String directBelow = planFrom(directSql, "Hash Join Light");
                 Assert.assertFalse(directSql + '\n' + directBelow, directBelow.contains("Filter"));
 
@@ -268,13 +260,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             }
             // matmul paired with null-rejecting arr_a.id > 0: pruned on DIRECT scan (0<id kept), kept on AMPLIFIED scan
             final String matmulDirect = "SELECT arr_a.id, b.k FROM arr_a RIGHT JOIN b ON arr_a.id = b.k WHERE arr_a.id > 0 AND matmul(arr_a.m, ARRAY[[1.0], [1.0]])[1, 1] >= 0 ORDER BY arr_a.id, b.k";
-            final String matmulRef = "SELECT arr_a.id, b.k FROM (SELECT * FROM arr_a LIMIT 1000000) arr_a RIGHT JOIN b ON arr_a.id = b.k WHERE arr_a.id > 0 AND matmul(arr_a.m, ARRAY[[1.0], [1.0]])[1, 1] >= 0 ORDER BY arr_a.id, b.k";
-            sink.clear();
-            printSql(matmulDirect);
-            final String matmulActual = sink.toString();
-            sink.clear();
-            printSql(matmulRef);
-            Assert.assertEquals(matmulDirect, sink.toString(), matmulActual);
+            assertQuery(matmulDirect)
+                    .noLeakCheck()
+                    .returns("id\tk\n1\t1\n2\t2\n");
             final String matmulDirectBelow = planFrom(matmulDirect, "Hash Join Light");
             Assert.assertTrue(matmulDirectBelow, matmulDirectBelow.contains("0<id"));
             Assert.assertFalse(matmulDirectBelow, matmulDirectBelow.contains("matmul"));
@@ -388,19 +376,16 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     + " RIGHT JOIN b ON sub.id = b.k WHERE md5(sub.s) IS NOT NULL ORDER BY sub.id, b.k";
             try (RecordCursorFactory factory = select(untypedBindSql)) {
                 bindVariableService.setBoolean(0, true);
-                sink.clear();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    println(factory, cursor);
-                }
-                Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("id\tk\n1\t1\n2\t2\n");
 
                 bindVariableService.setBoolean(0, false);
-                sink.clear();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    println(factory, cursor);
-                }
-                Assert.assertEquals("id\tk\n", sink.toString());
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("id\tk\n");
             }
+            bindVariableService.clear();
 
             // Error handling & leak safety when splitting AND:
             // 1) rhs DIRECT copy throws after lhs subquery compiled cleanly -> frees lhs without leaking
@@ -1547,35 +1532,38 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         WHERE sub.sym LIKE 's%' AND sub.id IS NOT NULL
                         ORDER BY sub.id, b.k
                         """;
+                assertQuery(twoRuntimeConstSql)
+                        .noLeakCheck()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("null,null", "id\tk\n", s -> {
+                                    s.setInt(0, Numbers.INT_NULL);
+                                    s.setInt(1, Numbers.INT_NULL);
+                                }),
+                                BindVarTuple.ok("1,-1", "id\tk\n", s -> {
+                                    s.setInt(0, 1);
+                                    s.setInt(1, -1);
+                                }),
+                                BindVarTuple.ok("1,1", "id\tk\n1\t1\n2\t2\n", s -> {
+                                    s.setInt(0, 1);
+                                    s.setInt(1, 1);
+                                }),
+                                BindVarTuple.ok("-1,1", "id\tk\n", s -> {
+                                    s.setInt(0, -1);
+                                    s.setInt(1, 1);
+                                }),
+                                BindVarTuple.ok("1,1 again", "id\tk\n1\t1\n2\t2\n", s -> {
+                                    s.setInt(0, 1);
+                                    s.setInt(1, 1);
+                                })
+                        ));
                 bindVariableService.clear();
                 bindVariableService.setInt(0, Numbers.INT_NULL);
                 bindVariableService.setInt(1, Numbers.INT_NULL);
                 try (RecordCursorFactory factory = select(twoRuntimeConstSql)) {
-                    final int[][] binds = {
-                            {Numbers.INT_NULL, Numbers.INT_NULL},
-                            {1, -1},
-                            {1, 1},
-                            {-1, 1},
-                            {1, 1},
-                    };
-                    final String[] expected = {
-                            "id\tk\n",
-                            "id\tk\n",
-                            "id\tk\n1\t1\n2\t2\n",
-                            "id\tk\n",
-                            "id\tk\n1\t1\n2\t2\n",
-                    };
-                    for (int i = 0; i < binds.length; i++) {
-                        bindVariableService.setInt(0, binds[i][0]);
-                        bindVariableService.setInt(1, binds[i][1]);
-                        sink.clear();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            println(factory, cursor);
-                            planSink.of(factory, sqlExecutionContext);
-                            final String plan = planSink.getSink().toString();
-                            Assert.assertTrue(plan, countOccurrences(plan, "[state-shared]") >= 1);
-                        }
-                        Assert.assertEquals("iteration " + i, expected[i], sink.toString());
+                    for (int[] bindPair : new int[][]{{Numbers.INT_NULL, Numbers.INT_NULL}, {1, -1}, {1, 1}, {-1, 1}, {1, 1}}) {
+                        bindVariableService.setInt(0, bindPair[0]);
+                        bindVariableService.setInt(1, bindPair[1]);
+                        assertFactoryStateSharedCount(factory, 1, false);
                     }
                 }
 
@@ -1594,16 +1582,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 1);
                 bindVariableService.setInt(1, 1);
-                try (RecordCursorFactory factory = select(threeRuntimeConstSql)) {
-                    sink.clear();
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        println(factory, cursor);
-                        planSink.of(factory, sqlExecutionContext);
-                        final String plan = planSink.getSink().toString();
-                        Assert.assertTrue(plan, countOccurrences(plan, "[state-shared]") >= 1);
-                    }
-                    Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
-                }
+                assertQuery(threeRuntimeConstSql)
+                        .noLeakCheck()
+                        .returns("id\tk\n1\t1\n2\t2\n");
+                assertStateSharedCount(threeRuntimeConstSql, 1, false);
 
                 // 3) Bare scalar boolean subquery + non-thread-safe DIRECT LIKE:
                 // BooleanSubQueryFunction must stay unwrapped during boundary folding so offerStateTo()
@@ -1618,16 +1600,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         WHERE sub.sym LIKE 's%'
                         ORDER BY sub.id, b.k
                         """;
-                try (RecordCursorFactory factory = select(singleBoolSubqSql)) {
-                    sink.clear();
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        println(factory, cursor);
-                        planSink.of(factory, sqlExecutionContext);
-                        final String plan = planSink.getSink().toString();
-                        Assert.assertEquals(plan, 2, countOccurrences(plan, "[state-shared]"));
-                    }
-                    Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
-                }
+                assertQuery(singleBoolSubqSql)
+                        .noLeakCheck()
+                        .returns("id\tk\n1\t1\n2\t2\n");
+                assertStateSharedCount(singleBoolSubqSql, 2, true);
 
                 // 4) Two runtime constants + bare scalar boolean subquery + non-thread-safe DIRECT LIKE:
                 // CursorFunction must remain non-runtime-constant during boundary folding so the inner
@@ -1644,26 +1620,22 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         WHERE sub.sym LIKE 's%' AND sub.id IS NOT NULL
                         ORDER BY sub.id, b.k
                         """;
+                assertQuery(runtimeConstAndBoolSubqSql)
+                        .noLeakCheck()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("1,1", "id\tk\n1\t1\n2\t2\n", s -> {
+                                    s.setInt(0, 1);
+                                    s.setInt(1, 1);
+                                }),
+                                BindVarTuple.ok("0,1", "id\tk\n", s -> {
+                                    s.setInt(0, 0);
+                                    s.setInt(1, 1);
+                                })
+                        ));
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 1);
                 bindVariableService.setInt(1, 1);
-                try (RecordCursorFactory factory = select(runtimeConstAndBoolSubqSql)) {
-                    sink.clear();
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        println(factory, cursor);
-                        planSink.of(factory, sqlExecutionContext);
-                        final String plan = planSink.getSink().toString();
-                        Assert.assertEquals(plan, 2, countOccurrences(plan, "[state-shared]"));
-                    }
-                    Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
-
-                    bindVariableService.setInt(0, 0);
-                    sink.clear();
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        println(factory, cursor);
-                    }
-                    Assert.assertEquals("id\tk\n", sink.toString());
-                }
+                assertStateSharedCount(runtimeConstAndBoolSubqSql, 2, true);
 
                 // 5) Two bare scalar boolean subqueries + non-thread-safe DIRECT LIKE:
                 // both subqueries and LIKE must share state with worker clones.
@@ -1678,16 +1650,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         WHERE sub.sym LIKE 's%'
                         ORDER BY sub.id, b.k
                         """;
-                try (RecordCursorFactory factory = select(twoBoolSubqSql)) {
-                    sink.clear();
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        println(factory, cursor);
-                        planSink.of(factory, sqlExecutionContext);
-                        final String plan = planSink.getSink().toString();
-                        Assert.assertEquals(plan, 3, countOccurrences(plan, "[state-shared]"));
-                    }
-                    Assert.assertEquals("id\tk\n1\t1\n2\t2\n", sink.toString());
-                }
+                assertQuery(twoBoolSubqSql)
+                        .noLeakCheck()
+                        .returns("id\tk\n1\t1\n2\t2\n");
+                assertStateSharedCount(twoBoolSubqSql, 3, true);
 
                 // 6) Non-boolean scalar subquery still fails immediately at the leaf before rhs DIRECT error.
                 final String nonBoolSubqSql = """
@@ -1860,12 +1826,18 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             // Nested subquery inside the same parseFunction() call after a bind variable: outer
             // hasRuntimeConst=true must survive the nested parseFunction() and still fold the
             // outer runtime-constant boundary correctly.
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "2024-01-06");
             final String sameExprReentrantSql = "SELECT a.id, CASE WHEN (to_timestamp($1, 'yyyy-MM-dd') >= (SELECT min(ts) FROM t1) AND a.c >= strpos($1, '2')) THEN a.c + 1 ELSE a.c END x FROM a ORDER BY a.id";
-            sink.clear();
-            printSql(sameExprReentrantSql);
-            Assert.assertTrue(sink.toString(), sink.toString().contains("1\t2"));
+            assertQuery(sameExprReentrantSql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(cases(BindVarTuple.ok("2024-01-06", """
+                            id\tx
+                            0\t0
+                            1\t2
+                            2\t3
+                            3\tnull
+                            4\t2
+                            """, s -> s.setStr(0, "2024-01-06"))));
 
             // Nested subquery with a bind variable inside an outer expression with no runtime consts:
             // must compile and match reference cleanly after restoring hasRuntimeConst=false.
@@ -1918,11 +1890,11 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             for (String pred : expensivePredicates) {
                 final String sql = "SELECT a.id, b.k FROM a_geo a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND " + pred + " ORDER BY a.id, b.k";
                 sink.clear();
-                printSql(sql);
-                final String actual = sink.toString();
-                sink.clear();
                 printSql(sql.replaceFirst(" FROM a_geo a ", " FROM (SELECT * FROM a_geo LIMIT 1000000) a "));
-                Assert.assertEquals("Row mismatch for: " + sql, sink.toString(), actual);
+                final String expected = sink.toString();
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .returns(expected);
 
                 final String below = planFrom(sql, "Hash Join Light");
                 Assert.assertTrue("Expected JIT scan filter on cheap sibling for: " + sql + '\n' + below,
@@ -1958,11 +1930,11 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             }) {
                 final String sql = "SELECT a.id, b.k FROM a_geo a RIGHT JOIN b ON a.id = b.k WHERE a.c >= $1 AND " + condPred + " ORDER BY a.id, b.k";
                 sink.clear();
-                printSql(sql);
-                final String actual = sink.toString();
-                sink.clear();
                 printSql(sql.replaceFirst(" FROM a_geo a ", " FROM (SELECT * FROM a_geo LIMIT 1000000) a "));
-                Assert.assertEquals("Conditional row mismatch for: " + sql, sink.toString(), actual);
+                final String expected = sink.toString();
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .returns(expected);
 
                 final String below = planFrom(sql, "Hash Right Outer Join Light");
                 Assert.assertTrue(below, below.contains("Conditional Filter"));
@@ -1988,11 +1960,11 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 final String sql = "SELECT a.id, b.k, d.k FROM a_geo a RIGHT JOIN b ON a.v > b.v RIGHT JOIN d_geo d ON a.id = d.k"
                         + " WHERE " + chainedPred + " AND a.id > 0 ORDER BY a.id, b.k, d.k";
                 sink.clear();
-                printSql(sql);
-                final String actual = sink.toString();
-                sink.clear();
                 printSql(sql.replaceFirst(" FROM a_geo a ", " FROM (SELECT * FROM a_geo LIMIT 1000000) a "));
-                Assert.assertEquals("Chained row mismatch for: " + sql, sink.toString(), actual);
+                final String expected = sink.toString();
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .returns(expected);
 
                 final String plan = explainPlan(sql);
                 final String marker = chainedPred.contains("ILIKE")
@@ -2021,6 +1993,36 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         sb.append(" OR ");
         appendBalancedOr(sb, mid + 1, hi);
         sb.append(')');
+    }
+
+    private static void assertFactoryStateSharedCount(RecordCursorFactory factory, int expectedCount, boolean isExact) throws SqlException {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            while (cursor.hasNext()) {
+                // drain cursor so worker filter clones populate [state-shared] markers
+            }
+            planSink.of(factory, sqlExecutionContext);
+            final String plan = planSink.getSink().toString();
+            final int actual = countOccurrences(plan, "[state-shared]");
+            if (isExact) {
+                Assert.assertEquals(plan, expectedCount, actual);
+            } else {
+                Assert.assertTrue(plan, actual >= expectedCount);
+            }
+        }
+    }
+
+    private static void assertStateSharedCount(String sql, int expectedCount, boolean isExact) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            assertFactoryStateSharedCount(factory, expectedCount, isExact);
+        }
+    }
+
+    private static ObjList<BindVarTuple> cases(BindVarTuple... cases) {
+        final ObjList<BindVarTuple> list = new ObjList<>(cases.length);
+        for (BindVarTuple c : cases) {
+            list.add(c);
+        }
+        return list;
     }
 
     private static int countOccurrences(String haystack, String needle) {
@@ -2096,10 +2098,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     }
 
     private void assertMatchesReference(String sql) throws Exception {
-        sink.clear();
-        printSql(sql);
-        final String actual = sink.toString();
-
+        final String expected;
         // Compare against a LIMIT-fenced reference query where scan-filter copies cannot push into the
         // table scans (LIMIT prevents filter pushdown into a subquery), proving row-for-row equivalence.
         if ((sql.contains(" FROM a RIGHT ") || sql.contains(" FROM a FULL ") || sql.contains(" FROM a CROSS ") || sql.contains(" FROM a JOIN "))
@@ -2107,25 +2106,19 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String fencedSql = sql.replaceFirst(" FROM a ", " FROM (SELECT * FROM a LIMIT 1000000) a ");
             sink.clear();
             printSql(fencedSql);
-            final String expected = sink.toString();
-            Assert.assertEquals("Row mismatch vs LIMIT-fenced reference for: " + sql, expected, actual);
+            expected = sink.toString();
+        } else {
+            sink.clear();
+            printSql(sql);
+            expected = sink.toString();
         }
 
-        // Also run through a cached-plan second open to ensure cursor reuse produces identical rows.
-        try (RecordCursorFactory factory = select(sql)) {
-            sink.clear();
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                println(factory, cursor);
-            }
-            final String firstOpen = sink.toString();
-            sink.clear();
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                println(factory, cursor);
-            }
-            final String secondOpen = sink.toString();
-            Assert.assertEquals(sql, actual, firstOpen);
-            Assert.assertEquals(sql, actual, secondOpen);
-        }
+        assertQuery(sql)
+                .noLeakCheck()
+                .inferRandomAccess()
+                .inferTimestamp()
+                .sizeMayVary()
+                .returns(expected);
     }
 
     private void assertPlanAndMatchesReference(String sql, String marker, boolean expectPresent, String expectedSubstring) throws Exception {

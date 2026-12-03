@@ -26,12 +26,12 @@ package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.join.MaterializedRecordCursorFactory;
 import io.questdb.griffin.engine.join.OuterJoinNullCheck;
@@ -39,13 +39,12 @@ import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Numbers;
-import io.questdb.std.str.StringSink;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
-
-import java.util.Arrays;
 
 /**
  * Regression tests for {@link io.questdb.griffin.engine.join.OuterJoinNullCheck} when a strict
@@ -87,6 +86,27 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     {"FULL", "(SELECT r1.k FROM r1 JOIN r1_pad ON r1.k = r1_pad.k) r1", "a.c = r1.k AND a.c + r1.k > 0", "JOIN b ON a.c = b.k ", "Hash Full Outer Join\n"},
             };
 
+            // Unmatched right row 99 must emit NULL left columns (never pairing with l.tag='LNULL').
+            final String expectedRight = """
+                    c\ty\ttag\tk\ts\tdk
+                    2\t1\tL1\t2\t{public}\t1
+                    2\t2\tL2\t2\t{public}\t1
+                    3\t1\tL1\t3\t{public}\t1
+                    3\t2\tL2\t3\t{public}\t1
+                    3\t3\tL3\t3\t{public}\t1
+                    null\tnull\t\t99\t{public}\t1
+                    """;
+            final String expectedFull = """
+                    c\ty\ttag\tk\ts\tdk
+                    2\t1\tL1\t2\t{public}\t1
+                    2\t2\tL2\t2\t{public}\t1
+                    3\t1\tL1\t3\t{public}\t1
+                    3\t2\tL2\t3\t{public}\t1
+                    3\t3\tL3\t3\t{public}\t1
+                    1\t1\tL1\tnull\t{public}\t1
+                    null\tnull\t\t99\t{public}\t1
+                    """;
+
             for (String[] c : cases) {
                 final String joinKw = c[0];
                 final String r1Expr = c[1];
@@ -115,15 +135,20 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                         "JOIN d ON cur.k = d.k " +
                         "LIMIT -20";
 
-                final String plan = queryToString("EXPLAIN " + sql);
+                final String expected = joinKw.equals("RIGHT") ? expectedRight : expectedFull;
+                final String plan = explainPlan(sql);
                 assertPlanHasMaterializeUnderOuterJoinCheck(plan, expectedFactory);
 
-                final String expected = queryToString(refSql);
-                final String actual = queryToString(sql);
-                Assert.assertEquals("Mismatch for " + joinKw + " / " + onClause + "\nPLAN:\n" + plan, sortBody(expected), sortBody(actual));
-                // Sanity check: unmatched right row 99 must never pair with l.tag='LNULL'.
-                Assert.assertFalse("Unmatched right row must not match LNULL", actual.contains("LNULL\t99"));
-                Assert.assertTrue("Unmatched right row 99 must be emitted with NULL left columns", actual.contains("null\tnull\t\t99\t{public}\t1"));
+                assertQuery(refSql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
             }
         });
     }
@@ -219,10 +244,13 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
             for (String[] c : cases) {
                 final String sql = c[0];
                 final String expectedFactory = c[1];
-                final String plan = queryToString("EXPLAIN " + sql);
+                final String plan = explainPlan(sql);
                 assertPlanHasMaterializeUnderOuterJoinCheck(plan, expectedFactory);
-                final String actual = queryToString(sql);
-                Assert.assertEquals("Mismatch for SQL:\n" + sql + "\nPLAN:\n" + plan, sortBody(EXPECTED_ZERO_UNMATCHED), sortBody(actual));
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(EXPECTED_ZERO_UNMATCHED);
             }
         });
     }
@@ -303,15 +331,18 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                 }
 
                 // Reusing the same compiled factory without the tight memory limit must succeed cleanly.
-                final String actual = readCursor(factory);
-                Assert.assertEquals("""
-                        c\ty\ttag\tk\ts\tdk
-                        1\t1\tL1\t1\t{public}\t1
-                        1\t1\tL1\t1\t{public}\t1
-                        1\t1\tL1\t1\t{public}\t1
-                        1\t1\tL1\t1\t{public}\t1
-                        1\t1\tL1\t1\t{public}\t1
-                        """, actual);
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                c\ty\ttag\tk\ts\tdk
+                                1\t1\tL1\t1\t{public}\t1
+                                1\t1\tL1\t1\t{public}\t1
+                                1\t1\tL1\t1\t{public}\t1
+                                1\t1\tL1\t1\t{public}\t1
+                                1\t1\tL1\t1\t{public}\t1
+                                """);
             }
         });
     }
@@ -364,19 +395,31 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     "JOIN d ON cur.k = d.k " +
                     "LIMIT -50";
 
-            final String plan = queryToString("EXPLAIN " + sql);
+            final String plan = explainPlan(sql);
             assertPlanHasMaterializeUnderOuterJoinCheck(plan, "Hash Right Outer Join Light");
 
-            final String expected = queryToString(refSql);
-            final String actual = queryToString(sql);
-            Assert.assertEquals("PLAN:\n" + plan, sortBody(expected), sortBody(actual));
-            // Verify the critical interleaved row (r1k=99, r2k=99): l1 is NULL, l2 matched L2_1 & L2_50.
-            Assert.assertTrue(actual.contains("null\tnull\t\t99\t1\tL2_1\t99\t{public}\t1"));
-            Assert.assertTrue(actual.contains("null\tnull\t\t99\t50\tL2_50\t99\t{public}\t1"));
-            Assert.assertFalse(actual.contains("L1NULL"));
-            // Verify r2k=77 NULL-extended both l1 and l2.
-            Assert.assertTrue(actual.contains("null\tnull\t\tnull\tnull\t\t77\t{public}\t1"));
-            Assert.assertFalse(actual.contains("L2NULL\t77"));
+            // Expected rows:
+            //   - r1k=2, r2k=2: l1 matches L1_1/L1_2, l2 matches L2_1.
+            //   - r1k=99, r2k=99: l1 is NULL (never L1NULL), l2 matches L2_1 and L2_50.
+            //   - r2k=77: both l1 and l2 are NULL (never L2NULL).
+            final String expected = """
+                    c\ty\ttag\tr1k\tz\ttag2\tr2k\ts\tk
+                    2\t1\tL1_1\t2\t1\tL2_1\t2\t{public}\t1
+                    2\t2\tL1_2\t2\t1\tL2_1\t2\t{public}\t1
+                    null\tnull\t\t99\t1\tL2_1\t99\t{public}\t1
+                    null\tnull\t\t99\t50\tL2_50\t99\t{public}\t1
+                    null\tnull\t\tnull\tnull\t\t77\t{public}\t1
+                    """;
+            assertQuery(refSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
         });
     }
 
@@ -391,14 +434,17 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     "CROSS JOIN (SELECT current_schemas(true) s, x k FROM long_sequence(1)) cur " +
                     "JOIN d ON cur.k = d.k " +
                     "LIMIT -10";
-            final String noLeftPlan = queryToString("EXPLAIN " + noLeftSql);
-            Assert.assertTrue(noLeftPlan, noLeftPlan.contains("Materialize"));
-            Assert.assertFalse(noLeftPlan, noLeftPlan.contains("outerJoinCheck"));
-            Assert.assertEquals("""
-                    c\tk\ts\tdk
-                    2\t2\t{public}\t1
-                    3\t3\t{public}\t1
-                    """, queryToString(noLeftSql));
+            assertQuery(noLeftSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Materialize")
+                    .withPlanNotContaining("outerJoinCheck")
+                    .returns("""
+                            c\tk\ts\tdk
+                            2\t2\t{public}\t1
+                            3\t3\t{public}\t1
+                            """);
 
             // 2. Movable LEFT JOIN runs BEFORE CROSS JOIN (no 5th table d), so Materialize wraps the
             // already-completed LEFT JOIN with no pending movable LEFT JOIN after it.
@@ -408,21 +454,26 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     "RIGHT JOIN r1 ON a.c = r1.k " +
                     "CROSS JOIN (SELECT current_schemas(true) s, x k FROM long_sequence(1)) cur " +
                     "LIMIT -10";
-            final String leftBeforeCrossPlan = queryToString("EXPLAIN " + leftBeforeCrossSql);
-            Assert.assertTrue(leftBeforeCrossPlan, leftBeforeCrossPlan.contains("Materialize"));
-            Assert.assertTrue(leftBeforeCrossPlan, leftBeforeCrossPlan.contains("outerJoinCheck: true"));
+            final String leftBeforeCrossPlan = explainPlan(leftBeforeCrossSql);
+            final int matIdx = leftBeforeCrossPlan.indexOf("Materialize");
+            final int checkIdx = leftBeforeCrossPlan.indexOf("outerJoinCheck: true");
             Assert.assertTrue(
                     "Expected Materialize above Nested Loop Left Join:\n" + leftBeforeCrossPlan,
-                    leftBeforeCrossPlan.indexOf("Materialize") < leftBeforeCrossPlan.indexOf("outerJoinCheck: true")
+                    matIdx >= 0 && matIdx < checkIdx
             );
-            Assert.assertEquals(sortBody("""
-                    c\ty\ttag\tk\ts
-                    2\t1\tL1\t2\t{public}
-                    2\t2\tL2\t2\t{public}
-                    3\t1\tL1\t3\t{public}
-                    3\t2\tL2\t3\t{public}
-                    3\t3\tL3\t3\t{public}
-                    """), sortBody(queryToString(leftBeforeCrossSql)));
+            assertQuery(leftBeforeCrossSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Materialize", "outerJoinCheck: true")
+                    .returns("""
+                            c\ty\ttag\tk\ts
+                            2\t1\tL1\t2\t{public}
+                            2\t2\tL2\t2\t{public}
+                            3\t1\tL1\t3\t{public}
+                            3\t2\tL2\t3\t{public}
+                            3\t3\tL3\t3\t{public}
+                            """);
         });
     }
 
@@ -439,11 +490,15 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     "CROSS JOIN (SELECT current_schemas(true) s, x k FROM long_sequence(1)) cur " +
                     "JOIN d ON cur.k = d.k " +
                     "LIMIT -2";
-            Assert.assertEquals("""
-                    c\ty\ttag\tk\ts\tdk
-                    3\t2\tL2\t3\t{public}\t1
-                    3\t3\tL3\t3\t{public}\t1
-                    """, queryToString(tightLimitSql));
+            assertQuery(tightLimitSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            c\ty\ttag\tk\ts\tdk
+                            3\t2\tL2\t3\t{public}\t1
+                            3\t3\tL3\t3\t{public}\t1
+                            """);
 
             // 2. Explicit toTop(), partial read + toTop() + full read, and factory reuse across getCursor() calls.
             final String noLimitSql = "SELECT a.c, l.y, l.tag, r1.k, cur.s, d.k dk " +
@@ -452,17 +507,18 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     "RIGHT JOIN r1 ON a.c = r1.k " +
                     "CROSS JOIN (SELECT current_schemas(true) s, x k FROM long_sequence(1)) cur " +
                     "JOIN d ON cur.k = d.k";
+            assertQuery(noLimitSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(EXPECTED_ZERO_UNMATCHED);
             try (RecordCursorFactory factory = select(noLimitSql)) {
                 for (int exec = 0; exec < 2; exec++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         // Partial read of 1 row before exhausting baseCursor, then rewind.
                         Assert.assertTrue(cursor.hasNext());
                         cursor.toTop();
-                        // Full pass 1, pass 2, pass 3.
                         for (int pass = 0; pass < 3; pass++) {
-                            final StringSink sink = new StringSink();
-                            CursorPrinter.println(cursor, factory.getMetadata(), sink);
-                            Assert.assertEquals("exec=" + exec + " pass=" + pass, sortBody(EXPECTED_ZERO_UNMATCHED), sortBody(sink.toString()));
+                            TestUtils.assertCursor(EXPECTED_ZERO_UNMATCHED, cursor, factory.getMetadata(), true, sink);
                             cursor.toTop();
                         }
                     }
@@ -480,19 +536,22 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     "  CROSS JOIN (SELECT current_schemas(true) s, x k FROM long_sequence(1)) cur " +
                     "  JOIN d ON cur.k = d.k" +
                     ") sub";
-            Assert.assertEquals(sortBody("""
-                    ox\tc\ty\ttag\trk\ts
-                    1\t2\t1\tL1\t2\t{public}
-                    1\t2\t2\tL2\t2\t{public}
-                    1\t3\t1\tL1\t3\t{public}
-                    1\t3\t2\tL2\t3\t{public}
-                    1\t3\t3\tL3\t3\t{public}
-                    2\t2\t1\tL1\t2\t{public}
-                    2\t2\t2\tL2\t2\t{public}
-                    2\t3\t1\tL1\t3\t{public}
-                    2\t3\t2\tL2\t3\t{public}
-                    2\t3\t3\tL3\t3\t{public}
-                    """), sortBody(queryToString(outerCrossSql)));
+            assertQuery(outerCrossSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ox\tc\ty\ttag\trk\ts
+                            1\t2\t1\tL1\t2\t{public}
+                            1\t2\t2\tL2\t2\t{public}
+                            1\t3\t1\tL1\t3\t{public}
+                            1\t3\t2\tL2\t3\t{public}
+                            1\t3\t3\tL3\t3\t{public}
+                            2\t2\t1\tL1\t2\t{public}
+                            2\t2\t2\tL2\t2\t{public}
+                            2\t3\t1\tL1\t3\t{public}
+                            2\t3\t2\tL2\t3\t{public}
+                            2\t3\t3\tL3\t3\t{public}
+                            """);
 
             // 4. RECORD pseudo-type via pg_catalog.pg_database().
             final String recordSql = "SELECT a.c, l.y, l.tag, r1.k, (cur.r).oid oid, d.k dk " +
@@ -502,14 +561,18 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     "CROSS JOIN (SELECT pg_catalog.pg_database() r, x k FROM long_sequence(1)) cur " +
                     "JOIN d ON cur.k = d.k " +
                     "LIMIT -10";
-            Assert.assertEquals(sortBody("""
-                    c\ty\ttag\tk\toid\tdk
-                    2\t1\tL1\t2\t1\t1
-                    2\t2\tL2\t2\t1\t1
-                    3\t1\tL1\t3\t1\t1
-                    3\t2\tL2\t3\t1\t1
-                    3\t3\tL3\t3\t1\t1
-                    """), sortBody(queryToString(recordSql)));
+            assertQuery(recordSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            c\ty\ttag\tk\toid\tdk
+                            2\t1\tL1\t2\t1\t1
+                            2\t2\tL2\t2\t1\t1
+                            3\t1\tL1\t3\t1\t1
+                            3\t2\tL2\t3\t1\t1
+                            3\t3\tL3\t3\t1\t1
+                            """);
         });
     }
 
@@ -563,9 +626,9 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
 
             final String expectedGateAboveFalse = """
                     c\ty\ttag\tr1k\tr2k\ts\tdk
-                    null\tnull\t\tnull\t2\t\tnull
                     null\tnull\t\tnull\t99\t\tnull
                     null\tnull\t\tnull\t77\t\tnull
+                    null\tnull\t\tnull\t2\t\tnull
                     """;
             final String expectedGateAboveTrue = """
                     c\ty\ttag\tr1k\tr2k\ts\tdk
@@ -576,9 +639,9 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
                     """;
             final String expectedGateBelowFalse = """
                     c\ty\ttag\tr1k\tr2k\ts\tdk
-                    null\tnull\t\tnull\t2\t{public}\t1
                     null\tnull\t\tnull\t99\t{public}\t1
                     null\tnull\t\tnull\t77\t{public}\t1
+                    null\tnull\t\tnull\t2\t{public}\t1
                     """;
             final String expectedGateBelowTrue = """
                     c\ty\ttag\tr1k\tr2k\ts\tdk
@@ -604,35 +667,39 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
         Assert.assertTrue("Expected outerJoinCheck above Materialize in plan:\n" + plan, outerJoinCheckIdx < materializeIdx);
     }
 
-    private static String sortBody(String table) {
-        final String[] lines = table.split("\n");
-        if (lines.length <= 2) {
-            return table;
-        }
-        final String[] body = Arrays.copyOfRange(lines, 1, lines.length);
-        Arrays.sort(body);
-        return lines[0] + "\n" + String.join("\n", body) + "\n";
+    private static String explainPlan(String sql) throws SqlException {
+        sink.clear();
+        printSql("EXPLAIN " + sql);
+        return sink.toString();
     }
 
     private void assertGateAcrossExecutions(String sql, boolean expectGateAboveMaterialize, String expectedFalse, String expectedTrue) throws Exception {
-        bindVariableService.clear();
-        bindVariableService.setInt(0, 0);
-        final String plan = queryToString("EXPLAIN " + sql);
-        assertPlanHasMaterializeUnderOuterJoinCheck(plan, "Hash Right Outer Join Light");
-        final int gateIdx = plan.indexOf("Filter filter: 0<$0::int");
-        final int matIdx = plan.indexOf("Materialize");
-        Assert.assertTrue("Expected folded runtime-const gate in plan:\n" + plan, gateIdx >= 0);
-        if (expectGateAboveMaterialize) {
-            Assert.assertTrue("Expected gate above Materialize in plan:\n" + plan, gateIdx < matIdx);
-        } else {
-            Assert.assertTrue("Expected gate below Materialize in plan:\n" + plan, gateIdx > matIdx);
-        }
-        try (RecordCursorFactory factory = select(sql)) {
-            for (int value : new int[]{0, 1, 0, Numbers.INT_NULL, 1}) {
-                bindVariableService.setInt(0, value);
-                final String expected = value == 1 ? expectedTrue : expectedFalse;
-                Assert.assertEquals("Mismatch for $1=" + value + "\nPLAN:\n" + plan, sortBody(expected), sortBody(readCursor(factory)));
+        try {
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            final String plan = explainPlan(sql);
+            assertPlanHasMaterializeUnderOuterJoinCheck(plan, "Hash Right Outer Join Light");
+            final int gateIdx = plan.indexOf("Filter filter: 0<$0::int");
+            final int matIdx = plan.indexOf("Materialize");
+            Assert.assertTrue("Expected folded runtime-const gate in plan:\n" + plan, gateIdx >= 0);
+            if (expectGateAboveMaterialize) {
+                Assert.assertTrue("Expected gate above Materialize in plan:\n" + plan, gateIdx < matIdx);
+            } else {
+                Assert.assertTrue("Expected gate below Materialize in plan:\n" + plan, gateIdx > matIdx);
             }
+            final ObjList<BindVarTuple> bindCases = new ObjList<>(5);
+            bindCases.add(BindVarTuple.ok("$1=0", expectedFalse, s -> s.setInt(0, 0)));
+            bindCases.add(BindVarTuple.ok("$1=1", expectedTrue, s -> s.setInt(0, 1)));
+            bindCases.add(BindVarTuple.ok("$1=0 again", expectedFalse, s -> s.setInt(0, 0)));
+            bindCases.add(BindVarTuple.ok("$1=NULL", expectedFalse, s -> s.setInt(0, Numbers.INT_NULL)));
+            bindCases.add(BindVarTuple.ok("$1=1 again", expectedTrue, s -> s.setInt(0, 1)));
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .assertBinds(bindCases);
+        } finally {
+            bindVariableService.clear();
         }
     }
 
@@ -654,19 +721,5 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
         execute("INSERT INTO r1_pad VALUES (2), (3)");
         execute("CREATE TABLE d (k LONG)");
         execute("INSERT INTO d VALUES (1)");
-    }
-
-    private String queryToString(String sql) throws Exception {
-        try (RecordCursorFactory factory = select(sql)) {
-            return readCursor(factory);
-        }
-    }
-
-    private String readCursor(RecordCursorFactory factory) throws Exception {
-        final StringSink out = new StringSink();
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            CursorPrinter.println(cursor, factory.getMetadata(), out);
-        }
-        return out.toString();
     }
 }

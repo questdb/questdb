@@ -27,7 +27,6 @@ package io.questdb.test.griffin.engine.join;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
@@ -46,7 +45,9 @@ import io.questdb.std.Rnd;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
+import io.questdb.test.tools.MutationStep;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -240,21 +241,42 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     {1, -1, Numbers.INT_NULL},
             };
 
-            for (boolean isFullFat : new boolean[]{false, true}) {
+            try {
                 for (int q = 0; q < queries.length; q++) {
                     final String sql = queries[q][0];
+                    final int[] args = bindArgs[q];
+
                     bindVariableService.clear();
-                    bindVariableService.setInt(0, bindArgs[q][0]);
-                    try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                    bindVariableService.setInt(0, args[0]);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .assertsPlanContaining("impliedKey: true");
+
+                    final ObjList<BindVarTuple> bindCases = new ObjList<>(3);
+                    for (int run = 0; run < 3; run++) {
+                        final int bindValue = args[run];
+                        bindCases.add(BindVarTuple.ok("q=" + q + " run=" + run, queries[q][run + 1], s -> s.setInt(0, bindValue)));
+                    }
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .assertBinds(bindCases);
+
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, args[0]);
+                    try (RecordCursorFactory factory = compile(sql, true)) {
                         assertPlanContains(factory, "impliedKey: true");
                         for (int run = 0; run < 3; run++) {
                             bindVariableService.clear();
-                            bindVariableService.setInt(0, bindArgs[q][run]);
-                            final String actual = fetchAll(factory);
-                            TestUtils.assertEquals("fullFat=" + isFullFat + " q=" + q + " run=" + run, queries[q][run + 1], actual);
+                            bindVariableService.setInt(0, args[run]);
+                            assertFactory(factory)
+                                    .withContext(sqlExecutionContext)
+                                    .expectSize()
+                                    .returns(queries[q][run + 1]);
                         }
                     }
                 }
+            } finally {
+                bindVariableService.clear();
             }
         });
     }
@@ -420,16 +442,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 // and supports toTop() + repeated execution (verifies cursor-local Decimal128/256 scratch).
                 if (type.startsWith("DECIMAL")) {
                     final String whereSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 WHERE a.w = b.k ORDER BY 1, 2";
-                    assertQuery(whereSql)
-                            .noLeakCheck()
-                            .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
-                            .withPlanNotContaining("Nested Loop")
-                            .returns("ax\tbx\n-1\t2\n5\t2\n");
                     for (boolean isFullFat : new boolean[]{false, true}) {
-                        try (RecordCursorFactory factory = compile(whereSql, isFullFat)) {
-                            TestUtils.assertEquals("ax\tbx\n-1\t2\n5\t2\n", fetchAllWithToTop(factory));
-                            TestUtils.assertEquals("ax\tbx\n-1\t2\n5\t2\n", fetchAll(factory));
-                        }
+                        final String modeSuffix = isFullFat ? "" : " Light";
+                        assertQuery(whereSql)
+                                .noLeakCheck()
+                                .fullFatJoins(isFullFat)
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                                .withPlanNotContaining("Nested Loop")
+                                .returns("ax\tbx\n-1\t2\n5\t2\n");
                     }
                 }
             }
@@ -681,16 +701,15 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         // 6. User-written WHERE a.w = b.k stays Nested Loop and preserves ImplicitCastException
                         //    on out-of-range TIMESTAMP.
                         final String userWhereSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 WHERE a.w = b.k";
-                        final StringSink planSink = new StringSink();
-                        printSql("EXPLAIN " + userWhereSql, planSink);
-                        TestUtils.assertContains(planSink.toString(), "Nested Loop Left Join");
-                        Assert.assertFalse(planSink.toString().contains("impliedKey"));
-                        try {
-                            printSql(userWhereSql, new StringSink());
-                            Assert.fail("expected ImplicitCastException");
-                        } catch (ImplicitCastException e) {
-                            TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
-                        }
+                        assertQuery(userWhereSql)
+                                .noLeakCheck()
+                                .assertsPlanContaining("Nested Loop Left Join");
+                        assertQuery(userWhereSql)
+                                .noLeakCheck()
+                                .assertsPlanNotContaining("impliedKey");
+                        assertQuery(userWhereSql)
+                                .noLeakCheck()
+                                .failsWith("inconvertible value");
                     }
                 }
             }
@@ -732,49 +751,80 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE c (k INT)");
             execute("INSERT INTO c VALUES (1), (null)");
 
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                final String leftSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
-                final String rightSql = "SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
-                final String fullSql = "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+            final String leftSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+            final String rightSql = "SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+            final String fullSql = "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
 
-                try (
-                        RecordCursorFactory leftFactory = compile(leftSql, isFullFat);
-                        RecordCursorFactory rightFactory = compile(rightSql, isFullFat);
-                        RecordCursorFactory fullFactory = compile(fullSql, isFullFat)
-                ) {
-                    assertPlanContains(leftFactory, "impliedKey: true");
-                    assertPlanContains(rightFactory, "impliedKey: true");
-                    assertPlanContains(fullFactory, "impliedKey: true");
+            // Light mode: verify plan and reuse a single held factory across all empty/populated/all-NULL DML phases.
+            final String[][] lightSpecs = {
+                    {leftSql, "ax\tbx\n", "ax\tbx\n2\tnull\n3\tnull\n", "ax\tbx\n1\tnull\n10\tnull\n", "ax\tbx\n1\tnull\n10\t2\n"},
+                    {rightSql, "ax\tbx\nnull\t3\nnull\t4\n", "ax\tbx\n", "ax\tbx\n", "ax\tbx\nnull\t3\n10\t2\n"},
+                    {fullSql, "ax\tbx\nnull\t3\nnull\t4\n", "ax\tbx\n2\tnull\n3\tnull\n", "ax\tbx\n1\tnull\n10\tnull\n", "ax\tbx\nnull\t3\n1\tnull\n10\t2\n"},
+            };
+            for (String[] spec : lightSpecs) {
+                execute("TRUNCATE TABLE a");
+                execute("TRUNCATE TABLE b");
+                assertQuery(spec[0])
+                        .noLeakCheck()
+                        .withPlanContaining("impliedKey: true")
+                        .returns("ax\tbx\n");
+                assertQuery(spec[0])
+                        .noLeakCheck()
+                        .mutateStepwise(mutationSteps(
+                                // 1. Both empty (exercises isKnownEmpty on LEFT and empty map/master on RIGHT/FULL)
+                                MutationStep.of("TRUNCATE TABLE a", "ax\tbx\n"),
+                                // 2. Empty master, non-empty slave (exercises !hasAnyMasterRow in Phase 3)
+                                MutationStep.of("INSERT INTO b VALUES (2, 1, 0), (3, null, 5), (4, null, 10)", spec[1]),
+                                // 3. Non-empty master, empty slave (exercises isSlaveEmpty in hasAnySlaveMatchForCurrentMaster)
+                                MutationStep.of("TRUNCATE TABLE b", "ax\tbx\n"),
+                                MutationStep.of("INSERT INTO a VALUES (1, 1), (2, null), (3, null)", spec[2]),
+                                // 4. All-NULL keys on both sides
+                                MutationStep.of("TRUNCATE TABLE a", "ax\tbx\n"),
+                                MutationStep.of("INSERT INTO a VALUES (1, null), (10, null)", spec[3]),
+                                MutationStep.of("INSERT INTO b VALUES (2, null, 5), (3, null, 20)", spec[4])
+                        ));
+            }
 
-                    // 1. Both empty (exercises isKnownEmpty on LEFT and empty map/master on RIGHT/FULL)
-                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(leftFactory));
-                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(fullFactory));
+            // Full-fat mode: reuse held full-fat factories across the same DML phases.
+            execute("TRUNCATE TABLE a");
+            execute("TRUNCATE TABLE b");
+            try (
+                    RecordCursorFactory leftFactory = compile(leftSql, true);
+                    RecordCursorFactory rightFactory = compile(rightSql, true);
+                    RecordCursorFactory fullFactory = compile(fullSql, true)
+            ) {
+                assertPlanContains(leftFactory, "impliedKey: true");
+                assertPlanContains(rightFactory, "impliedKey: true");
+                assertPlanContains(fullFactory, "impliedKey: true");
 
-                    // 2. Empty master, non-empty slave (exercises !hasAnyMasterRow in Phase 3)
-                    execute("INSERT INTO b VALUES (2, 1, 0), (3, null, 5), (4, null, 10)");
-                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(leftFactory));
-                    TestUtils.assertEquals("ax\tbx\nnull\t3\nnull\t4\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbx\nnull\t3\nnull\t4\n", fetchAllWithToTop(fullFactory));
+                // 1. Both empty
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n");
 
-                    // 3. Non-empty master, empty slave (exercises isSlaveEmpty in hasAnySlaveMatchForCurrentMaster)
-                    execute("TRUNCATE TABLE b");
-                    execute("INSERT INTO a VALUES (1, 1), (2, null), (3, null)");
-                    TestUtils.assertEquals("ax\tbx\n2\tnull\n3\tnull\n", fetchAllWithToTop(leftFactory));
-                    TestUtils.assertEquals("ax\tbx\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbx\n2\tnull\n3\tnull\n", fetchAllWithToTop(fullFactory));
+                // 2. Empty master, non-empty slave
+                execute("INSERT INTO b VALUES (2, 1, 0), (3, null, 5), (4, null, 10)");
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\nnull\t4\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\nnull\t4\n");
 
-                    // 4. All-NULL keys on both sides
-                    execute("TRUNCATE TABLE a");
-                    execute("INSERT INTO a VALUES (1, null), (10, null)");
-                    execute("INSERT INTO b VALUES (2, null, 5), (3, null, 20)");
-                    TestUtils.assertEquals("ax\tbx\n1\tnull\n10\t2\n", fetchAllWithToTop(leftFactory));
-                    TestUtils.assertEquals("ax\tbx\nnull\t3\n10\t2\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbx\nnull\t3\n1\tnull\n10\t2\n", fetchAllWithToTop(fullFactory));
+                // 3. Non-empty master, empty slave
+                execute("TRUNCATE TABLE b");
+                execute("INSERT INTO a VALUES (1, 1), (2, null), (3, null)");
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n2\tnull\n3\tnull\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n2\tnull\n3\tnull\n");
 
-                    execute("TRUNCATE TABLE a");
-                    execute("TRUNCATE TABLE b");
-                }
+                // 4. All-NULL keys on both sides
+                execute("TRUNCATE TABLE a");
+                execute("INSERT INTO a VALUES (1, null), (10, null)");
+                execute("INSERT INTO b VALUES (2, null, 5), (3, null, 20)");
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n1\tnull\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n1\tnull\n10\t2\n");
+
+                execute("TRUNCATE TABLE a");
+                execute("TRUNCATE TABLE b");
             }
         });
     }
@@ -1154,31 +1204,52 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE c (k INT)");
             execute("INSERT INTO c VALUES (1)");
 
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                try (
-                        RecordCursorFactory leftFactory = compile("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2", isFullFat);
-                        RecordCursorFactory rightFactory = compile("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2", isFullFat);
-                        RecordCursorFactory fullFactory = compile("SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2", isFullFat)
-                ) {
-                    // Phase 1: c has no NULL key -> JoinKeyFilter skips NULL-extension scans
-                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(leftFactory));
-                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(fullFactory));
+            final String leftIntSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+            final String rightIntSql = "SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+            final String fullIntSql = "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
 
-                    // Phase 2: INSERT NULL into c -> same compiled factories must now emit true unmatched NULL rows
-                    // without spurious rows for a=(8, null) [matches b=(2, 1, 5)] or b=(4, null, 9) [matches a=(10, 1)]
-                    execute("INSERT INTO c VALUES (null)");
-                    TestUtils.assertEquals("ax\tbx\n0\tnull\n10\t2\n", fetchAllWithToTop(leftFactory));
-                    TestUtils.assertEquals("ax\tbx\nnull\t3\n10\t2\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbx\nnull\t3\n0\tnull\n10\t2\n", fetchAllWithToTop(fullFactory));
+            // Light mode: Phase 1 (no NULL in c) -> Phase 2 (INSERT NULL) -> Phase 3 (remove NULL)
+            final String[][] intSpecs = {
+                    {leftIntSql, "ax\tbx\n0\tnull\n10\t2\n"},
+                    {rightIntSql, "ax\tbx\nnull\t3\n10\t2\n"},
+                    {fullIntSql, "ax\tbx\nnull\t3\n0\tnull\n10\t2\n"},
+            };
+            for (String[] spec : intSpecs) {
+                execute("TRUNCATE TABLE c");
+                assertQuery(spec[0])
+                        .noLeakCheck()
+                        .mutateStepwise(mutationSteps(
+                                MutationStep.of("INSERT INTO c VALUES (1)", "ax\tbx\n10\t2\n"),
+                                // INSERT NULL into c: emit true unmatched NULL rows without spurious rows for
+                                // a=(8, null) [matches b=(2, 1, 5)] or b=(4, null, 9) [matches a=(10, 1)].
+                                MutationStep.of("INSERT INTO c VALUES (null)", spec[1]),
+                                MutationStep.of("TRUNCATE TABLE c", "ax\tbx\n"),
+                                MutationStep.of("INSERT INTO c VALUES (1)", "ax\tbx\n10\t2\n")
+                        ));
+            }
 
-                    // Phase 3: Remove NULL from c -> same compiled factories prune again
-                    execute("TRUNCATE TABLE c");
-                    execute("INSERT INTO c VALUES (1)");
-                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(leftFactory));
-                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(fullFactory));
-                }
+            // Full-fat mode across the same 3 phases
+            execute("TRUNCATE TABLE c");
+            execute("INSERT INTO c VALUES (1)");
+            try (
+                    RecordCursorFactory leftFactory = compile(leftIntSql, true);
+                    RecordCursorFactory rightFactory = compile(rightIntSql, true);
+                    RecordCursorFactory fullFactory = compile(fullIntSql, true)
+            ) {
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+
+                execute("INSERT INTO c VALUES (null)");
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n0\tnull\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+
+                execute("TRUNCATE TABLE c");
+                execute("INSERT INTO c VALUES (1)");
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
             }
 
             // 2. SYMBOL keys with distinct/mismatched symbol tables across a, b, c (VALUE_NOT_FOUND vs VALUE_IS_NULL)
@@ -1189,27 +1260,54 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE sc (k SYMBOL)");
             execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
 
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                try (
-                        RecordCursorFactory leftSym = compile("SELECT sa.x ax, sb.x bx FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2", isFullFat);
-                        RecordCursorFactory rightSym = compile("SELECT sa.x ax, sb.x bx FROM sa RIGHT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2", isFullFat);
-                        RecordCursorFactory fullSym = compile("SELECT sa.x ax, sb.x bx FROM sa FULL JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2", isFullFat);
-                        RecordCursorFactory countSym = compile("SELECT count() FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k", isFullFat)
-                ) {
-                    TestUtils.assertEquals("ax\tbx\n10\t3\n", fetchAllWithToTop(leftSym));
-                    TestUtils.assertEquals("ax\tbx\n10\t3\n", fetchAllWithToTop(rightSym));
-                    TestUtils.assertEquals("ax\tbx\n10\t3\n", fetchAllWithToTop(fullSym));
-                    TestUtils.assertEquals("count\n1\n", fetchAllWithToTop(countSym));
+            final String leftSymSql = "SELECT sa.x ax, sb.x bx FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2";
+            final String rightSymSql = "SELECT sa.x ax, sb.x bx FROM sa RIGHT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2";
+            final String fullSymSql = "SELECT sa.x ax, sb.x bx FROM sa FULL JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2";
+            final String countSymSql = "SELECT count() FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k";
 
-                    execute("INSERT INTO sc VALUES (null)");
-                    TestUtils.assertEquals("ax\tbx\n0\tnull\n10\t3\n", fetchAllWithToTop(leftSym));
-                    TestUtils.assertEquals("ax\tbx\nnull\t4\n10\t3\n", fetchAllWithToTop(rightSym));
-                    TestUtils.assertEquals("ax\tbx\nnull\t4\n0\tnull\n10\t3\n", fetchAllWithToTop(fullSym));
-                    TestUtils.assertEquals("count\n2\n", fetchAllWithToTop(countSym));
+            final String[][] symSpecs = {
+                    {leftSymSql, "ax\tbx\n10\t3\n", "ax\tbx\n0\tnull\n10\t3\n"},
+                    {rightSymSql, "ax\tbx\n10\t3\n", "ax\tbx\nnull\t4\n10\t3\n"},
+                    {fullSymSql, "ax\tbx\n10\t3\n", "ax\tbx\nnull\t4\n0\tnull\n10\t3\n"},
+            };
+            for (String[] spec : symSpecs) {
+                execute("TRUNCATE TABLE sc");
+                execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+                assertQuery(spec[0])
+                        .noLeakCheck()
+                        .mutateWith("INSERT INTO sc VALUES (null)")
+                        .returns(spec[1], spec[2]);
+            }
+            execute("TRUNCATE TABLE sc");
+            execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+            assertQuery(countSymSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .mutateWith("INSERT INTO sc VALUES (null)")
+                    .returns("count\n1\n", "count\n2\n");
 
-                    execute("TRUNCATE TABLE sc");
-                    execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
-                }
+            execute("TRUNCATE TABLE sc");
+            execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+            try (
+                    RecordCursorFactory leftSym = compile(leftSymSql, true);
+                    RecordCursorFactory rightSym = compile(rightSymSql, true);
+                    RecordCursorFactory fullSym = compile(fullSymSql, true);
+                    RecordCursorFactory countSym = compile(countSymSql, true)
+            ) {
+                assertFactory(leftSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t3\n");
+                assertFactory(rightSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t3\n");
+                assertFactory(fullSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t3\n");
+                assertFactory(countSym).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n1\n");
+
+                execute("INSERT INTO sc VALUES (null)");
+                assertFactory(leftSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n0\tnull\n10\t3\n");
+                assertFactory(rightSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t4\n10\t3\n");
+                assertFactory(fullSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t4\n0\tnull\n10\t3\n");
+                assertFactory(countSym).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n2\n");
+
+                execute("TRUNCATE TABLE sc");
+                execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
             }
 
             // 3. Non-nullable zero-sentinel SHORT (0::SHORT) and BOOLEAN (false) across DML
@@ -1220,14 +1318,19 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE sh_c (k SHORT)");
             execute("INSERT INTO sh_c VALUES (1::SHORT)");
 
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                try (RecordCursorFactory f = compile("SELECT sh_a.x ax, sh_b.x bx FROM sh_a FULL JOIN sh_b ON sh_a.x > sh_b.u JOIN sh_c ON sh_a.w = sh_c.k AND sh_b.k = sh_c.k ORDER BY 1, 2", isFullFat)) {
-                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(f));
-                    execute("INSERT INTO sh_c VALUES (0::SHORT)");
-                    TestUtils.assertEquals("ax\tbx\nnull\t3\n0\tnull\n10\t2\n", fetchAllWithToTop(f));
-                    execute("TRUNCATE TABLE sh_c");
-                    execute("INSERT INTO sh_c VALUES (1::SHORT)");
-                }
+            final String shortSql = "SELECT sh_a.x ax, sh_b.x bx FROM sh_a FULL JOIN sh_b ON sh_a.x > sh_b.u JOIN sh_c ON sh_a.w = sh_c.k AND sh_b.k = sh_c.k ORDER BY 1, 2";
+            assertQuery(shortSql)
+                    .noLeakCheck()
+                    .mutateWith("INSERT INTO sh_c VALUES (0::SHORT)")
+                    .returns("ax\tbx\n10\t2\n", "ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+            execute("TRUNCATE TABLE sh_c");
+            execute("INSERT INTO sh_c VALUES (1::SHORT)");
+            try (RecordCursorFactory f = compile(shortSql, true)) {
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                execute("INSERT INTO sh_c VALUES (0::SHORT)");
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+                execute("TRUNCATE TABLE sh_c");
+                execute("INSERT INTO sh_c VALUES (1::SHORT)");
             }
 
             execute("CREATE TABLE bo_a (x INT, w BOOLEAN)");
@@ -1237,14 +1340,19 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE bo_c (k BOOLEAN)");
             execute("INSERT INTO bo_c VALUES (true)");
 
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                try (RecordCursorFactory f = compile("SELECT bo_a.x ax, bo_b.x bx FROM bo_a FULL JOIN bo_b ON bo_a.x > bo_b.u JOIN bo_c ON bo_a.w = bo_c.k AND bo_b.k = bo_c.k ORDER BY 1, 2", isFullFat)) {
-                    TestUtils.assertEquals("ax\tbx\n10\t2\n", fetchAllWithToTop(f));
-                    execute("INSERT INTO bo_c VALUES (false)");
-                    TestUtils.assertEquals("ax\tbx\nnull\t3\n0\tnull\n10\t2\n", fetchAllWithToTop(f));
-                    execute("TRUNCATE TABLE bo_c");
-                    execute("INSERT INTO bo_c VALUES (true)");
-                }
+            final String boolSql = "SELECT bo_a.x ax, bo_b.x bx FROM bo_a FULL JOIN bo_b ON bo_a.x > bo_b.u JOIN bo_c ON bo_a.w = bo_c.k AND bo_b.k = bo_c.k ORDER BY 1, 2";
+            assertQuery(boolSql)
+                    .noLeakCheck()
+                    .mutateWith("INSERT INTO bo_c VALUES (false)")
+                    .returns("ax\tbx\n10\t2\n", "ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+            execute("TRUNCATE TABLE bo_c");
+            execute("INSERT INTO bo_c VALUES (true)");
+            try (RecordCursorFactory f = compile(boolSql, true)) {
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                execute("INSERT INTO bo_c VALUES (false)");
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+                execute("TRUNCATE TABLE bo_c");
+                execute("INSERT INTO bo_c VALUES (true)");
             }
         });
     }
@@ -1304,12 +1412,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         "SELECT count(b.pad), count() FROM a_pq a FULL JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
                 };
                 for (String sql : sqls) {
-                    try (
-                            RecordCursorFactory lightFactory = compile(sql, false);
-                            RecordCursorFactory fullFatFactory = compile(sql, true)
-                    ) {
-                        TestUtils.assertEquals(sql, fetchAllWithToTop(fullFatFactory), fetchAllWithToTop(lightFactory));
-                    }
+                    final String expected = fetchFullFatOracle(sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(expected);
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, savedRowGroupSize);
@@ -1393,15 +1501,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             };
 
             for (String sql : linearQueries) {
-                final String expectedLight;
-                try (RecordCursorFactory f = compile(sql, false)) {
-                    expectedLight = fetchAllWithToTop(f);
-                }
-                final String expectedFullFat;
-                try (RecordCursorFactory f = compile(sql, true)) {
-                    expectedFullFat = fetchAllWithToTop(f);
-                }
-                TestUtils.assertEquals("light vs full-fat mismatch: " + sql, expectedLight, expectedFullFat);
+                final String expected = fetchFullFatOracle(sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
 
                 for (boolean isFullFat : new boolean[]{false, true}) {
                     final long[] rowsAndChecks = countRowsAndBreakerChecks(sql, isFullFat);
@@ -1422,12 +1527,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE c_all (x INT)");
             execute("INSERT INTO c_all SELECT x::INT FROM long_sequence(2500)");
             for (boolean isFullFat : new boolean[]{false, true}) {
-                try (RecordCursorFactory f = compile(
-                        "SELECT count() FROM a_unif a LEFT JOIN b_unif b ON a.v < b.v JOIN c_all c ON a.x = c.x WHERE a.k = b.k",
-                        isFullFat
-                )) {
-                    TestUtils.assertEquals("count\n2500\n", fetchAllWithToTop(f));
-                }
+                assertQuery("SELECT count() FROM a_unif a LEFT JOIN b_unif b ON a.v < b.v JOIN c_all c ON a.x = c.x WHERE a.k = b.k")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n2500\n");
             }
         });
     }
@@ -1458,49 +1563,65 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE mc (x INT)");
             execute("INSERT INTO mc VALUES (null)");
 
+            final String rightSql = "SELECT ra.x ax, rb.v bv FROM ra RIGHT JOIN rb ON ra.v < rb.v JOIN rc ON ra.x = rc.x WHERE ra.k = rb.k ORDER BY 1, 2";
+            final String fullSql = "SELECT ra.x ax, rb.v bv FROM ra FULL JOIN rb ON ra.v < rb.v JOIN rc ON ra.x = rc.x WHERE ra.k = rb.k ORDER BY 1, 2";
+            final String masterOnlyRightSql = "SELECT ma.x ax, mb.v bv FROM ma RIGHT JOIN mb ON ma.v > 50 JOIN mc ON ma.x = mc.x WHERE ma.k = mb.k ORDER BY 1, 2";
+            final String masterOnlyFullSql = "SELECT ma.x ax, mb.v bv FROM ma FULL JOIN mb ON ma.v > 50 JOIN mc ON ma.x = mc.x WHERE ma.k = mb.k ORDER BY 1, 2";
+
+            // Light mode: Phase 1 (rc={1}) -> Phase 2 (INSERT NULL) -> Phase 3 (remove NULL)
+            final String[][] specs = {
+                    {rightSql, "ax\tbv\n1\t50\n", "ax\tbv\nnull\t5\n1\t50\n"},
+                    {fullSql, "ax\tbv\n1\tnull\n1\t50\n", "ax\tbv\nnull\t5\n1\tnull\n1\t50\n"},
+            };
+            for (String[] spec : specs) {
+                execute("TRUNCATE TABLE rc");
+                assertQuery(spec[0])
+                        .noLeakCheck()
+                        .mutateStepwise(mutationSteps(
+                                // Phase 1: rc has only x=1 (no NULL) -> Phase 3 pruned by masterNullRecord.
+                                MutationStep.of("INSERT INTO rc VALUES (1)", spec[1]),
+                                // Phase 2: INSERT NULL into rc -> must NOT emit spurious (null, 50) for rb=(null, 50)
+                                // [matched by ra=(null, 99, 10)], and MUST emit (null, 5) for truly unmatched rb=(null, 5).
+                                MutationStep.of("INSERT INTO rc VALUES (null)", spec[2]),
+                                // Phase 3: Remove NULL from rc -> same factory prunes Phase 3 again.
+                                MutationStep.of("TRUNCATE TABLE rc", "ax\tbv\n"),
+                                MutationStep.of("INSERT INTO rc VALUES (1)", spec[1])
+                        ));
+            }
+
+            // Full-fat mode across the same 3 phases
+            execute("TRUNCATE TABLE rc");
+            execute("INSERT INTO rc VALUES (1)");
+            try (
+                    RecordCursorFactory rightFactory = compile(rightSql, true);
+                    RecordCursorFactory fullFactory = compile(fullSql, true)
+            ) {
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbv\n1\t50\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbv\n1\tnull\n1\t50\n");
+
+                execute("INSERT INTO rc VALUES (null)");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbv\nnull\t5\n1\t50\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbv\nnull\t5\n1\tnull\n1\t50\n");
+
+                execute("TRUNCATE TABLE rc");
+                execute("INSERT INTO rc VALUES (1)");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbv\n1\t50\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbv\n1\tnull\n1\t50\n");
+            }
+
+            // Master-only ON filter on RIGHT/FULL with NULL in mc: ma=(1, 99, 100) satisfies
+            // ma.v > 50, so mb=(null, 1) IS matched and must NOT emit (null, 1).
             for (boolean isFullFat : new boolean[]{false, true}) {
-                try (
-                        RecordCursorFactory rightFactory = compile(
-                                "SELECT ra.x ax, rb.v bv FROM ra RIGHT JOIN rb ON ra.v < rb.v JOIN rc ON ra.x = rc.x WHERE ra.k = rb.k ORDER BY 1, 2",
-                                isFullFat
-                        );
-                        RecordCursorFactory fullFactory = compile(
-                                "SELECT ra.x ax, rb.v bv FROM ra FULL JOIN rb ON ra.v < rb.v JOIN rc ON ra.x = rc.x WHERE ra.k = rb.k ORDER BY 1, 2",
-                                isFullFat
-                        );
-                        RecordCursorFactory masterOnlyRightFactory = compile(
-                                "SELECT ma.x ax, mb.v bv FROM ma RIGHT JOIN mb ON ma.v > 50 JOIN mc ON ma.x = mc.x WHERE ma.k = mb.k ORDER BY 1, 2",
-                                isFullFat
-                        );
-                        RecordCursorFactory masterOnlyFullFactory = compile(
-                                "SELECT ma.x ax, mb.v bv FROM ma FULL JOIN mb ON ma.v > 50 JOIN mc ON ma.x = mc.x WHERE ma.k = mb.k ORDER BY 1, 2",
-                                isFullFat
-                        )
-                ) {
-                    // Phase 1: rc has only x=1 (no NULL) -> Phase 3 pruned by masterNullRecord.
-                    // ra=(1, 1, 10) matches rb=(1, 50); ra=(null, 1, 100) matches nothing in rb
-                    // on 100 < {50, 5, 50} -> NULL-extended in FULL only.
-                    TestUtils.assertEquals("ax\tbv\n1\t50\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbv\n1\tnull\n1\t50\n", fetchAllWithToTop(fullFactory));
-
-                    // Phase 2: INSERT NULL into rc -> same compiled factories must NOT emit
-                    // spurious (null, 50) for rb=(null, 50) [matched by ra=(null, 99, 10)],
-                    // and MUST emit (null, 5) for truly unmatched rb=(null, 5).
-                    execute("INSERT INTO rc VALUES (null)");
-                    TestUtils.assertEquals("ax\tbv\nnull\t5\n1\t50\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbv\nnull\t5\n1\tnull\n1\t50\n", fetchAllWithToTop(fullFactory));
-
-                    // Phase 3: Remove NULL from rc -> same factories prune Phase 3 again.
-                    execute("TRUNCATE TABLE rc");
-                    execute("INSERT INTO rc VALUES (1)");
-                    TestUtils.assertEquals("ax\tbv\n1\t50\n", fetchAllWithToTop(rightFactory));
-                    TestUtils.assertEquals("ax\tbv\n1\tnull\n1\t50\n", fetchAllWithToTop(fullFactory));
-
-                    // Master-only ON filter on RIGHT/FULL with NULL in mc: ma=(1, 99, 100) satisfies
-                    // ma.v > 50, so mb=(null, 1) IS matched and must NOT emit (null, 1).
-                    TestUtils.assertEquals("ax\tbv\n", fetchAllWithToTop(masterOnlyRightFactory));
-                    TestUtils.assertEquals("ax\tbv\n", fetchAllWithToTop(masterOnlyFullFactory));
-                }
+                assertQuery(masterOnlyRightSql)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .returns("ax\tbv\n");
+                assertQuery(masterOnlyFullSql)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize(isFullFat)
+                        .returns("ax\tbv\n");
             }
         });
     }
@@ -1596,14 +1717,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     + "FROM long_sequence(60)");
 
             final String sql = "SELECT a.id, a.v, b.v FROM a_pp a LEFT JOIN b_300_nonull b ON a.v > b.v WHERE a.k = b.k ORDER BY 1, 3";
-            try (
-                    RecordCursorFactory lightFactory = compile(sql, false);
-                    RecordCursorFactory fullFatFactory = compile(sql, true)
-            ) {
-                assertPlanContains(lightFactory, "Hash Left Outer Join Light");
-                assertPlanContains(lightFactory, "impliedKey: true");
-                TestUtils.assertEquals(fetchAllWithToTop(fullFatFactory), fetchAllWithToTop(lightFactory));
-            }
+            final String expected = fetchFullFatOracle(sql);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true")
+                    .returns(expected);
 
             // Without ping-pong, 43 unmatched NULL rows x 300 frames + 17 non-NULL rows x 300 frames
             // causes ~18,000 evictions; with ping-pong, each turnaround evicts only ~44 frames.
@@ -1671,13 +1789,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     "SELECT a.id aid, b.id bid FROM sp_a a FULL JOIN sp_b b ON a.v = b.u + 2 WHERE a.k = b.k ORDER BY 1, 2",
             };
             for (String sql : paritySqls) {
-                try (
-                        RecordCursorFactory lightFactory = compile(sql, false);
-                        RecordCursorFactory fullFatFactory = compile(sql, true)
-                ) {
-                    assertPlanContains(lightFactory, "impliedKey: true");
-                    TestUtils.assertEquals(sql, fetchAllWithToTop(fullFatFactory), fetchAllWithToTop(lightFactory));
-                }
+                final String expected = fetchFullFatOracle(sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("impliedKey: true")
+                        .returns(expected);
             }
 
             // 2. Volatile ON predicate with 4 consecutive unmatched NULL master rows (rows 3 & 4 execute
@@ -1745,11 +1861,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 execute("INSERT INTO sp_a_pq SELECT (x % 10 = 0), CASE WHEN x % 10 = 0 THEN 100 ELSE -1 END FROM long_sequence(60)");
 
                 final String pqSql = "SELECT count(b.p1), count(b.p2), count() FROM sp_a_pq a LEFT JOIN sp_b_pq b ON a.v > b.v WHERE a.k = b.k";
-                try (
-                        RecordCursorFactory lightFactory = compile(pqSql, false);
-                        RecordCursorFactory fullFatFactory = compile(pqSql, true)
-                ) {
-                    TestUtils.assertEquals(fetchAllWithToTop(fullFatFactory), fetchAllWithToTop(lightFactory));
+                final String expected = fetchFullFatOracle(pqSql);
+                assertQuery(pqSql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                try (RecordCursorFactory lightFactory = compile(pqSql, false)) {
                     try (RecordCursor cursor = lightFactory.getCursor(sqlExecutionContext)) {
                         final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
                         collectFrameMemoryPools(cursor, pools);
@@ -3808,6 +3926,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
         }
     }
 
+    private static ObjList<MutationStep> mutationSteps(MutationStep... steps) {
+        final ObjList<MutationStep> list = new ObjList<>(steps.length);
+        for (MutationStep step : steps) {
+            list.add(step);
+        }
+        return list;
+    }
+
     private static String nullSentinel(String keyType) {
         return keyType.equals("SHORT") ? "0" : null;
     }
@@ -3858,26 +3984,6 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
         }
     }
 
-    private String fetchAll(RecordCursorFactory factory) throws SqlException {
-        final StringSink sink = new StringSink();
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            CursorPrinter.println(cursor, factory.getMetadata(), sink);
-        }
-        return sink.toString();
-    }
-
-    private String fetchAllWithToTop(RecordCursorFactory factory) throws SqlException {
-        final StringSink sink1 = new StringSink();
-        final StringSink sink2 = new StringSink();
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            CursorPrinter.println(cursor, factory.getMetadata(), sink1);
-            cursor.toTop();
-            CursorPrinter.println(cursor, factory.getMetadata(), sink2);
-        }
-        TestUtils.assertEquals("toTop() mismatch", sink1.toString(), sink2.toString());
-        return sink1.toString();
-    }
-
     private void executeWithoutQueryMemoryLimit(String sql) throws SqlException {
         final long savedLimit = configuration.getQueryMemoryLimitBytes();
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
@@ -3885,6 +3991,16 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute(sql);
         } finally {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
+        }
+    }
+
+    private String fetchFullFatOracle(String sql) throws SqlException {
+        try (RecordCursorFactory factory = compile(sql, true)) {
+            final StringSink sink = new StringSink();
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+            }
+            return sink.toString();
         }
     }
 

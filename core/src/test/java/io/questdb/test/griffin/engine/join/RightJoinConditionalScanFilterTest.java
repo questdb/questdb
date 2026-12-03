@@ -25,7 +25,6 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewInstance;
@@ -722,34 +721,28 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             final String emptySql = "SELECT count(*) FROM e0 RIGHT JOIN e2 ON e2.k = e0.k WHERE e0.ts >= $1";
             bindVariableService.clear();
             bindVariableService.setStr(0, "2024-01-05");
-            try (RecordCursorFactory factory = select(emptySql)) {
-                assertQuery(emptySql)
-                        .noLeakCheck()
-                        .assertsPlanContaining("Conditional Filter");
-                // Bind an invalid timestamp string on the empty tables
-                bindVariableService.setStr(0, "not-a-timestamp");
-                sink.clear();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    println(factory, cursor);
-                }
-                Assert.assertEquals("count\n0\n", sink.toString());
-            }
+            assertQuery(emptySql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter");
+            assertQuery(emptySql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("valid timestamp on empty tables", "count\n0\n", s -> s.setStr(0, "2024-01-05")),
+                            BindVarTuple.ok("invalid timestamp on empty tables", "count\n0\n", s -> s.setStr(0, "not-a-timestamp"))
+                    ));
 
             // Non-empty table with invalid timestamp bind still reports ImplicitCastException from the post-join filter.
             execute("INSERT INTO e2 VALUES (1)");
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "2024-01-05");
-            try (RecordCursorFactory factory = select(emptySql)) {
-                bindVariableService.setStr(0, "not-a-timestamp");
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    while (cursor.hasNext()) {
-                        // force evaluation
-                    }
-                    Assert.fail("Expected ImplicitCastException");
-                } catch (ImplicitCastException expected) {
-                    // expected from kept post-join filter
-                }
-            }
+            assertQuery(emptySql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("valid timestamp on non-empty table", "count\n0\n", s -> s.setStr(0, "2024-01-05")),
+                            BindVarTuple.fails("invalid timestamp on non-empty table", "inconvertible value", s -> s.setStr(0, "not-a-timestamp"))
+                    ));
 
             // LiveView table read in RIGHT JOIN with conditional filter
             execute("CREATE TABLE lv_base (c INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -1036,29 +1029,14 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     // Verify on a single compiled factory: non-null -> NULL -> non-null produces exact rows
                     // (proving read_parquet() was NOT mutated with an unconditional pushdown filter).
                     ParquetRowGroupFilter.resetRowGroupsSkipped();
-                    try (RecordCursorFactory factory = select(readPqSql)) {
-                        bindVariableService.setInt(0, 250);
-                        sink.clear();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            println(factory, cursor);
-                        }
-                        Assert.assertEquals("id\tk\n250\t0\n", sink.toString());
-
-                        bindVariableService.setInt(0, Numbers.INT_NULL);
-                        sink.clear();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            println(factory, cursor);
-                        }
-                        // x=450 has id=NULL, k=0 (matches pq_t2 k=0) PLUS unmatched pq_t2 k=9
-                        Assert.assertEquals("id\tk\nnull\t0\nnull\t9\n", sink.toString());
-
-                        bindVariableService.setInt(0, 1);
-                        sink.clear();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            println(factory, cursor);
-                        }
-                        Assert.assertEquals("id\tk\n1\t1\n", sink.toString());
-                    }
+                    assertQuery(readPqSql)
+                            .noLeakCheck()
+                            .assertBinds(cases(
+                                    BindVarTuple.ok("250", "id\tk\n250\t0\n", s -> s.setInt(0, 250)),
+                                    // x=450 has id=NULL, k=0 (matches pq_t2 k=0) PLUS unmatched pq_t2 k=9
+                                    BindVarTuple.ok("NULL", "id\tk\nnull\t0\nnull\t9\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                                    BindVarTuple.ok("1", "id\tk\n1\t1\n", s -> s.setInt(0, 1))
+                            ));
                 }
             } finally {
                 bindVariableService.clear();
@@ -1139,30 +1117,13 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             final String sql = "SELECT m.k, sum_v, r.k FROM ("
                     + "SELECT m.k, m.ts, sum(w.v) sum_v FROM m WINDOW JOIN w ON m.k = w.k RANGE BETWEEN 0 SECONDS PRECEDING AND 1 MINUTE FOLLOWING"
                     + ") m RIGHT JOIN r ON r.k = m.k WHERE m.ts >= $1 ORDER BY m.k, r.k";
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "2024-01-06");
-            try (RecordCursorFactory factory = select(sql)) {
-                bindVariableService.setStr(0, "2024-01-06");
-                sink.clear();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    println(factory, cursor);
-                }
-                Assert.assertEquals("k\tsum_v\tk1\n2\t20\t2\n", sink.toString());
-
-                bindVariableService.setStr(0, null);
-                sink.clear();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    println(factory, cursor);
-                }
-                Assert.assertEquals("k\tsum_v\tk1\nnull\tnull\t9\n", sink.toString());
-
-                bindVariableService.setStr(0, "2024-01-05");
-                sink.clear();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    println(factory, cursor);
-                }
-                Assert.assertEquals("k\tsum_v\tk1\n1\t10\t1\n2\t20\t2\n", sink.toString());
-            }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("2024-01-06", "k\tsum_v\tk1\n2\t20\t2\n", s -> s.setStr(0, "2024-01-06")),
+                            BindVarTuple.ok("NULL", "k\tsum_v\tk1\nnull\tnull\t9\n", s -> s.setStr(0, null)),
+                            BindVarTuple.ok("2024-01-05", "k\tsum_v\tk1\n1\t10\t1\n2\t20\t2\n", s -> s.setStr(0, "2024-01-05"))
+                    ));
         });
     }
 
@@ -1249,30 +1210,25 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     private void assertFactoryMatchesReference(RecordCursorFactory factory, String sql) throws Exception {
-        sink.clear();
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            println(factory, cursor);
-        }
-        final String actual = sink.toString();
-
-        // Also test cursor.toTop() reuse on the same execution
-        sink.clear();
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            while (cursor.hasNext()) {
-                // drain once
-            }
-            cursor.toTop();
-            println(factory, cursor);
-        }
-        Assert.assertEquals("toTop() mismatch for: " + sql, actual, sink.toString());
-
-        // Compare against LIMIT-fenced oracle (if first table matches)
         final String refSql = referenceSql(sql);
+        final String expected;
         if (!refSql.equals(sql)) {
             sink.clear();
             printSql(refSql);
-            Assert.assertEquals("Mismatch vs reference for: " + sql, sink.toString(), actual);
+            expected = sink.toString();
+        } else {
+            sink.clear();
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                println(factory, cursor);
+            }
+            expected = sink.toString();
         }
+        assertFactory(factory)
+                .withContext(sqlExecutionContext)
+                .inferRandomAccess()
+                .inferTimestamp()
+                .sizeMayVary()
+                .returns(expected);
     }
 
     private void assertMatchesReferenceForBinds(String sql, BindVariableTestSetter... binds) throws Exception {
