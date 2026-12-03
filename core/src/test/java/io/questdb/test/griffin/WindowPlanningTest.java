@@ -488,6 +488,137 @@ public class WindowPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSelectAliasesInWindowSpec() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            assertRowsOnly(
+                    "SELECT id,k kk,id%2 p,sum(id) OVER(PARTITION BY kk,p ORDER BY ts) s FROM lp_window ORDER BY id",
+                    """
+                            id	kk	p	s
+                            1	a	1	1.0
+                            2	b	0	2.0
+                            3	a	1	4.0
+                            4	a	0	4.0
+                            5	b	1	5.0
+                            """
+            );
+            assertRowsOnly(
+                    "SELECT id,-id n,row_number() OVER(ORDER BY n) rn FROM lp_window ORDER BY id",
+                    """
+                            id	n	rn
+                            1	-1	5
+                            2	-2	4
+                            3	-3	3
+                            4	-4	2
+                            5	-5	1
+                            """
+            );
+            assertRowsOnly(
+                    "SELECT id,row_number() OVER(ORDER BY ts) v,sum(id) OVER(PARTITION BY v) s FROM lp_window ORDER BY id",
+                    """
+                            id	v	s
+                            1	1	1.0
+                            2	2	7.0
+                            3	3	3.0
+                            4	4	4.0
+                            5	5	7.0
+                            """
+            );
+            assertRowsOnly(
+                    "SELECT id,rn,sum(v) OVER(PARTITION BY rn%2 ORDER BY rn) s FROM (SELECT id,v,row_number() OVER(ORDER BY ts) rn FROM lp_window) ORDER BY id",
+                    """
+                            id	rn	s
+                            1	1	1.0
+                            2	2	2.0
+                            3	3	1.0
+                            4	4	6.0
+                            5	5	3.0
+                            """
+            );
+        });
+    }
+
+    @Test
+    public void testWindowAliasInWindowSpecIsInvalidColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            assertInvalidColumnAfter(
+                    "SELECT id,row_number() OVER(ORDER BY ts) rn,sum(v) OVER(PARTITION BY rn ORDER BY ts) s FROM lp_window",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,row_number() OVER(ORDER BY ts) rn,sum(v) OVER w s FROM lp_window WINDOW w AS(PARTITION BY rn ORDER BY ts)",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,row_number() OVER(ORDER BY ts) rn,sum(v) OVER w s FROM lp_window WINDOW b AS(PARTITION BY rn),w AS(b ORDER BY ts)",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,row_number() OVER(ORDER BY ts)+1 rn,sum(v) OVER(PARTITION BY k,abs(rn)) s FROM lp_window",
+                    "k,abs(", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,rnd_int()+row_number() OVER(ORDER BY ts) rn,rn*2 r2,sum(v) OVER(PARTITION BY r2) s FROM lp_window",
+                    "PARTITION BY ", "r2"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,sum(v) OVER(PARTITION BY rn) s,row_number() OVER(ORDER BY ts) rn FROM lp_window",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,row_number() OVER(ORDER BY ts) rn,sum(lag(v) OVER(PARTITION BY rn ORDER BY ts)) OVER() s FROM lp_window",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,row_number() OVER(ORDER BY ts) rn FROM lp_window ORDER BY 1+sum(v) OVER(PARTITION BY rn)",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT * FROM (SELECT id,row_number() OVER(ORDER BY ts) rn,sum(v) OVER(PARTITION BY rn) s FROM lp_window)",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "WITH c AS (SELECT id,row_number() OVER(ORDER BY ts) rn,sum(v) OVER(PARTITION BY rn) s FROM lp_window) SELECT * FROM c",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,0 rn,0.0 s FROM lp_window UNION ALL SELECT id,row_number() OVER(ORDER BY ts) rn,sum(v) OVER(PARTITION BY rn) s FROM lp_window",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT a.id,row_number() OVER(ORDER BY a.ts) rn,sum(a.v) OVER(PARTITION BY rn) s FROM lp_window a JOIN lp_window b ON a.id=b.id",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "DECLARE @r := row_number() OVER(ORDER BY ts) SELECT id,@r rn,sum(v) OVER(PARTITION BY rn) s FROM lp_window",
+                    "PARTITION BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,row_number() OVER(ORDER BY ts) rn,sum(v) OVER(PARTITION BY k ORDER BY rn) s FROM lp_window",
+                    "k ORDER BY ", "rn"
+            );
+            assertInvalidColumnAfter(
+                    "SELECT id,row_number() OVER(ORDER BY ts) rn,sum(v) OVER w s FROM lp_window WINDOW w AS(ORDER BY ts,rn DESC)",
+                    "ts,", "rn"
+            );
+            final String quoted = "SELECT id,row_number() OVER(ORDER BY ts) RN,sum(v) OVER(PARTITION BY \"Rn\") s FROM lp_window";
+            assertExceptionNoLeakCheck(quoted, quoted.indexOf('"'), "Invalid column: Rn");
+            assertRowsOnly(
+                    "SELECT id,row_number() OVER(ORDER BY ts) rn,lag(rn) OVER(PARTITION BY k ORDER BY ts) l FROM lp_window ORDER BY id",
+                    """
+                            id	rn	l
+                            1	1	null
+                            2	2	null
+                            3	3	1
+                            4	4	3
+                            5	5	2
+                            """
+            );
+        });
+    }
+
+    @Test
     public void testNativeArgumentsAndPartitionFunctionsOutliveCompiler() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
@@ -556,6 +687,14 @@ public class WindowPlanningTest extends AbstractCairoTest {
                 Misc.free(retained);
             }
         });
+    }
+
+    // The name, which follows the one occurrence of before in sql, names no column sql can read there
+    private static void assertInvalidColumnAfter(String sql, String before, String name) throws Exception {
+        final int index = sql.indexOf(before);
+        Assert.assertTrue("'" + before + "' must occur once in: " + sql, index > -1 && index == sql.lastIndexOf(before));
+        Assert.assertTrue(sql.startsWith(name, index + before.length()));
+        assertExceptionNoLeakCheck(sql, index + before.length(), "Invalid column: " + name);
     }
 
     private void createRows() throws Exception {

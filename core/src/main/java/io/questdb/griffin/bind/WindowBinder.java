@@ -906,7 +906,7 @@ final class WindowBinder {
             return null;
         }
         if (expression.windowExpression != null) {
-            return rewriteWindowAliases(expression, model, source, -1, false, executionContext);
+            return rewriteWindowAliases(expression, model, source, -1, false, false, executionContext);
         }
         for (int i = 0, n = expression.operandCount(); i < n; i++) {
             expression.setOperandAt(i, rewriteOrderWindowAliases(expression.operandAt(i), model, source, executionContext));
@@ -917,10 +917,13 @@ final class WindowBinder {
     /**
      * Rewrites the names in an expression that name SELECT aliases to the columns that compute them. Within the
      * expression of SELECT column {@code columnIndex}, or of no SELECT column when -1, the column's own alias names
-     * no SELECT column: the name reads an outer column of a LATERAL body, and is otherwise invalid.
+     * no SELECT column: the name reads an outer column of a LATERAL body, and is otherwise invalid. Within a
+     * PARTITION BY, ORDER BY or ANCHOR item of a window, the alias of a column that holds a window function names
+     * no column either: no window function computes those items.
      */
     private ExpressionNode rewriteWindowAliases(ExpressionNode expression, QueryModel model, QueryModel source, int columnIndex,
-                                                boolean isWindowArgument, SqlExecutionContext executionContext) throws SqlException {
+                                                boolean isWindowArgument, boolean isWindowSpecItem, SqlExecutionContext executionContext)
+            throws SqlException {
         final BindScope scope = ctx.scope();
         if (expression == null) {
             return null;
@@ -960,12 +963,15 @@ final class WindowBinder {
                 if (id < 0) {
                     scope.windowAliasIds.setQuick(i, -2);
                     final ExpressionNode aliased = rewriteWindowAliases(copyWindowSyntax(column.getAst(), column.getAst()),
-                            model, source, i, true, executionContext);
+                            model, source, i, true, false, executionContext);
                     scope.windowAliasIds.setQuick(i, -1);
                     if (ctx.hasAggregate(aliased)) {
                         return aliased;
                     }
                     if (findWindowPosition(aliased) >= 0) {
+                        if (isWindowSpecItem) {
+                            throw SqlException.invalidColumn(expression.position, expression.token);
+                        }
                         scope.windowAliasCopies.add(aliased);
                         scope.windowAliasCopyColumns.add(i);
                         return aliased;
@@ -989,19 +995,20 @@ final class WindowBinder {
             final WindowExpression syntax = resolveWindowSyntax(expression.windowExpression, model, executionContext);
             expression.windowExpression = syntax;
             for (int i = 0, n = syntax.getPartitionBy().size(); i < n; i++) {
-                syntax.getPartitionBy().setQuick(i, rewriteWindowAliases(syntax.getPartitionBy().getQuick(i), model, source, columnIndex, true, executionContext));
+                syntax.getPartitionBy().setQuick(i, rewriteWindowAliases(syntax.getPartitionBy().getQuick(i), model, source, columnIndex, true, true, executionContext));
             }
             for (int i = 0, n = syntax.getOrderBy().size(); i < n; i++) {
-                syntax.getOrderBy().setQuick(i, rewriteWindowAliases(syntax.getOrderBy().getQuick(i), model, source, columnIndex, true, executionContext));
+                syntax.getOrderBy().setQuick(i, rewriteWindowAliases(syntax.getOrderBy().getQuick(i), model, source, columnIndex, true, true, executionContext));
             }
             if (syntax.getAnchorKind() == WindowExpression.ANCHOR_KIND_EXPRESSION) {
-                syntax.setAnchorExpression(rewriteWindowAliases(syntax.getAnchorExpression(), model, source, columnIndex, true, executionContext),
+                syntax.setAnchorExpression(rewriteWindowAliases(syntax.getAnchorExpression(), model, source, columnIndex, true, true, executionContext),
                         syntax.getAnchorPosition());
             }
             isWindowArgument = true;
         }
         for (int i = 0, n = expression.operandCount(); i < n; i++) {
-            expression.setOperandAt(i, rewriteWindowAliases(expression.operandAt(i), model, source, columnIndex, isWindowArgument, executionContext));
+            expression.setOperandAt(i, rewriteWindowAliases(expression.operandAt(i), model, source, columnIndex, isWindowArgument,
+                    isWindowSpecItem, executionContext));
         }
         return expression;
     }
@@ -1179,7 +1186,7 @@ final class WindowBinder {
                 ast.paramCount = 0;
             }
             final ExpressionNode expression = bindScope.windowAliasIds.getQuick(i) >= 0 ? ast
-                    : rewriteWindowAliases(ast, model, source, i, false, executionContext);
+                    : rewriteWindowAliases(ast, model, source, i, false, false, executionContext);
             bindScope.windowSelectIndexes.putIfAbsent(expression, i);
             bindScope.windowSelectExpressions.add(expression);
             collectWindowNodes(expression);

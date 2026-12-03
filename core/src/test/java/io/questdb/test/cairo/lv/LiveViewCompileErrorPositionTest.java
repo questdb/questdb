@@ -780,13 +780,17 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     @Test
     public void testAnchorOnASelectAliasReportsTheAlias() throws Exception {
         // An anchor naming a SELECT alias reads the value the alias names, as a PARTITION BY key does, and is
-        // refused by the type of that value. The alias of the window the anchor resets names no value of the
-        // window's input.
+        // refused by the type of that value. The alias of a window, the one the anchor resets or another, names
+        // no value of the window's input.
         assertMemoryLeak(() -> {
             createBase();
             final String own = PREFIX + "SELECT ts, sym, sum(x) OVER w a FROM base "
                     + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION a)";
             assertCreateRejected(own, SqlException.class, own.lastIndexOf(" a)") + 1, "Invalid column: a");
+            assertLiveViewCompileFlagReset();
+            final String other = PREFIX + "SELECT ts, sym, count() OVER (PARTITION BY sym ORDER BY ts ROWS 3 PRECEDING) b, sum(x) OVER w a "
+                    + "FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION b + 1)";
+            assertCreateRejected(other, SqlException.class, positionOf(other, "b + 1"), "Invalid column: b");
             assertLiveViewCompileFlagReset();
             final String text = PREFIX + "SELECT ts, sym AS s, sym::string AS t, sum(x) OVER w a FROM base "
                     + "WINDOW w AS (PARTITION BY s ORDER BY ts ANCHOR EXPRESSION t)";
@@ -798,16 +802,11 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
 
     @Test
     public void testWindowFunctionInTheAnchorIsRefusedAtTheWindowFunction() throws Exception {
-        // The anchor resets its window by a value of the window's input, which no window function computes, whether
-        // the anchor calls it or names the SELECT column that does.
+        // The anchor resets its window by a value of the window's input, which no window function computes.
         assertMemoryLeak(() -> {
             createBase();
             final String direct = anchored("ts::long + max(x) OVER ()");
             assertCreateRejected(direct, SqlException.class, positionOf(direct, "max"), "window function is not allowed in ANCHOR EXPRESSION");
-            assertLiveViewCompileFlagReset();
-            final String alias = PREFIX + "SELECT ts, sym, count() OVER (PARTITION BY sym ORDER BY ts ROWS 3 PRECEDING) b, sum(x) OVER w a "
-                    + "FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION b + 1)";
-            assertCreateRejected(alias, SqlException.class, positionOf(alias, "count"), "window function is not allowed in ANCHOR EXPRESSION");
             assertLiveViewCompileFlagReset();
             assertBaseTakesAnchoredView();
         });
