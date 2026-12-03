@@ -10823,6 +10823,124 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariableRangeUnmergedPrefixOverCap() throws SqlException {
+        // When preceding elements leave out.size() already >= mergeSize (unmerged count < threshold
+        // but total > maxIntervals), a following range whose first day joins the unmerged tail must
+        // merge and enforce the cap on day 1 instead of deferring coalescing across the whole range.
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2025-01-29T15:30:00.000000Z");
+        final CairoConfiguration thr8Max16 = intervalLimitConfiguration(8, 16);
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. Small limits (8, 16): 10 merged + 7 unmerged ending in 2025-01-27 (17 > 16), followed by
+        //    $yesterday..$tomorrow (2025-01-28..30) whose day 1 joins 2025-01-27.
+        final String staticOverCap = "[2025-01-20T[00..09]:00:00, 2025-01-25T[00..05]:00:00, 2025-01-27, $yesterday..$tomorrow]";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, staticOverCap, 0, staticOverCap.length(), 13, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(13, e.getPosition());
+        }
+
+        // 2. Compiled vs parsed parity + bounded work on a 10,000-day range: 15 static intervals
+        //    compile cleanly, then $today-6d and $today-2d bring total to 17 before $yesterday..$yesterday+10000d.
+        final String longOverCap = "[2025-01-20T[00..09]:00:00, 2025-01-25T[00..04]:00:00, $today - 6d, $today - 2d, $yesterday..$yesterday + 10000d]";
+        final long mergesBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, longOverCap, 0, longOverCap.length(), 17, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(17, e.getPosition());
+        }
+        final long parseMerges = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - mergesBefore;
+        Assert.assertTrue("expected day-1 failure with bounded merges, got " + parseMerges, parseMerges <= 32);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max16, longOverCap, 0, longOverCap.length(), 17)) {
+            out.clear();
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("Expected compiled interval limit error");
+            } catch (CairoException e) {
+                TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+                Assert.assertEquals(17, e.getPosition());
+            }
+        }
+
+        // 3. Later day bridging into an earlier merged interval (2025-01-30) must not mask the day-1
+        //    running-limit failure; parsed and compiled paths both fail on day 1.
+        final String bridgeLater = "[2025-01-20T[00..08]:00:00, 2025-01-30, 2025-01-25T[00..04]:00:00, $today - 6d, $today - 2d, $yesterday..$tomorrow]";
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, thr8Max16, bridgeLater, 0, bridgeLater.length(), 19, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+            Assert.assertEquals(19, e.getPosition());
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max16, bridgeLater, 0, bridgeLater.length(), 19)) {
+            out.clear();
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("Expected compiled interval limit error");
+            } catch (CairoException e) {
+                TestUtils.assertEquals("Date range expansion produces too many intervals (max 16)", e.getFlyweightMessage());
+                Assert.assertEquals(19, e.getPosition());
+            }
+        }
+
+        // 4. Overlapping unmerged prefix already >= mergeSize whose union fits <= maxIntervals:
+        //    merges cleanly on day 1 and matches the unmerged oracle and compiled path.
+        final String overlappingFits = "[2025-01-20T[00..09]:00:00, 2025-01-20T[00..05]:00:00, 2025-01-27, $yesterday..$tomorrow]";
+        final LongList oracle = new LongList();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, unmergedConfiguration, overlappingFits, 0, overlappingFits.length(), 0, oracle, sink, now);
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(driver, thr8Max16, overlappingFits, 0, overlappingFits.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(oracle, out);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, thr8Max16, overlappingFits, 0, overlappingFits.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(oracle, out);
+        }
+
+        // 5. Default limits (256, 1024): 800 merged + 225 unmerged ending in 2025-01-27 (1,025 > 1,024),
+        //    followed by a 10,000-day range whose day 1 joins 2025-01-27.
+        final StringBuilder sbDefault = new StringBuilder("[");
+        int count = 0;
+        for (LocalDate d = LocalDate.of(2020, 1, 1); count < 800; d = d.plusDays(2), count++) {
+            if (count > 0) {
+                sbDefault.append(',');
+            }
+            sbDefault.append(d);
+        }
+        for (LocalDate d = LocalDate.of(2026, 1, 1); count < 1_024; d = d.plusDays(2), count++) {
+            sbDefault.append(',').append(d);
+        }
+        sbDefault.append(",2025-01-27,$yesterday..$yesterday+10000d]");
+        final String defaultOverCap = sbDefault.toString();
+        final long defaultBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
+        try {
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, defaultOverCap, 0, defaultOverCap.length(), 23, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertEquals("Date range expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+            Assert.assertEquals(23, e.getPosition());
+        }
+        final long defaultMerges = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting() - defaultBefore;
+        Assert.assertTrue("expected day-1 failure at default cap, got " + defaultMerges, defaultMerges <= 1_100);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDateVariableRangeWithDayFilter() throws SqlException {
         // [$today..$today+10d]#workday - range then filter for workdays
         // From 2026-01-22 (Thu) to 2026-02-01 (Sun) = 11 days

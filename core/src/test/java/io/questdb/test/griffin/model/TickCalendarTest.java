@@ -1491,6 +1491,34 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testCompiledStaticDateOverflowParseRangeBatching() throws SqlException {
+        // Exercises parse-first compiled lists and bind-variable parses where a short date variable
+        // range stays below nextRangeMergeSize() or enters with unmerged intervals already over the
+        // limit, across both TIMESTAMP and TIMESTAMP_NS.
+        final CairoConfiguration smallLimits = calendarConfiguration(8, 16);
+        final String bracketError = "error: Bracket expansion produces too many intervals (max 16)";
+        final String rangeError = "error: Date range expansion produces too many intervals (max 16)";
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long now = driver.parseFloorLiteral("2025-01-29T15:30:00.000000Z");
+
+            // Element 1 ($yesterday..$tomorrow) leaves 3 unmerged intervals below nextRangeMergeSize()
+            // (12 < 17), so element 2's 7 zoned slots cross the merge threshold (10 >= 8) and trip
+            // the bracket limit before element 3 runs.
+            final String batchedRange = "[2025-01-27T[10..12]:[00,20,40]:00, $yesterday..$tomorrow, 2025-01-27T[14..20]:00:00, $yesterday..$tomorrow, 2025-01-29T[06..21]:[00,30]:00]@America/New_York#X24H;1h";
+            assertCompiledStaticDateFails(smallLimits, driver, batchedRange, now, true, bracketError);
+            Assert.assertEquals(batchedRange, bracketError, parseTickExpr(smallLimits, driver, batchedRange, now, IntervalUtils.TICK_CHECK_ALL));
+
+            // Preceding elements leave 10 merged + 7 unmerged intervals ending in 2025-01-27 (already
+            // over max 16); $yesterday..$tomorrow joins 2025-01-27 on day 1 and must merge and fail
+            // with Date range expansion instead of deferring coalescing over the cap.
+            final String overCapRange = "[2025-01-20T[00..09]:00:00, 2025-01-25T[00..05]:00:00, 2025-01-27, $yesterday..$tomorrow, 2025-01-29T[00..23]:00:00]#X24H;1h";
+            assertCompiledStaticDateFails(smallLimits, driver, overCapRange, now, true, rangeError);
+            Assert.assertEquals(overCapRange, rangeError, parseTickExpr(smallLimits, driver, overCapRange, now, IntervalUtils.TICK_CHECK_ALL));
+        }
+    }
+
+    @Test
     public void testCompiledStaticDateOverflowParseFuzz() throws SqlException {
         // Random lists whose fixed date alone has more own extents than the interval limit, which the
         // compiled form parses as their bind variable on each evaluation, see OverflowParseFuzzer: the
@@ -6115,8 +6143,33 @@ public class TickCalendarTest {
                     .I$();
         }
 
+        private static int findInterval(LongList list, int mergedCount, long targetLo) {
+            int low = 0;
+            int high = mergedCount - 1;
+            while (low < high) {
+                final int mid = (low + high + 1) >>> 1;
+                if (list.getQuick(2 * mid) <= targetLo) {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            return low;
+        }
+
         private static boolean isError(String result) {
             return result.startsWith("error: ");
+        }
+
+        private static boolean joinsInterval(LongList list, int targetInterval, int appendedInterval) {
+            final long targetLo = list.getQuick(2 * targetInterval);
+            final long targetHi = list.getQuick(2 * targetInterval + 1);
+            final long lo = list.getQuick(2 * appendedInterval);
+            return lo >= targetLo && (lo <= targetHi || lo == targetHi + 1);
+        }
+
+        private static int nextRangeMergeCount(int mergedCount, int threshold, int maxIntervals) {
+            return Math.min(mergedCount + Math.max(threshold, mergedCount), maxIntervals + 1);
         }
 
         /**
@@ -6183,8 +6236,10 @@ public class TickCalendarTest {
          * date counts a slot as one until a merge or the end of the date converts it to UTC, and its
          * outermost bracket merges once more after its last slot when its range holds the threshold or
          * more intervals. After each element other than a range of days, the list merges once it grew
-         * by the threshold since its last union. A range of days merges the list after each day once the
-         * list holds the threshold or more intervals, and a day converts at once.
+         * by the threshold since its last union. A range of days batches merges with the adaptive
+         * schedule ({@code min(merged + max(threshold, merged), maxIntervals + 1)}), coalesces
+         * contiguous days at {@code maxIntervals - 1} and {@code maxIntervals}, flushes any deferred
+         * coalesce at range exit, and converts each day at once.
          */
         private String runningLimitError(ZoneId zone, boolean isZoned, int threshold, int maxIntervals) {
             final String rangeError = "error: Date range expansion produces too many intervals (max " + maxIntervals + ") @100";
@@ -6195,19 +6250,62 @@ public class TickCalendarTest {
             for (int i = 0, n = elements.size(); i < n; i++) {
                 final Element element = elements.getQuick(i);
                 if (element.slots() == null) {
-                    for (LocalDate day = element.first(); !day.isAfter(element.last()); day = day.plusDays(1)) {
-                        addDay(day, zone, list);
-                        if (element.isRange() && list.size() / 2 >= threshold) {
-                            unionFrom(list, 0);
-                            listMergedLim = list.size() / 2;
-                            if (listMergedLim > maxIntervals) {
-                                return rangeError;
+                    if (element.isRange()) {
+                        int coalesceInterval = -1;
+                        boolean hasDeferredMerge = false;
+                        boolean hasDeferredFlush = false;
+                        for (LocalDate day = element.first(); !day.isAfter(element.last()); day = day.plusDays(1)) {
+                            final int beforeDay = list.size() / 2;
+                            addDay(day, zone, list);
+                            boolean isMergeDeferred = false;
+                            if (hasDeferredMerge) {
+                                if (joinsInterval(list, listMergedLim, beforeDay)) {
+                                    list.setQuick(2 * listMergedLim + 1, Math.max(list.getQuick(2 * listMergedLim + 1), list.getQuick(2 * beforeDay + 1)));
+                                    list.setPos(2 * beforeDay);
+                                    isMergeDeferred = true;
+                                } else {
+                                    hasDeferredMerge = false;
+                                }
+                            }
+                            if (!isMergeDeferred && list.size() / 2 > listMergedLim && list.size() / 2 >= threshold) {
+                                final int mergeCount = nextRangeMergeCount(listMergedLim, threshold, maxIntervals);
+                                if (list.size() / 2 >= mergeCount) {
+                                    if (listMergedLim > 0
+                                            && beforeDay > listMergedLim
+                                            && beforeDay < mergeCount
+                                            && joinsInterval(list, beforeDay - 1, beforeDay)) {
+                                        list.setQuick(2 * beforeDay - 1, Math.max(list.getQuick(2 * beforeDay - 1), list.getQuick(2 * beforeDay + 1)));
+                                        list.setPos(2 * beforeDay);
+                                        hasDeferredFlush = true;
+                                    } else if (mergeCount == listMergedLim + 1
+                                            && list.size() / 2 == listMergedLim + 1
+                                            && coalesceInterval >= 0
+                                            && joinsInterval(list, coalesceInterval, listMergedLim)) {
+                                        hasDeferredMerge = true;
+                                        hasDeferredFlush = true;
+                                    } else {
+                                        hasDeferredFlush = false;
+                                        final long lastLo = list.getQuick(list.size() - 2);
+                                        unionFrom(list, 0);
+                                        listMergedLim = list.size() / 2;
+                                        if (listMergedLim > maxIntervals) {
+                                            return rangeError;
+                                        }
+                                        final int nextMergeCount = nextRangeMergeCount(listMergedLim, threshold, maxIntervals);
+                                        coalesceInterval = nextMergeCount == listMergedLim + 1
+                                                ? findInterval(list, listMergedLim, lastLo)
+                                                : -1;
+                                    }
+                                }
                             }
                         }
-                    }
-                    if (element.isRange()) {
+                        if (hasDeferredFlush) {
+                            unionFrom(list, 0);
+                            listMergedLim = list.size() / 2;
+                        }
                         continue;
                     }
+                    addDay(element.first(), zone, list);
                 } else {
                     // the merge range of the fixed date: its own with a timezone, else the list's
                     final int rangeBase = isZoned ? list.size() / 2 : 0;

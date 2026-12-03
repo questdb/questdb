@@ -5162,6 +5162,7 @@ public final class IntervalUtils {
                     if (isDeferMergeAllowed
                             && mergedEnd > outSizeBeforeExpansion
                             && outSizeBeforeElement > mergedEnd
+                            && outSizeBeforeElement < mergeSize
                             && out.size() - outSizeBeforeElement == 2
                             && joinsInterval(out, outSizeBeforeElement - 2, outSizeBeforeElement)) {
                         out.setQuick(outSizeBeforeElement - 1, Math.max(out.getQuick(outSizeBeforeElement - 1), out.getQuick(outSizeBeforeElement + 1)));
