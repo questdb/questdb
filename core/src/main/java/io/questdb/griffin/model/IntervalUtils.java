@@ -2416,10 +2416,6 @@ public final class IntervalUtils {
         out.setPos(startIndex + clippedSize);
     }
 
-    private static boolean canSubtractOffset(long value, long offset) {
-        return offset >= 0 ? value >= Long.MIN_VALUE + offset : value <= Long.MAX_VALUE + offset;
-    }
-
     /**
      * Compiles a bare variable (possibly a range like "$today..$today+5bd") into irList, and
      * returns whether {@code timestampDriver} adds every offset unit in it.
@@ -3422,19 +3418,28 @@ public final class IntervalUtils {
                 // getLocalOffset() resolves a repeated local time to its first occurrence, and a
                 // skipped one to the offset from before the transition, which no instant has there
                 final long offset = tzRules.getLocalOffset(lo);
-                start = lo - offset;
-                if (tzRules.getOffset(start) != offset) {
-                    // getDstGapOffset() is the distance into the gap, so this is the transition
-                    start -= tzRules.getDstGapOffset(lo);
+                if (offset > 0 && lo < Long.MIN_VALUE + 1 + offset) {
+                    // Subtracting offset would hit Long.MIN_VALUE (Numbers.LONG_NULL) or underflow;
+                    // clamp to the earliest representable UTC instant, matching applyFixedOffsetToUtc().
+                    start = Long.MIN_VALUE + 1;
+                } else if (offset < 0 && lo > Long.MAX_VALUE + offset) {
+                    // Every instant with local time >= lo lies past Long.MAX_VALUE.
+                    return writeIndex;
                 } else {
-                    nextTransition = tzRules.getNextDST(start);
-                    assert nextTransition > start || nextTransition == Long.MAX_VALUE;
-                    slowOffset = offset;
-                    offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
-                    hasLoTransition = canSubtractOffset(lo, offset);
-                    if (offsetAfterNextTransition < offset && lo - offsetAfterNextTransition >= nextTransition) {
-                        loTransition = nextTransition;
-                        loRepeat = lo - offsetAfterNextTransition;
+                    start = lo - offset;
+                    if (tzRules.getOffset(start) != offset) {
+                        // getDstGapOffset() is the distance into the gap, so this is the transition
+                        start -= tzRules.getDstGapOffset(lo);
+                    } else {
+                        nextTransition = tzRules.getNextDST(start);
+                        assert nextTransition > start || nextTransition == Long.MAX_VALUE;
+                        slowOffset = offset;
+                        offsetAfterNextTransition = nextTransition != Long.MAX_VALUE ? tzRules.getOffset(nextTransition) : offset;
+                        hasLoTransition = true;
+                        if (offsetAfterNextTransition < offset && lo - offsetAfterNextTransition >= nextTransition) {
+                            loTransition = nextTransition;
+                            loRepeat = lo - offsetAfterNextTransition;
+                        }
                     }
                 }
             }
@@ -3450,7 +3455,7 @@ public final class IntervalUtils {
             if (hi >= safeLocalLo && hi < safeLocalHi) {
                 end = hi - cachedOffset;
             } else if (hasLoTransition
-                    && canSubtractOffset(hi, slowOffset)
+                    && (slowOffset >= 0 || hi <= Long.MAX_VALUE + slowOffset)
                     && (end = hi - slowOffset) < nextTransition) {
                 assert end >= start;
                 if (offsetAfterNextTransition < slowOffset && hi - offsetAfterNextTransition >= nextTransition) {
@@ -3462,18 +3467,27 @@ public final class IntervalUtils {
                 end = hi - runBuf[2];
             } else {
                 final long offset = tzRules.getLocalOffset(hi);
-                end = hi - offset;
-                if (tzRules.getOffset(end) != offset) {
-                    // right before the transition
-                    end -= tzRules.getDstGapOffset(hi) + 1;
+                if (offset > 0 && hi < Long.MIN_VALUE + 1 + offset) {
+                    // Every instant with local time <= hi lies at or below Long.MIN_VALUE.
+                    return writeIndex;
+                }
+                if (offset < 0 && hi > Long.MAX_VALUE + offset) {
+                    // Subtracting offset would overflow Long.MAX_VALUE; clamp to match applyFixedOffsetToUtc().
+                    end = Long.MAX_VALUE;
                 } else {
-                    final long hiNextTransition = tzRules.getNextDST(end);
-                    assert hiNextTransition > end || hiNextTransition == Long.MAX_VALUE;
-                    final long hiOffsetAfter = hiNextTransition != Long.MAX_VALUE ? tzRules.getOffset(hiNextTransition) : offset;
-                    if (hiOffsetAfter < offset && hi - hiOffsetAfter >= hiNextTransition) {
-                        hiFirst = end;
-                        hiTransition = hiNextTransition;
-                        end = hi - hiOffsetAfter;
+                    end = hi - offset;
+                    if (tzRules.getOffset(end) != offset) {
+                        // right before the transition
+                        end -= tzRules.getDstGapOffset(hi) + 1;
+                    } else {
+                        final long hiNextTransition = tzRules.getNextDST(end);
+                        assert hiNextTransition > end || hiNextTransition == Long.MAX_VALUE;
+                        final long hiOffsetAfter = hiNextTransition != Long.MAX_VALUE ? tzRules.getOffset(hiNextTransition) : offset;
+                        if (hiOffsetAfter < offset && hi - hiOffsetAfter >= hiNextTransition) {
+                            hiFirst = end;
+                            hiTransition = hiNextTransition;
+                            end = hi - hiOffsetAfter;
+                        }
                     }
                 }
             }

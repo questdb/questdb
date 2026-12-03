@@ -628,11 +628,13 @@ public class IntervalUtilsTest {
         assertLocalIntervalsToUtcMatchesUncached(newYork, intervals, 0);
 
         // Single interval where lo resolves with negative slowOffset (-5h) and hi overflows hi - slowOffset:
-        // canSubtractOffset(hi, slowOffset) is false, hi - (-5h) wraps negative so start > end drops it.
+        // the slowOffset reuse guard skips subtraction and the fallback clamps end to Long.MAX_VALUE.
         intervals.clear();
         intervals.add(jan15, Long.MAX_VALUE - 10);
         IntervalUtils.localIntervalsToUtc(newYork, intervals, 0);
-        Assert.assertEquals(0, intervals.size());
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(jan15 + 5 * hour, intervals.getQuick(0));
+        Assert.assertEquals(Long.MAX_VALUE, intervals.getQuick(1));
 
         // Single interval with lo-only fall-back hole: [2024-10-27 02:30, 04:00] in Europe/Berlin
         // splits into [00:30Z, 00:59:59.999999Z] and [01:30Z, 03:00Z].
@@ -1011,6 +1013,193 @@ public class IntervalUtilsTest {
         Assert.assertEquals(2, intervals.size());
         Assert.assertEquals(dec1Lo + 2 * Nanos.HOUR_NANOS, intervals.getQuick(0));
         Assert.assertEquals(dec1Hi + 2 * Nanos.HOUR_NANOS, intervals.getQuick(1));
+    }
+
+    @Test
+    public void testLocalIntervalsToUtcNamedZoneBoundaryClamping() throws NumericException {
+        // Non-fixed-offset named zones must clamp to [Long.MIN_VALUE + 1, Long.MAX_VALUE] and drop
+        // out-of-range intervals, matching applyFixedOffsetToUtc() and never emitting Long.MIN_VALUE
+        // (Numbers.LONG_NULL) or wrapping across signed 64-bit limits.
+        final long tokyoLmtSec = 9 * 3_600L + 18 * 60L + 59L; // +09:18:59 pre-1888 LMT
+        final TimeZoneRules tokyoNs = new TimeZoneRulesNanos(ZoneId.of("Asia/Tokyo").getRules());
+        final TimeZoneRules tokyoUs = new TimeZoneRulesMicros(ZoneId.of("Asia/Tokyo").getRules());
+        final TimeZoneRules nyNs = new TimeZoneRulesNanos(ZoneId.of("America/New_York").getRules());
+        final TimeZoneRules nyUs = new TimeZoneRulesMicros(ZoneId.of("America/New_York").getRules());
+        Assert.assertFalse(tokyoNs.hasFixedOffset());
+        Assert.assertFalse(nyNs.hasFixedOffset());
+
+        final LongList intervals = new LongList();
+        final LongList expected = new LongList();
+
+        // 1. Positive-offset named zone (Asia/Tokyo) at lower boundary in nanos and micros.
+        final long[][] posSpecs = {
+                {tokyoLmtSec * Nanos.SECOND_NANOS, Nanos.SECOND_NANOS, Nanos.HOUR_NANOS, Nanos.toNanos(2025, false, 1, 10, 9, 0)},
+                {tokyoLmtSec * Micros.SECOND_MICROS, Micros.SECOND_MICROS, Micros.HOUR_MICROS, MicrosTimestampDriver.floor("2025-01-10T09:00:00.000000Z")}
+        };
+        final TimeZoneRules[] posRules = {tokyoNs, tokyoUs};
+        for (int k = 0; k < posRules.length; k++) {
+            final TimeZoneRules rules = posRules[k];
+            final long offset = posSpecs[k][0];
+            final long sec = posSpecs[k][1];
+            final long hour = posSpecs[k][2];
+            final long day2025 = posSpecs[k][3];
+            final long minValidLocal = Long.MIN_VALUE + 1L + offset;
+            Assert.assertEquals(offset, rules.getLocalOffset(minValidLocal));
+
+            // Single-interval uncached: exact Long.MIN_VALUE + offset clamps start to Long.MIN_VALUE + 1.
+            intervals.clear();
+            intervals.add(Long.MIN_VALUE + offset, Long.MIN_VALUE + offset + 10L * sec - 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MIN_VALUE + 1L, Long.MIN_VALUE + 10L * sec - 1L);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Exact 1-tick point at Long.MIN_VALUE + offset drops (no valid UTC instant).
+            intervals.clear();
+            intervals.add(Long.MIN_VALUE + offset, Long.MIN_VALUE + offset);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            Assert.assertEquals(0, intervals.size());
+
+            // One tick inside minimum valid local converts without clamping.
+            intervals.clear();
+            intervals.add(minValidLocal, minValidLocal + 10L * sec - 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MIN_VALUE + 1L, Long.MIN_VALUE + 10L * sec);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Wholly below minValidLocal drops instead of underflowing to max year.
+            intervals.clear();
+            intervals.add(Long.MIN_VALUE + 100L * sec, Long.MIN_VALUE + 110L * sec - 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            Assert.assertEquals(0, intervals.size());
+
+            // Straddling minValidLocal clamps start to Long.MIN_VALUE + 1 instead of dropping.
+            intervals.clear();
+            intervals.add(Long.MIN_VALUE + 100L * sec, Long.MIN_VALUE + 10L * hour - 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MIN_VALUE + 1L, Long.MIN_VALUE + 10L * hour - 1L - offset);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Open-lower with hi wholly below minValidLocal drops.
+            intervals.clear();
+            intervals.add(Long.MIN_VALUE, Long.MIN_VALUE + offset);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            Assert.assertEquals(0, intervals.size());
+
+            // Open-lower with hi at or above minValidLocal preserves Long.MIN_VALUE sentinel.
+            intervals.clear();
+            intervals.add(Long.MIN_VALUE, minValidLocal + 10L * sec);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MIN_VALUE, Long.MIN_VALUE + 1L + 10L * sec);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Open-upper with lo clamped preserves Long.MAX_VALUE sentinel.
+            intervals.clear();
+            intervals.add(Long.MIN_VALUE + offset, Long.MAX_VALUE);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MIN_VALUE + 1L, Long.MAX_VALUE);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Multi-interval cached loop: warmed 2025 cache stays intact across dropped and clamped intervals.
+            intervals.clear();
+            intervals.add(day2025, day2025 + hour - 1L);
+            intervals.add(Long.MIN_VALUE + 100L * sec, Long.MIN_VALUE + 110L * sec - 1L); // dropped
+            intervals.add(Long.MIN_VALUE + offset, Long.MIN_VALUE + offset + 10L * sec - 1L); // clamped
+            intervals.add(day2025 + 2L * hour, day2025 + 3L * hour - 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(day2025 - 9L * hour, day2025 - 8L * hour - 1L);
+            expected.add(Long.MIN_VALUE + 1L, Long.MIN_VALUE + 10L * sec - 1L);
+            expected.add(day2025 - 7L * hour, day2025 - 6L * hour - 1L);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+        }
+
+        // 2. Negative-offset named zone (America/New_York) at upper boundary in nanos and micros.
+        final long nyOffsetNs = nyNs.getLocalOffset(Long.MAX_VALUE - Nanos.HOUR_NANOS);
+        final long nyOffsetUs = nyUs.getLocalOffset(Long.MAX_VALUE - Micros.HOUR_MICROS);
+        Assert.assertTrue(nyOffsetNs < 0);
+        Assert.assertTrue(nyOffsetUs < 0);
+        final long[][] negSpecs = {
+                {nyOffsetNs, Nanos.SECOND_NANOS, Nanos.HOUR_NANOS, Nanos.toNanos(2024, false, 1, 10, 9, 0)},
+                {nyOffsetUs, Micros.SECOND_MICROS, Micros.HOUR_MICROS, MicrosTimestampDriver.floor("2024-01-10T09:00:00.000000Z")}
+        };
+        final TimeZoneRules[] negRules = {nyNs, nyUs};
+        for (int k = 0; k < negRules.length; k++) {
+            final TimeZoneRules rules = negRules[k];
+            final long offset = negSpecs[k][0];
+            final long sec = negSpecs[k][1];
+            final long hour = negSpecs[k][2];
+            final long winter2024 = negSpecs[k][3];
+            final long maxValidLocal = Long.MAX_VALUE + offset;
+
+            // Exact maxValidLocal converts without clamping.
+            intervals.clear();
+            intervals.add(maxValidLocal - 10L * sec, maxValidLocal);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MAX_VALUE - 10L * sec, Long.MAX_VALUE);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Straddling maxValidLocal clamps end to Long.MAX_VALUE (also exercises hasLoTransition hi overflow check).
+            intervals.clear();
+            intervals.add(maxValidLocal - 10L * sec, maxValidLocal + 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MAX_VALUE - 10L * sec, Long.MAX_VALUE);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            intervals.clear();
+            intervals.add(Long.MAX_VALUE - 6L * hour, Long.MAX_VALUE - hour);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MAX_VALUE - 6L * hour - offset, Long.MAX_VALUE);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Wholly above maxValidLocal drops instead of overflowing into min year.
+            intervals.clear();
+            intervals.add(maxValidLocal + 1L, Long.MAX_VALUE - 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            Assert.assertEquals(0, intervals.size());
+
+            // Open-upper with lo wholly above maxValidLocal drops.
+            intervals.clear();
+            intervals.add(maxValidLocal + 1L, Long.MAX_VALUE);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            Assert.assertEquals(0, intervals.size());
+
+            // Open-upper with lo at or below maxValidLocal preserves Long.MAX_VALUE sentinel.
+            intervals.clear();
+            intervals.add(maxValidLocal - 10L * sec, Long.MAX_VALUE);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MAX_VALUE - 10L * sec, Long.MAX_VALUE);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Open-lower with hi clamped preserves Long.MIN_VALUE sentinel.
+            intervals.clear();
+            intervals.add(Long.MIN_VALUE, Long.MAX_VALUE - hour);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Multi-interval cached loop: warmed winter cache stays intact across dropped and clamped intervals.
+            intervals.clear();
+            intervals.add(winter2024, winter2024 + hour - 1L);
+            intervals.add(maxValidLocal + 1L, Long.MAX_VALUE - 1L); // dropped
+            intervals.add(Long.MAX_VALUE - 6L * hour, Long.MAX_VALUE - hour); // clamped
+            intervals.add(winter2024 + 2L * hour, winter2024 + 3L * hour - 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(winter2024 + 5L * hour, winter2024 + 6L * hour - 1L);
+            expected.add(Long.MAX_VALUE - 6L * hour - offset, Long.MAX_VALUE);
+            expected.add(winter2024 + 7L * hour, winter2024 + 8L * hour - 1L);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+        }
     }
 
     @Test

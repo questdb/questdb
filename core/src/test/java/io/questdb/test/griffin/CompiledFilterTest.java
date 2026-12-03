@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
 import io.questdb.jit.JitUtil;
@@ -45,6 +46,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.cairo.TestTickCalendarService;
@@ -3407,6 +3409,160 @@ public class CompiledFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNamedZoneTickBoundaryClampAcrossJitModes() throws Exception {
+        // Named-zone TICK UTC conversion must never emit Long.MIN_VALUE (Numbers.LONG_NULL) or wrap
+        // across signed 64-bit limits; JIT (vectorized and scalar) and Java filters must agree on
+        // dynamic, static, microsecond, DATE, bind-variable, and cached-plan evaluations.
+        assertMemoryLeak(() -> {
+            final long tokyoLmtSec = 9 * 3_600L + 18 * 60L + 59L; // +09:18:59 pre-1888 LMT
+            final long tokyoLmtNs = tokyoLmtSec * Nanos.SECOND_NANOS;
+            final long tokyoLmtUs = tokyoLmtSec * Micros.SECOND_MICROS;
+            final long nyEdtNs = -4L * Nanos.HOUR_NANOS; // America/New_York in April 2262 (EDT)
+            final long nyEstUs = -5L * Micros.HOUR_MICROS; // America/New_York in January 294247 (EST)
+
+            final long nowNsDirect = Long.MIN_VALUE + tokyoLmtNs;
+            final long nowNs2026 = nowNsDirect + 127_470L * Nanos.DAY_NANOS; // 2026-09-22T09:31:42.145224192Z
+            final long nowUsDirect = Long.MIN_VALUE + tokyoLmtUs;
+
+            // Synthetic rows positioned where unchecked 64-bit wraparound would wrongly land.
+            final long wrappedTo2262Ns = (Long.MIN_VALUE + 100L * Nanos.SECOND_NANOS) - tokyoLmtNs + 5L * Nanos.SECOND_NANOS;
+            final long wrappedTo1677Ns = (Long.MAX_VALUE - 100L * Nanos.SECOND_NANOS) - nyEdtNs + 5L * Nanos.SECOND_NANOS;
+            final long wrappedToMaxUs = (Long.MIN_VALUE + 100L * Micros.SECOND_MICROS) - tokyoLmtUs + 5L * Micros.SECOND_MICROS;
+            final long wrappedToMinUs = (Long.MAX_VALUE - 100L * Micros.SECOND_MICROS) - nyEstUs + 5L * Micros.SECOND_MICROS;
+
+            execute("CREATE TABLE t_ns (id INT, ts TIMESTAMP, ts2 TIMESTAMP_NS) TIMESTAMP(ts)");
+            execute("INSERT INTO t_ns VALUES " +
+                    "(1, '2026-01-01T00:00:01.000000Z', " + (Long.MIN_VALUE + 1L) + "L::TIMESTAMP_NS), " +
+                    "(2, '2026-01-01T00:00:02.000000Z', " + (Long.MIN_VALUE + 5L * Nanos.SECOND_NANOS) + "L::TIMESTAMP_NS), " +
+                    "(3, '2026-01-01T00:00:03.000000Z', " + (Long.MIN_VALUE + 10L * Nanos.SECOND_NANOS - 1L) + "L::TIMESTAMP_NS), " +
+                    "(4, '2026-01-01T00:00:04.000000Z', NULL::TIMESTAMP_NS), " +
+                    "(5, '2026-01-01T00:00:05.000000Z', " + (Long.MIN_VALUE + 10L * Nanos.SECOND_NANOS) + "L::TIMESTAMP_NS), " +
+                    "(6, '2026-01-01T00:00:06.000000Z', " + wrappedTo2262Ns + "L::TIMESTAMP_NS), " +
+                    "(7, '2026-01-01T00:00:07.000000Z', " + wrappedTo1677Ns + "L::TIMESTAMP_NS), " +
+                    "(8, '2026-01-01T00:00:08.000000Z', " + (Long.MAX_VALUE - Nanos.HOUR_NANOS) + "L::TIMESTAMP_NS), " +
+                    "(9, '2026-01-01T00:00:09.000000Z', " + Long.MAX_VALUE + "L::TIMESTAMP_NS)");
+
+            execute("CREATE TABLE t_us (id INT, ts TIMESTAMP, ts2 TIMESTAMP, d DATE) TIMESTAMP(ts)");
+            execute("INSERT INTO t_us VALUES " +
+                    "(1, '2026-01-01T00:00:01.000000Z', " + (Long.MIN_VALUE + 1L) + "L::TIMESTAMP, -9223372036854775L::DATE), " +
+                    "(2, '2026-01-01T00:00:02.000000Z', " + (Long.MIN_VALUE + 5L * Micros.SECOND_MICROS) + "L::TIMESTAMP, -9223372036849775L::DATE), " +
+                    "(3, '2026-01-01T00:00:03.000000Z', " + (Long.MIN_VALUE + 10L * Micros.SECOND_MICROS - 1L) + "L::TIMESTAMP, -9223372036844776L::DATE), " +
+                    "(4, '2026-01-01T00:00:04.000000Z', NULL::TIMESTAMP, NULL::DATE), " +
+                    "(5, '2026-01-01T00:00:05.000000Z', " + (Long.MIN_VALUE + 10L * Micros.SECOND_MICROS) + "L::TIMESTAMP, -9223372036844775L::DATE), " +
+                    "(6, '2026-01-01T00:00:06.000000Z', " + wrappedToMaxUs + "L::TIMESTAMP, 0L::DATE), " +
+                    "(7, '2026-01-01T00:00:07.000000Z', " + wrappedToMinUs + "L::TIMESTAMP, 0L::DATE), " +
+                    "(8, '2026-01-01T00:00:08.000000Z', " + (Long.MAX_VALUE - Micros.HOUR_MICROS) + "L::TIMESTAMP, 0L::DATE), " +
+                    "(9, '2026-01-01T00:00:09.000000Z', " + Long.MAX_VALUE + "L::TIMESTAMP, 0L::DATE)");
+
+            final int[] jitModes = {
+                    SqlJitMode.JIT_MODE_ENABLED,
+                    SqlJitMode.JIT_MODE_FORCE_SCALAR,
+                    SqlJitMode.JIT_MODE_DISABLED
+            };
+            final String expectedFirst3 = """
+                    id
+                    1
+                    2
+                    3
+                    """;
+            final String expectedNotInFirst3 = """
+                    id
+                    4
+                    5
+                    6
+                    7
+                    8
+                    9
+                    """;
+            final String expectedEmpty = "id\n";
+            final String expectedMax2 = """
+                    id
+                    8
+                    9
+                    """;
+
+            try (SqlExecutionContextImpl fixedCtx = new SqlExecutionContextImpl(engine, 1)) {
+                fixedCtx.with(securityContext, bindVariableService, null);
+
+                for (int mode : jitModes) {
+                    final boolean isJitExpected = mode != SqlJitMode.JIT_MODE_DISABLED;
+                    fixedCtx.setJitMode(mode);
+
+                    // 1. TIMESTAMP_NS dynamic direct at Long.MIN_VALUE + offset (IN, NOT IN, 1ns point).
+                    fixedCtx.setNowAndFixClock(nowNsDirect, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 NOT IN '$now@Asia/Tokyo;10s'", expectedNotInFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;1n'", expectedEmpty, isJitExpected);
+
+                    // 2. TIMESTAMP_NS dynamic from realistic 2026 clock via -127470d.
+                    fixedCtx.setNowAndFixClock(nowNs2026, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now-127470d@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+
+                    // 3. TIMESTAMP_NS static 1677-01-01T09:18:59 (IN, NOT IN, and bind variable parity).
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '1677-01-01T09:18:59@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 NOT IN '1677-01-01T09:18:59@Asia/Tokyo;10s'", expectedNotInFirst3, isJitExpected);
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "1677-01-01T09:18:59@Asia/Tokyo;10s");
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN $1", expectedFirst3, false);
+
+                    // 4. TIMESTAMP_NS underflow (drops instead of wrapping to 2262) and straddle (clamps start).
+                    fixedCtx.setNowAndFixClock(Long.MIN_VALUE + 100L * Nanos.SECOND_NANOS, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;10s'", expectedEmpty, isJitExpected);
+                    assertNamedZoneQuery(
+                            fixedCtx,
+                            "SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;10h'",
+                            """
+                                    id
+                                    1
+                                    2
+                                    3
+                                    5
+                                    """,
+                            isJitExpected
+                    );
+
+                    // 5. TIMESTAMP_NS negative-offset overflow (drops instead of wrapping to 1677) and straddle (clamps end).
+                    fixedCtx.setNowAndFixClock(Long.MAX_VALUE - 100L * Nanos.SECOND_NANOS, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@America/New_York;10s'", expectedEmpty, isJitExpected);
+                    fixedCtx.setNowAndFixClock(Long.MAX_VALUE - 6L * Nanos.HOUR_NANOS, ColumnType.TIMESTAMP_NANO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now@America/New_York;5h'", expectedMax2, isJitExpected);
+
+                    // 6. TIMESTAMP (micros) and DATE at lower and upper named-zone boundaries.
+                    fixedCtx.setNowAndFixClock(nowUsDirect, ColumnType.TIMESTAMP_MICRO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 IN '$now@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 NOT IN '$now@Asia/Tokyo;10s'", expectedNotInFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE d IN '$now@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+
+                    fixedCtx.setNowAndFixClock(Long.MIN_VALUE + 100L * Micros.SECOND_MICROS, ColumnType.TIMESTAMP_MICRO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 IN '$now@Asia/Tokyo;10s'", expectedEmpty, isJitExpected);
+
+                    fixedCtx.setNowAndFixClock(Long.MAX_VALUE - 100L * Micros.SECOND_MICROS, ColumnType.TIMESTAMP_MICRO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 IN '$now@America/New_York;10s'", expectedEmpty, isJitExpected);
+                    fixedCtx.setNowAndFixClock(Long.MAX_VALUE - 6L * Micros.HOUR_MICROS, ColumnType.TIMESTAMP_MICRO);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_us WHERE ts2 IN '$now@America/New_York;5h'", expectedMax2, isJitExpected);
+
+                    // 7. Regression guard: IN (NULL) and IN (NULL::STRING) must keep matching NULL rows.
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN (NULL)", "id\n4\n", isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN (NULL::STRING)", "id\n4\n", false);
+
+                    // 8. Cached factory re-evaluated across normal, exact-sentinel, and underflow clocks.
+                    fixedCtx.setNowAndFixClock(MicrosFormatUtils.parseTimestamp("2026-12-03T12:00:00.000000Z") * 1_000L, ColumnType.TIMESTAMP_NANO);
+                    try (RecordCursorFactory factory = select("SELECT id FROM t_ns WHERE ts2 IN '$now@Asia/Tokyo;10s'", fixedCtx)) {
+                        Assert.assertEquals(isJitExpected, factory.usesCompiledFilter());
+                        assertFactory(factory).withContext(fixedCtx).returns(expectedEmpty);
+                        fixedCtx.setNowAndFixClock(nowNsDirect, ColumnType.TIMESTAMP_NANO);
+                        assertFactory(factory).withContext(fixedCtx).returns(expectedFirst3);
+                        fixedCtx.setNowAndFixClock(Long.MIN_VALUE + 100L * Nanos.SECOND_NANOS, ColumnType.TIMESTAMP_NANO);
+                        assertFactory(factory).withContext(fixedCtx).returns(expectedEmpty);
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+            }
+        });
+    }
+
+    @Test
     public void testUuidBindFollowedByOtherBinds() throws Exception {
         // Reproduces the case where a UUID bind variable precedes other bind
         // variables in the same JIT-compiled filter. The bind-var memory layout
@@ -3501,6 +3657,18 @@ public class CompiledFilterTest extends AbstractCairoTest {
                     isLeanExpected,
                     jitFactory.getCompiledFilter().isLeanSelected(jitFactory.getBindVarMemory().getAddress(), jitFactory.getBindVarFunctions().size())
             );
+        }
+    }
+
+    private void assertNamedZoneQuery(
+            SqlExecutionContext ctx,
+            String sql,
+            String expected,
+            boolean isJitExpected
+    ) throws Exception {
+        assertQuery(sql).withContext(ctx).noLeakCheck().returns(expected);
+        try (RecordCursorFactory factory = select(sql, ctx)) {
+            Assert.assertEquals(sql, isJitExpected, factory.usesCompiledFilter());
         }
     }
 
