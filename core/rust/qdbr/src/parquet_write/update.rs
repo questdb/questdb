@@ -3038,19 +3038,26 @@ fn is_byte_array_chunk_ascii(
             SlicedPage::Dict(dict) => are_plain_byte_arrays_ascii(
                 decompress_sliced_dict(dict, &mut decompress_buffer)?.buffer,
             ),
-            SlicedPage::Data(data) => match data.encoding() {
-                Encoding::RleDictionary | Encoding::PlainDictionary => true,
-                encoding @ (Encoding::Plain | Encoding::DeltaLengthByteArray) => {
-                    let page = decompress_sliced_data(&data, &mut decompress_buffer)?;
-                    let (_, _, values) = crate::parquet_read::page::split_buffer(&page)?;
-                    if encoding == Encoding::Plain {
-                        are_plain_byte_arrays_ascii(values)
-                    } else {
-                        are_delta_length_byte_arrays_ascii(values)?
+            SlicedPage::Data(data) =>
+            {
+                #[allow(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "not a tag match: parquet2 Encoding; an encoding not named answers no"
+                )]
+                match data.encoding() {
+                    Encoding::RleDictionary | Encoding::PlainDictionary => true,
+                    encoding @ (Encoding::Plain | Encoding::DeltaLengthByteArray) => {
+                        let page = decompress_sliced_data(&data, &mut decompress_buffer)?;
+                        let (_, _, values) = crate::parquet_read::page::split_buffer(&page)?;
+                        if encoding == Encoding::Plain {
+                            are_plain_byte_arrays_ascii(values)
+                        } else {
+                            are_delta_length_byte_arrays_ascii(values)?
+                        }
                     }
+                    _ => false,
                 }
-                _ => false,
-            },
+            }
         };
         if !is_ascii {
             return Ok(false);

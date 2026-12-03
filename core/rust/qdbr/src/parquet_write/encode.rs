@@ -865,6 +865,10 @@ fn encode_varchar_dispatch(
     bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
     check_ascii: bool,
 ) -> ParquetResult<(Vec<Page>, bool)> {
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "not a tag match: parquet2 Encoding; the encodings not named are unsupported here"
+    )]
     let encode = match encoding {
         Encoding::Plain => plain::encode_varchar,
         Encoding::DeltaLengthByteArray => delta_length_array::encode_varchar,
