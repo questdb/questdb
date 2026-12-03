@@ -238,14 +238,12 @@ public class LiveViewProjectionRejectTest extends AbstractLiveViewTest {
         // walk's own and are asserted as they stand rather than reworded.
         assertMemoryLeak(() -> {
             createBase();
-            // A join is refused by the shape walk, but at the base-scan end rather than at
-            // the window: the tree reaches a join factory where the leaf scan belongs.
+            // A join and a subquery are refused by the parser's single-base-table rule.
             assertRejected(
                     "SELECT b.ts, b.sym, b.px - avg(b.px) OVER (PARTITION BY b.sym ORDER BY b.ts ROWS 10 PRECEDING) AS c "
                             + "FROM base b JOIN base b2 ON b.sym = b2.sym",
-                    "live view select must be a simple scan of a single WAL base table"
+                    "live view requires a single base table in FROM clause"
             );
-            // A subquery is refused by the parser's single-base-table rule.
             assertRejected(
                     "SELECT ts, sym, c FROM (SELECT ts, sym, px - avg(px) OVER (" + FRAME + ") AS c FROM base)",
                     "live view requires a single base table in FROM clause"

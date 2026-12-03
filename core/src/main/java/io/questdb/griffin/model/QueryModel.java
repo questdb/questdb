@@ -184,6 +184,9 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     private int setOperationType;
     private int showCreateDatabaseInclude = ShowCreateDatabaseRecordCursorFactory.INCLUDE_ALL;
     private int showKind = -1;
+    // The first token of what the model reads: a table, function, CTE or view name, a sub-query's '(', PIVOT, or the
+    // SELECT of a query without FROM.
+    private int sourcePosition;
     private boolean standaloneUnnest;
     // The tokens of a sub-query written in place in an expression, case-folded where QuestDB ignores case.
     private CharSequence subQueryTokens;
@@ -346,6 +349,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         explicitTimestamp = false;
         showCreateDatabaseInclude = ShowCreateDatabaseRecordCursorFactory.INCLUDE_ALL;
         showKind = -1;
+        sourcePosition = 0;
         sampleByOffset = ZERO_OFFSET;
         sampleByTo = null;
         sampleByFrom = null;
@@ -603,6 +607,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public int getShowKind() {
         return showKind;
+    }
+
+    public int getSourcePosition() {
+        return sourcePosition;
     }
 
     public ExpressionNode getSubsample() {
@@ -938,6 +946,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public void setShowKind(int showKind) {
         this.showKind = showKind;
+    }
+
+    public void setSourcePosition(int sourcePosition) {
+        this.sourcePosition = sourcePosition;
     }
 
     public void setStandaloneUnnest(boolean standaloneUnnest) {

@@ -2974,7 +2974,7 @@ public class SqlParser {
                         model.setPartitionBy(partitionBy);
                         tok = optTok(lexer);
                     } else if (isTimestampKeyword(tok)) {
-                        tok = tok(lexer, "timestamp column name expected");
+                        tok = tok(lexer, "timestamp column name");
                         CharSequence columnName = GenericLexer.immutableOf(unquote(tok));
                         if (!TableUtils.isValidColumnName(columnName, configuration.getMaxFileNameLength())) {
                             throw SqlException.$(lexer.getPosition(), "timestamp column name contains invalid characters");
@@ -2982,7 +2982,7 @@ public class SqlParser {
                         model.setTimestampColumnName(columnName);
                         tok = optTok(lexer);
                     } else if (isFormatKeyword(tok)) {
-                        tok = tok(lexer, "timestamp format expected");
+                        tok = tok(lexer, "timestamp format");
                         CharSequence format = GenericLexer.immutableOf(unquote(tok));
                         model.setTimestampFormat(format);
                         tok = optTok(lexer);
@@ -3000,7 +3000,7 @@ public class SqlParser {
                         }
                         tok = optTok(lexer);
                     } else if (isDelimiterKeyword(tok)) {
-                        tok = tok(lexer, "timestamp character expected");
+                        tok = tok(lexer, "delimiter character");
                         CharSequence delimiter = GenericLexer.immutableOf(unquote(tok));
                         if (delimiter == null || delimiter.length() != 1) {
                             throw SqlException.$(lexer.getPosition(), "delimiter is empty or contains more than 1 character");
@@ -3369,7 +3369,14 @@ public class SqlParser {
             lexer.unparseLast();
         }
         // The query starts at its first token, as it does where CREATE compiles the stored text on its own.
-        final QueryModel queryModel = parseDml(lexer, lexer.lastTokenPosition(), sqlParserCallback);
+        final QueryModel queryModel;
+        try {
+            // the ')' that closes the parentheses ends a SELECT without FROM
+            createViewMode = hasParens;
+            queryModel = parseDml(lexer, lexer.lastTokenPosition(), sqlParserCallback);
+        } finally {
+            createViewMode = false;
+        }
         if (hasParens) {
             expectTok(lexer, ")");
         }
@@ -3414,16 +3421,24 @@ public class SqlParser {
         builder.setSelectModel(queryModel);
 
         // extract base table name from query model
-        QueryModel from = queryModel.getNestedModel() != null ? queryModel.getNestedModel() : queryModel;
-        if (from.getTableName() == null) {
-            throw SqlException.$(selectStart, "live view requires a single base table in FROM clause");
+        final QueryModel from = queryModel.getNestedModel();
+        if (from == null) {
+            throw SqlException.$(queryModel.getModelPosition(), "live view requires a single base table in FROM clause");
+        }
+        if (from.getJoinModels().size() > 1) {
+            // a comma join has no keyword: the second source is what the view cannot read
+            final QueryModel join = from.getJoinModels().getQuick(1);
+            throw SqlException.$(join.isCommaJoin() ? join.getSourcePosition() : join.getJoinKeywordPosition(),
+                    "live view requires a single base table in FROM clause");
+        }
+        if (from.getTableNameExpr() == null || from.getTableNameExpr().type != ExpressionNode.LITERAL) {
+            throw SqlException.$(from.getSourcePosition(), "live view requires a single base table in FROM clause");
         }
         builder.setBaseTableName(Chars.toString(from.getTableName()));
         // Position of the base table name in the source SQL; engine-side
         // validation rules that reject based on the base table (DEDUP keys,
         // missing designated timestamp, live-on-live) point at this offset.
-        final ExpressionNode baseNameExpr = from.getTableNameExpr();
-        builder.setBaseTableNamePosition(baseNameExpr != null ? baseNameExpr.position : selectStart);
+        builder.setBaseTableNamePosition(from.getTableNameExpr().position);
 
         // Validate ANCHOR usage on each named window. Inline anchor expressions
         // attached to anonymous OVER (...) clauses inside SELECT columns are also
@@ -4605,7 +4620,7 @@ public class SqlParser {
         expectTok(lexer, tok, "index");
         int indexColumnPosition = lexer.lastTokenPosition();
 
-        if (isFieldTerm(tok = tok(lexer, ") | , expected")) || isParquetKeyword(tok)) {
+        if (isFieldTerm(tok = tok(lexer, ") | ,")) || isParquetKeyword(tok)) {
             model.setIndexType(configuration.getDefaultSymbolIndexType(), indexColumnPosition, configuration.getIndexValueBlockSize());
             return tok;
         }
@@ -4622,7 +4637,7 @@ public class SqlParser {
                 throw SqlException.position(typePosition).put("unknown index type: ").put(tok);
             }
             if (indexType == IndexType.POSTING) {
-                tok = tok(lexer, ") | , expected");
+                tok = tok(lexer, ") | ,");
                 if (SqlKeywords.isDeltaKeyword(tok)) {
                     indexType = IndexType.POSTING_DELTA;
                 } else if (SqlKeywords.isEfKeyword(tok)) {
@@ -4631,7 +4646,7 @@ public class SqlParser {
                     lexer.unparseLast();
                 }
             }
-            tok = tok(lexer, ") | , expected");
+            tok = tok(lexer, ") | ,");
             if (isFieldTerm(tok) || isParquetKeyword(tok)) {
                 model.setIndexType(indexType, indexColumnPosition, configuration.getIndexValueBlockSize());
                 return tok;
@@ -5288,14 +5303,14 @@ public class SqlParser {
         // restores the scope once this returns.
         withScope = model.getWithClauses();
 
-        tok = tok(lexer, "'select', 'with', 'declare' or table name expected");
+        tok = tok(lexer, "'select', 'with', 'declare' or table name");
 
         // [declare]
         // Over the client's variables, the statement's own block reads them as its earlier
         // declarations, and a declaration of the same name replaces one.
         if (isDeclareKeyword(tok)) {
             parseDeclare(lexer, model, sqlParserCallback, isTopLevel, false);
-            tok = tok(lexer, "'select', 'with', or table name expected");
+            tok = tok(lexer, "'select', 'with', or table name");
         }
 
         // Merge external declares with the query's own declares.
@@ -5311,7 +5326,7 @@ public class SqlParser {
         // [with]
         if (isWithKeyword(tok)) {
             parseWithClauses(lexer, model.getWithClauses(), sqlParserCallback, model.getDecls());
-            tok = tok(lexer, "'select' or table name expected");
+            tok = tok(lexer, "'select' or table name");
         } else if (topWithClauses != null) {
             model.getWithClauses().putAll(topWithClauses);
         }
@@ -5329,6 +5344,7 @@ public class SqlParser {
             if (tok == null || Chars.equals(tok, ';') || Chars.equals(tok, ')')) { // token can also be ';' on query boundary
                 QueryModel nestedModel = queryModelPool.next();
                 nestedModel.setModelPosition(modelPosition);
+                nestedModel.setSourcePosition(modelPosition);
                 ExpressionNode tableNameExpr = expressionNodePool.next().of(ExpressionNode.FUNCTION, "long_sequence", 0, lexer.lastTokenPosition());
                 tableNameExpr.paramCount = 1;
                 tableNameExpr.rhs = ONE;
@@ -5478,7 +5494,7 @@ public class SqlParser {
         fromModel.setModelPosition(modelPosition);
         updateQueryModel.setIsUpdate(true);
         fromModel.setIsUpdate(true);
-        tok = tok(lexer, "UPDATE, WITH or table name expected");
+        tok = tok(lexer, "UPDATE, WITH or table name");
 
         // [update]
         if (isUpdateKeyword(tok)) {
@@ -5604,6 +5620,7 @@ public class SqlParser {
 
     private QueryModel parseFromClause(GenericLexer lexer, QueryModel model, QueryModel masterModel, SqlParserCallback sqlParserCallback) throws SqlException {
         CharSequence tok = expectTableNameOrSubQuery(lexer);
+        model.setSourcePosition(lexer.lastTokenPosition());
 
         // copy decls down
         model.copyDeclsFrom(masterModel, false);
@@ -5801,6 +5818,7 @@ public class SqlParser {
                 pivotMode = true;
                 QueryModel pivotModel = queryModelPool.next();
                 pivotModel.setModelPosition(lexer.lastTokenPosition());
+                pivotModel.setSourcePosition(lexer.lastTokenPosition());
                 pivotModel.setNestedModel(model);
                 tok = parsePivot(lexer, pivotModel, sqlParserCallback);
                 model = pivotModel;
@@ -6667,6 +6685,7 @@ public class SqlParser {
         }
 
         tok = expectTableNameOrSubQuery(lexer);
+        final int sourcePosition = lexer.lastTokenPosition();
 
         // UNNEST in comma position: FROM t, UNNEST(...)
         if (isUnnestKeyword(tok) && joinType == QueryModel.JOIN_CROSS) {
@@ -6692,6 +6711,7 @@ public class SqlParser {
         joinModel.copyDeclsFrom(decls, false);
         joinModel.setJoinType(joinType);
         joinModel.setJoinKeywordPosition(errorPos);
+        joinModel.setSourcePosition(sourcePosition);
         joinModel.setIsCommaJoin(isCommaJoin);
 
         if (Chars.equals(tok, '(')) {
@@ -6942,6 +6962,7 @@ public class SqlParser {
             // This model represents the virtual table with offset/timestamp columns
             QueryModel syntheticOffsetModel = queryModelPool.next();
             syntheticOffsetModel.setJoinType(QueryModel.JOIN_CROSS);
+            syntheticOffsetModel.setJoinKeywordPosition(errorPos);
             syntheticOffsetModel.setAlias(aliasNode);
 
             // Move HorizonJoinContext to the synthetic model
@@ -7720,7 +7741,7 @@ public class SqlParser {
     }
 
     private void parseTableName(GenericLexer lexer, QueryModel model) throws SqlException {
-        CharSequence tok = tok(lexer, "expected a table name");
+        CharSequence tok = tok(lexer, "table name");
         tok = sansPublicSchema(tok, lexer);
         final int position = lexer.lastTokenPosition();
         final ExpressionNode tableNameExpr = nextQuotableLiteral(tok, position);
@@ -7972,9 +7993,9 @@ public class SqlParser {
         updateQueryModel.setTableNameExpr(tableNameExpr);
         fromModel.setTableNameExpr(tableNameExpr);
 
-        tok = tok(lexer, "AS, SET or table alias expected");
+        tok = tok(lexer, "AS, SET or table alias");
         if (isAsKeyword(tok)) {
-            tok = tok(lexer, "table alias expected");
+            tok = tok(lexer, "table alias");
             if (isSetKeyword(tok)) {
                 throw SqlException.$(lexer.lastTokenPosition(), "table alias expected");
             }
@@ -7986,7 +8007,7 @@ public class SqlParser {
             assertNameIsQuotedOrNotAKeyword(tok, lexer.lastTokenPosition());
             ExpressionNode tableAliasExpr = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.LITERAL, tableAlias, 0, 0);
             updateQueryModel.setAlias(tableAliasExpr);
-            tok = tok(lexer, "SET expected");
+            tok = tok(lexer, "SET");
         }
 
         if (!isSetKeyword(tok)) {
@@ -8133,7 +8154,7 @@ public class SqlParser {
                         ? parseQueryVariables(lexer, executionContext, sqlParserCallback)
                         : null;
         parseWithClauses(lexer, topLevelWithModel, sqlParserCallback, decls);
-        CharSequence tok = tok(lexer, "'select', 'update' or name expected");
+        CharSequence tok = tok(lexer, "'select', 'update' or name");
         if (isSelectKeyword(tok)) {
             return parseSelect(lexer, sqlParserCallback, decls);
         }
@@ -8319,6 +8340,7 @@ public class SqlParser {
     private QueryModel pivotParent(QueryModel pivot) {
         final QueryModel parent = queryModelPool.next();
         parent.setModelPosition(pivot.getModelPosition());
+        parent.setSourcePosition(pivot.getSourcePosition());
         parent.setNestedModel(pivot);
         return parent;
     }

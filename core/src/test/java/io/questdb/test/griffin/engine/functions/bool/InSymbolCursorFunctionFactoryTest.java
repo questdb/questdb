@@ -50,6 +50,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -572,6 +573,103 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSubqueryColumnOfAnotherTypeFailsAtTheColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, isym SYMBOL INDEX, sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE chars (c CHAR)");
+            // the sub-query, the token of its first column, and the type of that column
+            final String[][] subqueries = {
+                    {"SELECT 'A'", "'A'", "CHAR"},
+                    {"SELECT 'A' c UNION ALL SELECT 'B'", "'A'", "CHAR"},
+                    {"SELECT c FROM chars", "c FROM", "CHAR"},
+                    {"SELECT 1", "1", "INT"},
+                    {"SELECT x FROM long_sequence(1)", "x FROM", "LONG"},
+                    {"SELECT true", "true", "BOOLEAN"},
+                    {"SELECT px > 0 FROM t", "> 0", "BOOLEAN"},
+            };
+            final String[] queries = {
+                    "SELECT ts FROM t WHERE {col} IN ({sub})",
+                    "SELECT ts FROM t WHERE {col} NOT IN ({sub})",
+                    "SELECT ts FROM t WHERE px > 0 AND {col} IN ({sub})",
+                    "SELECT ts FROM t WHERE px > 0 OR {col} IN ({sub})",
+                    "SELECT ts FROM t WHERE {col} IN ({sub}) LATEST ON ts PARTITION BY {col}",
+                    "SELECT ts, {col} IN ({sub}) FROM t",
+            };
+            for (String col : new String[]{"isym", "sym"}) {
+                for (String query : queries) {
+                    for (String[] subquery : subqueries) {
+                        final String sql = query.replace("{col}", col).replace("{sub}", subquery[0]);
+                        assertFailsAt(sql, sql.indexOf(subquery[0]) + subquery[0].indexOf(subquery[1]),
+                                "supported column types are VARCHAR, SYMBOL and STRING, found: " + subquery[2]);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSubqueryOfNullsMatchesNullWithOrWithoutTheIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, isym SYMBOL INDEX, sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00Z', 'A', 'A', 1),
+                        ('2024-01-01T00:00:01Z', NULL, NULL, 2),
+                        ('2024-01-01T00:00:02Z', 'B', 'B', 3),
+                        ('2024-01-01T00:00:03Z', NULL, NULL, 4)
+                    """);
+            final String nulls = """
+                    ts
+                    2024-01-01T00:00:01.000000Z
+                    2024-01-01T00:00:03.000000Z
+                    """;
+            for (String sub : new String[]{"SELECT NULL", "SELECT NULL c UNION ALL SELECT NULL"}) {
+                for (String col : new String[]{"isym", "sym"}) {
+                    assertQuery("SELECT ts FROM t WHERE " + col + " IN (" + sub + ")")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .returns(nulls);
+                    assertQuery("SELECT ts FROM t WHERE px < 0 OR " + col + " IN (" + sub + ")")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .returns(nulls);
+                    assertQuery("SELECT ts FROM t WHERE " + col + " NOT IN (" + sub + ")")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts
+                                    2024-01-01T00:00:00.000000Z
+                                    2024-01-01T00:00:02.000000Z
+                                    """);
+                    assertQuery("SELECT ts, " + col + " IN (" + sub + ") m FROM t")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts\tm
+                                    2024-01-01T00:00:00.000000Z\tfalse
+                                    2024-01-01T00:00:01.000000Z\ttrue
+                                    2024-01-01T00:00:02.000000Z\tfalse
+                                    2024-01-01T00:00:03.000000Z\ttrue
+                                    """);
+                    assertQuery("SELECT ts FROM t WHERE " + col + " IN (" + sub + ") LATEST ON ts PARTITION BY " + col)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts
+                                    2024-01-01T00:00:03.000000Z
+                                    """);
+                }
+                assertQuery("SELECT ts FROM t WHERE isym IN (" + sub + ")")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(nulls);
+            }
+        });
+    }
+
+    @Test
     public void testUnsupportedColumnType() throws Exception {
         assertQuery("select * from x where b in (select 12, rnd_str('RXGZ', 'HYRX', null) a from long_sequence(10))")
                 .ddl("create table x as (" +
@@ -581,7 +679,17 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                         " timestamp_sequence(0, 100000000000) k" +
                         " from long_sequence(20)" +
                         ") timestamp(k) partition by DAY")
-                .fails(24, "supported column types are VARCHAR, SYMBOL and STRING, found: INT");
+                .fails(35, "supported column types are VARCHAR, SYMBOL and STRING, found: INT");
+    }
+
+    private static void assertFailsAt(String sql, int position, String message) throws Exception {
+        try {
+            select(sql).close();
+            Assert.fail(sql);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(sql, message, e.getFlyweightMessage());
+            Assert.assertEquals(sql, position, e.getPosition());
+        }
     }
 
     private void assertBindVariableInCursor(String sql, String expectedAbc, String expectedZzz, String expectedNull) throws Exception {

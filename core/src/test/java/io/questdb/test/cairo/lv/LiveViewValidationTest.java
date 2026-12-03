@@ -800,12 +800,17 @@ public class LiveViewValidationTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRejectNonDeterministicFunctionInTableFunctionArg() throws Exception {
+    public void testRejectTableFunctionBeforeItsArguments() throws Exception {
+        // the parser refuses a table function in FROM, joined or alone, before the compiler reads its arguments
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final String frame = "count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base CROSS JOIN ";
-            assertLiveViewCreateRejected("SELECT ts, x, generate_series, " + frame + "generate_series(now(), now(), 1)", "now");
-            assertLiveViewCreateRejected("SELECT ts, x, " + frame + "generate_series(now_ns(), now_ns(), 1)", "now_ns");
+            final String frame = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS SELECT ts, x, "
+                    + "count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM ";
+            final String joined = frame + "base CROSS JOIN generate_series(now(), now(), 1)";
+            assertExceptionNoLeakCheck(joined, joined.indexOf("CROSS"), "live view requires a single base table in FROM clause");
+            final String alone = frame + "generate_series(now_ns(), now_ns(), 1)";
+            assertExceptionNoLeakCheck(alone, alone.indexOf("generate_series"), "live view requires a single base table in FROM clause");
+            Assert.assertNull(engine.getTableTokenIfExists("lv"));
         });
     }
 

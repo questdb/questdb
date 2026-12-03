@@ -256,15 +256,13 @@ public class LiveViewWindowCallRulesTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testWindowOverARightJoinAnswersTheShapeRule() throws Exception {
-        // A RIGHT JOIN drops the designated timestamp, so the ORDER BY rule has none to ask for, and the plan shape
-        // check refuses the window, which needs a cache to order the rows of the join by c.px.
+    public void testWindowOverARightJoinAnswersTheSingleTableRule() throws Exception {
+        // The parser refuses the join before the window rules read the window it orders by c.px.
         assertMemoryLeak(() -> {
             createBase();
             assertRejected("SELECT b.ts, b.sym, sum(b.px) OVER w s FROM base b RIGHT JOIN base c ON (sym) "
                             + "WINDOW w AS (PARTITION BY b.sym ORDER BY c.px " + ROWS + ")",
-                    "sum(b.px)", "live view select may only use window functions that support incremental refresh; "
-                            + "this query requires caching or multi-pass evaluation");
+                    "RIGHT", "live view requires a single base table in FROM clause");
         });
     }
 

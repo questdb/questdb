@@ -40,6 +40,7 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
     private static final String CACHED = "live view select may only use window functions that support incremental refresh; "
             + "this query requires caching or multi-pass evaluation";
     private static final String FALSE_FILTER = "live view select cannot have a WHERE clause that is always false";
+    private static final String IN_TYPE = "supported column types are VARCHAR, SYMBOL and STRING, found: ";
     private static final String NAMED_ORDER = "live view named WINDOW must ORDER BY ts";
     private static final String PREFIX = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS ";
     private static final String RANKING = "() without an anchored WINDOW; it has no finite out-of-order influence boundary. "
@@ -47,7 +48,9 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
     private static final String READ = "sum(px) OVER w s FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ROWS 1 PRECEDING), ";
     private static final String SCAN = "live view select must be a simple scan of a single WAL base table; "
             + "joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet";
+    private static final String SELF_JOIN = "SELECT b.ts, b.sym, avg(b.px) OVER (PARTITION BY b.sym ORDER BY b.ts ROWS 2 PRECEDING) a FROM base b";
     private static final String SHAPE = "live view select must be a plain windowed scan of the base table; ";
+    private static final String SINGLE_TABLE = "live view requires a single base table in FROM clause";
     private static final String TS_FILTER = "live view select cannot filter on the designated timestamp yet";
     private static final String W = "avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS 2 PRECEDING)";
     // the SELECT, the token the reject points at, which occurs in the SELECT first where the reject points, and the
@@ -86,14 +89,47 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
             {"SELECT ts, sym, sum(px - " + W + ") a FROM base", "SELECT", SHAPE + "GROUP BY over a window function is not supported yet"},
             {"SELECT DISTINCT ts, sym, " + W + " a FROM base", "SELECT", SHAPE + "DISTINCT over a window function is not supported yet"},
             {"SELECT ts, px FROM base SUBSAMPLE lttb(px, 100)", "lttb", SHAPE + "this query shape is not supported yet"},
-            {"SELECT b.ts, b.sym, avg(b.px) OVER (PARTITION BY b.sym ORDER BY b.ts ROWS 2 PRECEDING) a FROM base b JOIN base c ON (sym)",
-                    "SELECT", SCAN},
+            // the FROM clause reads one base table: a comma join at the second source, any other join at its keyword
+            {SELF_JOIN + ", base c", "base c", SINGLE_TABLE},
+            {SELF_JOIN + ", (SELECT ts FROM base) c", "(SELECT ts FROM", SINGLE_TABLE},
+            {SELF_JOIN + ", UNNEST(ARRAY[1.0, 2.0]) u", "UNNEST", SINGLE_TABLE},
+            {SELF_JOIN + " JOIN base c ON (sym)", "JOIN", SINGLE_TABLE},
+            {SELF_JOIN + " INNER JOIN base c ON (sym)", "INNER", SINGLE_TABLE},
+            {SELF_JOIN + " LEFT JOIN base c ON (sym)", "LEFT", SINGLE_TABLE},
+            {SELF_JOIN + " LEFT OUTER JOIN base c ON (sym)", "LEFT", SINGLE_TABLE},
+            {SELF_JOIN + " RIGHT JOIN base c ON (sym)", "RIGHT", SINGLE_TABLE},
+            {SELF_JOIN + " RIGHT OUTER JOIN base c ON (sym)", "RIGHT", SINGLE_TABLE},
+            {SELF_JOIN + " FULL JOIN base c ON (sym)", "FULL", SINGLE_TABLE},
+            {SELF_JOIN + " FULL OUTER JOIN base c ON (sym)", "FULL", SINGLE_TABLE},
+            {SELF_JOIN + " CROSS JOIN base c", "CROSS", SINGLE_TABLE},
+            {SELF_JOIN + " ASOF JOIN base c ON (sym)", "ASOF", SINGLE_TABLE},
+            {SELF_JOIN + " LT JOIN base c ON (sym)", "LT", SINGLE_TABLE},
+            {SELF_JOIN + " SPLICE JOIN base c ON (sym)", "SPLICE", SINGLE_TABLE},
+            {SELF_JOIN + " WINDOW JOIN base c ON (sym) RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING", "WINDOW", SINGLE_TABLE},
+            {SELF_JOIN + " HORIZON JOIN base c ON (sym) LIST (0s) AS h", "HORIZON", SINGLE_TABLE},
+            {SELF_JOIN + " CROSS JOIN LATERAL (SELECT px FROM base WHERE sym = b.sym) l", "CROSS", SINGLE_TABLE},
+            {SELF_JOIN + " JOIN base c ON (sym) JOIN base d ON (sym)", "JOIN", SINGLE_TABLE},
+            {"SELECT ts, sym, " + W + " a FROM (base JOIN base c ON (sym))", "JOIN", SINGLE_TABLE},
+            // a source other than a base table, at its first token
+            {"SELECT ts, sym, " + W + " a FROM (SELECT ts, sym, px FROM base)", "(SELECT ts, sym, px", SINGLE_TABLE},
+            {"SELECT ts, sym, " + W + " a FROM (SELECT ts, sym, px FROM base) s", "(SELECT ts, sym, px", SINGLE_TABLE},
+            {"WITH CTE AS (SELECT ts, sym, px FROM base) SELECT ts, sym, " + W + " a FROM cte", "cte", SINGLE_TABLE},
+            {"SELECT ts, sym, " + W + " a FROM vw", "vw", SINGLE_TABLE},
+            {"SELECT ts, sym, " + W + " a FROM long_sequence(10)", "long_sequence", SINGLE_TABLE},
+            {"SELECT ts, sym, " + W + " a FROM UNNEST(ARRAY[1.0]) u", "UNNEST", SINGLE_TABLE},
+            {"SELECT ts, sym, " + W + " a FROM base PIVOT (sum(px) FOR sym IN ('A'))", "PIVOT", SINGLE_TABLE},
+            {"SELECT ts, sym, " + W + " a FROM base PIVOT (sum(px) FOR sym IN ('A')) GROUP BY ts", "PIVOT", SINGLE_TABLE},
+            {"SELECT now() ts, avg(1.0) OVER (ORDER BY ts ROWS 2 PRECEDING) a", "SELECT", SINGLE_TABLE},
+            {"SHOW TABLES", "SHOW", SINGLE_TABLE},
             {"SELECT ts, sym, " + W + " a FROM base LATEST ON ts PARTITION BY sym", "SELECT", SCAN},
             {"SELECT ts, sym, " + W + " a FROM base WHERE ts > '2024-01-01'", "> '2024", TS_FILTER},
             // timestamp intervals that contradict each other leave no scan, where the WHERE root is
             {"SELECT ts, sym, " + W + " a FROM base WHERE ts = '2024-01-01' AND ts = '2025-01-01'", "AND", TS_FILTER},
             {"SELECT ts, sym, " + W + " a FROM base WHERE ts IN '2024' AND px > 0 AND ts IN '2025'", "AND ts IN '2025'", TS_FILTER},
             {"SELECT ts, sym, " + W + " a FROM base WHERE px > 0 AND false", "false", FALSE_FILTER},
+            // the sub-query of a SYMBOL IN, indexed or not, yields no text
+            {"SELECT ts, sym, " + W + " a FROM base WHERE isym IN (SELECT 'A')", "'A'", IN_TYPE + "CHAR"},
+            {"SELECT ts, sym, " + W + " a FROM base WHERE sym NOT IN (SELECT 1)", "1)", IN_TYPE + "INT"},
             {"SELECT ts, sym, " + W + " a FROM base WHERE px <> px", "<>", FALSE_FILTER},
             {"SELECT ts, sym, sum(px) OVER (PARTITION BY sym order by ts desc ROWS 2 PRECEDING) s FROM base ORDER BY ts DESC", "ORDER BY ts DESC",
                     "live view select cannot ORDER BY the designated timestamp in descending order"},
@@ -132,10 +168,23 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             createBase();
             final String create = PREFIX + "(";
-            // the parser appends " expected" to the list of the tokens it expects, which already ends in it
-            final String message = "'select', 'with', 'declare' or table name expected" + " expected";
+            final String message = "'select', 'with', 'declare' or table name expected";
             assertRejectedAt(create, create.length(), message);
             assertRejectedAt("EXPLAIN " + create, "EXPLAIN ".length() + create.length(), message);
+        });
+    }
+
+    @Test
+    public void testExplainRejectsAStrayParenthesisAfterTheSelect() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            // the first ')' closes the parentheses, and the SELECT inside them reads no table
+            final String closedEarly = PREFIX + "(SELECT ts, sym, " + W + " a) FROM base)";
+            assertRejectedAt(closedEarly, closedEarly.indexOf("SELECT"), SINGLE_TABLE);
+            assertRejectedAt("EXPLAIN " + closedEarly, "EXPLAIN ".length() + closedEarly.indexOf("SELECT"), SINGLE_TABLE);
+            final String closedTwice = PREFIX + "(SELECT ts, sym, " + W + " a FROM base))";
+            assertRejectedAt(closedTwice, closedTwice.length() - 1, "unexpected token [)]");
+            assertRejectedAt("EXPLAIN " + closedTwice, "EXPLAIN ".length() + closedTwice.length() - 1, "unexpected token [)]");
         });
     }
 
@@ -173,6 +222,7 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
     }
 
     private void createBase() throws SqlException {
-        execute("CREATE TABLE base (ts TIMESTAMP, ts2 TIMESTAMP, sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE base (ts TIMESTAMP, ts2 TIMESTAMP, sym SYMBOL, px DOUBLE, isym SYMBOL INDEX) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE VIEW vw AS (SELECT ts, sym, px FROM base)");
     }
 }
