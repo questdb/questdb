@@ -12416,6 +12416,8 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     {"UPDATE x", "", "AS, SET or table alias expected"},
                     {"UPDATE x AS", "", "table alias expected"},
                     {"UPDATE x a", "", "SET expected"},
+                    {"UPDATE x AS ", "SET a = 1", "table alias expected"},
+                    {"UPDATE x a ", "WHERE a = 1", "SET expected"},
                     {"SHOW CREATE TABLE", "", "table name expected"},
                     {"CREATE TABLE y (s SYMBOL INDEX", "", ") | , expected"},
                     {"CREATE TABLE y (s SYMBOL INDEX TYPE POSTING", "", ") | , expected"},
