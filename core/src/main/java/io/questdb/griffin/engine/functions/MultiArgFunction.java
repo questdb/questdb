@@ -152,9 +152,10 @@ public interface MultiArgFunction extends Function {
     @Override
     default boolean isRuntimeConstant() {
         // never both constant and runtime constant, see Function#isRuntimeConstant()
+        // walk right-to-left so left-deep chains short-circuit before visiting the left subtree
         final ObjList<Function> args = args();
         boolean hasRuntimeConstant = false;
-        for (int i = 0, n = args.size(); i < n; i++) {
+        for (int i = args.size() - 1; i >= 0; i--) {
             final Function function = args.getQuick(i);
             if (function.isRuntimeConstant()) {
                 hasRuntimeConstant = true;
