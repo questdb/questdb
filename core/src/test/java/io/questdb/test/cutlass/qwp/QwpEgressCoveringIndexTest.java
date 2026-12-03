@@ -24,10 +24,13 @@
 
 package io.questdb.test.cutlass.qwp;
 
+import io.questdb.PropertyKey;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.cutlass.qwp.server.egress.QwpEgressMetrics;
+import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
 import io.questdb.std.Chars;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.TestServerMain;
@@ -103,6 +106,85 @@ public class QwpEgressCoveringIndexTest extends AbstractQwpBootstrapTest {
             try (final TestServerMain serverMain = startFragmented()) {
                 createAndFill(serverMain, false);
                 assertAllPaths(serverMain);
+            }
+        });
+    }
+
+    @Test
+    public void testSmallDecimalsMatchRowPath() throws Exception {
+        // DECIMAL8/16/32 travel as DECIMAL64 on the wire. The record blocks of a filter and of a
+        // single-key covering scan hold them at 1, 2 and 4 bytes per value, so the block fill must
+        // widen them per row, as the row fill does, rather than read 8 bytes per value.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startFragmented(
+                    PropertyKey.SHARED_QUERY_WORKER_COUNT.getEnvVarName(), "2",
+                    "QDB_METRICS_ENABLED", "true"
+            )) {
+                serverMain.execute("""
+                        CREATE TABLE t (
+                            ts TIMESTAMP, sym SYMBOL, x LONG, d2 DECIMAL(2, 1), d4 DECIMAL(4, 2), d9 DECIMAL(9, 3)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                        """);
+                // whole values, a second apart, NULLs at different rows per column
+                serverMain.execute("""
+                        INSERT INTO t SELECT
+                            (x * 1_000_000)::TIMESTAMP, 'k', x,
+                            CASE WHEN x % 7 = 0 THEN NULL ELSE ((x % 19) - 9)::DECIMAL(2, 1) END,
+                            CASE WHEN x % 11 = 0 THEN NULL ELSE ((x % 199) - 99)::DECIMAL(4, 2) END,
+                            CASE WHEN x % 13 = 0 THEN NULL ELSE ((x * 7_919) % 1_999_999 - 999_999)::DECIMAL(9, 3) END
+                        FROM long_sequence(2_000)
+                        """);
+                // the boundary rows, between rows 1,000 and 1,001, so that they sit inside a block:
+                // largest, smallest, one step inside each, a negative value, zero and NULL
+                serverMain.execute("""
+                        INSERT INTO t VALUES
+                            (1_000_000_001::TIMESTAMP, 'k', 10_001, 9.9m, 99.99m, 999999.999m),
+                            (1_000_000_002::TIMESTAMP, 'k', 10_002, -9.9m, -99.99m, -999999.999m),
+                            (1_000_000_003::TIMESTAMP, 'k', 10_003, 9.8m, 99.98m, 999999.998m),
+                            (1_000_000_004::TIMESTAMP, 'k', 10_004, -9.8m, -99.98m, -999999.998m),
+                            (1_000_000_005::TIMESTAMP, 'k', 10_005, -1.5m, -12.34m, -123456.789m),
+                            (1_000_000_006::TIMESTAMP, 'k', 10_006, 0m, 0m, 0m),
+                            (1_000_000_007::TIMESTAMP, 'k', 10_007, NULL, NULL, NULL)
+                        """);
+                serverMain.execute("ALTER TABLE t ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (d2, d4, d9)");
+
+                // the unscaled values the client receives, in timestamp order
+                final StringSink filterExpected = new StringSink();
+                final StringSink coveringExpected = new StringSink();
+                final long[][] boundaryRows = {
+                        {99, 9_999, 999_999_999},
+                        {-99, -9_999, -999_999_999},
+                        {98, 9_998, 999_999_998},
+                        {-98, -9_998, -999_999_998},
+                        {-15, -1_234, -123_456_789},
+                        {0, 0, 0},
+                        null
+                };
+                for (long x = 1; x <= 2_000; x++) {
+                    final String values = '|' + (x % 7 == 0 ? "null" : Long.toString(((x % 19) - 9) * 10))
+                            + '|' + (x % 11 == 0 ? "null" : Long.toString(((x % 199) - 99) * 100))
+                            + '|' + (x % 13 == 0 ? "null" : Long.toString(((x * 7_919) % 1_999_999 - 999_999) * 1_000))
+                            + '\n';
+                    filterExpected.put(x).put(values);
+                    coveringExpected.put(x * 1_000_000).put(values);
+                    if (x == 1_000) {
+                        for (int b = 0; b < boundaryRows.length; b++) {
+                            final long[] row = boundaryRows[b];
+                            final String boundaryValues = row == null
+                                    ? "|null|null|null\n"
+                                    : "|" + row[0] + '|' + row[1] + '|' + row[2] + '\n';
+                            filterExpected.put(10_001 + b).put(boundaryValues);
+                            coveringExpected.put(1_000_000_001L + b).put(boundaryValues);
+                        }
+                    }
+                }
+
+                final String coveringSql = "SELECT /*+ use_index */ ts, d2, d4, d9 FROM t WHERE sym = 'k'";
+                assertPlanContains(serverMain, coveringSql, "CoveringIndex");
+                assertSmallDecimalsMatchRowPath(serverMain, coveringSql, coveringExpected.toString());
+                final String filterSql = "SELECT x, d2, d4, d9 FROM t WHERE x > 0";
+                assertPlanContains(serverMain, filterSql, "Filter workers");
+                assertSmallDecimalsMatchRowPath(serverMain, filterSql, filterExpected.toString());
             }
         });
     }
@@ -186,6 +268,22 @@ public class QwpEgressCoveringIndexTest extends AbstractQwpBootstrapTest {
         final StringSink sink = new StringSink();
         TestUtils.printSql(serverMain.getEngine(), serverMain.getSqlExecutionContext(), "explain " + query, sink);
         Assert.assertTrue("plan must contain [" + fragment + "]: " + sink, Chars.contains(sink, fragment));
+    }
+
+    private static void assertSmallDecimalsMatchRowPath(TestServerMain serverMain, String sql, String expected) {
+        final QwpEgressMetrics metrics = serverMain.getEngine().getMetrics().qwpEgressMetrics();
+        final String rowFill;
+        try {
+            QwpEgressUpgradeProcessor.DEBUG_DISABLE_BLOCK_FILL = true;
+            rowFill = qwp(sql);
+        } finally {
+            QwpEgressUpgradeProcessor.DEBUG_DISABLE_BLOCK_FILL = false;
+        }
+        final long blockRowsBefore = metrics.blockFillRowsCount();
+        final String blockFill = qwp(sql);
+        Assert.assertTrue("the block fill must have run: " + sql, metrics.blockFillRowsCount() > blockRowsBefore);
+        Assert.assertEquals("row fill: " + sql, expected, rowFill);
+        Assert.assertEquals("block fill: " + sql, expected, blockFill);
     }
 
     private static void createAndFill(TestServerMain serverMain, boolean parquet) {
