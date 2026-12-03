@@ -39,6 +39,7 @@ import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -14947,6 +14948,279 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledFixedDurationExactOverflowAndUnderflowBoundaries() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long hourTicks = timestampDriver.fromHours(1);
+        final long dayTicks = timestampDriver.fromDays(1);
+        final long maxDayStart = (Long.MAX_VALUE / dayTicks) * dayTicks;
+        final long maxFullDayStart = maxDayStart - dayTicks;
+        final String expectedTsError = isNano
+                ? "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]"
+                : "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+
+        // Single positive fixed part: 1 tick inside vs 1 tick outside Long.MAX_VALUE.
+        assertCompiledFixedDurationPoint("$now;1h", Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - 1L, true);
+        assertCompiledOverflowFails("$now;1h", Long.MAX_VALUE - hourTicks + 1L, expectedTsError, true);
+        assertCompiledFixedDurationPoint("$now;1h", Long.MIN_VALUE + 1L, Long.MIN_VALUE + 1L, Long.MIN_VALUE + hourTicks, true);
+
+        // Single negative fixed part: 1 tick inside vs 1 tick outside Long.MIN_VALUE + 1.
+        assertCompiledFixedDurationPoint("$now;-1h", Long.MIN_VALUE + 1L + hourTicks, Long.MIN_VALUE + 1L, Long.MIN_VALUE + hourTicks, true);
+        assertCompiledOverflowFails("$now;-1h", Long.MIN_VALUE + hourTicks, expectedTsError, true);
+        assertCompiledFixedDurationPoint("$now;-1h", Long.MAX_VALUE, Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - 1L, true);
+
+        // Mixed-sign net-positive with higher positive peak (+2h peak, +1h net):
+        // intermediate +2h overflows even when net +1h would fit.
+        assertCompiledFixedDurationPoint("$now;2h-1h", Long.MAX_VALUE - 2L * hourTicks, Long.MAX_VALUE - 2L * hourTicks, Long.MAX_VALUE - hourTicks - 1L, true);
+        assertCompiledOverflowFails("$now;2h-1h", Long.MAX_VALUE - 2L * hourTicks + 1L, expectedTsError, true);
+
+        // Mixed-sign net-zero with positive peak (+1h peak, 0 net): intermediate +1h must still overflow.
+        assertCompiledFixedDurationPoint("$now;1h-1h", Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - hourTicks, Long.MAX_VALUE - hourTicks - 1L, true);
+        assertCompiledOverflowFails("$now;1h-1h", Long.MAX_VALUE - hourTicks + 1L, expectedTsError, true);
+
+        // Mixed-sign net-zero with negative trough (-1h trough, 0 net): intermediate -1h must still underflow.
+        assertCompiledFixedDurationPoint("$now;-1h1h", Long.MIN_VALUE + 1L + hourTicks, Long.MIN_VALUE + 1L + hourTicks, Long.MIN_VALUE + hourTicks, true);
+        assertCompiledOverflowFails("$now;-1h1h", Long.MIN_VALUE + hourTicks, expectedTsError, true);
+
+        // Mixed-sign net-negative with deeper negative trough (-2h trough, -1h net):
+        // intermediate -2h underflows even when net -1h would fit.
+        assertCompiledFixedDurationPoint("$now;-2h1h", Long.MIN_VALUE + 1L + 2L * hourTicks, Long.MIN_VALUE + 1L + hourTicks, Long.MIN_VALUE + 2L * hourTicks, true);
+        assertCompiledOverflowFails("$now;-2h1h", Long.MIN_VALUE + 2L * hourTicks, expectedTsError, true);
+
+        // Oscillating mixed-sign with both positive peak (+2h) and negative trough (-3h):
+        // both high and low intermediate limits are enforced.
+        assertCompiledFixedDurationPoint("$now;2h-5h3h", Long.MAX_VALUE - 2L * hourTicks, Long.MAX_VALUE - 2L * hourTicks, Long.MAX_VALUE - 2L * hourTicks - 1L, true);
+        assertCompiledOverflowFails("$now;2h-5h3h", Long.MAX_VALUE - 2L * hourTicks + 1L, expectedTsError, true);
+        assertCompiledFixedDurationPoint("$now;2h-5h3h", Long.MIN_VALUE + 1L + 3L * hourTicks, Long.MIN_VALUE + 1L + 3L * hourTicks, Long.MIN_VALUE + 3L * hourTicks, true);
+        assertCompiledOverflowFails("$now;2h-5h3h", Long.MIN_VALUE + 3L * hourTicks, expectedTsError, true);
+
+        // Zero fixed duration fits the entire valid range (Long.MIN_VALUE, Long.MAX_VALUE].
+        assertCompiledFixedDurationPoint("$now;0s", Long.MIN_VALUE + 1L, Long.MIN_VALUE + 1L, Long.MIN_VALUE, true);
+        assertCompiledFixedDurationPoint("$now;0s", Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE - 1L, true);
+
+        // Exact +Long.MAX_VALUE and -Long.MAX_VALUE fixed sums stay on the fast path and match
+        // parseTickExpr() at 1970-01-01 (now = 0, +1, -1), including mixed-sign peak/trough
+        // durations whose final net delta would fit without intermediate overflow checks.
+        // Exact Long.MIN_VALUE (-Long.MAX_VALUE - 1) falls back to per-part evaluation.
+        final String maxPosExpr = isNano
+                ? "$now;106751d23h47m16s854T775u807n"
+                : "$now;106751991d4h0m54s775T807u";
+        final String maxPosPeakExpr = maxPosExpr + "-1h";
+        final String maxNegExpr = isNano
+                ? "$now;-106751d-23h-47m-16s-854T-775u-807n"
+                : "$now;-106751991d-4h-0m-54s-775T-807u";
+        final String maxNegTroughExpr = maxNegExpr + "1h";
+        final String minLongSumExpr = isNano
+                ? "$now;-106751d-23h-47m-16s-854T-775u-808n"
+                : "$now;-106751991d-4h-0m-54s-775T-808u";
+
+        assertFixedDurationPoint(maxPosExpr, 0L, 0L, Long.MAX_VALUE - 1L, true);
+        assertCompiledFixedDurationPoint(maxPosExpr, Long.MIN_VALUE + 1L, Long.MIN_VALUE + 1L, -1L, true);
+        assertDateExprOverflowFails(maxPosExpr, 1L, expectedTsError);
+
+        assertFixedDurationPoint(maxPosPeakExpr, 0L, 0L, Long.MAX_VALUE - hourTicks - 1L, true);
+        assertDateExprOverflowFails(maxPosPeakExpr, 1L, expectedTsError);
+
+        assertFixedDurationPoint(maxNegExpr, 0L, Long.MIN_VALUE + 1L, -1L, true);
+        assertCompiledFixedDurationPoint(maxNegExpr, Long.MAX_VALUE, 0L, Long.MAX_VALUE - 1L, true);
+        assertDateExprOverflowFails(maxNegExpr, -1L, expectedTsError);
+
+        assertFixedDurationPoint(maxNegTroughExpr, 0L, Long.MIN_VALUE + 1L + hourTicks, -1L, true);
+        assertDateExprOverflowFails(maxNegTroughExpr, -1L, expectedTsError);
+
+        assertFixedDurationPoint(minLongSumExpr, 1L, Long.MIN_VALUE + 1L, 0L, false);
+        assertDateExprOverflowFails(minLongSumExpr, 0L, expectedTsError);
+
+        // Microsecond 'n' sub-microsecond truncation and intermediate +/-1us peak/trough overflow.
+        if (!isNano) {
+            assertCompiledFixedDurationPoint("$now;500n500n", Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE - 1L, true);
+            assertCompiledFixedDurationPoint("$now;1500n-1500n", Long.MAX_VALUE - 1L, Long.MAX_VALUE - 1L, Long.MAX_VALUE - 2L, true);
+            assertCompiledOverflowFails("$now;1500n-1500n", Long.MAX_VALUE, expectedTsError, true);
+            assertCompiledFixedDurationPoint("$now;-1500n1500n", Long.MIN_VALUE + 2L, Long.MIN_VALUE + 2L, Long.MIN_VALUE + 1L, true);
+            assertCompiledOverflowFails("$now;-1500n1500n", Long.MIN_VALUE + 1L, expectedTsError, true);
+        }
+
+        // Day-range loop (emitRangeUntilMerge -> emitDayInterval -> applyDuration) and
+        // empty-range fallback (validateEmptyDayRangeDuration) enforce intermediate peak overflow.
+        final long maxDayTailHours = (Long.MAX_VALUE - maxFullDayStart) / hourTicks;
+        final String rangePeakOverflow = "[$today-2d..$today]T00:00;" + (maxDayTailHours + 1) + "h-2h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, rangePeakOverflow, 0, rangePeakOverflow.length(), 7)) {
+            Assert.assertTrue(compiled.hasFixedDurationDeltaForTesting());
+            out.clear();
+            out.add(3L, 4L);
+            try {
+                compiled.evaluate(out, maxFullDayStart);
+                Assert.fail("evaluate should fail on intermediate peak overflow");
+            } catch (CairoException e) {
+                TestUtils.assertEquals(expectedTsError, e.getFlyweightMessage());
+                Assert.assertEquals(7, e.getPosition());
+            }
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(3L, out.getQuick(0));
+            Assert.assertEquals(4L, out.getQuick(1));
+        }
+
+        final String reversedRangePeakOverflow = "[$today..$today-1d]T00:00;" + (maxDayTailHours + 1) + "h-2h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, reversedRangePeakOverflow, 0, reversedRangePeakOverflow.length(), 7)) {
+            Assert.assertTrue(compiled.hasFixedDurationDeltaForTesting());
+            try {
+                compiled.validate(maxFullDayStart);
+                Assert.fail("validate should fail on empty-range intermediate peak overflow");
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expectedTsError, e.getFlyweightMessage());
+                Assert.assertEquals(7, e.getPosition());
+            }
+        }
+
+        // computeProbeBounds() uses applyDuration() and must detect mixed-sign intermediate overflow too.
+        final Interval bounds = new Interval();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "$now;2h-1h", 0, "$now;2h-1h".length(), 0)) {
+            Assert.assertTrue(compiled.hasFixedDurationDeltaForTesting());
+            Assert.assertTrue(compiled.computeProbeBounds(Long.MAX_VALUE - 2L * hourTicks, bounds));
+            Assert.assertEquals(Long.MAX_VALUE - 2L * hourTicks, bounds.getLo());
+            Assert.assertEquals(Long.MAX_VALUE - hourTicks, bounds.getHi());
+            Assert.assertFalse(compiled.computeProbeBounds(Long.MAX_VALUE - 2L * hourTicks + 1L, bounds));
+        }
+    }
+
+    @Test
+    public void testCompiledFixedDurationPrecomputationAndFallback() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long now = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+
+        // All 8 fixed-length units (n/u/T/s/m/h/d/w), multi-part, mixed-sign, zero, long ranges,
+        // and bound-only time lists precompute a single constant delta.
+        final String[] fixedExprs = {
+                "$today;1n",
+                "$today;1u",
+                "$today;1T",
+                "$today;1s",
+                "$today;1m",
+                "$today;1h",
+                "$today;1d",
+                "$today;1w",
+                "$today;-1h",
+                "$today;0s",
+                "$today;500n500n",
+                "$today;1w2d3h4m5s6T7u8n",
+                "$today;-1h-30m-15s",
+                "$today;2h-30m",
+                "$today;1h-1h",
+                "$today;-1h1h",
+                "$today;2h-5h3h",
+                "[$today-300d..$today]T09:00;1h",
+                "[$today-300d..$today]T09:00;1h30m15s",
+                "[$today-300d..$today]T09:00;2h-30m",
+                "[$today-300d..$today]T09:00;-1h",
+                "[$today-300d..$today];1h",
+                "[$today-300d..$today]T[09:00,14:00];1h30m",
+                "[$today-10d..$today]T09:00;" + "1s".repeat(300),
+                "[$today]T[09:00@Europe/London,10:00@America/New_York];1h"
+        };
+        for (String expr : fixedExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertTrue("expected fixed duration delta: " + expr, compiled.hasFixedDurationDeltaForTesting());
+                assertCompiledMatchesParsed(compiled, expr, now);
+            }
+        }
+
+        // Expressions without duration, IR-less expressions, calendar units (M/y), mixed fixed+calendar,
+        // single parts exceeding Long.MAX_VALUE, and multi-part sums exceeding Long.MAX_VALUE
+        // must not claim a fixed duration delta and must stay exact via per-part evaluation.
+        final String[] nonFixedExprs = isNano
+                ? new String[]{
+                "$today",
+                "[$today-10d..$today]T09:00",
+                "$todayT[09..11]:00;1h",
+                "$today;1M",
+                "$today;1y",
+                "$today;-1M",
+                "$today;-1y",
+                "$today;1h1M",
+                "$today;1M1h",
+                "$today;1d1y",
+                "$now;106752d",
+                "$now;-106752d",
+                "$now;15251w",
+                "$now;2562048h",
+                "$now;153722868m",
+                "$now;80000d80000d",
+                "$now;-80000d-80000d",
+                "$now;80000d80000d-80000d"
+        }
+                : new String[]{
+                "$today",
+                "[$today-10d..$today]T09:00",
+                "$todayT[09..11]:00;1h",
+                "$today;1M",
+                "$today;1y",
+                "$today;-1M",
+                "$today;-1y",
+                "$today;1h1M",
+                "$today;1M1h",
+                "$today;1d1y",
+                "$now;106751992d",
+                "$now;-106751992d",
+                "$now;15250285w",
+                "$now;80000000d80000000d",
+                "$now;-80000000d-80000000d",
+                "$now;80000000d80000000d-80000000d"
+        };
+        for (String expr : nonFixedExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse("expected non-fixed duration fallback: " + expr, compiled.hasFixedDurationDeltaForTesting());
+            }
+        }
+
+        // Calendar durations evaluate accurately across leap-year month-end clamping.
+        final long jan31Leap = timestampDriver.parseFloorLiteral("2024-01-31T12:00:00.000000Z");
+        for (String expr : new String[]{"$today;1M", "$today;1h1M", "$today;1M1h", "$today;1y"}) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    timestampDriver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(compiled.hasFixedDurationDeltaForTesting());
+                assertCompiledMatchesParsed(compiled, expr, jan31Leap);
+            }
+        }
+
+        // Cross-epoch fixed parts (> Long.MAX_VALUE in magnitude) and multi-part sums (> Long.MAX_VALUE)
+        // must still succeed on fallback when starting from the opposite side of epoch.
+        final long negativeAnchor = -7_000_000_000_000_000_000L;
+        final long positiveAnchor = 7_000_000_000_000_000_000L;
+        final long dayTicks = timestampDriver.fromDays(1);
+        final int crossEpochSingleDays = isNano ? 106_752 : 106_751_992;
+        final int crossEpochHalfDays = isNano ? 80_000 : 80_000_000;
+        final long singleDaySum = negativeAnchor
+                + (crossEpochSingleDays - 1L) * dayTicks
+                + dayTicks;
+        if (isNano) {
+            assertFixedDurationPoint("$now;" + crossEpochSingleDays + "d", negativeAnchor, negativeAnchor, singleDaySum - 1L, false);
+            assertFixedDurationPoint("$now;-" + crossEpochSingleDays + "d", positiveAnchor, positiveAnchor - (crossEpochSingleDays - 1L) * dayTicks - dayTicks, positiveAnchor - 1L, false);
+        } else {
+            assertCompiledFixedDurationPoint("$now;" + crossEpochSingleDays + "d", negativeAnchor, negativeAnchor, singleDaySum - 1L, false);
+            assertCompiledFixedDurationPoint("$now;-" + crossEpochSingleDays + "d", positiveAnchor, positiveAnchor - (crossEpochSingleDays - 1L) * dayTicks - dayTicks, positiveAnchor - 1L, false);
+        }
+
+        final long twoPartDelta = (long) crossEpochHalfDays * dayTicks;
+        final long twoPartPosEnd = (negativeAnchor + twoPartDelta) + twoPartDelta;
+        final long twoPartNegEnd = (positiveAnchor - twoPartDelta) - twoPartDelta;
+        if (isNano) {
+            assertFixedDurationPoint("$now;" + crossEpochHalfDays + "d" + crossEpochHalfDays + "d", negativeAnchor, negativeAnchor, twoPartPosEnd - 1L, false);
+            assertFixedDurationPoint("$now;-" + crossEpochHalfDays + "d-" + crossEpochHalfDays + "d", positiveAnchor, twoPartNegEnd, positiveAnchor - 1L, false);
+            assertFixedDurationPoint("$now;" + crossEpochHalfDays + "d" + crossEpochHalfDays + "d-" + crossEpochHalfDays + "d", negativeAnchor, negativeAnchor, negativeAnchor + twoPartDelta - 1L, false);
+        } else {
+            assertCompiledFixedDurationPoint("$now;" + crossEpochHalfDays + "d" + crossEpochHalfDays + "d", negativeAnchor, negativeAnchor, twoPartPosEnd - 1L, false);
+            assertCompiledFixedDurationPoint("$now;-" + crossEpochHalfDays + "d-" + crossEpochHalfDays + "d", positiveAnchor, twoPartNegEnd, positiveAnchor - 1L, false);
+            assertCompiledFixedDurationPoint("$now;" + crossEpochHalfDays + "d" + crossEpochHalfDays + "d-" + crossEpochHalfDays + "d", negativeAnchor, negativeAnchor, negativeAnchor + twoPartDelta - 1L, false);
+        }
+    }
+
+    @Test
     public void testFixedTimezoneOffsetClampsWithoutWrapping() throws SqlException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
@@ -15223,6 +15497,85 @@ public class TickExprTest {
             Assert.assertEquals(expression, 1L, out.getQuick(0));
             Assert.assertEquals(expression, 2L, out.getQuick(1));
         }
+    }
+
+    private void assertCompiledFixedDurationPoint(
+            String expression,
+            long now,
+            long expectedLo,
+            long expectedHi,
+            boolean expectedFixedDelta
+    ) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 0)) {
+            Assert.assertEquals(expression + " fixed delta", expectedFixedDelta, compiled.hasFixedDurationDeltaForTesting());
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(expression + " compiled size", 2, out.size());
+            Assert.assertEquals(expression + " compiled lo", expectedLo, out.getQuick(0));
+            Assert.assertEquals(expression + " compiled hi", expectedHi, out.getQuick(1));
+        }
+    }
+
+    private void assertCompiledMatchesParsed(CompiledTickExpression compiled, String expression, long now) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final LongList parsed = new LongList();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, parsed, now);
+        out.clear();
+        compiled.evaluate(out, now);
+        Assert.assertEquals(expression, parsed.size(), out.size());
+        for (int i = 0, n = parsed.size(); i < n; i++) {
+            Assert.assertEquals(expression + " at index " + i, parsed.getQuick(i), out.getQuick(i));
+        }
+    }
+
+    private void assertCompiledOverflowFails(
+            String expression,
+            long now,
+            String expectedError,
+            boolean expectedFixedDelta
+    ) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, expression, 0, expression.length(), 7)) {
+            Assert.assertEquals(expression + " fixed delta", expectedFixedDelta, compiled.hasFixedDurationDeltaForTesting());
+            try {
+                compiled.validate(now);
+                Assert.fail("validate should fail: " + expression);
+            } catch (SqlException e) {
+                TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+            out.clear();
+            out.add(1L, 2L);
+            try {
+                compiled.evaluate(out, now);
+                Assert.fail("evaluate should fail: " + expression);
+            } catch (CairoException e) {
+                TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                Assert.assertEquals(expression, 7, e.getPosition());
+            }
+            Assert.assertEquals(expression, 2, out.size());
+            Assert.assertEquals(expression, 1L, out.getQuick(0));
+            Assert.assertEquals(expression, 2L, out.getQuick(1));
+        }
+    }
+
+    private void assertFixedDurationPoint(
+            String expression,
+            long now,
+            long expectedLo,
+            long expectedHi,
+            boolean expectedFixedDelta
+    ) throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final LongList parsed = new LongList();
+        parseTickExprWithNow(timestampDriver, expression, 0, expression.length(), 0, parsed, now);
+        Assert.assertEquals(expression + " parsed size", 2, parsed.size());
+        Assert.assertEquals(expression + " parsed lo", expectedLo, parsed.getQuick(0));
+        Assert.assertEquals(expression + " parsed hi", expectedHi, parsed.getQuick(1));
+        assertCompiledFixedDurationPoint(expression, now, expectedLo, expectedHi, expectedFixedDelta);
     }
 
     /**

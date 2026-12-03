@@ -144,8 +144,16 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final int elemOff;
     private final LongList exchangeSchedule;
     private final String expression;
+    // Precomputed tick delta and inclusive safe-anchor range when every duration part uses a
+    // fixed-length unit (n/u/T/s/m/h/d/w) and every per-part delta and running prefix sum stays
+    // within [-Long.MAX_VALUE, Long.MAX_VALUE]. applyDuration() uses these fields to avoid
+    // calling DateExpressionEvaluator.safeAdd() per day while preserving intermediate overflow checks.
+    private final long fixedDurationDelta;
+    private final long fixedDurationMaxTimestamp;
+    private final long fixedDurationMinTimestamp;
     private final boolean hasDurationWithExchange;
     private final boolean hasElementSteps;
+    private final boolean hasFixedDurationDelta;
     private final boolean hasPreMergedStaticRun;
     // null for an expression without IR, which evaluate() parses
     private final LongList ir;
@@ -240,6 +248,48 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.durationOff = IR_PREFIX_SIZE;
         this.toOff = durationOff + durationPartCount;
         this.elemOff = toOff + timeOverrideCount * 3;
+        boolean hasFixedDelta = false;
+        long fixedDelta = 0L;
+        long minPrefix = 0L;
+        long maxPrefix = 0L;
+        if (durationPartCount > 0) {
+            hasFixedDelta = true;
+            for (int i = 0; i < durationPartCount; i++) {
+                final long encoded = ir.getQuick(durationOff + i);
+                final char unit = (char) ((encoded >>> 32) & 0xFFFF);
+                if (!isFixedDurationUnit(unit)) {
+                    hasFixedDelta = false;
+                    break;
+                }
+                final int value = (int) encoded;
+                final long partDelta = DateExpressionEvaluator.safeAdd(timestampDriver, 0L, unit, value);
+                if (partDelta == Numbers.LONG_NULL) {
+                    hasFixedDelta = false;
+                    break;
+                }
+                fixedDelta = DateExpressionEvaluator.safeAddTicks(fixedDelta, partDelta);
+                if (fixedDelta == Numbers.LONG_NULL) {
+                    hasFixedDelta = false;
+                    break;
+                }
+                if (fixedDelta < minPrefix) {
+                    minPrefix = fixedDelta;
+                }
+                if (fixedDelta > maxPrefix) {
+                    maxPrefix = fixedDelta;
+                }
+            }
+        }
+        this.hasFixedDurationDelta = hasFixedDelta;
+        if (hasFixedDelta) {
+            this.fixedDurationDelta = fixedDelta;
+            this.fixedDurationMinTimestamp = (Long.MIN_VALUE + 1L) - minPrefix;
+            this.fixedDurationMaxTimestamp = Long.MAX_VALUE - maxPrefix;
+        } else {
+            this.fixedDurationDelta = 0L;
+            this.fixedDurationMinTimestamp = 0L;
+            this.fixedDurationMaxTimestamp = 0L;
+        }
         if (!isBoundOnly && durationPartCount > 0 && !hasDurationWithExchange && timeOverrideCount > 0) {
             long minOffset = Long.MAX_VALUE;
             long maxOffset = Long.MIN_VALUE;
@@ -350,8 +400,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.tzRules = null;
         this.dateLocale = null;
         this.exchangeSchedule = null;
+        this.fixedDurationDelta = 0L;
+        this.fixedDurationMaxTimestamp = 0L;
+        this.fixedDurationMinTimestamp = 0L;
         this.hasDurationWithExchange = false;
         this.hasElementSteps = false;
+        this.hasFixedDurationDelta = false;
         this.hasPreMergedStaticRun = false;
         this.preMergedStatic = null;
         this.preMergedStaticOff = -1;
@@ -442,6 +496,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             IntervalUtils.unionBracketExpandedIntervals(staticIntervals, 0);
         }
         return emptyCount;
+    }
+
+    private static boolean isFixedDurationUnit(char unit) {
+        return switch (unit) {
+            case 'n', 'u', 'T', 's', 'm', 'h', 'd', 'w' -> true;
+            default -> false;
+        };
     }
 
     private static boolean isFixedOffsetExpr(long encoded) {
@@ -860,6 +921,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     /**
+     * Returns whether this expression precomputed a fixed tick delta for {@code applyDuration()}.
+     */
+    @TestOnly
+    public boolean hasFixedDurationDeltaForTesting() {
+        return hasFixedDurationDelta;
+    }
+
+    /**
      * Returns whether this expression can yield at most one interval on a normal (non-DST-gap)
      * execution, so a 1-range lean JIT filter can run instead of the padded multi-range filter.
      * <p>
@@ -1116,18 +1185,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 : Math.multiplyExact((long) value, unitSize);
         return Math.addExact(base, delta);
     }
+
     private long applyDuration(long timestamp) {
-        long result = timestamp;
-        for (int i = 0; i < durationPartCount; i++) {
-            long encoded = ir.getQuick(durationOff + i);
-            char unit = (char) ((encoded >>> 32) & 0xFFFF);
-            int value = (int) encoded;
-            result = DateExpressionEvaluator.safeAdd(timestampDriver, result, unit, value);
-            if (result == Numbers.LONG_NULL) {
+        if (hasFixedDurationDelta) {
+            if (timestamp < fixedDurationMinTimestamp || timestamp > fixedDurationMaxTimestamp) {
                 return Numbers.LONG_NULL;
             }
+            return timestamp + fixedDurationDelta;
         }
-        return result;
+        return applyVariableDuration(timestamp);
     }
 
     private void applyDayFilter(LongList out, int startIndex) {
@@ -1182,6 +1248,20 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             final char unit = (char) ((encoded >>> 32) & 0xFFFF);
             final int value = (int) encoded;
             result = addFixedPeriodExact(result, unit, value);
+        }
+        return result;
+    }
+
+    private long applyVariableDuration(long timestamp) {
+        long result = timestamp;
+        for (int i = 0; i < durationPartCount; i++) {
+            final long encoded = ir.getQuick(durationOff + i);
+            final char unit = (char) ((encoded >>> 32) & 0xFFFF);
+            final int value = (int) encoded;
+            result = DateExpressionEvaluator.safeAdd(timestampDriver, result, unit, value);
+            if (result == Numbers.LONG_NULL) {
+                return Numbers.LONG_NULL;
+            }
         }
         return result;
     }
