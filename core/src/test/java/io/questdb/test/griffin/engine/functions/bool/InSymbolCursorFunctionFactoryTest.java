@@ -584,6 +584,8 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                     {"SELECT c FROM chars", "c FROM", "CHAR"},
                     {"SELECT 1", "1", "INT"},
                     {"SELECT x FROM long_sequence(1)", "x FROM", "LONG"},
+                    {"SELECT true", "true", "BOOLEAN"},
+                    {"SELECT px > 0 FROM t", "> 0", "BOOLEAN"},
             };
             final String[] queries = {
                     "SELECT ts FROM t WHERE {col} IN ({sub})",

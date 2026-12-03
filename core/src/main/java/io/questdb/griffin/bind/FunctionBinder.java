@@ -2539,7 +2539,7 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
      * function read the column as text, and only NULL matches a column of untyped NULLs.
      */
     private void validateSubqueryColumn() throws SqlException {
-        if (!(arguments.getQuick(1) instanceof CursorExpression cursor) || cursor.isBoolean()) {
+        if (!(arguments.getQuick(1) instanceof CursorExpression cursor)) {
             return;
         }
         final int type = cursor.getPlan().getOutput().getColumnType(0);
