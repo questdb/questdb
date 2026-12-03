@@ -101,8 +101,10 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
             createTable();
             for (String[] aggregate : AGGREGATES) {
                 final String agg = String.format(aggregate[0], input);
-                // NULL keys stay out, so the expected pairs depend only on equal text.
-                final String subquery = "(SELECT k, " + agg + " r FROM t WHERE k != 'i')";
+                // The outer filter drops the NULL value, so the expected pairs depend only on equal
+                // text. It filters the aggregate, so the inner GROUP BY scans the whole table and
+                // runs in parallel when enabled.
+                final String subquery = "(SELECT k, " + agg + " r FROM t)";
                 final String expected = aggregate[1] == STATE
                         ? """
                         ak\tbk
@@ -118,6 +120,7 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
                         f\tf
                         g\tg
                         h\th
+                        j\tj
                         """
                         : """
                         ak\tbk
@@ -133,8 +136,9 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
                         f\tf
                         g\tg
                         h\th
+                        j\tj
                         """;
-                assertQuery("SELECT a.k ak, b.k bk FROM " + subquery + " a JOIN " + subquery + " b ON a.r = b.r ORDER BY ak, bk")
+                assertQuery("SELECT a.k ak, b.k bk FROM " + subquery + " a JOIN " + subquery + " b ON a.r = b.r WHERE a.r IS NOT NULL ORDER BY ak, bk")
                         .noLeakCheck()
                         .returns(expected);
             }
@@ -172,13 +176,15 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
             for (String[] aggregate : AGGREGATES) {
                 final String agg = String.format(aggregate[0], input);
                 // Equal values must fall into one group: keys a and c share STATE, keys a and b
-                // share BARCLAYS, keys d and e share an inlined value.
+                // share BARCLAYS, keys d and e share an inlined value. Key j's value, of the same
+                // length, forms a group of its own.
                 final String expected = aggregate[1] == STATE
                         ? """
                         r\tis_null\tc
                         \tfalse\t1
                         BARCLAYS BANK PLC IPATH BLOOMBERG\tfalse\t1
                         STATE STREET SPDR PORTFOLIO S&\tfalse\t2
+                        mint\tfalse\t1
                         tiny\tfalse\t2
                         ñ\tfalse\t1
                         привет, мир\tfalse\t1
@@ -189,6 +195,7 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
                         \tfalse\t1
                         BARCLAYS BANK PLC IPATH BLOOMBERG\tfalse\t2
                         STATE STREET SPDR PORTFOLIO S&\tfalse\t1
+                        mint\tfalse\t1
                         tiny\tfalse\t2
                         ñ\tfalse\t1
                         привет, мир\tfalse\t1
@@ -225,6 +232,7 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
                                         g\tñ
                                         h\t
                                         i\t
+                                        j\tmint
                                         """);
             }
         });
@@ -234,6 +242,8 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
         execute("CREATE TABLE t (k SYMBOL INDEX, v VARCHAR, n LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         // Key 'a' spans three partitions. The other keys cover a repeated long value, a repeated
         // value short enough to be inlined, long and short multi-byte UTF-8, empty and NULL.
+        // Key 'j' holds a different value with the same byte length as the repeated inlined one,
+        // so equal length never makes two keys equal.
         execute("""
                 INSERT INTO t VALUES
                     ('a', 'STATE STREET SPDR PORTFOLIO S&', 3, '2024-01-01T00:00:00.000000Z'),
@@ -246,7 +256,8 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
                     ('f', 'привет, мир', 1, '2024-01-03T05:00:00.000000Z'),
                     ('g', 'ñ', 1, '2024-01-03T06:00:00.000000Z'),
                     ('h', '', 1, '2024-01-03T07:00:00.000000Z'),
-                    ('i', NULL, 1, '2024-01-03T08:00:00.000000Z')
+                    ('i', NULL, 1, '2024-01-03T08:00:00.000000Z'),
+                    ('j', 'mint', 1, '2024-01-03T09:00:00.000000Z')
                 """);
     }
 }

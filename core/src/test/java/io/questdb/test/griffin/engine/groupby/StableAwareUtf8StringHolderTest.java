@@ -142,8 +142,10 @@ public class StableAwareUtf8StringHolderTest extends AbstractCairoTest {
                         directSink.clear();
                         rnd.nextUtf8Str(size, directSink);
                         stableDirectString.of(directSink.lo(), directSink.hi());
-                        assertPtrAddressesContent(holder);
                         holder.clearAndSet(stableDirectString);
+                        // Direct mode: ptr() is the address of the stable source.
+                        Assert.assertEquals(directSink.lo(), holder.ptr());
+                        assertPtrAddressesContent(holder);
                         Assert.assertFalse(holder.isAscii());
                         TestUtils.assertEquals(stableDirectString, holder);
                     } else {
