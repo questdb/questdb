@@ -58,9 +58,9 @@ public class MatViewStateReader implements Mutable {
     private long refreshIntervalsBaseTxn = -1;
 
     /**
-     * Reads only the base table id from a {@code _mv.s} state file, for the WAL apply job, which keeps it when it
-     * rewrites the file for a refresh commit. Returns {@link MatViewState#BASE_TABLE_ID_UNKNOWN} when the file has
-     * no base table block.
+     * Reads only the base table id from a {@code _mv.s} state file. Returns {@link MatViewState#BASE_TABLE_ID_UNKNOWN}
+     * when the file has no base table block. The WAL apply job reads it with the backfill records instead, see
+     * {@link #ofFrozenZoneOverlay(BlockFileReader)}.
      */
     public static int readBaseTableId(@NotNull BlockFileReader reader) {
         final BlockFileReader.BlockCursor cursor = reader.getCursor();
@@ -275,9 +275,10 @@ public class MatViewStateReader implements Mutable {
      * backfill bucket end) and the base table id from the {@code _mv.s} state file, leaving the refresh-state fields
      * untouched. Used by {@link io.questdb.cairo.wal.WalUtils#readMatViewState} when the refresh state was
      * reconstructed from a WAL event (which does not carry the frozen-zone fields) so the frontier still survives a
-     * restart. Resets the fields to their defaults when the file has no frozen-zone block, and the base table id
-     * to unknown when it has no base table block. The caller replaces the base table id with the one of a newer
-     * view state event that the view's WAL has not applied yet, see {@link #setBaseTableId(int)}.
+     * restart, and by the WAL apply job, whose rewrites of the file keep them. Resets the fields to their defaults when
+     * the file has no frozen-zone block, and the base table id to unknown when it has no base table block. The caller
+     * of readMatViewState replaces the base table id with the one of a newer view state event that the view's WAL has
+     * not applied yet, see {@link #setBaseTableId(int)}.
      */
     public void ofFrozenZoneOverlay(@NotNull BlockFileReader reader) {
         backfillFrontier = Long.MIN_VALUE;

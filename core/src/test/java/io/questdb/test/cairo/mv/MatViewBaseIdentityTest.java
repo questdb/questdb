@@ -543,9 +543,10 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
 
     @Test
     public void testBootLoadRecordsNothingOnUnexpectedReadFailure() throws Exception {
-        // A failure other than a read error while the boot load walks the view's WAL, here at the second open of an
-        // event, which the state scan opened first: the load closes what it opened, logs the newest record it could not
-        // read and the failure, and records no pending definition, not even the one below; the view loads as before.
+        // A failure other than a read error while the boot load walks the view's WAL, here at the first open of an
+        // event, which the state scan opens again after the walk: the load closes what it opened, logs the newest record
+        // it could not read and the failure, and records no pending definition, not even the one below; the view loads
+        // as before.
         final AtomicBoolean isArmed = new AtomicBoolean();
         final AtomicInteger stateEventOpens = new AtomicInteger();
         final StringSink stateEventFile = new StringSink();
@@ -553,7 +554,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             @Override
             public long openRO(LPSZ name) {
                 if (isArmed.get() && stateEventFile.length() > 0 && Utf8s.endsWithAscii(name, stateEventFile)
-                        && stateEventOpens.incrementAndGet() == 2) {
+                        && stateEventOpens.incrementAndGet() == 1) {
                     throw new UnsupportedOperationException("test failure");
                 }
                 return super.openRO(name);

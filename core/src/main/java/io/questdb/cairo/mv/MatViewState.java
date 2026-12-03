@@ -115,7 +115,7 @@ public class MatViewState implements QuietCloseable {
     // Accepted-backfill frontier in the base table's timestamp driver units: the highest
     // MatViewBackfillValidator.safeBackfillAnchor(bucket end, LIMIT) of the user backfills that the
     // commit-time check accepted, recorded before their transactions are sequenced, and of those the
-    // view's WAL held unapplied when the node booted (CairoEngine.loadMatViewUnappliedWal).
+    // view's WAL held unapplied when the node booted or was promoted (CairoEngine.loadMatViewUnappliedWal).
     // MatViewRefreshJob folds it into the refresh boundary as it folds backfillFrontier, which
     // covers a backfill only once it applies, so an anchor that moves back before then (a base
     // partition drop, a clock step back) cannot pull the boundary over an accepted row.
@@ -160,7 +160,7 @@ public class MatViewState implements QuietCloseable {
     // SQL, and so do view ADD COLUMN, DROP COLUMN and ALTER ... AS, so that they check themselves against it. The
     // refresh job defers while the view's WAL has not applied or skipped the event, see isDefinitionPending(). Kept in
     // memory: the boot load finds an unapplied event again in the view's WAL; a promote's reload does not, see
-    // CairoEngine.buildViewGraphs().
+    // CairoEngine.loadMatViewIntoStore().
     private final AtomicLong pendingDefinitionSeqTxn = new AtomicLong(-1);
     // A full refresh task that lost the view lock left its owner's delivery to the lock holder: the
     // holder's release claims the handoff and enqueues the pending owner, even an owner the holder
@@ -2097,7 +2097,7 @@ public class MatViewState implements QuietCloseable {
      * Raises the accepted-backfill frontier to {@code anchor} (a monotonic max; lower values are
      * ignored): {@link MatViewBackfillValidator#safeBackfillAnchor} of the bucket end of a user
      * backfill that the commit-time check accepted, before the commit is sequenced, or that the
-     * view's WAL held unapplied when the node booted. The refresh job folds it into its boundary as
+     * view's WAL held unapplied when the node booted or was promoted. The refresh job folds it into its boundary as
      * it folds {@link #getBackfillFrontier() the backfill frontier}, which covers the backfill only
      * once it applies. Never lowered and never persisted.
      * <p>
@@ -2110,7 +2110,7 @@ public class MatViewState implements QuietCloseable {
     /**
      * Raises the highest bucket end of the accepted backfills to {@code bucketEnd} (a monotonic max), next to
      * {@link #advanceAcceptedBackfillFrontier(long)}, which records the same backfill as an anchor, and kept the same
-     * way: in memory only, never lowered, and seeded by the boot load from the view's unapplied WAL. See
+     * way: in memory only, never lowered, and seeded by the boot load and a promote from the view's unapplied WAL. See
      * {@link #advanceBackfillBucketEnd(long)} for why the period timer's refresh needs the position.
      * <p>
      * Lock-free CAS max: commit threads raise it while the refresh job reads it concurrently.
