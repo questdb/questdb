@@ -2312,6 +2312,143 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateAddWithTimezoneNegativeShiftOpenLowerUnderflow() throws Exception {
+        assertMemoryLeak(() -> {
+            final long now2025 = parseMicros("2025-01-01T00:00:00.000000Z");
+            try {
+                // 1. TIMESTAMP (micros): America/Phoenix LMT (-7:28:18) vs tail (-7:00) wraps
+                //    00:00:00Z and 00:10:00Z to year 294247, while 05:00:00Z stays negative and
+                //    floors to 1967-01-01. Open-lower TICK inversion must keep the row filter.
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z', 1),
+                            ('1970-01-01T00:10:00.000000Z', '1970-01-01T00:10:00.000000Z', 2),
+                            ('1970-01-01T05:00:00.000000Z', '1970-01-01T05:00:00.000000Z', 3),
+                            ('2025-01-01T12:00:00.000000Z', '2025-01-01T12:00:00.000000Z', 4)""");
+                setCurrentMicros(now2025);
+
+                final String phoenixMicros = "timestamp_floor('1d', dateadd('s', -85636500, dateadd('d', -106751000, {ts}), 'America/Phoenix'), '1967-01-01') IN '$today - 58y'";
+                assertRowFilterKept(phoenixMicros);
+                Assert.assertEquals(2L, rowCount(phoenixMicros));
+                assertQuery("SELECT v FROM t WHERE " + phoenixMicros.replace("{ts}", "ts"))
+                        .noLeakCheck()
+                        .returns("""
+                                v
+                                3
+                                4
+                                """);
+
+                // Direct TIMESTAMP micros column with shift <= Long.MIN_VALUE + 48h must also
+                // decline open-lower TICK inversion (and upper-overflow finite TICK).
+                final String apiaDirect = "timestamp_floor('1d', dateadd('d', -106751991, {ts}, 'Pacific/Apia'), '1967-01-01') IN '$today - 58y'";
+                assertRowFilterKept(apiaDirect);
+                final String honoluluDirectFiniteOverflow = "dateadd('d', -106751991, {ts}, 'Pacific/Honolulu') IN '$today'";
+                assertRowFilterKept(honoluluDirectFiniteOverflow);
+
+                // Benign nested negative shift far above Long.MIN_VALUE stays filter-free.
+                final String benignNested = "timestamp_floor('1d', dateadd('h', -1, dateadd('d', -7, {ts}), 'America/Phoenix'), '2024-12-25T00:00:00.000000Z') IN '$today - 7d'";
+                assertNoRowFilter(benignNested);
+                assertSameRowsAsRowFilter(benignNested);
+                Assert.assertEquals(4L, rowCount(benignNested));
+                execute("DROP TABLE t");
+
+                // 2. TIMESTAMP_NS: Pacific/Honolulu, Atlantic/Reykjavik (UTC+0 today, west-of-UTC
+                //    LMT), and America/Bogota (1992 historical DST) wrap epoch-0 rows to year 2262.
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('1970-01-01T00:00:00.000000000Z', '1970-01-01T00:00:00.000000000Z', 1),
+                            ('1970-01-01T00:20:00.000000000Z', '1970-01-01T00:20:00.000000000Z', 2),
+                            ('1970-01-01T01:00:00.000000000Z', '1970-01-01T01:00:00.000000000Z', 3)""");
+                setCurrentMicros(now2025);
+
+                final String honoluluMulti = "timestamp_floor('1d', dateadd('s', -517300, dateadd('d', -106746, {ts}), 'Pacific/Honolulu'), '1969-01-01') IN '[$today - 57y, $today - 56y]'";
+                assertRowFilterKept(honoluluMulti);
+                assertQuery("SELECT v FROM t WHERE " + honoluluMulti.replace("{ts}", "ts"))
+                        .noLeakCheck()
+                        .returns("v\n3\n");
+
+                final String honoluluSingle = "timestamp_floor('1d', dateadd('s', -517300, dateadd('d', -106746, {ts}), 'Pacific/Honolulu'), '1969-01-01') IN '$today - 56y'";
+                assertRowFilterKept(honoluluSingle);
+                assertQuery("SELECT v FROM t WHERE " + honoluluSingle.replace("{ts}", "ts"))
+                        .noLeakCheck()
+                        .returns("v\n3\n");
+
+                final String reykjavikMulti = "timestamp_floor('1d', dateadd('s', -517300, dateadd('d', -106746, {ts}), 'Atlantic/Reykjavik'), '1969-01-01') IN '[$today - 57y, $today - 56y]'";
+                assertRowFilterKept(reykjavikMulti);
+                assertQuery("SELECT v FROM t WHERE " + reykjavikMulti.replace("{ts}", "ts"))
+                        .noLeakCheck()
+                        .returns("""
+                                v
+                                2
+                                3
+                                """);
+
+                final String bogotaMulti = "timestamp_floor('1d', dateadd('s', -712627200, dateadd('d', -98504, {ts}), 'America/Bogota'), '1969-01-01') IN '[$today - 57y, $today - 56y]'";
+                assertRowFilterKept(bogotaMulti);
+                assertQuery("SELECT v FROM t WHERE " + bogotaMulti.replace("{ts}", "ts"))
+                        .noLeakCheck()
+                        .returns("""
+                                v
+                                2
+                                3
+                                """);
+
+                // Finite TICK without an open lower bound stays filter-free even when isLowerNearMin is true.
+                final String honoluluFinite = "dateadd('s', -517300, dateadd('d', -106746, {ts}), 'Pacific/Honolulu') IN '[$today - 57y, $today - 56y]'";
+                assertNoRowFilter(honoluluFinite);
+                assertSameRowsAsRowFilter(honoluluFinite);
+                Assert.assertEquals(0L, rowCount(honoluluFinite));
+
+                // Post-epoch-0 origin and $now TICK within the LMT wrap window also keeps the filter.
+                setCurrentMicros(parseMicros("2025-01-01T00:01:00.000000Z"));
+                final String postEpochOrigin = "timestamp_floor('1m', dateadd('s', -517300, dateadd('d', -106746, {ts}), 'Pacific/Honolulu'), '1970-01-01T00:01:00.000000000Z') IN '[$now - 20089d, $now - 28928159m];1m'";
+                assertRowFilterKept(postEpochOrigin);
+                assertQuery("SELECT v FROM t WHERE " + postEpochOrigin.replace("{ts}", "ts"))
+                        .noLeakCheck()
+                        .returns("v\n3\n");
+
+                // 3. Direct invertTimestampIntervals() boundary assertions:
+                //    - direct TIMESTAMP micros extreme negative shift declines open-lower [MIN, hi]
+                //    - TIMESTAMP_NS positive shifts decline open-upper [lo, MAX], including
+                //      saturating shift + zoneMaxPos near Long.MAX_VALUE
+                final Interval scratch = new Interval();
+                final long micro1967 = parseMicros("1967-01-01T00:00:00.000000Z");
+                final ObjList<Function> apiaArgs = new ObjList<>();
+                apiaArgs.add(new CharConstant('d'));
+                apiaArgs.add(new IntConstant(-106_751_991));
+                apiaArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+                apiaArgs.add(new StrConstant("Pacific/Apia"));
+                try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, apiaArgs, positions(4), configuration, sqlExecutionContext)) {
+                    assertInverted((MonotonicTimestampFunction) fn, scratch, MonotonicTimestampFunction.NONE, Long.MIN_VALUE, micro1967);
+                }
+
+                final long nano2025 = now2025 * 1_000L;
+                final ObjList<Function> utcPosArgs = new ObjList<>();
+                utcPosArgs.add(new CharConstant('h'));
+                utcPosArgs.add(new IntConstant(1));
+                utcPosArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP_NANO));
+                utcPosArgs.add(new StrConstant("UTC"));
+                try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, utcPosArgs, positions(4), configuration, sqlExecutionContext)) {
+                    assertInverted((MonotonicTimestampFunction) fn, scratch, MonotonicTimestampFunction.NONE, nano2025, Long.MAX_VALUE);
+                }
+
+                final ObjList<Function> nyMaxPosArgs = new ObjList<>();
+                nyMaxPosArgs.add(new CharConstant('m'));
+                nyMaxPosArgs.add(new IntConstant(153_722_867));
+                nyMaxPosArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP_NANO));
+                nyMaxPosArgs.add(new StrConstant("America/New_York"));
+                try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, nyMaxPosArgs, positions(4), configuration, sqlExecutionContext)) {
+                    assertInverted((MonotonicTimestampFunction) fn, scratch, MonotonicTimestampFunction.NONE, nano2025, Long.MAX_VALUE);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testOverflowAtCompileKeepsRowFilter() throws Exception {
         // dateadd() by -15,000 weeks, about 287 years, maps 2024 back past the start of the range of
         // a nanosecond timestamp, so the query keeps the row filter, which selects the rows

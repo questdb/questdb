@@ -2600,6 +2600,181 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateAddWithTimezoneUnderflowAndWrapBoundaries() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. TIMESTAMP_NS: Pacific/Honolulu LMT (-10:31:26) vs tail (-10:00) wraps 00:00:00Z
+            //    to year 2262 while 01:00:00Z stays negative. Both 2-layer <= and static TICK
+            //    IN '1969-01-01' must keep the row filter and exclude the wrapped row.
+            execute("CREATE TABLE tn (price DOUBLE, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tn VALUES
+                        (1, '1970-01-01T00:00:00.000000000Z', '1970-01-01T00:00:00.000000000Z'),
+                        (2, '1970-01-01T01:00:00.000000000Z', '1970-01-01T01:00:00.000000000Z'),
+                        (3, '2025-01-01T12:00:00.000000000Z', '2025-01-01T12:00:00.000000000Z')""");
+            final String expectedRows23 = """
+                    price\tts
+                    2.0\t1970-01-01T01:00:00.000000000Z
+                    3.0\t2025-01-01T12:00:00.000000000Z
+                    """;
+            for (String predicate : new String[]{
+                    "dateadd('s', -517300, dateadd('d', -106746, {col}), 'Pacific/Honolulu') <= '1969-01-01'",
+                    "timestamp_floor('1d', dateadd('s', -517300, dateadd('d', -106746, {col}), 'Pacific/Honolulu'), '1969-01-01') IN '1969-01-01'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM tn WHERE " + predicate.replace("{col}", "ts2"),
+                        "SELECT price, ts FROM tn WHERE " + predicate.replace("{col}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM tn WHERE " + predicate.replace("{col}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(expectedRows23);
+            }
+
+            // Negative shift wrapping into a finite BETWEEN bound near Long.MAX_VALUE + shift
+            // must decline interval pruning instead of dropping the matching epoch-0 row.
+            final String wrappedBetween = "dateadd('d', -6, dateadd('s', -85300, dateadd('d', -106751, {col})), 'Pacific/Honolulu') BETWEEN '1678-01-01T00:00:00.000000000Z' AND '2262-04-05T23:40:00.000000000Z'";
+            assertSqlCursors(
+                    "SELECT price, ts FROM tn WHERE " + wrappedBetween.replace("{col}", "ts2"),
+                    "SELECT price, ts FROM tn WHERE " + wrappedBetween.replace("{col}", "ts")
+            );
+            assertQuery("SELECT price, ts FROM tn WHERE " + wrappedBetween.replace("{col}", "ts"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: tn")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t1970-01-01T00:00:00.000000000Z
+                            3.0\t2025-01-01T12:00:00.000000000Z
+                            """);
+
+            // Direct TIMESTAMP_NS negative shift near Long.MIN_VALUE + 48h can wrap epoch-0
+            // through a negative zone offset (-5h EST -> +4h EDT) to 2262-04-11, so open-upper >=
+            // must decline interval pruning instead of dropping the wrapped row.
+            final String directNegWrapGe = "dateadd('h', -2_562_047, {col}, 'America/New_York') >= '1970-01-01'";
+            assertSqlCursors(
+                    "SELECT price, ts FROM tn WHERE " + directNegWrapGe.replace("{col}", "ts2"),
+                    "SELECT price, ts FROM tn WHERE " + directNegWrapGe.replace("{col}", "ts")
+            );
+            assertQuery("SELECT price, ts FROM tn WHERE " + directNegWrapGe.replace("{col}", "ts"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: tn")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t1970-01-01T00:00:00.000000000Z
+                            """);
+
+            // Overflowing fixed stride on TIMESTAMP_NS (-200_000 days overflows long) keeps the filter.
+            final String overflowingStride = "dateadd('d', -200000, {col}, 'UTC') <= '2025-01-01'";
+            assertSqlCursors(
+                    "SELECT price, ts FROM tn WHERE " + overflowingStride.replace("{col}", "ts2"),
+                    "SELECT price, ts FROM tn WHERE " + overflowingStride.replace("{col}", "ts")
+            );
+            assertQuery("SELECT price, ts FROM tn WHERE " + overflowingStride.replace("{col}", "ts"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t1970-01-01T00:00:00.000000000Z
+                            2.0\t1970-01-01T01:00:00.000000000Z
+                            """);
+
+            // Positive shift saturating shift + zoneMaxPos at Long.MAX_VALUE keeps the filter,
+            // while a benign positive UTC shift with >= stays EXACT and filter-free.
+            final String saturatingPos = "dateadd('m', 153722867, {col}, 'America/New_York') >= '2025-01-01'";
+            assertSqlCursors(
+                    "SELECT price, ts FROM tn WHERE " + saturatingPos.replace("{col}", "ts2"),
+                    "SELECT price, ts FROM tn WHERE " + saturatingPos.replace("{col}", "ts")
+            );
+            assertQuery("SELECT price, ts FROM tn WHERE " + saturatingPos.replace("{col}", "ts"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t1970-01-01T00:00:00.000000000Z
+                            2.0\t1970-01-01T01:00:00.000000000Z
+                            """);
+
+            assertQuery("SELECT price, ts FROM tn WHERE dateadd('h', 1, ts, 'UTC') >= '2025-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: tn")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\tts
+                            3.0\t2025-01-01T12:00:00.000000000Z
+                            """);
+
+            // 2. TIMESTAMP (micros): direct column with shift <= Long.MIN_VALUE + 48h falls back
+            //    out of tryExactShift (keeps the filter); Pacific/Apia (-11h in 1970 vs +13h tail)
+            //    wraps row 1 to year 294247 while row 2 stays negative.
+            execute("CREATE TABLE tm (price DOUBLE, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("""
+                    INSERT INTO tm VALUES
+                        (1, '1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z'),
+                        (2, '1970-01-02T00:00:00.000000Z', '1970-01-02T00:00:00.000000Z')""");
+            assertQuery("SELECT price, ts FROM tm WHERE dateadd('d', -106751991, ts, 'Pacific/Apia') <= '1967-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            2.0\t1970-01-02T00:00:00.000000Z
+                            """);
+            for (String predicate : new String[]{
+                    "dateadd('d', -106751991, {col}, 'Pacific/Honolulu') <= '1967-01-01'",
+                    "dateadd('h', 1, dateadd('d', -106751991, {col}), 'Australia/Sydney') <= '2025-01-01'",
+                    "dateadd('M', -1, {col}, 'Pacific/Honolulu') >= '1969-12-01'",
+                    "dateadd('y', -1, {col}, 'Pacific/Honolulu') >= '1969-01-01'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM tm WHERE " + predicate.replace("{col}", "ts2"),
+                        "SELECT price, ts FROM tm WHERE " + predicate.replace("{col}", "ts")
+                );
+                assertQuery("SELECT count() FROM tm WHERE " + predicate.replace("{col}", "ts"))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("filter:")
+                        .returns("count\n2\n");
+            }
+            // Direct TIMESTAMP (micros) benign open-upper and open-lower shifts stay EXACT.
+            assertQuery("SELECT price, ts FROM tm WHERE dateadd('h', 1, ts, 'America/New_York') >= '1970-01-02T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: tm")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\tts
+                            2.0\t1970-01-02T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT price, ts FROM tm WHERE dateadd('h', -1, ts, 'Pacific/Honolulu') <= '1970-01-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: tm")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t1970-01-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT price, ts FROM tm WHERE dateadd('h', 0, ts, 'Pacific/Honolulu') <= '1970-01-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: tm")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t1970-01-01T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testToTimezoneFallBackOverlapSuperset() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tz (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY;");
