@@ -591,6 +591,7 @@ public class TableSequencerImpl implements TableSequencer {
 
     @Override
     public TableToken reload() {
+        walIdGenerator.resync();
         tableTransactionLog.reload(path);
         if (tableTransactionLog.isDropped()) {
             return null;
@@ -613,6 +614,10 @@ public class TableSequencerImpl implements TableSequencer {
     public void resumeTable() {
         notifyTxnCommitted(Long.MAX_VALUE);
         seqTxnTracker.setUnsuspended();
+    }
+
+    public void resyncWalIdGenerator() {
+        walIdGenerator.resync();
     }
 
     @TestOnly

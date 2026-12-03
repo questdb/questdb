@@ -29,17 +29,23 @@ import io.questdb.std.str.Path;
 import java.io.Closeable;
 
 public interface IDGenerator extends Closeable {
+    void close();
+
+    default void ensureAtLeast(long minId) {
+    }
+
+    long getCurrentId();
+
+    long getNextId();
+
     default void open() {
         open(null);
     }
 
     void open(Path path);
 
-    long getCurrentId();
-
-    long getNextId();
-
     void reset();
 
-    void close();
+    default void resync() {
+    }
 }

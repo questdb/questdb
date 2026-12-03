@@ -3933,6 +3933,10 @@ public class CairoEngine implements Closeable, WriterSource {
         return walWriterPool.releaseCrashOrphanedTenants() + viewWalWriterPool.releaseCrashOrphanedTenants();
     }
 
+    public boolean releaseIdleWalWriters() {
+        return walWriterPool.releaseIdleUnpoolable() | viewWalWriterPool.releaseIdleUnpoolable();
+    }
+
     public boolean releaseInactive() {
         boolean useful = writerPool.releaseInactive();
         useful |= readerPool.releaseInactive();
@@ -4239,6 +4243,10 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public void setWalLocker(@NotNull WalLocker walLocker) {
         this.walLocker = walLocker;
+    }
+
+    public boolean shouldPoolWalWriter(TableToken tableToken) {
+        return true;
     }
 
     public void signalClose() {
@@ -5618,8 +5626,8 @@ public class CairoEngine implements Closeable, WriterSource {
         final String newDirName;
         if (suppliedDir != null) {
             // Replica variant: adopt the primary's dir (and the tableId encoded in it) verbatim so both
-            // nodes converge on the same identity. The id generator is not consulted - replicated tables
-            // always take their id from the primary, never from the local generator.
+            // nodes converge on the same identity; the local table-id generator is floored to at least
+            // newTableId once validation and rename succeed below.
             try {
                 newTableId = TableUtils.getTableIdFromTableDir(suppliedDir);
             } catch (NumericException e) {
@@ -5722,6 +5730,9 @@ public class CairoEngine implements Closeable, WriterSource {
                 // unconditional because the swap's durability is. A crash before it leaves the old table live,
                 // with the new directory as a duplicate-name orphan.
                 TableUtils.fsyncDirDurable(ff, dst.of(root).$());
+                if (suppliedDir != null) {
+                    tableIdGenerator.ensureAtLeast(newTableId);
+                }
 
                 // Drop the old table and register the rebuilt directory in one durable step (one tables.d sync in
                 // logSwapTable), so a power loss cannot leave the old table dropped and the new one unregistered.
