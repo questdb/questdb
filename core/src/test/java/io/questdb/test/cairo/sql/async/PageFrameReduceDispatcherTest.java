@@ -4011,6 +4011,70 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnorderedClosedClaimsRejectLeftoverTicket() throws Exception {
+        // A leftover ticket still carries this sequence's id after dispatch fails: if claims were
+        // not closed, it would skip the reducer (cancelled) yet still count down the done latch.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE closed_claims_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final AtomicInteger reduceCount = new AtomicInteger();
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(configuration);
+                    RecordCursorFactory factory = select("SELECT * FROM closed_claims_tab");
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                                reduceCount.incrementAndGet();
+                                throw CairoException.nonCritical().put("stop after first frame");
+                            },
+                            4
+                    )
+            ) {
+                frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                Assert.assertEquals(3, frameSequence.getFrameCount());
+                try {
+                    frameSequence.dispatchAndAwait();
+                    Assert.fail("expected reducer error");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "stop after first frame");
+                }
+
+                Assert.assertEquals(1, reduceCount.get());
+                Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
+                Assert.assertEquals(2, queuedTicketCount(bus));
+
+                final RingQueue<UnorderedPageFrameReduceTask> queue = bus.getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = bus.getUnorderedPageFrameReduceSubSeq();
+
+                Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                Assert.assertEquals(1, reduceCount.get());
+                Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
+                Assert.assertEquals(1, queuedTicketCount(bus));
+
+                frameSequence.reset();
+                Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                Assert.assertEquals(1, reduceCount.get());
+                Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
+                Assert.assertEquals(0, queuedTicketCount(bus));
+            }
+        });
+    }
+
+    @Test
     public void testUnorderedLaunchFailureTransfersFiberAndTaskOwnership() throws Exception {
         assertMemoryLeak(() -> {
             execute("""
