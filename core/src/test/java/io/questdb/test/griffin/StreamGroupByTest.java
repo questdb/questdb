@@ -1459,69 +1459,73 @@ public class StreamGroupByTest extends AbstractCairoTest {
             }
         });
         try {
-            assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(workers, WorkerPoolMode.LEGACY), (engine, compiler, context) -> {
-                final int frame0Limit = frameRows - 1;
-                final String expectedFrame0 = createHeldFrameTable(engine, compiler, context, " AND x <= " + frame0Limit);
-                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
-                    @Override
-                    public boolean onGet(Record rec, int count) {
-                        final long x = rec.getLong(1);
-                        if (isFrame3Failing.get() && x == 3L * frameRows + 1) {
-                            throw CairoException.nonCritical().put("frame 3 failed");
-                        }
-                        if (isFrame1Failing.get() && x == frameRows + 1) {
-                            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-                            while (!isFrame3Failed.get()) {
-                                if (System.nanoTime() > deadline) {
-                                    throw new AssertionError("frame 3 did not fail before frame 1");
+            // Fiber workers reduce through PageFrameFiberTask, legacy workers through PageFrameReduceJob.
+            for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+                assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(workers, mode), (engine, compiler, context) -> {
+                    engine.execute("DROP TABLE IF EXISTS t", context);
+                    final int frame0Limit = frameRows - 1;
+                    final String expectedFrame0 = createHeldFrameTable(engine, compiler, context, " AND x <= " + frame0Limit);
+                    TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                        @Override
+                        public boolean onGet(Record rec, int count) {
+                            final long x = rec.getLong(1);
+                            if (isFrame3Failing.get() && x == 3L * frameRows + 1) {
+                                throw CairoException.nonCritical().put("frame 3 failed");
+                            }
+                            if (isFrame1Failing.get() && x == frameRows + 1) {
+                                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                                while (!isFrame3Failed.get()) {
+                                    if (System.nanoTime() > deadline) {
+                                        throw new AssertionError(mode + ": frame 3 did not fail before frame 1");
+                                    }
+                                    Os.pause();
                                 }
-                                Os.pause();
+                                throw CairoException.nonCritical().put("frame 1 failed");
                             }
-                            throw CairoException.nonCritical().put("frame 1 failed");
+                            return true;
                         }
-                        return true;
-                    }
-                });
-                try {
-                    // Case 1: frame 3 fails before the owner collects frame 0; LIMIT within frame 0 succeeds and rewinds cleanly.
-                    try (RecordCursorFactory factory = compiler.compile(HELD_FRAME_SQL + " LIMIT " + frame0Limit, context).getRecordCursorFactory()) {
-                        isFrame3Failing.set(true);
-                        try (RecordCursor cursor = factory.getCursor(context)) {
-                            final StringSink sink = new StringSink();
-                            for (int i = 0; i < 3; i++) {
-                                isFrame3Failed.set(false);
-                                sink.clear();
-                                CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
-                                Assert.assertEquals(expectedFrame0, sortedLines(sink));
-                                Assert.assertTrue(isFrame3Failed.get());
-                                cursor.toTop();
+                    });
+                    try {
+                        // Case 1: frame 3 fails before the owner collects frame 0; LIMIT within frame 0 succeeds and rewinds cleanly.
+                        try (RecordCursorFactory factory = compiler.compile(HELD_FRAME_SQL + " LIMIT " + frame0Limit, context).getRecordCursorFactory()) {
+                            isFrame3Failing.set(true);
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                final StringSink sink = new StringSink();
+                                for (int i = 0; i < 3; i++) {
+                                    isFrame3Failed.set(false);
+                                    sink.clear();
+                                    CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
+                                    Assert.assertEquals(mode + " pass " + i, expectedFrame0, sortedLines(sink));
+                                    Assert.assertTrue(mode + " pass " + i + ": frame 3 did not fail", isFrame3Failed.get());
+                                    cursor.toTop();
+                                }
+                            } finally {
+                                isFrame3Failing.set(false);
                             }
-                        } finally {
-                            isFrame3Failing.set(false);
                         }
-                    }
 
-                    // Case 2: frame 3 fails first, then frame 1 fails; a LIMIT reaching frame 1 reports frame 1's error.
-                    final int frame1Limit = 2 * frameRows - 1;
-                    try (RecordCursorFactory factory = compiler.compile(HELD_FRAME_SQL + " LIMIT " + frame1Limit, context).getRecordCursorFactory()) {
-                        isFrame3Failed.set(false);
-                        isFrame1Failed.set(false);
-                        isFrame3Failing.set(true);
-                        isFrame1Failing.set(true);
-                        try {
-                            read(factory, context);
-                            Assert.fail("expected frame 1 error");
-                        } catch (CairoException e) {
-                            TestUtils.assertContains(e.getFlyweightMessage(), "frame 1 failed");
-                        } finally {
-                            isFrame3Failing.set(false);
-                            isFrame1Failing.set(false);
+                        // Case 2: frame 3 fails first, then frame 1 fails; a LIMIT reaching frame 1 reports frame 1's error.
+                        final int frame1Limit = 2 * frameRows - 1;
+                        try (RecordCursorFactory factory = compiler.compile(HELD_FRAME_SQL + " LIMIT " + frame1Limit, context).getRecordCursorFactory()) {
+                            isFrame3Failed.set(false);
+                            isFrame1Failed.set(false);
+                            isFrame3Failing.set(true);
+                            isFrame1Failing.set(true);
+                            try {
+                                read(factory, context);
+                                Assert.fail(mode + ": expected frame 1 error");
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "frame 1 failed");
+                            } finally {
+                                isFrame3Failing.set(false);
+                                isFrame1Failing.set(false);
+                            }
                         }
+                    } finally {
+                        TestLatchedCounterFunctionFactory.reset(null);
                     }
-                } finally {
-                    TestLatchedCounterFunctionFactory.reset(null);
-                }
-            }, configuration, LOG));
+                }, configuration, LOG));
+            }
         } finally {
             PageFrameSequence.setReducedCheckHookForTesting(null);
             PageFrameSequence.setPerFrameErrorHookForTesting(null);
@@ -1960,10 +1964,14 @@ public class StreamGroupByTest extends AbstractCairoTest {
     public void testFilteredParquetFramesMatchHash() throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
         run((engine, compiler, context) -> {
+            // i, f and sh batch 4- and 2-byte values. ::FLOAT casts to DOUBLE, as in PostgreSQL, so f casts to FLOAT4.
             for (String table : new String[]{"trades", "hash_input"}) {
                 final String timestamp = table.equals("trades") ? " TIMESTAMP(ts) PARTITION BY DAY" : "";
                 engine.execute("CREATE TABLE " + table + " AS (SELECT timestamp_sequence('2024-01-01', 60_000_000L) ts, x v, "
-                        + "(x % 7)::SYMBOL sym, rpad(x::VARCHAR, (x % 40)::INT + 1, 'abc') s FROM long_sequence(3_000))" + timestamp, context);
+                        + "(x % 7)::SYMBOL sym, rpad(x::VARCHAR, (x % 40)::INT + 1, 'abc') s, "
+                        + "CASE WHEN x % 13 = 0 THEN NULL ELSE x::INT END i, "
+                        + "CASE WHEN x % 17 = 0 THEN NULL ELSE (x % 50)::FLOAT4 END f, "
+                        + "(x % 300)::SHORT sh FROM long_sequence(3_000))" + timestamp, context);
             }
             convertToParquet(engine, context, "2024-01-01");
             for (String table : new String[]{"trades", "hash_input"}) {
@@ -1971,12 +1979,20 @@ public class StreamGroupByTest extends AbstractCairoTest {
                 engine.execute("INSERT INTO " + table + " (ts, v, sym, s, late) VALUES ('2024-01-03T12:00', 1, 'A', 'tail', 5)", context);
             }
             TestUtils.drainWalQueue(engine);
-            for (String filter : new String[]{"", " WHERE v % 97 = 0", " WHERE v % 2 = 0", " WHERE length(s) > 30", " WHERE late = 5"}) {
+            // A late-materialized frame keeps the rows of its filter columns in place and compacts the matching rows of the
+            // other columns. The last three filters match runs of up to 6 adjacent rows, and a 100-row frame holds two of
+            // them, so in both layouts some runs start past the frame's first value: a batch that reads from the wrong row,
+            // or with the wrong value width, shows in the INT, FLOAT and SHORT aggregates.
+            for (String filter : new String[]{"", " WHERE v % 97 = 0", " WHERE v % 2 = 0", " WHERE length(s) > 30", " WHERE late = 5",
+                    " WHERE v % 60 >= 21 AND v % 60 <= 26", " WHERE i % 60 >= 21 AND i % 60 <= 26", " WHERE f >= 10 AND f <= 15"}) {
                 for (String bucket : new String[]{"1h", "1d"}) {
                     assertMatchesHash(compiler, context, "SELECT timestamp_floor('" + bucket + "', ts) bucket, count(*), sum(v), "
                             + "sum(length(s)), first(v), last(v), count(late) FROM $table" + filter + " ORDER BY bucket");
                     assertMatchesHash(compiler, context, "SELECT timestamp_floor('" + bucket + "', ts) bucket, sym, count(*), sum(v), "
                             + "sum(length(s)), first(v), last(v), count(late) FROM $table" + filter + " ORDER BY bucket, sym");
+                    assertMatchesHash(compiler, context, "SELECT timestamp_floor('" + bucket + "', ts) bucket, sum(i), avg(i), min(i), "
+                            + "max(i), first(i), count(i), sum(f), min(f), max(f), first(f), count(f), sum(sh), min(sh), max(sh) "
+                            + "FROM $table" + filter + " ORDER BY bucket");
                 }
             }
         });
