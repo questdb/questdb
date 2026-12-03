@@ -2277,6 +2277,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 };
                 for (String predicate : predicates) {
                     assertQuery("SELECT * FROM t WHERE " + predicate)
+                            .noLeakCheck()
                             .timestamp("ts")
                             .withPlanContaining("filter:")
                             .returns(expected);
@@ -2285,11 +2286,13 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 // filter-free for sub-second microsecond units, and falls back to a filter when
                 // the upper bound overflows floorPreimageShifted.
                 assertQuery("SELECT * FROM t WHERE timestamp_floor('500000U', ts, null, '00:00', 'Australia/Sydney') >= '2026-12-02T00:00:00.000000Z'")
+                        .noLeakCheck()
                         .timestamp("ts")
                         .withPlanContaining("Interval forward scan on: t")
                         .withPlanNotContaining("filter:")
                         .returns(expected);
                 assertQuery("SELECT * FROM t WHERE timestamp_floor('1h', ts, null, '00:00', 'Australia/Sydney') <= 9223372036854775806")
+                        .noLeakCheck()
                         .timestamp("ts")
                         .withPlanContaining("filter:")
                         .returns(expected);
