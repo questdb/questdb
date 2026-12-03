@@ -139,7 +139,7 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
             final String division = anchored("ts::long + (1.00m / 0.00m)::long");
             assertCreateRejected(division, CairoException.class, positionOf(division, "/"), "'/' operation failed: Division by zero");
             final String daily = anchoredBy("ANCHOR DAILY '00:00' 'Not/AZone'");
-            assertCreateRejected(daily, SqlException.class, positionOf(daily, "ANCHOR"), "invalid timezone: Not/AZone");
+            assertCreateRejected(daily, SqlException.class, positionOf(daily, "'Not/AZone'"), "invalid timezone: Not/AZone");
             assertNoLiveViewDirectory();
             assertQuery("SELECT count() FROM live_views()")
                     .noLeakCheck()
@@ -244,29 +244,29 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testAnchorDailyCompileErrorReportsTheAnchorKeyword() throws Exception {
+    public void testAnchorDailyCompileErrorReportsTheTimeZone() throws Exception {
         // ANCHOR DAILY binds as the timestamp_floor call it stands for, a call the statement does not
-        // contain. An invalid time zone, the one error that call raises, points at the ANCHOR keyword.
+        // contain. An invalid time zone, the one error that call raises, points at the time zone literal.
         assertMemoryLeak(() -> {
             createBase();
-            // {the anchor clause, the message}
+            // {the anchor clause, the time zone literal, the message}
             final String[][] cases = {
-                    {"ANCHOR DAILY '00:00' 'Not/AZone'", "invalid timezone: Not/AZone"},
-                    {"ANCHOR DAILY '08:30' 'Not/AZone'", "invalid timezone: Not/AZone"},
-                    {"ANCHOR DAILY '00:00' '+25:00'", "invalid timezone: +25:00"},
-                    {"ANCHOR DAILY '00:00' ''", "invalid timezone: "}
+                    {"ANCHOR DAILY '00:00' 'Not/AZone'", "'Not/AZone'", "invalid timezone: Not/AZone"},
+                    {"ANCHOR DAILY '08:30' 'Not/AZone'", "'Not/AZone'", "invalid timezone: Not/AZone"},
+                    {"ANCHOR DAILY '00:00' '+25:00'", "'+25:00'", "invalid timezone: +25:00"},
+                    {"ANCHOR DAILY '00:00' ''", "''", "invalid timezone: "}
             };
             for (String[] c : cases) {
                 final String sql = anchoredBy(c[0]);
-                assertCreateRejected(sql, SqlException.class, positionOf(sql, "ANCHOR"), c[1]);
+                assertCreateRejected(sql, SqlException.class, positionOf(sql, c[1]), c[2]);
             }
             final String lowerCase = "create live view lv flush every 1s start from beginning as select ts, sym, sum(x) over w a from base "
                     + "window w as (partition by sym order by ts anchor daily '00:00' 'Not/AZone')";
-            assertCreateRejected(lowerCase, SqlException.class, positionOf(lowerCase, "anchor"), "invalid timezone: Not/AZone");
+            assertCreateRejected(lowerCase, SqlException.class, positionOf(lowerCase, "'Not/AZone'"), "invalid timezone: Not/AZone");
             execute("CREATE TABLE base_ns (ts TIMESTAMP_NS, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final String nanos = PREFIX + "SELECT ts, sym, sum(x) OVER w a FROM base_ns "
                     + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00' 'Not/AZone')";
-            assertCreateRejected(nanos, SqlException.class, positionOf(nanos, "ANCHOR"), "invalid timezone: Not/AZone");
+            assertCreateRejected(nanos, SqlException.class, positionOf(nanos, "'Not/AZone'"), "invalid timezone: Not/AZone");
         });
     }
 

@@ -66,6 +66,7 @@ public final class WindowExpression extends QueryColumn {
     // anchorExpression by the live-view validator.
     private long anchorDailyTimeUs;
     private CharSequence anchorDailyTimeZone;
+    private int anchorDailyTimeZonePosition;
     // For window inheritance: WINDOW w2 AS (w1 ROWS ...) — stores the base window name
     private CharSequence baseWindowName;
     private int baseWindowNamePosition;
@@ -140,6 +141,7 @@ public final class WindowExpression extends QueryColumn {
         anchorPosition = 0;
         anchorDailyTimeUs = 0;
         anchorDailyTimeZone = null;
+        anchorDailyTimeZonePosition = 0;
         baseWindowName = null;
         baseWindowNamePosition = 0;
         partitionBy.clear();
@@ -180,6 +182,7 @@ public final class WindowExpression extends QueryColumn {
         anchorPosition = source.anchorPosition;
         anchorDailyTimeUs = source.anchorDailyTimeUs;
         anchorDailyTimeZone = source.anchorDailyTimeZone;
+        anchorDailyTimeZonePosition = source.anchorDailyTimeZonePosition;
     }
 
     /**
@@ -257,6 +260,10 @@ public final class WindowExpression extends QueryColumn {
 
     public CharSequence getAnchorDailyTimeZone() {
         return anchorDailyTimeZone;
+    }
+
+    public int getAnchorDailyTimeZonePosition() {
+        return anchorDailyTimeZonePosition;
     }
 
     public ExpressionNode getAnchorExpression() {
@@ -416,10 +423,11 @@ public final class WindowExpression extends QueryColumn {
         return (WindowExpression) super.of(alias, ast);
     }
 
-    public void setAnchorDaily(long timeUs, CharSequence timeZone, int position) {
+    public void setAnchorDaily(long timeUs, CharSequence timeZone, int timeZonePosition, int position) {
         this.anchorKind = ANCHOR_KIND_DAILY;
         this.anchorDailyTimeUs = timeUs;
         this.anchorDailyTimeZone = timeZone;
+        this.anchorDailyTimeZonePosition = timeZonePosition;
         this.anchorPosition = position;
     }
 
@@ -536,6 +544,7 @@ public final class WindowExpression extends QueryColumn {
         dst.anchorPosition = anchorPosition;
         dst.anchorDailyTimeUs = anchorDailyTimeUs;
         dst.anchorDailyTimeZone = anchorDailyTimeZone;
+        dst.anchorDailyTimeZonePosition = anchorDailyTimeZonePosition;
         dst.baseWindowName = baseWindowName;
         dst.baseWindowNamePosition = baseWindowNamePosition;
         dst.exclusionKind = exclusionKind;
@@ -585,6 +594,7 @@ public final class WindowExpression extends QueryColumn {
         dst.anchorExpression = ExpressionNode.deepClone(expressionNodePool, anchorExpression);
         dst.anchorDailyTimeUs = this.anchorDailyTimeUs;
         dst.anchorDailyTimeZone = this.anchorDailyTimeZone;
+        dst.anchorDailyTimeZonePosition = this.anchorDailyTimeZonePosition;
         dst.anchorPosition = this.anchorPosition;
         dst.subsampleKeepFlag = this.subsampleKeepFlag;
         dst.pendingSubsample = ExpressionNode.deepClone(expressionNodePool, pendingSubsample);

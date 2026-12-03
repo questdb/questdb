@@ -516,9 +516,9 @@ final class WindowBinder {
     }
 
     /**
-     * The call an ANCHOR DAILY stands for, at the ANCHOR keyword: the floor to a day of the window's ORDER BY column,
-     * at the time of day, on the civil days of the time zone when the clause names one; UTC at midnight floors on epoch
-     * days.
+     * The call an ANCHOR DAILY stands for, at the ANCHOR keyword with its time zone at the time zone literal: the floor
+     * to a day of the window's ORDER BY column, at the time of day, on the civil days of the time zone when the clause
+     * names one; UTC at midnight floors on epoch days.
      */
     private ExpressionNode dailyAnchor(WindowExpression syntax) {
         final int position = syntax.getAnchorPosition();
@@ -552,7 +552,7 @@ final class WindowBinder {
             floor.paramCount = 5;
             sink.clear();
             sink.put('\'').put(timeZone).put('\'');
-            floor.args.add(anchorNode(ExpressionNode.CONSTANT, sink.toString(), position));
+            floor.args.add(anchorNode(ExpressionNode.CONSTANT, sink.toString(), syntax.getAnchorDailyTimeZonePosition()));
             floor.args.add(anchorNode(ExpressionNode.CONSTANT, "'+00:00'", position));
         }
         // the arguments of a call of more than two go last to first

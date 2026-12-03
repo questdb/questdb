@@ -2601,13 +2601,15 @@ public class ExpressionParser {
                 long timeUs = parseDailyTimeOfDayUs(timeStr, timeUsPos);
                 tok = SqlUtil.fetchNext(lexer);
                 CharSequence tz = null;
+                int tzPos = 0;
                 if (tok != null && Chars.isQuoted(tok)) {
                     CharacterStoreEntry tzEntry = characterStore.newEntry();
                     tzEntry.put(GenericLexer.unquote(tok));
                     tz = tzEntry.toImmutable();
+                    tzPos = lexer.lastTokenPosition();
                     tok = SqlUtil.fetchNext(lexer);
                 }
-                windowCol.setAnchorDaily(timeUs, tz, anchorPos);
+                windowCol.setAnchorDaily(timeUs, tz, tzPos, anchorPos);
             } else {
                 throw SqlException.$(lexer.lastTokenPosition(), "'expression' or 'daily' expected after 'anchor'");
             }
