@@ -141,9 +141,9 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     }
 
     /**
-     * Bulk-appends {@code (hi - lo)} rows of the given {@code frame}, driving the
-     * column emit in column-major order when the frame is in NATIVE format. Each
-     * supported column type reads its page memory directly from
+     * Bulk-appends rows {@code lo} to {@code hi - 1} of the given {@code frame},
+     * driving the column emit in column-major order when the frame is in NATIVE
+     * format. Each supported column type reads its page memory directly from
      * {@link PageFrame#getPageAddress} and hands a bulk-append call to the
      * corresponding column scratch; types without a columnar fast path fall
      * back to per-row iteration over {@code record}, touching only the columns
@@ -152,6 +152,14 @@ public class QwpResultBatchBuffer implements QuietCloseable {
      * The parquet-format fallback iterates rows through {@code record} /
      * {@link #appendRow}, preserving correctness without the columnar speedup.
      * Replace with a parquet-specific columnar decoder as a follow-up.
+     * <p>
+     * {@link #appendPageFrameBackward} serves descending scans. Keep the two
+     * directions in separate methods, so that C2 compiles each one from its own
+     * profile. In a method that serves both, the first descending frame on a
+     * server that ascending queries warmed up makes C2 recompile the method
+     * from a profile that holds only a few backward frames. C2 then rates the
+     * backward kernel calls cold, leaves them out of line inside the column
+     * loop, and that loop runs slower for ascending frames too.
      */
     public void appendPageFrame(PageFrame frame, PageFrameMemoryRecord record, long lo, long hi) {
         final int rows = (int) (hi - lo);
@@ -289,6 +297,137 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                     // yet -- fall back to per-row for this one column. Other columns on
                     // this frame still took the columnar path above.
                     perColumnRowLoop(record, lo, hi, ci);
+            }
+        }
+        assert physicalRowCount <= Integer.MAX_VALUE - rows : "physicalRowCount int overflow";
+        physicalRowCount += rows;
+    }
+
+    /**
+     * Bulk-appends rows {@code hi - 1} down to {@code lo} of the given
+     * {@code frame}, last row first: the descending twin of
+     * {@link #appendPageFrame}, whose documentation explains why the two
+     * directions stay in separate methods. A backward page-frame cursor hands out frames newest first, but each frame
+     * stores its rows oldest first, so a descending scan reads every frame from
+     * its top, as the engine's own {@code PageFrameBwdRowCursor} does. Each
+     * columnar case calls the backward twin of the kernel that
+     * {@link #appendPageFrame} calls, which walks the page memory down.
+     * Column-top handling and the per-row fallbacks match
+     * {@link #appendPageFrame} case for case.
+     */
+    public void appendPageFrameBackward(PageFrame frame, PageFrameMemoryRecord record, long lo, long hi) {
+        final int rows = (int) (hi - lo);
+        if (rows <= 0) {
+            return;
+        }
+        if (frame.getFormat() != PartitionFormat.NATIVE || frame.getPartitionFrameState() != 0) {
+            // Parquet or custom (Delta) frame: per-row fallback, as in appendPageFrame,
+            // walking the rows down.
+            for (long r = hi - 1; r >= lo; r--) {
+                record.setRowIndex(r);
+                appendRow(record);
+            }
+            return;
+        }
+        final int n = columnCount;
+        final QwpColumnScratch[] scs = scratchesArr;
+        final int[] ops = opcodesArr;
+        final SymbolTable[] sts = symbolTablesArr;
+        for (int ci = 0; ci < n; ci++) {
+            final QwpColumnScratch scratch = scs[ci];
+            // See appendPageFrame for why the column-top check sits inside each
+            // fixed-width case and why the column-top fills differ by type.
+            switch (ops[ci]) {
+                case ColumnType.LONG:
+                case ColumnType.DATE:
+                case ColumnType.TIMESTAMP:
+                case ColumnType.DECIMAL64: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnLong8WithSentinelBwd(base + lo * 8L, rows);
+                    }
+                    break;
+                }
+                case ColumnType.DOUBLE: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnDouble8Bwd(base + lo * 8L, rows);
+                    }
+                    break;
+                }
+                case ColumnType.INT: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnInt4WithSentinelBwd(base + lo * 4L, rows, Numbers.INT_NULL);
+                    }
+                    break;
+                }
+                case ColumnType.IPv4: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnInt4WithSentinelBwd(base + lo * 4L, rows, Numbers.IPv4_NULL);
+                    }
+                    break;
+                }
+                case ColumnType.FLOAT: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnFloat4Bwd(base + lo * 4L, rows);
+                    }
+                    break;
+                }
+                case ColumnType.SHORT:
+                case ColumnType.CHAR: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        scratch.appendColumnFixedZero(rows, 2);
+                    } else {
+                        scratch.appendColumnFixedNoNullBwd(base + lo * 2L, rows, 2);
+                    }
+                    break;
+                }
+                case ColumnType.BYTE: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        scratch.appendColumnFixedZero(rows, 1);
+                    } else {
+                        scratch.appendColumnFixedNoNullBwd(base + lo, rows, 1);
+                    }
+                    break;
+                }
+                case ColumnType.BOOLEAN: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        scratch.appendColumnBooleanZero(rows);
+                    } else {
+                        scratch.appendColumnBooleanBwd(base + lo, rows);
+                    }
+                    break;
+                }
+                case ColumnType.SYMBOL: {
+                    SymbolTable st = sts[ci];
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else if (st != null) {
+                        scratch.appendColumnSymbolKeysBwd(base + lo * 4L, rows, st, connDict);
+                    } else {
+                        perColumnRowLoopBackward(record, lo, hi, ci);
+                    }
+                    break;
+                }
+                default:
+                    perColumnRowLoopBackward(record, lo, hi, ci);
             }
         }
         assert physicalRowCount <= Integer.MAX_VALUE - rows : "physicalRowCount int overflow";
@@ -1332,6 +1471,23 @@ public class QwpResultBatchBuffer implements QuietCloseable {
         final QwpEgressColumnDef def = defsArr[ci];
         final SymbolTable st = symbolTablesArr[ci];
         for (long r = lo; r < hi; r++) {
+            record.setRowIndex(r);
+            appendCell(record, ci, scratch, op, qt, def, st);
+        }
+    }
+
+    /**
+     * Descending twin of {@link #perColumnRowLoop}, used by
+     * {@link #appendPageFrameBackward}: walks rows {@code hi - 1} down to
+     * {@code lo} and writes only column {@code ci}.
+     */
+    private void perColumnRowLoopBackward(PageFrameMemoryRecord record, long lo, long hi, int ci) {
+        final QwpColumnScratch scratch = scratchesArr[ci];
+        final int op = opcodesArr[ci];
+        final int qt = qdbTypesArr[ci];
+        final QwpEgressColumnDef def = defsArr[ci];
+        final SymbolTable st = symbolTablesArr[ci];
+        for (long r = hi - 1; r >= lo; r--) {
             record.setRowIndex(r);
             appendCell(record, ci, scratch, op, qt, def, st);
         }

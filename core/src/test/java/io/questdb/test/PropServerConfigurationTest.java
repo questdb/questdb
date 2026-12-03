@@ -40,6 +40,7 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
+import io.questdb.cutlass.http.HttpServerConfiguration;
 import io.questdb.cutlass.pgwire.DefaultPGConfiguration;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.log.Log;
@@ -86,9 +87,12 @@ import org.junit.ClassRule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
@@ -209,8 +213,8 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(configuration.getCairoConfiguration().getLogSqlQueryProgressExe());
 
         // The shipped default, which the whole product reads through CommitMode.DEFAULT. The test suite
-        // runs adaptive regardless, so this assertion is about what a user gets, not what the tests
-        // exercise.
+        // picks its own mode (adaptive unless a run names another), so this assertion is about what a
+        // user gets, not what the tests exercise.
         Assert.assertEquals(CommitMode.NOSYNC, configuration.getCairoConfiguration().getCommitMode());
         Assert.assertEquals(CommitMode.DEFAULT, configuration.getCairoConfiguration().getCommitMode());
         // Out of the box every table is locked against older releases; the way down is opt-in.
@@ -241,6 +245,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(300000, configuration.getCairoConfiguration().getIdleCheckInterval());
         Assert.assertEquals(10000, configuration.getCairoConfiguration().getInactiveReaderMaxOpenPartitions());
         Assert.assertEquals(120_000, configuration.getCairoConfiguration().getInactiveReaderTTL());
+        Assert.assertEquals(268_435_456, configuration.getCairoConfiguration().getSymbolCacheMaxSize());
         Assert.assertEquals(600_000, configuration.getCairoConfiguration().getInactiveWriterTTL());
         Assert.assertEquals(256, configuration.getCairoConfiguration().getIndexValueBlockSize());
         Assert.assertEquals(30, configuration.getCairoConfiguration().getMaxSwapFileCount());
@@ -334,6 +339,7 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelWindowJoinEnabled());
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelGroupByEnabled());
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelHashJoinGroupByEnabled());
+        Assert.assertTrue(configuration.getCairoConfiguration().isSqlStreamGroupByEnabled());
         Assert.assertEquals(300_000, configuration.getCairoConfiguration().getSqlParallelHashJoinGroupByBuildParallelMinRows());
         Assert.assertEquals(32_768, configuration.getCairoConfiguration().getSqlParallelHashJoinGroupByBuildRowsPerPartition());
         Assert.assertEquals(128 * Numbers.SIZE_1MB, configuration.getCairoConfiguration().getSqlParallelHashJoinGroupByPayloadCopyMaxSize());
@@ -657,6 +663,30 @@ public class PropServerConfigurationTest {
         properties.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_COLUMN_SYNC_BATCHED.getPropertyPath(), "false");
         PropServerConfiguration configuration = newPropServerConfiguration(properties);
         Assert.assertFalse(configuration.getCairoConfiguration().isAdaptiveEpochColumnSyncBatched());
+    }
+
+    @Test
+    public void testBrowserTlsTerminationEnabled() throws Exception {
+        // both HTTP servers compare the Origin of a browser with Host, so both read the setting
+        assertBrowserTlsTerminationEnabled(false, new Properties(), null);
+
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.BROWSER_TLS_TERMINATION_ENABLED.getPropertyPath(), "true");
+        assertBrowserTlsTerminationEnabled(true, properties, null);
+
+        // the deprecated name still enables it, and the new name wins over it
+        final Properties deprecated = new Properties();
+        deprecated.setProperty(PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED.getPropertyPath(), "true");
+        assertBrowserTlsTerminationEnabled(true, deprecated, null);
+        deprecated.setProperty(PropertyKey.BROWSER_TLS_TERMINATION_ENABLED.getPropertyPath(), "false");
+        assertBrowserTlsTerminationEnabled(false, deprecated, null);
+
+        final Map<String, String> env = new HashMap<>();
+        env.put(PropertyKey.BROWSER_TLS_TERMINATION_ENABLED.getEnvVarName(), "true");
+        assertBrowserTlsTerminationEnabled(true, new Properties(), env);
+        env.clear();
+        env.put(PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED.getEnvVarName(), "true");
+        assertBrowserTlsTerminationEnabled(true, new Properties(), env);
     }
 
     @Test
@@ -1023,12 +1053,68 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testDeprecatedQwpBrowserTlsTerminationKey() throws Exception {
+        // qwp.browser.tls.termination.enabled shipped before the setting applied to every HTTP
+        // endpoint, so a server.conf that carries it still starts under strict validation
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CONFIG_VALIDATION_STRICT.getPropertyPath(), "true");
+        properties.setProperty(PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED.getPropertyPath(), "true");
+        Assert.assertTrue(newPropServerConfiguration(properties).getHttpServerConfiguration().isBrowserTlsTerminationEnabled());
+
+        PropServerConfiguration.ValidationResult result = validate(properties);
+        Assert.assertNotNull(result);
+        Assert.assertFalse(result.isError());
+        TestUtils.assertContains(result.message(), "Deprecated settings");
+        TestUtils.assertContains(result.message(), "qwp.browser.tls.termination.enabled: Replaced by `browser.tls.termination.enabled`");
+    }
+
+    @Test
+    public void testLiveViewConfigKeysAreDocumentedInDefaultConf() throws Exception {
+        // conf/server.conf is the only place an operator meets a key before setting it, and
+        // cairo.live.view.checkpoint.repair.sparse.publication.enabled is the one that cannot
+        // wait: CREATE reads it once and the view carries the resulting dedup keys - and the
+        // forward commits they stop coalescing - for its lifetime, so an operator who wants it
+        // off has to learn it exists before creating the view, not after.
+        // The guard covers cairo.live.view.* only. Other prefixes carry pre-existing
+        // undocumented keys, and documenting them is a separate piece of work.
+        final ObjList<String> lines = readShippedServerConfLines();
+        final ObjList<String> undocumented = new ObjList<>();
+        int matched = 0;
+        for (PropertyKey key : PropertyKey.values()) {
+            final String path = key.getPropertyPath();
+            if (path.startsWith("cairo.live.view.")) {
+                matched++;
+                if (!isKeyDocumentedIn(lines, path)) {
+                    undocumented.add(path);
+                }
+            }
+        }
+        // The failure below fires only on a NON-EMPTY list, so an empty filter passes it
+        // silently: rename the prefix, or change the shape PropertyKey reports paths in, and
+        // this test guards nothing while still claiming to guard the template. Pin the
+        // population first. The floor sits below the 27 keys the prefix carries today, so a
+        // retired key does not turn the guard into a chore, and far above the zero a rename
+        // would leave behind.
+        Assert.assertTrue(
+                "the cairo.live.view. filter matched " + matched + " keys: the prefix or the way"
+                        + " PropertyKey reports paths has moved, and this test no longer guards"
+                        + " conf/server.conf",
+                matched >= 20
+        );
+        if (undocumented.size() > 0) {
+            Assert.fail("live view keys missing from conf/server.conf: " + undocumented);
+        }
+    }
+
+    @Test
     public void testLiveViewDefaults() throws Exception {
         // Pin every live-view default through the real parser. Tests that set these keys
         // on a test configuration object never exercise PropServerConfiguration, so an
         // ignored key or a getter wired to the wrong field would go unnoticed there.
         CairoConfiguration cairo = newPropServerConfiguration(new Properties()).getCairoConfiguration();
 
+        Assert.assertTrue(cairo.isLiveViewCheckpointAdaptiveCadenceEnabled());
+        Assert.assertTrue(cairo.isLiveViewCheckpointRepairIsolatedRuntimeEnabled());
         Assert.assertEquals(5 * Micros.MINUTE_MICROS, cairo.getLiveViewCheckpointMaxDurationMicros());
         Assert.assertEquals(1_000_000L, cairo.getLiveViewCheckpointRows());
         Assert.assertTrue(cairo.isLiveViewEnabled());
@@ -1037,6 +1123,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(16L * 1024 * 1024, cairo.getLiveViewInMemoryBufferGrowthBytes());
         Assert.assertEquals(64L * 1024, cairo.getLiveViewInMemoryBufferInitialBytes());
         Assert.assertEquals(60 * Micros.MINUTE_MICROS, cairo.getLiveViewInMemoryMaxMicros());
+        Assert.assertEquals(50, cairo.getLiveViewPartitionCompactStalePercent());
         Assert.assertEquals(100_000, cairo.getLiveViewPartitionCompactThreshold());
         Assert.assertEquals(0L, cairo.getLiveViewRefreshMemoryLimitBytes());
         Assert.assertEquals(64, cairo.getLiveViewRefreshTurnMaxCommits());
@@ -1049,6 +1136,9 @@ public class PropServerConfigurationTest {
         // duration/size units must convert on the env path too.
         final Properties properties = new Properties();
         final Map<String, String> env = new HashMap<>();
+
+        properties.setProperty("cairo.live.view.checkpoint.adaptive.cadence.enabled", "true");
+        env.put("QDB_CAIRO_LIVE_VIEW_CHECKPOINT_ADAPTIVE_CADENCE_ENABLED", "false");
 
         properties.setProperty("cairo.live.view.checkpoint.rows", "250000");
         env.put("QDB_CAIRO_LIVE_VIEW_CHECKPOINT_ROWS", "777000");
@@ -1065,6 +1155,7 @@ public class PropServerConfigurationTest {
         CairoConfiguration cairo = newPropServerConfiguration(root, properties, env, new BuildInformationHolder())
                 .getCairoConfiguration();
 
+        Assert.assertFalse(cairo.isLiveViewCheckpointAdaptiveCadenceEnabled());
         Assert.assertEquals(777_000L, cairo.getLiveViewCheckpointRows());
         Assert.assertFalse(cairo.isLiveViewEnabled());
         Assert.assertEquals(90 * Micros.MINUTE_MICROS, cairo.getLiveViewInMemoryMaxMicros());
@@ -1101,6 +1192,37 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testLiveViewPartitionCompactStalePercentAcceptsBothEndpoints() throws Exception {
+        // 0 and 100 are the two values the trigger gives their own meaning to - 0 leaves the
+        // percentage arm satisfied by anything, 100 satisfies it only when every entry in the
+        // map is stale - so both have to survive parse time. Only the values outside the range
+        // are rejected, and the sibling case below is what pins that.
+        for (String value : new String[]{"0", "100"}) {
+            final Properties properties = new Properties();
+            properties.setProperty("cairo.live.view.partition.compact.stale.percent", value);
+            final CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+            Assert.assertEquals(Integer.parseInt(value), cairo.getLiveViewPartitionCompactStalePercent());
+        }
+    }
+
+    @Test
+    public void testLiveViewPartitionCompactStalePercentRejectsOutOfRange() throws Exception {
+        // It is a share of the anchor map and stalePartitionCount counts entries of that same
+        // map, so only 0..100 means anything. Parse time is where a value outside the range
+        // fails, with the key named, rather than reaching the trigger.
+        for (String value : new String[]{"-1", "101"}) {
+            final Properties properties = new Properties();
+            properties.setProperty("cairo.live.view.partition.compact.stale.percent", value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected rejection for stale.percent=" + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "cairo.live.view.partition.compact.stale.percent");
+            }
+        }
+    }
+
+    @Test
     public void testLiveViewMalformedDurationRejected() throws Exception {
         // A duration key that cannot be parsed must fail the server start with a message
         // naming the offending key, not fall back to the default.
@@ -1121,6 +1243,7 @@ public class PropServerConfigurationTest {
         // its neighbour cannot satisfy these assertions. The duration and size keys carry
         // unit suffixes, exercising the getMicros()/getLongSize() conversions.
         Properties properties = new Properties();
+        properties.setProperty("cairo.live.view.checkpoint.adaptive.cadence.enabled", "false");
         properties.setProperty("cairo.live.view.checkpoint.max.duration.micros", "90s");
         properties.setProperty("cairo.live.view.checkpoint.rows", "640000");
         properties.setProperty("cairo.live.view.enabled", "false");
@@ -1129,12 +1252,14 @@ public class PropServerConfigurationTest {
         properties.setProperty("cairo.live.view.in.memory.buffer.growth.bytes", "32M");
         properties.setProperty("cairo.live.view.in.memory.buffer.initial.bytes", "128k");
         properties.setProperty("cairo.live.view.in.memory.max", "45m");
+        properties.setProperty("cairo.live.view.partition.compact.stale.percent", "25");
         properties.setProperty("cairo.live.view.partition.compact.threshold", "333000");
         properties.setProperty("cairo.live.view.refresh.turn.max.commits", "128");
         properties.setProperty("cairo.live.view.refresh.turn.max.duration.micros", "250ms");
 
         CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
 
+        Assert.assertFalse(cairo.isLiveViewCheckpointAdaptiveCadenceEnabled());
         Assert.assertEquals(90 * Micros.SECOND_MICROS, cairo.getLiveViewCheckpointMaxDurationMicros());
         Assert.assertEquals(640_000L, cairo.getLiveViewCheckpointRows());
         Assert.assertFalse(cairo.isLiveViewEnabled());
@@ -1143,6 +1268,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(32L * 1024 * 1024, cairo.getLiveViewInMemoryBufferGrowthBytes());
         Assert.assertEquals(128L * 1024, cairo.getLiveViewInMemoryBufferInitialBytes());
         Assert.assertEquals(45 * Micros.MINUTE_MICROS, cairo.getLiveViewInMemoryMaxMicros());
+        Assert.assertEquals(25, cairo.getLiveViewPartitionCompactStalePercent());
         Assert.assertEquals(333_000, cairo.getLiveViewPartitionCompactThreshold());
         Assert.assertEquals(128, cairo.getLiveViewRefreshTurnMaxCommits());
         Assert.assertEquals(250_000L, cairo.getLiveViewRefreshTurnMaxDurationMicros());
@@ -1251,6 +1377,18 @@ public class PropServerConfigurationTest {
         properties.setProperty(PropertyKey.CAIRO_PARQUET_EXPORT_TABLE_PREFIX.getPropertyPath(), "qdb.export.");
         PropServerConfiguration configuration = newPropServerConfiguration(properties);
         TestUtils.assertEquals("qdb.export.", configuration.getCairoConfiguration().getParquetExportTableNamePrefix());
+    }
+
+    @Test
+    public void testHashJoinValuePageSizeClampedToOne() throws Exception {
+        // hash.join.value.page.size is a RecordChain page like sort.value.page.size, which runs at 1 byte
+        // and has no fixed block. A page of 0 never extends, so its first write lands outside the chain.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.hash.join.value.page.size", "0");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertEquals(1, cairo.getSqlHashJoinValuePageSize());
     }
 
     @Test
@@ -1413,6 +1551,83 @@ public class PropServerConfigurationTest {
         properties = new Properties();
         propConf = newPropServerConfiguration(root, properties, null, new BuildInformationHolder());
         Assert.assertEquals(300_000, propConf.getHttpServerConfiguration().getJsonQueryProcessorConfiguration().getExportTimeout());
+    }
+
+    @Test
+    public void testHttpAllowedHosts() throws Exception {
+        Properties properties = new Properties();
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        // both HTTP servers serve the names public DNS cannot point at them, and no other
+        for (HttpServerConfiguration httpConfiguration : new HttpServerConfiguration[]{
+                configuration.getHttpServerConfiguration(),
+                configuration.getHttpMinServerConfiguration()
+        }) {
+            Assert.assertTrue(httpConfiguration.getAllowedHosts().isAllowed(new Utf8String("localhost:9000")));
+            Assert.assertFalse(httpConfiguration.getAllowedHosts().isAllowed(new Utf8String("questdb.example.com:9000")));
+        }
+
+        properties.setProperty(PropertyKey.HTTP_ALLOWED_HOSTS.getPropertyPath(), "questdb.example.com");
+        configuration = newPropServerConfiguration(properties);
+        for (HttpServerConfiguration httpConfiguration : new HttpServerConfiguration[]{
+                configuration.getHttpServerConfiguration(),
+                configuration.getHttpMinServerConfiguration()
+        }) {
+            Assert.assertTrue(httpConfiguration.getAllowedHosts().isAllowed(new Utf8String("questdb.example.com:9000")));
+            Assert.assertFalse(httpConfiguration.getAllowedHosts().isAllowed(new Utf8String("rebind.example.com:9000")));
+        }
+    }
+
+    @Test
+    public void testHttpAllowedHostsRejectsInvalidEntry() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.HTTP_ALLOWED_HOSTS.getPropertyPath(), "questdb.example.com:9000");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertEquals(
+                    "http.allowed.hosts: expected comma-separated host names, domains written with a leading dot such as .example.com, or *; host names are listed without a port: questdb.example.com:9000",
+                    e.getMessage()
+            );
+        }
+    }
+
+    @Test
+    public void testHttpBrowserAllowedOrigins() throws Exception {
+        Properties properties = new Properties();
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        for (HttpServerConfiguration httpConfiguration : new HttpServerConfiguration[]{
+                configuration.getHttpServerConfiguration(),
+                configuration.getHttpMinServerConfiguration()
+        }) {
+            Assert.assertFalse(httpConfiguration.getBrowserAllowedOrigins().isAllowed(new Utf8String("https://app.example.com")));
+        }
+
+        properties.setProperty(PropertyKey.HTTP_BROWSER_ALLOWED_ORIGINS.getPropertyPath(), "https://app.example.com");
+        configuration = newPropServerConfiguration(properties);
+        for (HttpServerConfiguration httpConfiguration : new HttpServerConfiguration[]{
+                configuration.getHttpServerConfiguration(),
+                configuration.getHttpMinServerConfiguration()
+        }) {
+            Assert.assertTrue(httpConfiguration.getBrowserAllowedOrigins().isAllowed(new Utf8String("https://app.example.com")));
+            Assert.assertFalse(httpConfiguration.getBrowserAllowedOrigins().isAllowed(new Utf8String("https://other.example.com")));
+        }
+        // the QWP WebSocket allowlist is a separate setting
+        Assert.assertFalse(configuration.getHttpServerConfiguration().getQwpBrowserAllowedOrigins().isAllowed(
+                new Utf8String("https://app.example.com")));
+    }
+
+    @Test
+    public void testHttpBrowserAllowedOriginsRejectsInvalidEntry() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.HTTP_BROWSER_ALLOWED_ORIGINS.getPropertyPath(), "https://app.example.com/");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "http.browser.allowed.origins: expected comma-separated http(s) origins");
+            TestUtils.assertContains(e.getMessage(), ": https://app.example.com/");
+        }
     }
 
     @Test
@@ -2329,6 +2544,20 @@ public class PropServerConfigurationTest {
         configuration = newPropServerConfiguration(properties);
         Assert.assertEquals(PartitionBy.YEAR, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
         Assert.assertEquals(PartitionBy.YEAR, configuration.getLineUdpReceiverConfiguration().getDefaultPartitionBy());
+
+        properties.setProperty("line.default.partition.by", "15 MINUTES");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(PartitionBy.MINUTE_15, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
+        Assert.assertEquals(PartitionBy.MINUTE_15, configuration.getLineUdpReceiverConfiguration().getDefaultPartitionBy());
+
+        properties.setProperty("line.default.partition.by", "5minute");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(PartitionBy.MINUTE_5, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
+
+        // an unsupported size falls back to DAY
+        properties.setProperty("line.default.partition.by", "7 MINUTES");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(PartitionBy.DAY, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
     }
 
     @Test
@@ -2349,17 +2578,6 @@ public class PropServerConfigurationTest {
         Properties properties = new Properties();
         properties.setProperty(PropertyKey.QWP_BROWSER_ALLOWED_ORIGINS.getPropertyPath(), "https://app.example.com/*");
         newPropServerConfiguration(properties);
-    }
-
-    @Test
-    public void testQwpBrowserTlsTerminationEnabled() throws Exception {
-        Properties properties = new Properties();
-        PropServerConfiguration configuration = newPropServerConfiguration(properties);
-        Assert.assertFalse(configuration.getHttpServerConfiguration().isQwpBrowserTlsTerminationEnabled());
-
-        properties.setProperty(PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED.getPropertyPath(), "true");
-        configuration = newPropServerConfiguration(properties);
-        Assert.assertTrue(configuration.getHttpServerConfiguration().isQwpBrowserTlsTerminationEnabled());
     }
 
     @Test
@@ -2568,6 +2786,17 @@ public class PropServerConfigurationTest {
         Properties properties = new Properties();
         properties.setProperty(PropertyKey.MEMORY_USAGE_LOG_INTERVAL.getPropertyPath(), "-1");
         assertInvalidConfiguration(properties, PropertyKey.MEMORY_USAGE_LOG_INTERVAL);
+    }
+
+    @Test
+    public void testStreamGroupByPropertyAndEnvironment() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.stream.groupby.enabled", "false");
+        Assert.assertFalse(newPropServerConfiguration(properties).getCairoConfiguration().isSqlStreamGroupByEnabled());
+        Map<String, String> env = new HashMap<>();
+        env.put("QDB_CAIRO_SQL_STREAM_GROUPBY_ENABLED", "true");
+        Assert.assertTrue(newPropServerConfiguration(root, properties, env, new BuildInformationHolder())
+                .getCairoConfiguration().isSqlStreamGroupByEnabled());
     }
 
     @Test
@@ -3676,6 +3905,51 @@ public class PropServerConfigurationTest {
         return pathsThatCanBePinned;
     }
 
+    /**
+     * Reports whether the template declares {@code key} as a key, commented out or not.
+     * Matches the whole text left of the first {@code =} so that a prose line naming a key
+     * in passing - "the same shape as cairo.live.view.enabled=false" - does not pass for a
+     * declaration, and so that one key does not answer for another that ends with its name.
+     */
+    private static boolean isKeyDocumentedIn(ObjList<String> lines, String key) {
+        for (int i = 0, n = lines.size(); i < n; i++) {
+            String line = lines.getQuick(i).trim();
+            while (line.startsWith("#")) {
+                line = line.substring(1).trim();
+            }
+            final int equalsIndex = line.indexOf('=');
+            if (equalsIndex > 0 && key.equals(line.substring(0, equalsIndex).trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reads the server.conf template off the classpath - the same resource
+     * {@code Bootstrap.extractConfDir()} copies into a fresh root directory, so the guard
+     * reads what an operator actually receives rather than a source path.
+     */
+    private static ObjList<String> readShippedServerConfLines() throws IOException {
+        final ObjList<String> lines = new ObjList<>();
+        try (InputStream is = PropServerConfigurationTest.class.getResourceAsStream("/io/questdb/site/conf/server.conf")) {
+            Assert.assertNotNull("conf/server.conf is not on the test classpath", is);
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    lines.add(line);
+                }
+            }
+        }
+        return lines;
+    }
+
+    private void assertBrowserTlsTerminationEnabled(boolean expected, Properties properties, Map<String, String> env) throws Exception {
+        final PropServerConfiguration configuration = newPropServerConfiguration(root, properties, env, new BuildInformationHolder());
+        Assert.assertEquals(expected, configuration.getHttpServerConfiguration().isBrowserTlsTerminationEnabled());
+        Assert.assertEquals(expected, configuration.getHttpMinServerConfiguration().isBrowserTlsTerminationEnabled());
+    }
+
     private void assertInputWorkRootCantBeSetTo(Properties properties, String value) throws Exception {
         try {
             properties.setProperty(PropertyKey.CAIRO_SQL_COPY_ROOT.getPropertyPath(), value);
@@ -3827,6 +4101,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(20_000, configuration.getIdleCheckInterval());
         Assert.assertEquals(42, configuration.getInactiveReaderMaxOpenPartitions());
         Assert.assertEquals(600_000, configuration.getInactiveReaderTTL());
+        Assert.assertEquals(67_108_864, configuration.getSymbolCacheMaxSize());
         Assert.assertEquals(400_000, configuration.getInactiveWriterTTL());
         Assert.assertEquals(1024, configuration.getIndexValueBlockSize());
         Assert.assertEquals(23, configuration.getMaxSwapFileCount());

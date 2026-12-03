@@ -3060,6 +3060,9 @@ public class TypeConformanceIngestTest extends AbstractBootstrapTest {
                 sentinel\tstring\s
                 null\tomitted
                 k\tv
+                min\t00000000-0000-0000-0000-000000000000
+                max\tffffffff-ffff-ffff-ffff-ffffffffffff
+                sentinel\t
                 null\t
                 ## qwp-egress
                 min\twire=12 hi=0 lo=0

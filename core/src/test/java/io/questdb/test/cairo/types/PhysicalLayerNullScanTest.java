@@ -123,6 +123,7 @@ public class PhysicalLayerNullScanTest {
         BASELINE.put("griffin/LoopingRecordToRowCopier.java", 0);
         BASELINE.put("cairo/lv/LiveViewSnapshotKeyCodec.java", 0);
         BASELINE.put("cairo/lv/LiveViewInMemoryBuffer.java", 6);
-        BASELINE.put("cairo/lv/LiveViewWindow.java", 6);
+        // LONG_NULL as the unset checkpoint baseline generation and window anchor, no column NULL
+        BASELINE.put("cairo/lv/LiveViewWindow.java", 10);
     }
 }

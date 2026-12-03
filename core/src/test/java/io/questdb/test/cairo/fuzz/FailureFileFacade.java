@@ -27,18 +27,26 @@ package io.questdb.test.cairo.fuzz;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableUtils;
 import io.questdb.log.Log;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FindVisitor;
+import io.questdb.std.LongList;
 import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.MutableUtf8Sink;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class FailureFileFacade implements FilesFacade {
+    // the file name that the planted allocate()-only failures count the allocate() calls of, or null for any file
+    private volatile String allocateFileName;
     // Three arming modes, selected by armedThread / queryWorkerNamePrefix:
     //   1. Global (both null): any thread counts and fires (WAL/recovery harness).
     //   2. Single-thread (armedThread != null): only the arming thread (serial
@@ -53,10 +61,21 @@ public class FailureFileFacade implements FilesFacade {
     private volatile Thread armingThread;
     // Mode 3: name of an unexpected thread that touched the armed facade, or null.
     private volatile String contaminatingThreadName;
+    // the thread whose allocate() calls all fail, as on a full disk, see setDiskFullOnCurrentThread(), or null
+    private volatile Thread diskFullThread;
     private final AtomicInteger failureGenerated = new AtomicInteger();
+    // the stack of the call that the last planted failure failed, or null
+    private volatile StackTraceElement[] failureStack;
     private final FilesFacade ff;
+    // when true, a planted failure counts and fails allocate() calls only: the allocation of disk space for a new
+    // page of a column file, or for a file that a partition switch opens
+    private volatile boolean isAllocateOnly;
     private volatile boolean isDetachCopied;
+    // the names of the files that openRW() opened, by fd, for allocateFileName
+    private final ConcurrentHashMap<Long, String> openRWFileNames = new ConcurrentHashMap<>();
     private final AtomicInteger osCallsCount = new AtomicInteger(0);
+    // The tables whose partition files the facade follows, for armTableFailure(), by table name
+    private final ConcurrentHashMap<String, WatchedTable> watchedTables = new ConcurrentHashMap<>();
     // Mode 3: name prefix of the query pool's worker threads, or null otherwise.
     private volatile String queryWorkerNamePrefix;
 
@@ -66,7 +85,7 @@ public class FailureFileFacade implements FilesFacade {
 
     @Override
     public boolean allocate(long fd, long size) {
-        if (checkForFailure()) {
+        if (isDiskFull() || checkForAllocateFailure(fd) || isTableAllocateFailing(fd)) {
             return false;
         }
         return ff.allocate(fd, size);
@@ -74,10 +93,27 @@ public class FailureFileFacade implements FilesFacade {
 
     @Override
     public boolean allocate(long fd, long allocatedSize, long size) {
-        if (checkForFailure()) {
+        if (isDiskFull() || checkForAllocateFailure(fd) || isTableAllocateFailing(fd)) {
             return false;
         }
         return ff.allocate(fd, allocatedSize, size);
+    }
+
+    /**
+     * Arms a one-shot failure of the next operation of {@code kind} on a file of a table that {@link #watchTable}
+     * follows, apart from the call-count arming of {@link #setToFailAfter}. When {@code scopeClassName} is not null, the
+     * failure fires only on a call stack that runs that class, and not {@code excludedMethodName} of it. A new arming
+     * replaces the one the table has, and {@link #clearFailures} leaves it.
+     */
+    public void armTableFailure(
+            String tableName,
+            TableFailureKind kind,
+            @Nullable String scopeClassName,
+            @Nullable String excludedMethodName
+    ) {
+        final WatchedTable table = watchedTables.get(tableName);
+        assert table != null : "the facade does not follow " + tableName;
+        table.armed.set(new TableFailure(kind, scopeClassName, excludedMethodName));
     }
 
     @Override
@@ -93,22 +129,40 @@ public class FailureFileFacade implements FilesFacade {
         return ff.append(fd, buf, len);
     }
 
+    // clears the call-count arming of setToFailAfter(); armTableFailure() keeps its arming, see disarmTableFailure()
     public void clearFailures() {
         osCallsCount.set(0);
         failureGenerated.set(0);
+        failureStack = null;
+        isAllocateOnly = false;
+        allocateFileName = null;
         armedThread = null;
         armingThread = null;
         queryWorkerNamePrefix = null;
         contaminatingThreadName = null;
+        diskFullThread = null;
     }
 
     @Override
     public boolean close(long fd) {
+        openRWFileNames.remove(fd);
+        if (!watchedTables.isEmpty()) {
+            watchedTables.forEach((name, table) -> table.forget(fd));
+        }
         return ff.close(fd);
+    }
+
+    // disarms the failure that armTableFailure() armed on the table, when it did not fire
+    public void disarmTableFailure(String tableName) {
+        final WatchedTable table = watchedTables.get(tableName);
+        if (table != null) {
+            table.armed.set(null);
+        }
     }
 
     @Override
     public boolean closeRemove(long fd, LPSZ path) {
+        openRWFileNames.remove(fd);
         return ff.closeRemove(fd, path);
     }
 
@@ -179,12 +233,26 @@ public class FailureFileFacade implements FilesFacade {
     }
 
     /**
+     * The stack of the call that the last planted failure failed, or null when none failed since
+     * {@link #clearFailures()}.
+     */
+    public StackTraceElement[] getFailureStack() {
+        return failureStack;
+    }
+
+    /**
      * The armed countdown: the value passed to {@link #setToFailAfter(int)} minus the file
      * system calls counted since. It keeps falling past zero after the failure fires, so the
      * difference is the number of calls made while armed.
      */
     public int getOsCallsCount() {
         return osCallsCount.get();
+    }
+
+    // the failures of a kind that armTableFailure() armed on the table and that fired
+    public int getTableFailuresFired(String tableName, TableFailureKind kind) {
+        final WatchedTable table = watchedTables.get(tableName);
+        return table != null ? table.firedCounts.get(kind.ordinal()) : 0;
     }
 
     @Override
@@ -261,6 +329,7 @@ public class FailureFileFacade implements FilesFacade {
 
     @Override
     public void fsyncAndClose(long fd) {
+        openRWFileNames.remove(fd);
         try {
             ff.fsyncAndClose(fd);
         } catch (CairoException e) {
@@ -314,6 +383,11 @@ public class FailureFileFacade implements FilesFacade {
     }
 
     @Override
+    public long getThreadMajorFaults() {
+        return ff.getThreadMajorFaults();
+    }
+
+    @Override
     public int hardLink(LPSZ src, LPSZ hardLink) {
         return ff.hardLink(src, hardLink);
     }
@@ -351,6 +425,16 @@ public class FailureFileFacade implements FilesFacade {
     @Override
     public boolean isDirOrSoftLinkDirNoDots(Path path, int rootLen, long pUtf8NameZ, int type, MutableUtf8Sink nameSink) {
         return ff.isDirOrSoftLinkDirNoDots(path, rootLen, pUtf8NameZ, type, nameSink);
+    }
+
+    @Override
+    public boolean isMadviseWillNeedSupported() {
+        return ff.isMadviseWillNeedSupported();
+    }
+
+    @Override
+    public boolean isPageCacheResident(long address, long len) {
+        return ff.isPageCacheResident(address, len);
     }
 
     @Override
@@ -392,6 +476,11 @@ public class FailureFileFacade implements FilesFacade {
     @Override
     public void madvise(long address, long len, int advise) {
         ff.madvise(address, len, advise);
+    }
+
+    @Override
+    public int madviseWillNeed(long address, long len) {
+        return ff.madviseWillNeed(address, len);
     }
 
     @Override
@@ -494,7 +583,23 @@ public class FailureFileFacade implements FilesFacade {
         if (checkForFailure()) {
             return -1;
         }
-        return ff.openRW(name, opts);
+        if (watchedTables.isEmpty()) {
+            return openRWNamed(name, opts);
+        }
+        final WatchedTable table = watchedTableOf(name);
+        if (table == null) {
+            return openRWNamed(name, opts);
+        }
+        final boolean isPartitionFile = isPartitionFile(name);
+        final TableFailure failure = table.armed.get();
+        if (failure != null && failure.kind == TableFailureKind.PARTITION_OPEN && isPartitionFile && failure.isInScope() && table.fire(failure)) {
+            return -1;
+        }
+        final long fd = openRWNamed(name, opts);
+        if (fd > -1 && isPartitionFile) {
+            table.followPartitionFd(fd);
+        }
+        return fd;
     }
 
     @Override
@@ -599,12 +704,38 @@ public class FailureFileFacade implements FilesFacade {
     }
 
     /**
+     * Makes the facade follow the partition files of a table, so that {@link #armTableFailure} can fail an operation on
+     * one that opened before the arming. Call before the table's files open.
+     */
+    public void watchTable(String tableName) {
+        watchedTables.putIfAbsent(tableName, new WatchedTable(tableName));
+    }
+
+    /**
+     * When true, the failures that {@link #setToFailAfter(int)} plants count and fail allocate() calls only, until
+     * {@link #clearFailures()}: the allocate() calls of the files named fileName that openRW() opened, or of any
+     * file when fileName is null.
+     */
+    public void setAllocateOnly(boolean isAllocateOnly, @Nullable String fileName) {
+        this.isAllocateOnly = isAllocateOnly;
+        this.allocateFileName = fileName;
+    }
+
+    /**
      * While on, hardLinkDirRecursive() copies into a directory whose name ends with
      * {@link TableUtils#DETACHING_DIR_MARKER}, the temporary directory of DETACH PARTITION, and links every other
      * directory. Off by default. The detach/attach fuzz copies on DETACH, see questdb-enterprise#1575.
      */
     public void setDetachCopied(boolean isDetachCopied) {
         this.isDetachCopied = isDetachCopied;
+    }
+
+    /**
+     * While on, every allocate() call of the calling thread fails, as on a full disk, apart from the planted failures:
+     * it counts as none of them and does not count one down. Off by default and after {@link #clearFailures()}.
+     */
+    public void setDiskFullOnCurrentThread(boolean isDiskFull) {
+        diskFullThread = isDiskFull ? Thread.currentThread() : null;
     }
 
     public void setToFailAfter(int ioFailureCallCount) {
@@ -666,6 +797,11 @@ public class FailureFileFacade implements FilesFacade {
     }
 
     @Override
+    public long touchPages(long address, long len) {
+        return ff.touchPages(address, len);
+    }
+
+    @Override
     public boolean truncate(long fd, long size) {
         if (checkForFailure()) {
             return false;
@@ -715,7 +851,19 @@ public class FailureFileFacade implements FilesFacade {
         return ff.write(fd, address, len, offset);
     }
 
+    private boolean checkForAllocateFailure(long fd) {
+        final String fileName = allocateFileName;
+        if (isAllocateOnly && fileName != null && !fileName.equals(openRWFileNames.get(fd))) {
+            return false;
+        }
+        return checkForFailure0();
+    }
+
     private boolean checkForFailure() {
+        return !isAllocateOnly && checkForFailure0();
+    }
+
+    private boolean checkForFailure0() {
         final Thread current = Thread.currentThread();
         // Mode 2: single-thread scope. Ignore ops on every other thread so the
         // fault stays on the query under test and off engine background jobs.
@@ -733,9 +881,61 @@ public class FailureFileFacade implements FilesFacade {
         }
         boolean fail = osCallsCount.decrementAndGet() == 0;
         if (fail) {
+            failureStack = current.getStackTrace();
             failureGenerated.incrementAndGet();
         }
         return fail;
+    }
+
+    private boolean isDiskFull() {
+        final Thread thread = diskFullThread;
+        return thread != null && thread == Thread.currentThread();
+    }
+
+    // whether a file is in a partition directory, whose name starts with the partition timestamp
+    private static boolean isPartitionFile(LPSZ name) {
+        final int fileStart = Utf8s.lastIndexOfAscii(name, Files.SEPARATOR);
+        if (fileStart < 1) {
+            return false;
+        }
+        int dirStart = fileStart - 1;
+        while (dirStart > -1 && name.byteAt(dirStart) != Files.SEPARATOR) {
+            dirStart--;
+        }
+        return dirStart > -1 && dirStart + 1 < fileStart && Character.isDigit((char) name.byteAt(dirStart + 1));
+    }
+
+    private boolean isTableAllocateFailing(long fd) {
+        if (watchedTables.isEmpty()) {
+            return false;
+        }
+        for (WatchedTable table : watchedTables.values()) {
+            final TableFailure failure = table.armed.get();
+            if (failure != null && failure.kind == TableFailureKind.PAGE_ALLOCATE && table.isPartitionFd(fd) && failure.isInScope() && table.fire(failure)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // opens the file through the wrapped facade and records its name by fd, for setAllocateOnly()
+    private long openRWNamed(LPSZ name, int opts) {
+        final long fd = ff.openRW(name, opts);
+        if (fd > -1) {
+            final String path = Utf8s.stringFromUtf8Bytes(name);
+            openRWFileNames.put(fd, path.substring(path.lastIndexOf(Files.SEPARATOR) + 1));
+        }
+        return fd;
+    }
+
+    // the table that the facade follows whose directory holds the file, or null
+    private WatchedTable watchedTableOf(LPSZ name) {
+        for (WatchedTable table : watchedTables.values()) {
+            if (Utf8s.containsAscii(name, table.dirPrefix)) {
+                return table;
+            }
+        }
+        return null;
     }
 
     /**
@@ -747,5 +947,83 @@ public class FailureFileFacade implements FilesFacade {
             return e;
         }
         return CairoException.dataSyncFailure(this, e.getErrno(), e.getDataSyncOperation(), e.getFlyweightMessage());
+    }
+
+    // the operation that armTableFailure() fails
+    public enum TableFailureKind {
+        // the next allocate() of a file in a partition directory of the table, as when a column file grows by a page on
+        // a full disk
+        PAGE_ALLOCATE,
+        // the next open of a file in a partition directory of the table, as when the table starts a partition on a full
+        // disk
+        PARTITION_OPEN
+    }
+
+    private static final class TableFailure {
+        private final String excludedMethodName;
+        private final TableFailureKind kind;
+        private final String scopeClassName;
+
+        private TableFailure(TableFailureKind kind, @Nullable String scopeClassName, @Nullable String excludedMethodName) {
+            this.kind = kind;
+            this.scopeClassName = scopeClassName;
+            this.excludedMethodName = excludedMethodName;
+        }
+
+        private boolean isInScope() {
+            if (scopeClassName == null) {
+                return true;
+            }
+            return StackWalker.getInstance().walk(frames -> {
+                final boolean[] isInClass = {false};
+                final boolean[] isExcluded = {false};
+                frames.forEach(frame -> {
+                    if (scopeClassName.equals(frame.getClassName())) {
+                        isInClass[0] = true;
+                        if (frame.getMethodName().equals(excludedMethodName)) {
+                            isExcluded[0] = true;
+                        }
+                    }
+                });
+                return isInClass[0] && !isExcluded[0];
+            });
+        }
+    }
+
+    // A table the facade follows: the fds of its partition files, and the failure armed on it
+    private static final class WatchedTable {
+        private final AtomicReference<TableFailure> armed = new AtomicReference<>();
+        // the separator and the directory name prefix of the table
+        private final String dirPrefix;
+        // the failures that fired, by kind
+        private final AtomicIntegerArray firedCounts = new AtomicIntegerArray(TableFailureKind.values().length);
+        private final LongList partitionFds = new LongList();
+
+        private WatchedTable(String tableName) {
+            this.dirPrefix = Files.SEPARATOR + tableName + TableUtils.SYSTEM_TABLE_NAME_SUFFIX;
+        }
+
+        private boolean fire(TableFailure failure) {
+            if (armed.compareAndSet(failure, null)) {
+                firedCounts.incrementAndGet(failure.kind.ordinal());
+                return true;
+            }
+            return false;
+        }
+
+        private synchronized void followPartitionFd(long fd) {
+            partitionFds.add(fd);
+        }
+
+        private synchronized void forget(long fd) {
+            final int index = partitionFds.indexOf(fd);
+            if (index > -1) {
+                partitionFds.removeIndex(index);
+            }
+        }
+
+        private synchronized boolean isPartitionFd(long fd) {
+            return partitionFds.indexOf(fd) > -1;
+        }
     }
 }

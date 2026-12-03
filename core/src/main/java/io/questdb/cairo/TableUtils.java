@@ -1581,7 +1581,8 @@ public final class TableUtils {
         if (viewDefinition == null) {
             throw SqlException.viewDoesNotExist(viewNameExpr.position, viewNameExpr.token);
         }
-        return new SqlExecutionContext.TableFunctionView(viewDefinition);
+        // no scan reads through a view name the parser did not stamp, see SqlCodeGenerator.isViewReadOverridden()
+        return new SqlExecutionContext.TableFunctionView(viewDefinition, false);
     }
 
     public static int getTableIdFromTableDir(CharSequence dirName) throws NumericException {
@@ -2152,10 +2153,7 @@ public final class TableUtils {
         final long page = ff.mremap(fd, prevAddress, prevSize, newSize, offset, mapMode, memoryTag);
         if (page == FilesFacade.MAP_FAILED) {
             int errno = ff.errno();
-            // Closing memory will truncate size to current append offset.
-            // Since the failed resize can occur before append offset can be
-            // explicitly set, we must assume that file size should be
-            // equal to previous memory size
+            // The mapping at prevAddress stays valid and the caller still owns it: see Files.mremap0()
             throw CairoException.critical(errno).put("could not remap file [previousSize=").put(prevSize)
                     .put(", newSize=").put(newSize)
                     .put(", offset=").put(offset)
@@ -2201,10 +2199,6 @@ public final class TableUtils {
             path.put('.').put(columnNameTxn);
         }
         return path.$();
-    }
-
-    public static void oldPartitionName(Path path, long txn) {
-        path.put("-x-").put(txn);
     }
 
     public static long openAppend(FilesFacade ff, LPSZ path, Log log) {

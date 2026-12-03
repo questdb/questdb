@@ -2951,7 +2951,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (BOOLEAN)
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\tfalse\ttrue\t2
                 1970-01-01T00:00:02.000000Z\tfalse\tfalse\t1
@@ -3143,7 +3143,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 other_null\t-1\t127
                 null\t0\t-1
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-128\t127\t2
                 1970-01-01T00:00:02.000000Z\t-1\t0\t2
@@ -3451,7 +3451,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 other_null\t-1\t32767
                 null\t0\t-1
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-32768\t32767\t2
                 1970-01-01T00:00:02.000000Z\t-1\t0\t2
@@ -3709,7 +3709,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: inconvertible value: \\u0000 [CHAR -> LONG]
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t\t\\uffff\t2
                 1970-01-01T00:00:02.000000Z\t\\uffff\t\t2
@@ -3959,7 +3959,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 sentinel\tnull\t2147483647
                 null\tnull\tnull
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-2147483647\t2147483647\t2
                 1970-01-01T00:00:02.000000Z\tnull\tnull\t2
@@ -4228,7 +4228,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 sentinel\tnull\t9223372036854775807
                 null\tnull\tnull
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-9223372036854775807\t9223372036854775807\t2
                 1970-01-01T00:00:02.000000Z\tnull\tnull\t2
@@ -4452,7 +4452,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 sentinel\t\t292278994-08-17T07:12:55.807Z
                 null\t\t
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-292275055-05-16T16:47:04.193Z\t292278994-08-17T07:12:55.807Z\t2
                 1970-01-01T00:00:02.000000Z\t\t\t2
@@ -4534,7 +4534,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 1970-01-01T00:00:03.000000Z\t
                 1970-01-01T00:00:04.000000Z\t
                 ## fill_value
-                error: inconvertible value: `292278994-08-17T07:12:55.807Z` [STRING -> LONG]
+                error: [46] inconvertible value: `292278994-08-17T07:12:55.807Z` [STRING -> DATE]
                 ## fill_linear
                 error: [46] support for LINEAR fill is not yet implemented [function=last(v), class=io.questdb.griffin.engine.functions.groupby.LastDateGroupByFunction]
                 ## subsample_stride
@@ -4745,7 +4745,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 sentinel\t\t294247-01-10T04:00:54.775807Z
                 null\t\t
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-290308-01-01T19:59:05.224193Z\t294247-01-10T04:00:54.775807Z\t2
                 1970-01-01T00:00:02.000000Z\t\t\t2
@@ -4993,8 +4993,8 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 literal_inf\t3.4028234663852886E38
                 negzero\t-0.0
                 null\t3.4028234663852886E38
-                inf\tnull
-                ninf\tnull
+                inf\t3.4028234663852886E38
+                ninf\t3.4028234663852886E38
                 ## lag
                 props: random_access=false size=known timestamp=none
                 k\tv\tp
@@ -5007,7 +5007,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 inf\tnull\tnull
                 ninf\tnull\tnull
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-3.4028235E38\t3.4028235E38\t2
                 1970-01-01T00:00:02.000000Z\tnull\tnull\t2
@@ -5094,13 +5094,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 1970-01-01T00:00:03.000000Z\tnull
                 1970-01-01T00:00:04.000000Z\tnull
                 ## fill_value
-                props: random_access=false size=unknown timestamp=ts:asc
-                ts\tv
-                1970-01-01T00:00:00.000000Z\t-3.4028235E38
-                1970-01-01T00:00:01.000000Z\t3.4028235E38
-                1970-01-01T00:00:02.000000Z\t3.4028235E38
-                1970-01-01T00:00:03.000000Z\t3.4028235E38
-                1970-01-01T00:00:04.000000Z\tnull
+                error: [46] inconvertible value: 3.4028235E38 [DOUBLE -> FLOAT]
                 ## fill_linear
                 props: random_access=true size=known timestamp=ts:asc
                 ts\tv
@@ -5370,8 +5364,8 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 literal_inf\t1.7976931348623157E308
                 negzero\t-0.0
                 null\t1.7976931348623157E308
-                inf\tnull
-                ninf\tnull
+                inf\t1.7976931348623157E308
+                ninf\t1.7976931348623157E308
                 ## lag
                 props: random_access=false size=known timestamp=none
                 k\tv\tp
@@ -5384,7 +5378,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 inf\tnull\tnull
                 ninf\tnull\tnull
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-1.7976931348623157E308\t1.7976931348623157E308\t2
                 1970-01-01T00:00:02.000000Z\tnull\tnull\t2
@@ -5913,7 +5907,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 escape\ta"b,c\\d'e\tü€😀�
                 null\t\ta"b,c\\d'e
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t\t \t2
                 1970-01-01T00:00:02.000000Z\tü€😀�\ta"b,c\\d'e\t2
@@ -6174,7 +6168,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 sentinel\t\t-1
                 null\t\tnull
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t0\t-1\t2
                 1970-01-01T00:00:02.000000Z\tnull\tnull\t2
@@ -6256,7 +6250,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 1970-01-01T00:00:03.000000Z\tnull
                 1970-01-01T00:00:04.000000Z\tnull
                 ## fill_value
-                error: inconvertible value: `0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff` [STRING -> LONG]
+                error: [46] inconvertible value: `0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff` [STRING -> LONG]
                 ## fill_linear
                 props: random_access=true size=known timestamp=ts:asc
                 ts\tv
@@ -6407,7 +6401,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (GEOHASH(7b))
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t0000000\t1111111\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -6668,7 +6662,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (GEOHASH(3c))
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t000\tzzz\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -6849,7 +6843,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (GEOHASH(6c))
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t000000\tzzzzzz\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -7116,7 +7110,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (GEOHASH(8c))
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t00000000\tzzzzzzzz\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -7531,7 +7525,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (UUID)
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t00000000-0000-0000-0000-000000000000\tffffffff-ffff-ffff-ffff-ffffffffffff\t2
                 1970-01-01T00:00:02.000000Z\t\t\t2
@@ -7986,7 +7980,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (IPv4)
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t0.0.0.1\t255.255.255.255\t2
                 1970-01-01T00:00:02.000000Z\t\t\t2
@@ -8520,7 +8514,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 GEOHASH(12c)\tno cast [10]
                 DECIMAL(5,2)\tno cast [10]
                 DECIMAL(18,3)\tno cast [10]
-                DOUBLE[][]\terror: not supported as array element type: NULL
+                DOUBLE[][]\t[[-1.7976931348623157E308]]|[[1.7976931348623157E308]]|[]|[[null,null,null,-0.0]]|null
                 INTERVAL(us)\terror: [20] unsupported cast
                 INTERVAL(ns)\terror: [20] unsupported cast
                 ## fill_null
@@ -8734,7 +8728,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 max\t9.9\t-9.9
                 null\t\t9.9
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-9.9\t9.9\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -8959,7 +8953,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 max\t99.99\t-99.99
                 null\t\t99.99
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-99.99\t99.99\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -9184,7 +9178,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 max\t999999999\t-999999999
                 null\t\t999999999
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-999999999\t999999999\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -9372,7 +9366,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 max\t999999999999.9999\t-999999999999.9999
                 null\t\t999999999999.9999
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-999999999999.9999\t999999999999.9999\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -9597,7 +9591,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 max\t9999999999999999999999999999.9999999999\t-9999999999999999999999999999.9999999999
                 null\t\t9999999999999999999999999999.9999999999
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-9999999999999999999999999999.9999999999\t9999999999999999999999999999.9999999999\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -9865,7 +9859,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 max\t99999999999999999999999999999999999999999999999999999999.99999999999999999999\t-99999999999999999999999999999999999999999999999999999999.99999999999999999999
                 null\t\t99999999999999999999999999999999999999999999999999999999.99999999999999999999
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-99999999999999999999999999999999999999999999999999999999.99999999999999999999\t99999999999999999999999999999999999999999999999999999999.99999999999999999999\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -10105,7 +10099,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 sentinel\t\t2262-04-11T23:47:16.854775807Z
                 null\t\t
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t1677-01-01T00:12:43.145224193Z\t2262-04-11T23:47:16.854775807Z\t2
                 1970-01-01T00:00:02.000000Z\t\t\t2
@@ -10348,7 +10342,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (GEOHASH(1c))
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t0\tz\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -10430,7 +10424,13 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 1970-01-01T00:00:03.000000Z\t
                 1970-01-01T00:00:04.000000Z\t
                 ## fill_value
-                error: null
+                props: random_access=false size=unknown timestamp=ts:asc
+                ts\tv
+                1970-01-01T00:00:00.000000Z\t0
+                1970-01-01T00:00:01.000000Z\tz
+                1970-01-01T00:00:02.000000Z\tz
+                1970-01-01T00:00:03.000000Z\tz
+                1970-01-01T00:00:04.000000Z\t
                 ## fill_linear
                 error: [11] Unsupported interpolation type: GEOHASH(1c)
                 ## subsample_stride
@@ -10566,7 +10566,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (GEOHASH(8b))
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t00000000\t11111111\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -10784,7 +10784,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (GEOHASH(31b))
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t0000000000000000000000000000000\t1111111111111111111111111111111\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -11045,7 +11045,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 ## lag
                 error: [13] there is no matching function `lag` with the argument types: (GEOHASH(12c))
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t000000000000\tzzzzzzzzzzzz\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -11277,7 +11277,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 max\t999.99\t-999.99
                 null\t\t999.99
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-999.99\t999.99\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1
@@ -11459,7 +11459,7 @@ public class TypeConformanceSqlTest extends AbstractCairoTest {
                 max\t999999999999999.999\t-999999999999999.999
                 null\t\t999999999999999.999
                 ## sample_by
-                props: random_access=true size=known timestamp=ts:asc
+                props: random_access=false size=unknown timestamp=ts:asc
                 ts\tf\tl\tc
                 1970-01-01T00:00:00.000000Z\t-999999999999999.999\t999999999999999.999\t2
                 1970-01-01T00:00:02.000000Z\t\t\t1

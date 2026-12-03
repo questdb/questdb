@@ -76,7 +76,10 @@ import org.junit.Test;
  * reproducible.
  */
 public class ExportSymbolShapeCoverageTest extends AbstractCairoTest {
-    private static final int CORPUS_SIZE = 600;
+    // Only about 1 query in 240 yields an aggregate SYMBOL column the export writes as STRING. At 3_000 the pinned
+    // seed yields 8 of them, so a change to the generator that reshuffles the corpus does not empty the family; 600
+    // yielded 2 before ExpressionGenerator drew all-NULL CASEs, and none after.
+    private static final int CORPUS_SIZE = 3_000;
 
     @Test
     public void testGeneratedQueriesReachSymbolExportPaths() throws Exception {
@@ -156,13 +159,13 @@ public class ExportSymbolShapeCoverageTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createKeyCheckTable();
             final GeneratedQuery query = new GeneratedQuery("SELECT a, b FROM t WHERE v = 2", true);
-            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, null, true, new ObjList<>(), null);
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, true, new ObjList<>(), null);
             final QueryRunner.Result result = runner.run(query);
             Assert.assertFalse("must not fail: " + (result.getFailure() != null ? result.getFailure().getMessage() : ""), result.isFailed());
             Assert.assertFalse("must not be skipped: " + result.getSkipReason(), result.isSkipped());
 
             // The check resolves a through b's map, which holds no key past b0's 0, so a1's key 1 resolves to NULL.
-            final QueryRunner runnerWithWrongMap = new QueryRunner(engine, sqlExecutionContext, false, false, false, null, true, new ObjList<>(), null) {
+            final QueryRunner runnerWithWrongMap = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, true, new ObjList<>(), null) {
                 @Override
                 void onExportedSymbolMapsCollected(IntList columns, ObjList<SymbolMapReader> symbolMaps) {
                     Assert.assertEquals("[0,1]", columns.toString());

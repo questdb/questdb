@@ -573,6 +573,17 @@ public class TxReader implements Closeable, Mutable {
         return getPartitionVersionByRawIndex(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION);
     }
 
+    /**
+     * Returns the fourth word of the partition's entry as {@code _txn} stores it: the flag bits and,
+     * under them, the file size of a Parquet partition, the geometry pointer of a composite one, or
+     * the last-modifying seqTxn of any other native one. Every commit that changes the files of a WAL
+     * table's partition in place changes this word, so it serves as an opaque change signal. Compare
+     * it for equality only.
+     */
+    public long getPartitionVersionWord(int partitionIndex) {
+        return attachedPartitions.getQuick(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION + PARTITION_VERSION_OFFSET);
+    }
+
     public long getRecordSize() {
         return size;
     }
@@ -715,6 +726,13 @@ public class TxReader implements Closeable, Mutable {
 
     public boolean isPartitionDeltaActiveByRawIndex(int indexRaw) {
         return (getPartitionOffset3(indexRaw) & PARTITION_DELTA_WRITE_BIT) != 0;
+    }
+
+    /**
+     * Whether {@code _txn} is mapped: not before {@code ofRO()}, or after {@link #close()}.
+     */
+    public boolean isOpen() {
+        return roTxMemBase != null && roTxMemBase.isOpen();
     }
 
     /**
