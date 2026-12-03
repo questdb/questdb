@@ -1327,48 +1327,51 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                             {"$today - " + daysToTradingFriday + "d#XNYS;2147483647y", expectedTsError}
                     };
                     for (String[] tc : cases) {
-                        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                                driver, calendarConfig, tc[0], 0, tc[0].length(), 0)) {
-                            // Engine job (background job): lenient, preserves prior intervals
-                            compiled.init(null, engineJob);
-                            intervals.clear();
-                            intervals.add(1L, 2L);
-                            compiled.evaluate(intervals);
-                            Assert.assertEquals(tc[0], 2, intervals.size());
-                            Assert.assertEquals(1L, intervals.getQuick(0));
-                            Assert.assertEquals(2L, intervals.getQuick(1));
-
-                            // Compile probe: lenient, preserves prior intervals
-                            user.setCompileProbe(true);
-                            compiled.init(null, user);
-                            intervals.clear();
-                            intervals.add(3L, 4L);
-                            compiled.evaluate(intervals);
-                            Assert.assertEquals(tc[0], 2, intervals.size());
-                            Assert.assertEquals(3L, intervals.getQuick(0));
-                            Assert.assertEquals(4L, intervals.getQuick(1));
-                            user.setCompileProbe(false);
-
-                            // User query and metadata probe: fails with exact actionable error
-                            for (boolean isMetadataProbe : new boolean[]{true, false}) {
-                                user.setMetadataProbe(isMetadataProbe);
-                                compiled.init(null, user);
-                                intervals.clear();
-                                intervals.add(5L, 6L);
-                                try {
-                                    compiled.evaluate(intervals);
-                                    Assert.fail(tc[0] + " (metadataProbe=" + isMetadataProbe + ")");
-                                } catch (CairoException e) {
-                                    TestUtils.assertEquals(tc[0], tc[1], e.getFlyweightMessage());
-                                    Assert.assertEquals(0, e.getPosition());
-                                }
-                                Assert.assertEquals(tc[0], 2, intervals.size());
-                                Assert.assertEquals(5L, intervals.getQuick(0));
-                                Assert.assertEquals(6L, intervals.getQuick(1));
-                            }
-                            user.setMetadataProbe(false);
-                        }
+                        assertTimestampOverflowRollback(driver, calendarConfig, engineJob, user, tc[0], tc[1], false);
                     }
+
+                    // Compiled IR rollback paths: each case must stay on the IR evaluator and roll
+                    // back already-emitted intervals without emitting trailing elements.
+                    final String[][] irRollbackCases = {
+                            // emitPreMergedStaticAndVars rollback: sorted disjoint statics (preMergedStatic == null)
+                            {"[2025-01-01, 2025-01-03, $today + 2147483647y, $today]", expectedTsError},
+                            // emitPreMergedStaticAndVars rollback: unsorted statics (preMergedStatic != null),
+                            // preceding valid var, and partial-day single var
+                            {"[2025-01-03, 2025-01-01, $today, $today + " + daysToPartialLastDay + "d, $tomorrow]", expectedDayError},
+                            // emitSingleVar partial-day rollback in main loop
+                            {"[$today, $today + " + daysToPartialLastDay + "d, $tomorrow]", expectedDayError},
+                            // emitRange start/end timestamp overflow rollbacks
+                            {"[$today, $today + 2147483647y..$today, $tomorrow]", expectedTsError},
+                            {"[$today, $today..$today + 2147483647y, $tomorrow]", expectedTsError},
+                            // emitRange day-level start/end partial-day rollbacks
+                            {"[$today, $today + " + daysToPartialLastDay + "d..$today, $tomorrow]", expectedDayError},
+                            {"[$today, $today + " + (daysToPartialLastDay - 1) + "d..$today + " + daysToPartialLastDay + "d, $tomorrow]", expectedDayError},
+                            // validateEmptyDayRangeDuration lenient rollbacks (2026-06-28 is Sunday)
+                            {"$today..$today + 0bd;2147483647y", expectedTsError},
+                            {"[$today..$today + 0bd]T[09:00,17:00];2147483647y", expectedTsError},
+                            {"[$today..$today + 0bd]T[00:00,23:59];" + daysToPartialLastDay + "d", expectedTsError}
+                    };
+                    for (String[] tc : irRollbackCases) {
+                        assertTimestampOverflowRollback(driver, calendarConfig, engineJob, user, tc[0], tc[1], true);
+                    }
+
+                    // emitRange non-day start partial-first-day rollback: on TIMESTAMP_NS 01:00Z fits
+                    // past 1677-09-21T00:12:43.145224193Z, while on TIMESTAMP 21:00Z fits past
+                    // -290308-12-21T19:59:05.224193Z.
+                    final long nowLowerPartial = isNano
+                            ? now
+                            : driver.parseFloorLiteral("2026-06-28T21:00:00.000000Z");
+                    engineJob.setNowAndFixClock(nowLowerPartial, driver.getTimestampType());
+                    user.setNowAndFixClock(nowLowerPartial, driver.getTimestampType());
+                    assertTimestampOverflowRollback(
+                            driver,
+                            calendarConfig,
+                            engineJob,
+                            user,
+                            "[$today, $now - " + (daysToMinFull + 1) + "d..$today - " + daysToMinFull + "d, $tomorrow]",
+                            expectedDayError,
+                            true
+                    );
                 }
             }
         });
@@ -1774,6 +1777,62 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
             // intervalToString() prints to a sink that it reuses
             final String expected = intervalToString(driver, expectedIntervals(driver, startsAndEnds)).toString();
             TestUtils.assertEquals(message, expected, intervalToString(driver, intervals));
+        }
+    }
+
+    private void assertTimestampOverflowRollback(
+            TimestampDriver driver,
+            CairoConfiguration calendarConfig,
+            SqlExecutionContextImpl engineJob,
+            SqlExecutionContextImpl user,
+            String expression,
+            String expectedError,
+            boolean isIrRequired
+    ) throws SqlException {
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, calendarConfig, expression, 0, expression.length(), 0)) {
+            if (isIrRequired) {
+                Assert.assertFalse(expression, compiled.isParsedOnEvaluation());
+            }
+
+            // Engine job (background job): lenient, preserves prior intervals
+            compiled.init(null, engineJob);
+            intervals.clear();
+            intervals.add(1L, 2L);
+            compiled.evaluate(intervals);
+            Assert.assertEquals(expression, 2, intervals.size());
+            Assert.assertEquals(1L, intervals.getQuick(0));
+            Assert.assertEquals(2L, intervals.getQuick(1));
+
+            // Compile probe: lenient, preserves prior intervals
+            user.setCompileProbe(true);
+            compiled.init(null, user);
+            intervals.clear();
+            intervals.add(3L, 4L);
+            compiled.evaluate(intervals);
+            Assert.assertEquals(expression, 2, intervals.size());
+            Assert.assertEquals(3L, intervals.getQuick(0));
+            Assert.assertEquals(4L, intervals.getQuick(1));
+            user.setCompileProbe(false);
+
+            // User query and metadata probe: fails with exact actionable error
+            for (boolean isMetadataProbe : new boolean[]{true, false}) {
+                user.setMetadataProbe(isMetadataProbe);
+                compiled.init(null, user);
+                intervals.clear();
+                intervals.add(5L, 6L);
+                try {
+                    compiled.evaluate(intervals);
+                    Assert.fail(expression + " (metadataProbe=" + isMetadataProbe + ")");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(expression, expectedError, e.getFlyweightMessage());
+                    Assert.assertEquals(0, e.getPosition());
+                }
+                Assert.assertEquals(expression, 2, intervals.size());
+                Assert.assertEquals(5L, intervals.getQuick(0));
+                Assert.assertEquals(6L, intervals.getQuick(1));
+            }
+            user.setMetadataProbe(false);
         }
     }
 
