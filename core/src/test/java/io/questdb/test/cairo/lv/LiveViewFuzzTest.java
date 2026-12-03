@@ -2396,6 +2396,17 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return variant == RANGE_SUM_VARIANT || variant == RANGE_AVG_VARIANT || variant == RANGE_FIRST_VALUE_VARIANT;
     }
 
+    // Whether every row not yet committed sits at or above maxCommittedTs, so that committing them
+    // in timestamp order is never late. tsv ascends.
+    private static boolean isUncommittedAtOrAbove(long[] tsv, boolean[] committed, long maxCommittedTs) {
+        for (int k = 0; k < tsv.length; k++) {
+            if (!committed[k]) {
+                return tsv[k] >= maxCommittedTs;
+            }
+        }
+        return true;
+    }
+
     // Opens the inner LiveViewRecordCursor for the SELECT (unwrapping any
     // QueryProgress wrapper), drains it, asserts the read routed through the tier
     // (Mode A), and returns the number of un-flushed lead rows it served.
@@ -8959,11 +8970,15 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 // A removal of rows the view emitted before the pause, with no late row pending since: the
                 // drain after RESUME reads every pending row in order from the WAL, and the rest of the run
                 // commits in order, so no repair reads the base below the removal (freeze-and-continue).
+                // Sorting the rows left to commit puts them in order among themselves, so the removal also
+                // waits until none of them sits below a committed row. A late commit after it would hand
+                // the view a repair, which re-derives the rows above the removed day over the base that
+                // no longer holds it (LiveViewApplyAheadRemovalTest), where the shadow keeps that day.
                 // Nor while a restart rebuild is pending: it runs over the base as RESUME finds it, and the
                 // restatement guard stops a rebuild that would drop rows the view retains. Checked after the
                 // draw, so the draws of every other episode stay as they were.
                 if (isInside && !isAnchored && !isRemoved && !isLateSincePause && rnd.nextInt(5) == 0
-                        && !isRestartRebuildPending) {
+                        && !isRestartRebuildPending && isUncommittedAtOrAbove(tsv, committed, maxCommittedTs)) {
                     final long day = removableDay(tsv, emittedBeforePause);
                     if (day != Numbers.LONG_NULL) {
                         execute("ALTER TABLE base DROP PARTITION LIST '" + Micros.toString(day).substring(0, 10) + "'");
