@@ -36,6 +36,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -1411,9 +1412,9 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
      * plans the factory holds.
      */
     private static void assertNoCheckpointDependency(String sql) throws Exception {
-        sqlExecutionContext.setLiveViewCompile(true);
-        try (SqlCompiler compiler = engine.getSqlCompiler();
-             RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)) {
+        try (SqlExecutionContext context = new AbstractLiveViewTest.UncheckedLiveViewCompileContext();
+             SqlCompiler compiler = engine.getSqlCompiler();
+             RecordCursorFactory factory = select(compiler, sql, context)) {
             RecordCursorFactory root = factory;
             while (root instanceof QueryProgress) {
                 root = root.getBaseFactory();
@@ -1422,8 +1423,6 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
             final ObjList<WindowFunction> functions = ((WindowRecordCursorFactory) root).getWindowFunctions();
             Assert.assertNull(sql, functions.getQuick(0).checkpointDependency());
             Assert.assertFalse(sql, LiveViewCheckpointFunctionCompiler.isDependencyComplete(functions, true, true, true));
-        } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
         }
     }
 
@@ -1465,9 +1464,9 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
     }
 
     private static Metadata compileMetadata(String sql, int functionIndex) throws Exception {
-        sqlExecutionContext.setLiveViewCompile(true);
-        try (SqlCompiler compiler = engine.getSqlCompiler();
-             RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)) {
+        try (SqlExecutionContext context = new AbstractLiveViewTest.UncheckedLiveViewCompileContext();
+             SqlCompiler compiler = engine.getSqlCompiler();
+             RecordCursorFactory factory = select(compiler, sql, context)) {
             RecordCursorFactory root = factory;
             while (root instanceof QueryProgress) {
                 root = root.getBaseFactory();
@@ -1492,8 +1491,6 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
                             false
                     )
             );
-        } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
         }
     }
 
