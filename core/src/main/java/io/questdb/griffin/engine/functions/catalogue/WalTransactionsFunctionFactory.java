@@ -114,7 +114,9 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
                 timestampType = metadata.getTimestampType();
             }
         }
-        return new CursorFunction(new WalTransactionsCursorFactory(tableToken, timestampType, argPositions.get(0), view));
+        final Function result = new CursorFunction(new WalTransactionsCursorFactory(tableToken, timestampType, argPositions.get(0), view));
+        Misc.free(args.getQuick(0));
+        return result;
     }
 
     // WAL diagnostics show a protected table to the operators allowed to recover it, see

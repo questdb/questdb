@@ -24,15 +24,20 @@
 
 package io.questdb.test.griffin.engine.functions;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
+import io.questdb.cairo.RecordSink;
+import io.questdb.cairo.RecordSinkSPI;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.FunctionExtension;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
@@ -95,7 +100,9 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.io.Closeable;
@@ -107,20 +114,30 @@ import java.util.TreeMap;
 /**
  * Checks every registered function factory against the argument closing rule of
  * {@link FunctionFactory#newInstance}. Each argument is a probe that counts the calls to its
- * {@link Function#close()}. When newInstance() throws, no probe may be closed. When it returns,
- * the test closes the returned function, and then every probe must be closed exactly once.
+ * {@link Function#close()}. When newInstance() throws or returns NULL, the test closes what args
+ * holds, as FunctionParser does. When it returns a function, the test closes that function. Either
+ * way, every probe must then be closed exactly once.
  * <p>
- * Each argument is tried as a column, as a constant with a value, as a NULL constant of its type,
- * and as the NULL literal, which FunctionParser passes to a parameter of any type.
+ * Each argument is tried as a column, as a runtime constant such as a bind variable, as a constant
+ * with a value, as a NULL constant of its type, and as the NULL literal, which FunctionParser passes
+ * to a parameter of any type. A window function is tried with and without ORDER BY and PARTITION BY.
+ * <p>
+ * Every checked signature must return a function for at least one combination of arguments, so
+ * that the rule is checked on it, unless {@link #NEVER_RETURNING_SIGNATURES} names it.
  */
 public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
-    private static final String CLOSED_ON_THROW = "closes an argument and throws";
+    private static final String CLOSED_ON_THROW = "closes an argument that it leaves in args, and fails";
     private static final String CLOSED_TWICE = "closes an argument more than once";
     private static final String CLOSE_THROWS = "the returned function throws from close()";
     private static final String DROPPED_COLUMN = "drops a non-constant argument";
     private static final String DROPPED_CONSTANT = "drops a constant argument";
+    private static final String DROPPED_ON_THROW = "takes an argument out of args without closing it, and fails";
     private static final int MAX_COMBINATIONS = 4096;
-    private static final short[] VAR_ARG_TYPES = {
+    private static final String NEVER_RETURNS = "throws for every combination of arguments";
+    // signature -> why it throws for every combination of the probes
+    private static final Map<String, String> NEVER_RETURNING_SIGNATURES = Map.of();
+    private static final String STALE_EXEMPTION = "returns a function, but NEVER_RETURNING_SIGNATURES names it";
+    private static final int[] VAR_ARG_TYPES = {
             ColumnType.INT,
             ColumnType.LONG,
             ColumnType.DOUBLE,
@@ -129,21 +146,52 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             ColumnType.SYMBOL,
             ColumnType.TIMESTAMP,
             ColumnType.BOOLEAN,
-            ColumnType.CHAR
+            ColumnType.CHAR,
+            ColumnType.GEOHASH,
+            ColumnType.encodeArrayType(ColumnType.DOUBLE, 1)
     };
     private final IntList argPositions = new IntList();
     private final ObjList<Function> args = new ObjList<>();
+    private final ArrayColumnTypes partitionByKeyTypes = new ArrayColumnTypes().add(ColumnType.INT);
+    private final RecordSink partitionBySink = new RecordSink() {
+        @Override
+        public void copy(Record r, RecordSinkSPI w) {
+        }
+
+        @Override
+        public void setFunctions(ObjList<Function> keyFunctions) {
+        }
+    };
     private final ObjList<Probe> probes = new ObjList<>();
     // kind -> "signature [factory]" -> "argument N" or "close()" -> example call
     private final Map<String, Map<String, Map<String, String>>> violations = new TreeMap<>();
     private int checkedSignatures;
     private int coveredSignatures;
+    // the first error of the signature being checked, for the report of a signature that never returns
+    private String firstError;
     private boolean isSignatureCovered;
+    private boolean isWindowOrdered;
+    private boolean isWindowPartitioned;
+    private VirtualRecord partitionByRecord;
     private int skippedSignatures;
+
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        // glob() and import_files() need the copy root
+        inputRoot = TestUtils.unchecked(() -> temp.newFolder("copy_root").getAbsolutePath());
+        staticOverrides.setProperty(PropertyKey.CAIRO_SQL_COPY_ROOT, inputRoot);
+        AbstractCairoTest.setUpStatic();
+    }
 
     @Test
     public void testFactoriesCloseArgumentsTheyDrop() throws Exception {
         assertMemoryLeak(() -> {
+            // the table functions find this table under the name of a STRING probe
+            execute("CREATE TABLE bbb (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final ObjList<Function> partitionByFunctions = new ObjList<>();
+            partitionByFunctions.add(IntConstant.ZERO);
+            partitionByRecord = new VirtualRecord(partitionByFunctions);
+
             final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
             engine.getFunctionFactoryCache().getFactories().forEach((name, list) -> descriptors.addAll(list));
             for (int i = 0, n = descriptors.size(); i < n; i++) {
@@ -168,6 +216,45 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                 Assert.fail(report.toString());
             }
         });
+    }
+
+    private static Function arrayColumn(Probe p, int arrayType) {
+        return new ArrayColumn(1, arrayType) {
+            @Override
+            public void close() {
+                p.onClose();
+            }
+
+            @Override
+            public boolean isRuntimeConstant() {
+                return p.isRuntimeConstant;
+            }
+        };
+    }
+
+    // the probe owns the array and frees it after the check
+    private static Function arrayConstant(Probe p, ArrayConstant array) {
+        p.own(array);
+        return new ArrayFunction() {
+            {
+                this.type = array.getType();
+            }
+
+            @Override
+            public void close() {
+                p.onClose();
+            }
+
+            @Override
+            public ArrayView getArray(Record rec) {
+                return array.getArray(rec);
+            }
+
+            @Override
+            public boolean isConstant() {
+                return true;
+            }
+        };
     }
 
     private static Function binFunction(Probe p, boolean isConstant) {
@@ -195,6 +282,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             @Override
             public boolean isNullConstant() {
                 return isConstant;
+            }
+
+            @Override
+            public boolean isRuntimeConstant() {
+                return p.isRuntimeConstant;
             }
         };
     }
@@ -228,7 +320,13 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     }
 
     private static Variant column(ProbeMaker maker) {
-        return new Variant("column", false, maker);
+        return new Variant("column", false, false, maker);
+    }
+
+    private static Variant columnOf(short typeTag) {
+        final Variant column = typedVariantsOf(typeTag, false).getQuick(0);
+        assert !column.isConstant;
+        return column;
     }
 
     private static int combinations(ObjList<ObjList<Variant>> slots) {
@@ -240,7 +338,65 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     }
 
     private static Variant constant(String label, ProbeMaker maker) {
-        return new Variant(label, true, maker);
+        return new Variant(label, true, false, maker);
+    }
+
+    // Arguments the generated probes cannot form: constants of a specific value, var-arg lists of
+    // mixed types, and the INT parameter that rnd_ipv4() reads as a subnet string.
+    private static ObjList<ObjList<Variant>> customSlots(String signature) {
+        return switch (signature) {
+            case "array_build(lV)" -> slotsOf(
+                    one(constant("1", p -> longConstant(p, 1))),
+                    one(constant("3", p -> intConstant(p, 3))),
+                    one(constant("1.0", p -> doubleConstant(p, 1)))
+            );
+            case "avg(DSD)" -> slotsOf(
+                    variantsOf(ColumnType.DOUBLE, false),
+                    one(constant("'period'", p -> strConstant(p, "period"))),
+                    one(constant("2.0", p -> doubleConstant(p, 2)))
+            );
+            case "avg(DSDD)" -> slotsOf(
+                    variantsOf(ColumnType.DOUBLE, false),
+                    one(constant("'period'", p -> strConstant(p, "period"))),
+                    one(constant("2.0", p -> doubleConstant(p, 2))),
+                    variantsOf(ColumnType.DOUBLE, false)
+            );
+            // the cast of the NULL branch closes it, then the SYMBOL branch fails: SYMBOL, STRING and
+            // IPv4 branches have the common type IPv4, which SYMBOL has no cast to
+            case "case(V)" -> slotsOf(
+                    one(columnOf(ColumnType.BOOLEAN)),
+                    one(constant("NULL", FunctionFactoryArgumentClosingTest::nullLiteral)),
+                    one(columnOf(ColumnType.BOOLEAN)),
+                    one(columnOf(ColumnType.SYMBOL)),
+                    one(columnOf(ColumnType.BOOLEAN)),
+                    one(columnOf(ColumnType.STRING)),
+                    one(columnOf(ColumnType.BOOLEAN)),
+                    one(columnOf(ColumnType.IPv4))
+            );
+            case "hydrate_table_metadata(V)" -> slotsOf(one(constant("'bbb'", p -> strConstant(p, "bbb"))));
+            case "lttb(NDLs)" -> slotsOf(
+                    variantsOf(ColumnType.TIMESTAMP, false),
+                    variantsOf(ColumnType.DOUBLE, false),
+                    one(constant("4", p -> longConstant(p, 4))),
+                    one(constant("'1h'", p -> strConstant(p, "1h")))
+            );
+            case "rnd_ipv4(ii)" -> slotsOf(
+                    one(constant("'1.1.1.1/24'", p -> strConstant(p, "1.1.1.1/24"))),
+                    one(constant("0", p -> intConstant(p, 0)))
+            );
+            case "rnd_symbol_weighted(V)" -> slotsOf(
+                    one(constant("'a'", p -> strConstant(p, "a"))),
+                    one(constant("1.5", p -> doubleConstant(p, 1.5))),
+                    one(constant("'b'", p -> strConstant(p, "b"))),
+                    one(constant("2.5", p -> doubleConstant(p, 2.5)))
+            );
+            case "rnd_symbol_zipf(V)" -> slotsOf(
+                    one(constant("'a'", p -> strConstant(p, "a"))),
+                    one(constant("'b'", p -> strConstant(p, "b"))),
+                    one(constant("1.5", p -> doubleConstant(p, 1.5)))
+            );
+            default -> null;
+        };
     }
 
     private static Function dateConstant(Probe p, long value) {
@@ -268,6 +424,10 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                 p.onClose();
             }
         };
+    }
+
+    private static String factoryName(FunctionFactory factory) {
+        return factory.getSignature() + " [" + factory.getClass().getSimpleName() + "]";
     }
 
     private static Function floatConstant(Probe p, float value) {
@@ -342,6 +502,29 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         };
     }
 
+    private static Function nullArray(Probe p, int arrayType) {
+        return new ArrayFunction() {
+            {
+                this.type = arrayType;
+            }
+
+            @Override
+            public void close() {
+                p.onClose();
+            }
+
+            @Override
+            public ArrayView getArray(Record rec) {
+                return ArrayConstant.NULL;
+            }
+
+            @Override
+            public boolean isConstant() {
+                return true;
+            }
+        };
+    }
+
     // NullConstant is final, so the probe is a proxy that answers like NullConstant.NULL
     private static Function nullLiteral(Probe p) {
         return (Function) Proxy.newProxyInstance(
@@ -361,6 +544,12 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         );
     }
 
+    private static ObjList<Variant> one(Variant variant) {
+        final ObjList<Variant> variants = new ObjList<>();
+        variants.add(variant);
+        return variants;
+    }
+
     // the first two variants and the last two, which are the NULL constants for types that have one
     private static ObjList<Variant> reduced(ObjList<Variant> variants) {
         if (variants.size() <= 4) {
@@ -372,6 +561,15 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         reduced.add(variants.getQuick(variants.size() - 2));
         reduced.add(variants.getLast());
         return reduced;
+    }
+
+    @SafeVarargs
+    private static ObjList<ObjList<Variant>> slotsOf(ObjList<Variant>... slotVariants) {
+        final ObjList<ObjList<Variant>> slots = new ObjList<>();
+        for (ObjList<Variant> variants : slotVariants) {
+            slots.add(variants);
+        }
+        return slots;
     }
 
     private static Function strConstant(Probe p, String value) {
@@ -407,56 +605,14 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             if (typeTag != ColumnType.DOUBLE) {
                 return null;
             }
-            final int arrayType = ColumnType.encodeArrayType(ColumnType.DOUBLE, 2);
-            v.add(column(p -> new ArrayColumn(1, arrayType) {
-                @Override
-                public void close() {
-                    p.onClose();
-                }
-            }));
-            v.add(constant("[[1],[1]]", p -> {
-                final ArrayConstant array = p.own(new ArrayConstant(new double[][]{{1}, {1}}));
-                return new ArrayFunction() {
-                    {
-                        this.type = array.getType();
-                    }
-
-                    @Override
-                    public void close() {
-                        p.onClose();
-                    }
-
-                    @Override
-                    public ArrayView getArray(Record rec) {
-                        return array.getArray(rec);
-                    }
-
-                    @Override
-                    public boolean isConstant() {
-                        return true;
-                    }
-                };
-            }));
-            v.add(constant("null", p -> new ArrayFunction() {
-                {
-                    this.type = arrayType;
-                }
-
-                @Override
-                public void close() {
-                    p.onClose();
-                }
-
-                @Override
-                public ArrayView getArray(Record rec) {
-                    return ArrayConstant.NULL;
-                }
-
-                @Override
-                public boolean isConstant() {
-                    return true;
-                }
-            }));
+            final int vectorType = ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+            final int matrixType = ColumnType.encodeArrayType(ColumnType.DOUBLE, 2);
+            v.add(new Variant("column[]", false, false, p -> arrayColumn(p, vectorType)));
+            v.add(new Variant("column[][]", false, false, p -> arrayColumn(p, matrixType)));
+            v.add(constant("[1]", p -> arrayConstant(p, new ArrayConstant(new double[]{1}))));
+            v.add(constant("[[1],[1]]", p -> arrayConstant(p, new ArrayConstant(new double[][]{{1}, {1}}))));
+            v.add(constant("null::double[][]", p -> nullArray(p, matrixType)));
+            v.add(constant("null::double[]", p -> nullArray(p, vectorType)));
             return v;
         }
         switch (typeTag) {
@@ -470,6 +626,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public boolean getBool(Record rec) {
                         return false;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
                     }
                 }));
                 v.add(constant("true", p -> booleanConstant(p, true)));
@@ -485,6 +646,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public byte getByte(Record rec) {
                         return 0;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
                     }
                 }));
                 v.add(constant("1", p -> new ByteConstant((byte) 1) {
@@ -505,6 +671,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public short getShort(Record rec) {
                         return 0;
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("2", p -> new ShortConstant((short) 2) {
                     @Override
@@ -518,6 +689,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
                     }
                 }));
                 v.add(constant("'a'", p -> charConstant(p, 'a')));
@@ -534,9 +710,15 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public int getInt(Record rec) {
                         return 0;
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("3", p -> intConstant(p, 3)));
                 v.add(constant("0", p -> intConstant(p, 0)));
+                v.add(constant("10", p -> intConstant(p, 10)));
                 v.add(constant("null", p -> intConstant(p, Numbers.INT_NULL)));
             }
             case ColumnType.LONG -> {
@@ -549,6 +731,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public long getLong(Record rec) {
                         return 0;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
                     }
                 }));
                 v.add(constant("4", p -> longConstant(p, 4)));
@@ -565,6 +752,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public float getFloat(Record rec) {
                         return 0;
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("1.0f", p -> floatConstant(p, 1f)));
                 v.add(constant("null", p -> floatConstant(p, Float.NaN)));
@@ -579,6 +771,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public double getDouble(Record rec) {
                         return 0;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
                     }
                 }));
                 v.add(constant("1.0", p -> doubleConstant(p, 1)));
@@ -595,6 +792,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public long getDate(Record rec) {
                         return 0;
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("date 0", p -> dateConstant(p, 0)));
                 v.add(constant("null", p -> dateConstant(p, Numbers.LONG_NULL)));
@@ -610,6 +812,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public long getTimestamp(Record rec) {
                         return 0;
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("timestamp 86_400_000_000", p -> timestampConstant(p, 86_400_000_000L)));
                 v.add(constant("null", p -> timestampConstant(p, Numbers.LONG_NULL)));
@@ -620,10 +827,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public void close() {
                         p.onClose();
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("'bbb'", p -> strConstant(p, "bbb")));
                 v.add(constant("'1'", p -> strConstant(p, "1")));
                 v.add(constant("'d'", p -> strConstant(p, "d")));
+                v.add(constant("'year'", p -> strConstant(p, "year")));
                 v.add(constant("'1.1.1.1/24'", p -> strConstant(p, "1.1.1.1/24")));
                 v.add(constant("''", p -> strConstant(p, "")));
                 v.add(constant("null", p -> strConstant(p, null)));
@@ -634,10 +847,16 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public void close() {
                         p.onClose();
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("'bbb'", p -> varcharConstant(p, "bbb")));
                 v.add(constant("'1'", p -> varcharConstant(p, "1")));
                 v.add(constant("'d'", p -> varcharConstant(p, "d")));
+                v.add(constant("'year'", p -> varcharConstant(p, "year")));
                 v.add(constant("'1.1.1.1/24'", p -> varcharConstant(p, "1.1.1.1/24")));
                 v.add(constant("''", p -> varcharConstant(p, "")));
                 v.add(constant("null", p -> varcharConstant(p, null)));
@@ -648,6 +867,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public void close() {
                         p.onClose();
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("'symbol'", p -> symbolConstant(p, "symbol", 0)));
                 v.add(constant("null", p -> symbolConstant(p, null, SymbolConstant.VALUE_IS_NULL)));
@@ -657,6 +881,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public void close() {
                         p.onClose();
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
                     }
                 }));
                 v.add(constant("'0.0.0.3'", p -> ipv4Constant(p, 3)));
@@ -677,6 +906,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public long getLong128Lo(Record rec) {
                         return 0;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
                     }
                 }));
                 v.add(constant("uuid", p -> uuidConstant(p, 0, 1)));
@@ -702,6 +936,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public Long256 getLong256B(Record rec) {
                         return null;
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("long256", p -> long256Constant(p, 0, 1, 2, 3)));
                 v.add(constant("null", p -> long256Constant(p, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL)));
@@ -722,6 +961,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public long getLong128Lo(Record rec) {
                         return 0;
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("long128", p -> long128Constant(p, 0, 1)));
                 v.add(constant("null", p -> long128Constant(p, Numbers.LONG_NULL, Numbers.LONG_NULL)));
@@ -737,6 +981,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     @Override
                     public short getGeoShort(Record rec) {
                         return 0;
+                    }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
                     }
                 }));
                 v.add(constant("geohash", p -> geoShortConstant(p, (short) 1, geoType)));
@@ -757,6 +1006,11 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public Interval getInterval(Record rec) {
                         return Interval.NULL;
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("interval", p -> intervalConstant(p, 1231, 123_146)));
                 v.add(constant("null", p -> intervalConstant(p, Numbers.LONG_NULL, Numbers.LONG_NULL)));
@@ -768,24 +1022,33 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     public void close() {
                         p.onClose();
                     }
+
+                    @Override
+                    public boolean isRuntimeConstant() {
+                        return p.isRuntimeConstant;
+                    }
                 }));
                 v.add(constant("123.45m", p -> decimal64Constant(p, 12_345, decimalType)));
                 v.add(constant("null", p -> decimal64Constant(p, Decimals.DECIMAL64_NULL, decimalType)));
             }
             case ColumnType.CURSOR -> {
-                final GenericRecordMetadata metadata = new GenericRecordMetadata();
-                metadata.add(new TableColumnMetadata("s", ColumnType.STRING));
-                v.add(new Variant("cursor", false, p -> new CursorFunction(p.own(new EmptyTableRecordCursorFactory(metadata) {
-                    @Override
-                    public boolean supportsPageFrameCursor() {
-                        return true;
-                    }
-                })) {
-                    @Override
-                    public void close() {
-                        p.onClose();
-                    }
-                }));
+                // the comparisons with a sub-query accept a numeric column
+                for (int columnType : new int[]{ColumnType.STRING, ColumnType.INT, ColumnType.LONG, ColumnType.DOUBLE}) {
+                    final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                    metadata.add(new TableColumnMetadata("s", columnType));
+                    final String label = "(SELECT " + ColumnType.nameOf(columnType) + " column)";
+                    v.add(new Variant(label, false, false, p -> new CursorFunction(p.own(new EmptyTableRecordCursorFactory(metadata) {
+                        @Override
+                        public boolean supportsPageFrameCursor() {
+                            return true;
+                        }
+                    })) {
+                        @Override
+                        public void close() {
+                            p.onClose();
+                        }
+                    }));
+                }
             }
             case ColumnType.RECORD -> {
                 final GenericRecordMetadata metadata = new GenericRecordMetadata();
@@ -823,10 +1086,20 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     }
 
     private static ObjList<Variant> variantsOf(short typeTag, boolean isArray) {
-        final ObjList<Variant> variants = typedVariantsOf(typeTag, isArray);
-        if (variants != null) {
-            variants.add(constant("NULL", FunctionFactoryArgumentClosingTest::nullLiteral));
+        final ObjList<Variant> typedVariants = typedVariantsOf(typeTag, isArray);
+        if (typedVariants == null) {
+            return null;
         }
+        final ObjList<Variant> variants = new ObjList<>();
+        for (int i = 0, n = typedVariants.size(); i < n; i++) {
+            final Variant variant = typedVariants.getQuick(i);
+            variants.add(variant);
+            if (!variant.isConstant && typeTag != ColumnType.CURSOR && typeTag != ColumnType.RECORD) {
+                // the column probe, answering isRuntimeConstant() like a bind variable
+                variants.add(new Variant("$1", false, true, variant.maker));
+            }
+        }
+        variants.add(constant("NULL", FunctionFactoryArgumentClosingTest::nullLiteral));
         return variants;
     }
 
@@ -853,7 +1126,7 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         final StringBuilder call = new StringBuilder(name).append('(');
         for (int s = 0, n = slots.size(); s < n; s++) {
             final Variant variant = slots.getQuick(s).getQuick(choice[s]);
-            final Probe probe = new Probe(variant.isConstant);
+            final Probe probe = new Probe(variant.isConstant, variant.isRuntimeConstant);
             probes.add(probe);
             args.add(variant.maker.make(probe));
             if (s > 0) {
@@ -862,29 +1135,57 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             call.append(variant.label);
         }
         call.append(')');
+        if (factory.isWindow()) {
+            call.append(" OVER (")
+                    .append(isWindowPartitioned ? "PARTITION BY k" : "")
+                    .append(isWindowPartitioned && isWindowOrdered ? " " : "")
+                    .append(isWindowOrdered ? "ORDER BY ts" : "")
+                    .append(')');
+        }
         argPositions.setAll(args.size(), 0);
 
-        final String factoryName = factory.getSignature() + " [" + factory.getClass().getSimpleName() + "]";
+        final String factoryName = factoryName(factory);
         try {
             Function function;
+            String error = null;
             try {
                 if (factory.isWindow()) {
                     sqlExecutionContext.configureWindowContext(
-                            null, null, null, false, PageFrameRecordCursorFactory.SCAN_DIRECTION_FORWARD, -1, true,
+                            isWindowPartitioned ? partitionByRecord : null,
+                            isWindowPartitioned ? partitionBySink : null,
+                            isWindowPartitioned ? partitionByKeyTypes : null,
+                            isWindowOrdered, PageFrameRecordCursorFactory.SCAN_DIRECTION_FORWARD, -1, true,
                             WindowExpression.FRAMING_RANGE, Long.MIN_VALUE, (char) 0, 10, 10, 0, (char) 0, 20, 20,
                             WindowExpression.EXCLUDE_NO_OTHERS, 0, -1, ColumnType.NULL, false, 0
                     );
                 }
                 function = factory.newInstance(0, args, argPositions, engine.getConfiguration(), sqlExecutionContext);
+                if (function == null) {
+                    // FunctionParser rejects a NULL function like a throw
+                    error = "returns NULL";
+                }
             } catch (Throwable th) {
+                function = null;
+                error = th.toString();
+            } finally {
+                sqlExecutionContext.clearWindowContext();
+            }
+            if (error != null) {
+                if (firstError == null) {
+                    firstError = call + ": " + error;
+                }
+                // FunctionParser closes what args holds, which includes the functions the factory
+                // put in place of the arguments it replaced
+                Misc.freeObjList(args);
                 for (int i = 0, n = probes.size(); i < n; i++) {
-                    if (probes.getQuick(i).closeCount > 0) {
-                        addViolation(CLOSED_ON_THROW, factoryName, "argument " + i, call.toString());
+                    final int closeCount = probes.getQuick(i).closeCount;
+                    if (closeCount == 0) {
+                        addViolation(DROPPED_ON_THROW, factoryName, "argument " + i, call.toString());
+                    } else if (closeCount > 1) {
+                        addViolation(CLOSED_ON_THROW, factoryName, "argument " + i, call + " closes it " + closeCount + " times");
                     }
                 }
                 return;
-            } finally {
-                sqlExecutionContext.clearWindowContext();
             }
             args.clear();
             isSignatureCovered = true;
@@ -942,54 +1243,93 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
 
         checkedSignatures++;
         isSignatureCovered = false;
-        if (!hasVarArg) {
-            checkSlots(factory, name, fixed);
-        } else {
-            for (short varArgType : VAR_ARG_TYPES) {
-                final ObjList<Variant> varArgVariants = reduced(variantsOf(varArgType, false));
+        firstError = null;
+        // a var-arg list may be empty
+        checkSlotsInEachContext(factory, name, fixed);
+        if (hasVarArg) {
+            for (int varArgType : VAR_ARG_TYPES) {
+                final ObjList<Variant> varArgVariants = reduced(ColumnType.isArray(varArgType)
+                        ? variantsOf((short) ColumnType.decodeArrayElementType(varArgType), true)
+                        : variantsOf((short) varArgType, false));
                 for (int count = 1; count <= 3; count++) {
                     final ObjList<ObjList<Variant>> slots = new ObjList<>();
                     slots.addAll(fixed);
                     for (int i = 0; i < count; i++) {
                         slots.add(varArgVariants);
                     }
-                    checkSlots(factory, name, slots);
+                    checkSlotsInEachContext(factory, name, slots);
                 }
             }
         }
+        final ObjList<ObjList<Variant>> customSlots = customSlots(signature);
+        if (customSlots != null) {
+            checkSlotsInEachContext(factory, name, customSlots);
+        }
+
+        final String exemption = NEVER_RETURNING_SIGNATURES.get(signature);
         if (isSignatureCovered) {
             coveredSignatures++;
+            if (exemption != null) {
+                addViolation(STALE_EXEMPTION, factoryName(factory), "exemption", exemption);
+            }
+        } else if (exemption == null) {
+            addViolation(NEVER_RETURNS, factoryName(factory), "every call", firstError);
         }
     }
 
     private void checkSlots(FunctionFactory factory, String name, ObjList<ObjList<Variant>> slots) {
-        if (combinations(slots) > MAX_COMBINATIONS) {
-            final ObjList<ObjList<Variant>> reducedSlots = new ObjList<>();
-            for (int i = 0, n = slots.size(); i < n; i++) {
-                reducedSlots.add(reduced(slots.getQuick(i)));
+        // Reduce the slots with the most variants first. A slot with few variants often belongs to
+        // a constant parameter, which may accept only one of its constants.
+        final ObjList<ObjList<Variant>> checkedSlots = new ObjList<>();
+        checkedSlots.addAll(slots);
+        while (combinations(checkedSlots) > MAX_COMBINATIONS) {
+            int largest = -1;
+            for (int i = 0, n = checkedSlots.size(); i < n; i++) {
+                final int size = checkedSlots.getQuick(i).size();
+                if (size > 4 && (largest < 0 || size > checkedSlots.getQuick(largest).size())) {
+                    largest = i;
+                }
             }
-            slots = reducedSlots;
+            if (largest < 0) {
+                break;
+            }
+            checkedSlots.setQuick(largest, reduced(checkedSlots.getQuick(largest)));
         }
-        final int combinations = combinations(slots);
-        final int[] choice = new int[slots.size()];
+        final int combinations = combinations(checkedSlots);
+        final int[] choice = new int[checkedSlots.size()];
         for (int c = 0; c < combinations; c++) {
             int rest = c;
-            for (int s = 0, n = slots.size(); s < n; s++) {
-                final int size = slots.getQuick(s).size();
+            for (int s = 0, n = checkedSlots.size(); s < n; s++) {
+                final int size = checkedSlots.getQuick(s).size();
                 choice[s] = rest % size;
                 rest /= size;
             }
-            checkCombination(factory, name, slots, choice);
+            checkCombination(factory, name, checkedSlots, choice);
+        }
+    }
+
+    // A window function is checked with and without ORDER BY and PARTITION BY.
+    private void checkSlotsInEachContext(FunctionFactory factory, String name, ObjList<ObjList<Variant>> slots) {
+        if (!factory.isWindow()) {
+            checkSlots(factory, name, slots);
+            return;
+        }
+        for (int context = 0; context < 4; context++) {
+            isWindowOrdered = (context & 1) != 0;
+            isWindowPartitioned = (context & 2) != 0;
+            checkSlots(factory, name, slots);
         }
     }
 
     private static final class Probe {
         private final boolean isConstant;
+        private final boolean isRuntimeConstant;
         private int closeCount;
         private Closeable resource;
 
-        private Probe(boolean isConstant) {
+        private Probe(boolean isConstant, boolean isRuntimeConstant) {
             this.isConstant = isConstant;
+            this.isRuntimeConstant = isRuntimeConstant;
         }
 
         private void onClose() {
@@ -1011,6 +1351,6 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         Function make(Probe probe);
     }
 
-    private record Variant(String label, boolean isConstant, ProbeMaker maker) {
+    private record Variant(String label, boolean isConstant, boolean isRuntimeConstant, ProbeMaker maker) {
     }
 }

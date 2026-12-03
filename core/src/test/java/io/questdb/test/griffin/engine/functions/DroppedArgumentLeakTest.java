@@ -24,8 +24,10 @@
 
 package io.questdb.test.griffin.engine.functions;
 
+import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -100,6 +102,45 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
     @Test
     public void testMatchNullPattern() throws Exception {
         assertNoLeak("json_extract(v, '$.a') ~ null", "false");
+    }
+
+    @Test
+    public void testMatchSymbolBindVariablePattern() throws Exception {
+        assertSymbolMatchNoLeak(
+                "SELECT s ~ json_extract($1, '$.p') r FROM t",
+                """
+                        r
+                        true
+                        false
+                        true
+                        false
+                        """,
+                true
+        );
+    }
+
+    @Test
+    public void testMatchSymbolBindVariablePatternFilter() throws Exception {
+        assertSymbolMatchNoLeak(
+                "SELECT s FROM t WHERE s ~ json_extract($1, '$.p')",
+                """
+                        s
+                        abc
+                        zabcz
+                        """,
+                false
+        );
+    }
+
+    @Test
+    public void testMatchSymbolBindVariablePatternPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL)");
+            bindVariableService.setStr(0, "{\"p\":\"abc\"}");
+            assertQuery("SELECT s ~ json_extract($1, '$.p') r FROM t")
+                    .noLeakCheck()
+                    .assertsPlanContaining("s ~ json_extract(");
+        });
     }
 
     @Test
@@ -229,5 +270,30 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
     // than the cursor may keep after it closes.
     private void assertNoLeakWithBindVariable(String expression, String bindValue, String expectedValue) throws Exception {
         assertNoLeak(expression, bindValue, expectedValue, true, false);
+    }
+
+    // A symbol column with a static symbol table matches a runtime-constant pattern through the
+    // pattern function that scans the symbol keys, which the scan counter confirms. The cursor
+    // memory check is off for the reason given at assertNoLeakWithBindVariable().
+    private void assertSymbolMatchNoLeak(String query, String expected, boolean isSizeExpected) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL)");
+            execute("INSERT INTO t VALUES ('abc'), ('xyz'), ('zabcz'), (NULL)");
+            bindVariableService.setStr(0, "{\"p\":\"abc\"}");
+            MatchSymbolFunctionFactory.testSymbolKeyScans.set(0);
+            MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = true;
+            try {
+                final QueryAssertion assertion = assertQuery(query)
+                        .noLeakCheck()
+                        .noMemoryUsageCheck();
+                if (isSizeExpected) {
+                    assertion.expectSize();
+                }
+                assertion.returns(expected);
+            } finally {
+                MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
+            }
+            Assert.assertTrue(MatchSymbolFunctionFactory.testSymbolKeyScans.get() > 0);
+        });
     }
 }

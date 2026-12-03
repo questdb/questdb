@@ -1246,17 +1246,20 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
         // CASE casts a DECIMAL value of another type to the common type, and a decimal cast keeps
         // a scratch value. A CASE that claims to be thread-safe over such a cast is shared between
         // the workers of a parallel GROUP BY, which race on the scratch value and lose groups.
+        // the factory replaces the cast value in args, so the test keeps the values itself
+        final Function value = DecimalColumn.newInstance(0, ColumnType.getDecimalType(30, 2));
+        final Function elseValue = DecimalColumn.newInstance(1, ColumnType.getDecimalType(30, 4));
         final ObjList<Function> args = new ObjList<>();
         args.add(BooleanConstant.TRUE);
-        args.add(DecimalColumn.newInstance(0, ColumnType.getDecimalType(30, 2)));
-        args.add(DecimalColumn.newInstance(1, ColumnType.getDecimalType(30, 4)));
+        args.add(value);
+        args.add(elseValue);
         final IntList argPositions = new IntList();
         argPositions.add(0);
         argPositions.add(0);
         argPositions.add(0);
         try (Function caseFunction = new CaseFunctionFactory().newInstance(0, args, argPositions, configuration, sqlExecutionContext)) {
-            Assert.assertTrue(args.getQuick(1).isThreadSafe());
-            Assert.assertTrue(args.getQuick(2).isThreadSafe());
+            Assert.assertTrue(value.isThreadSafe());
+            Assert.assertTrue(elseValue.isThreadSafe());
             Assert.assertFalse(caseFunction.isThreadSafe());
         }
     }
