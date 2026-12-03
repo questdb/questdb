@@ -305,10 +305,10 @@ public class QueryModel implements IQueryModel {
         final CharSequence alias = column.getAlias();
         final ExpressionNode ast = column.getAst();
         assert alias != null;
-        aliasToColumnMap.put(alias, column);
         int aliasKeyIndex = aliasToColumnNameMap.keyIndex(alias);
         if (aliasKeyIndex > -1) {
             aliasToColumnNameMap.putAt(aliasKeyIndex, alias, ast.token);
+            aliasToColumnMap.put(alias, column);
             wildcardColumnNames.add(alias);
             columnNameToAliasMap.put(ast.token, alias);
             columnAliasIndexes.put(alias, wildcardColumnNames.size() - 1);

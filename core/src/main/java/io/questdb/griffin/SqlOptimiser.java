@@ -14576,6 +14576,38 @@ public class SqlOptimiser implements Mutable {
         propagateHintsTo(targetModel.getUnionModel(), h);
     }
 
+    private CharSequence propagateOrderByColumn(
+            IQueryModel m,
+            IQueryModel stopModel,
+            IQueryModel limitModel,
+            ExpressionNode orderBy,
+            CharSequence columnAlias
+    ) throws SqlException {
+        if (m == stopModel) {
+            return columnAlias;
+        }
+        final CharSequence nestedAlias = propagateOrderByColumn(m.getNestedModel(), stopModel, limitModel, orderBy, columnAlias);
+        final CharSequence alias;
+        if (m.getAliasToColumnMap().contains(nestedAlias)) {
+            alias = SqlUtil.createColumnAlias(
+                    characterStore,
+                    nestedAlias,
+                    -1,
+                    m.getAliasToColumnMap(),
+                    m.getAliasSequenceMap(),
+                    false
+            );
+            m.addBottomUpColumn(nextColumn(alias, nestedAlias));
+        } else {
+            alias = nestedAlias;
+            m.addBottomUpColumn(nextColumn(alias));
+        }
+        if (m == limitModel) {
+            orderBy.token = alias;
+        }
+        return alias;
+    }
+
     private void propagateTopDownColumns(IQueryModel model, boolean allowColumnChange) {
         if (!model.isOptimisable()) {
             return;
@@ -17474,12 +17506,17 @@ public class SqlOptimiser implements Mutable {
                                 if (baseParent.getSelectModelType() != IQueryModel.SELECT_MODEL_CHOOSE && baseParent.getSelectModelType() != IQueryModel.SELECT_MODEL_WINDOW_JOIN) {
                                     IQueryModel synthetic = queryModelPool.next();
                                     synthetic.setSelectModelType(IQueryModel.SELECT_MODEL_CHOOSE);
+                                    // Reconstruct the translating SELECT_MODEL_CHOOSE layer that rewriteSelectClause()
+                                    // elided: emit only real base columns, skip leaf non-column nodes (CONSTANT,
+                                    // BIND_VARIABLE) and same-projection aliases, and traverse all compound expressions.
+                                    final IQueryModel virtualModel = baseParent.getSelectModelType() == IQueryModel.SELECT_MODEL_VIRTUAL ? baseParent : null;
                                     for (int j = 0, z = baseParent.getBottomUpColumns().size(); j < z; j++) {
-                                        QueryColumn qc = baseParent.getBottomUpColumns().getQuick(j);
-                                        if (qc.getAst().type == FUNCTION || qc.getAst().type == OPERATION) {
-                                            emitLiterals(qc.getAst(), synthetic, null, baseParent.getNestedModel(), false, false, false);
+                                        final ExpressionNode ast = baseParent.getBottomUpColumns().getQuick(j).getAst();
+                                        if (ast.type == LITERAL) {
+                                            final ExpressionNode replaced = replaceLiteral(ast, synthetic, virtualModel, base, false, false, false);
+                                            assert Chars.equals(replaced.token, ast.token);
                                         } else {
-                                            synthetic.addBottomUpColumnIfNotExists(qc);
+                                            emitLiterals(ast, synthetic, virtualModel, base, false, false, false);
                                         }
                                     }
                                     synthetic.setNestedModel(base);
@@ -17499,16 +17536,11 @@ public class SqlOptimiser implements Mutable {
                                     baseParent.addBottomUpColumn(nextColumn(alias, column));
                                 }
 
+                                orderBy.token = alias;
                                 // do we have more than one parent model?
                                 if (model != baseParent) {
-                                    IQueryModel m = model;
-                                    do {
-                                        m.addBottomUpColumn(nextColumn(alias));
-                                        m = m.getNestedModel();
-                                    } while (m != baseParent);
+                                    propagateOrderByColumn(model, baseParent, limitModel, orderBy, alias);
                                 }
-
-                                orderBy.token = alias;
 
                                 if (wrapper == null) {
                                     wrapper = queryModelPool.next();
