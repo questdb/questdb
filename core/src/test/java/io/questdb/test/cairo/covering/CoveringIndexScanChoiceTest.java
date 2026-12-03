@@ -34,7 +34,6 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -716,11 +715,9 @@ public class CoveringIndexScanChoiceTest extends AbstractCoveringIndexQueryTest 
     @Test
     public void testParallelArmsWithFrameDispatchOnWorkerPool() throws Exception {
         // Covered Async Filter and Async GROUP BY plans with frame dispatch on (deferred frame
-        // addresses, frame groups), reduced locally and dispatched to four workers, return the rows
-        // of the no_covering plan with dispatch off. Covered frames are never grouped, though at
-        // 500 rows they are small enough to be: a covering page-frame cursor does not defer, and a
-        // group takes only uncovered native frames. A no_index scan of the same table, which does
-        // defer and group, is the positive control.
+        // addresses), reduced locally and dispatched to four workers, return the rows of the
+        // no_covering plan with dispatch off. A no_index scan of the same table, whose frames do
+        // defer their addresses, returns the rows of the reference too.
         final String[] queries = {
                 "select ts, v, w from t where sym = 'R' and w > 100",
                 "select ts, v from t where sym = 'R' and v % 3 = 0 limit -7",
@@ -729,7 +726,7 @@ public class CoveringIndexScanChoiceTest extends AbstractCoveringIndexQueryTest 
                 "select s2, count(), max(v % 7) m, min(w) from t where sym = 'R' order by s2",
         };
         final String scan = "select /*+ no_index */ ts, v, w from t where sym = 'R' and w > 100";
-        // small scan frames, so that the no_index control forms groups
+        // small scan frames, so that the no_index control spans many frames
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1000);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_COVERING_FRAME_ROWS, 500);
         final String[] expected = new String[queries.length];
@@ -773,7 +770,6 @@ public class CoveringIndexScanChoiceTest extends AbstractCoveringIndexQueryTest 
                             // one factory, opened three times
                             for (int j = 0; j < 3; j++) {
                                 final long[] before = UnorderedPageFrameSequence.getLocalReduceOpensForTesting();
-                                final long groupsBefore = PageFrameSequence.getGroupsDispatched();
                                 final StringSink actual = new StringSink();
                                 try (RecordCursor cursor = factory.getCursor(ctx)) {
                                     println(factory.getMetadata(), cursor, actual);
@@ -783,17 +779,13 @@ public class CoveringIndexScanChoiceTest extends AbstractCoveringIndexQueryTest 
                                 TestUtils.assertEquals(what, expected[i], actual);
                                 Assert.assertTrue(what, after[local ? 0 : 1] > before[local ? 0 : 1]);
                                 Assert.assertEquals(what, before[local ? 1 : 0], after[local ? 1 : 0]);
-                                Assert.assertEquals(what + ": covered frames grouped", groupsBefore, PageFrameSequence.getGroupsDispatched());
                             }
                         }
                     }
-                    // the positive control: an uncovered scan defers its frames and, with dispatch
-                    // on, groups them
-                    final long groupsBefore = PageFrameSequence.getGroupsDispatched();
+                    // an uncovered scan, which defers its frames with dispatch on
                     final StringSink actual = new StringSink();
                     TestUtils.printSql(compiler, ctx, scan, actual);
                     TestUtils.assertEquals(scan, expected[0], actual);
-                    Assert.assertEquals(scan + " grouped", dispatchOn, PageFrameSequence.getGroupsDispatched() > groupsBefore);
                 }, configuration, LOG);
             });
         }

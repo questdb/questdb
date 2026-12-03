@@ -649,7 +649,17 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
             suppressCleanupFailure(failure, cleanupFailure);
         }
         try {
-            PageFrameSequence.releaseReducedSlot(subSeq, cursor, reduceTask, frameSequence, this);
+            subSeq.done(cursor);
+        } catch (Throwable cleanupFailure) {
+            suppressCleanupFailure(failure, cleanupFailure);
+        }
+        try {
+            frameSequence.getReduceFinishedCounter().incrementAndGet();
+        } catch (Throwable cleanupFailure) {
+            suppressCleanupFailure(failure, cleanupFailure);
+        }
+        try {
+            signalProgress(frameSequence);
         } catch (Throwable cleanupFailure) {
             suppressCleanupFailure(failure, cleanupFailure);
         }
@@ -689,7 +699,12 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
                     LOG.info().$("cancelling in-flight query, dispatcher is quiescing [frameSequenceId=")
                             .$(frameSequence.getId()).I$();
                 }
-                PageFrameSequence.releaseReducedSlot(subSeq, cursor, task, frameSequence, this);
+                try {
+                    subSeq.done(cursor);
+                } finally {
+                    frameSequence.getReduceFinishedCounter().incrementAndGet();
+                    signalProgress(frameSequence);
+                }
             } else {
                 return cursor == -1;
             }

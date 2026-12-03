@@ -1087,14 +1087,13 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                                 Frame forward scan on: s
                         """,
                 "[12,15,22,25,32,35,42,45,52,55,62,65]",
-                6,
-                0
+                6
         );
     }
 
     @Test
     public void testForeignFiberCrossJoinRereadsInnerSideThroughQueueWithFrameDispatch() throws Exception {
-        // s is one frame, which frame dispatch cannot group: every re-read of the inner side still takes a task
+        // s is one frame: every re-read of the inner side takes a task
         assertForeignFiberQueryCompletes(
                 true,
                 6,
@@ -1115,8 +1114,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                                 Frame forward scan on: s
                         """,
                 "[12,15,22,25,32,35,42,45,52,55,62,65]",
-                6,
-                0
+                6
         );
     }
 
@@ -1143,15 +1141,14 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                             Frame forward scan on: s
                         """,
                 "[2,5]",
-                7,
-                0
+                7
         );
     }
 
     @Test
     public void testForeignFiberHashJoinCompletesWhenProbeExceedsQueueCapacityWithFrameDispatch() throws Exception {
-        // frame dispatch sends t's 65 frames in groups of 16, 16, 16, 16 and 1: the probe needs 5 tasks,
-        // more than the queue's 4 slots
+        // the build side takes one task for s, and the probe one for each of t's 65 frames, many more
+        // than the queue's 4 slots
         assertForeignFiberQueryCompletes(
                 true,
                 65,
@@ -1173,8 +1170,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                             Frame forward scan on: s
                         """,
                 "[2,5,8,11,14,17,20,23,26,29,32,35,38,41,44,47,50,53,56,59,62,65]",
-                6,
-                4
+                66
         );
     }
 
@@ -1203,15 +1199,14 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                                 Frame forward scan on: s
                         """,
                 "[2]",
-                4,
-                0
+                4
         );
     }
 
     @Test
     public void testForeignFiberHashJoinReducesLocallyWhenStoppedBuildSidePinsQueueWithFrameDispatch() throws Exception {
-        // the stopped build side pins its slot and leaves the probe 3 of the 4: the probe sends 3 groups
-        // of 16 frames and reduces its other 17 frames locally
+        // the stopped build side pins its slot and leaves the probe 3 of the 4: the probe sends 3 frames
+        // and reduces its other 62 frames locally
         assertForeignFiberQueryCompletes(
                 true,
                 65,
@@ -1235,8 +1230,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                                 Frame forward scan on: s
                         """,
                 "[2]",
-                4,
-                3
+                4
         );
     }
 
@@ -1262,15 +1256,14 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                         Frame forward scan on: t
                         """,
                 "[2,5,1,2,3,4,5,6]",
-                7,
-                0
+                7
         );
     }
 
     @Test
     public void testForeignFiberUnionAllCompletesWhenSecondHalfExceedsQueueCapacityWithFrameDispatch() throws Exception {
-        // frame dispatch sends t's 65 frames in groups of 16, 16, 16, 16 and 1: the second half needs
-        // 5 tasks, more than the queue's 4 slots
+        // the first half takes one task for s, and the second half one for each of t's 65 frames, many
+        // more than the queue's 4 slots
         assertForeignFiberQueryCompletes(
                 true,
                 65,
@@ -1293,8 +1286,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 "[2,5,8,11,14,17,20,23,26,29,32,35,38,41,44,47,50,53,56,59,62,65,"
                         + "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,"
                         + "34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65]",
-                6,
-                4
+                66
         );
     }
 
@@ -4720,17 +4712,15 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
     // Runs the query on a fiber of a runtime the dispatcher does not own, over a reduce queue of 4 slots.
     // Table t holds one row per daily partition, so every row of t is a frame; s holds the rows of t with
-    // k % 3 = 2, in one frame. With frame dispatch on, PageFrameSequence sends up to 16 small native frames
-    // in one queue task; with it off, every frame takes a task of its own. expectedFrameGroups counts the
-    // published tasks that carry more than one frame (PageFrameSequence.getGroupsDispatched(), -ea only).
+    // k % 3 = 2, in one frame. Every published frame takes a queue task of its own, with frame dispatch
+    // on or off.
     private void assertForeignFiberQueryCompletes(
             boolean isFrameDispatchEnabled,
             int partitionCount,
             String query,
             String expectedPlan,
             String expectedKeys,
-            long expectedPublishedTasks,
-            long expectedFrameGroups
+            long expectedPublishedFrames
     ) throws Exception {
         setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
         setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 4);
@@ -4782,7 +4772,6 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
                     final MPSequence pubSeq = engine.getMessageBus().getPageFrameReducePubSeq(0);
                     final long publishedBefore = pubSeq.current();
-                    final long groupsBefore = PageFrameSequence.getGroupsDispatched();
                     Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask));
                     final long deadline = System.nanoTime() + 5_000_000_000L;
                     while (!ownerTask.isDone() && System.nanoTime() < deadline) {
@@ -4799,8 +4788,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     Assert.assertTrue(ownerTask.isDone());
                     Assert.assertNull(failure.get());
                     TestUtils.assertEquals(expectedKeys, keys.toString());
-                    Assert.assertEquals(expectedPublishedTasks, pubSeq.current() - publishedBefore);
-                    Assert.assertEquals(expectedFrameGroups, PageFrameSequence.getGroupsDispatched() - groupsBefore);
+                    Assert.assertEquals(expectedPublishedFrames, pubSeq.current() - publishedBefore);
                     Assert.assertEquals(0, ownerRuntime.getOutstandingTaskCount());
                     Assert.assertEquals(0, queryRuntime.getOutstandingTaskCount());
                 }
