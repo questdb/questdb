@@ -588,7 +588,9 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
      * statement's own text, see {@link #setWrittenInView}. A sub-query of an expression the text of a view writes
      * reads its tables through the view, as the FROM clause of the view does, see
      * {@code SqlOptimiser.optimiseExpressionModels()}. One the statement writes, or a value the statement declares
-     * gives to a variable of the view, reads them as the principal that runs the statement.
+     * gives to a variable the view reads in an expression, reads them as the principal that runs the statement. A
+     * value the view reads as a table, with {@code FROM @v}, becomes a source of the text of the view, and reads its
+     * tables through the view, as it does in the FROM clause of the view.
      */
     boolean isWrittenInView();
 

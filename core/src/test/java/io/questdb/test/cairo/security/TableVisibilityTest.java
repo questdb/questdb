@@ -549,6 +549,37 @@ public class TableVisibilityTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testVisibleViewPivotInSubQueryReadsVisibleViewOfInvisibleTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createObjects();
+            execute("CREATE TABLE visible_sales (k SYMBOL, x INT)");
+            execute("INSERT INTO visible_sales VALUES ('k1', 1), ('k1', 3), ('k2', 5)");
+            execute("CREATE TABLE secret_keys (k SYMBOL)");
+            execute("INSERT INTO secret_keys VALUES ('k1')");
+            // The sub-query of a PIVOT IN list of a view reads as the principal, as a sub-query the principal writes
+            // does, so it reads a visible view of an invisible table through that view, and the invisible table
+            // itself as a missing one.
+            execute("CREATE VIEW visible_keys AS (SELECT k FROM secret_keys)");
+            execute("CREATE VIEW visible_pivot AS (SELECT * FROM visible_sales PIVOT (sum(x) FOR k IN (SELECT DISTINCT k FROM visible_keys)))");
+            execute("CREATE VIEW visible_pivot_direct AS (SELECT * FROM visible_sales PIVOT (sum(x) FOR k IN (SELECT DISTINCT k FROM secret_keys)))");
+            drainWalAndViewQueues();
+            try (SqlExecutionContext hidingContext = newHidingContext()) {
+                assertQuery("SELECT * FROM visible_pivot")
+                        .withContext(hidingContext)
+                        .noLeakCheck()
+                        .inferTimestamp()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("k1\n4\n");
+                assertQuery("SELECT * FROM visible_pivot_direct")
+                        .withContext(hidingContext)
+                        .noLeakCheck()
+                        .failsWith("table does not exist [table=secret_keys]");
+            }
+        });
+    }
+
+    @Test
     public void testVisibleViewProjectionReadsInvisibleTableNameFunctions() throws Exception {
         assertMemoryLeak(() -> {
             createObjects();

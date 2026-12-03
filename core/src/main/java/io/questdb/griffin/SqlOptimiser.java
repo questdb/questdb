@@ -9139,14 +9139,18 @@ public class SqlOptimiser implements Mutable {
                     // the joins, the query model will be set to null.
                     if (node.queryModel != null) {
                         node.tableFunctionView = executionContext.getTableFunctionView();
-                        if (viewNameExpr != null && node.queryModel.isWrittenInView()) {
+                        if (viewNameExpr != null && node.queryModel.isWrittenInView() && !isPivotInSubquery(model, node)) {
                             // A sub-query the text of the view writes reads its tables through the view, like the
                             // FROM clause of the view, which lends the sub-query the columns of them it lends every
-                            // read, see SqlUtil.collectTableColumnReads(). So do the views the sub-query reads, as
-                            // in the FROM clause, see SqlParser.compileViewQuery(). A sub-query the statement writes,
-                            // and one a value the statement declares holds, sit in the statement's text, not the
-                            // view's, so they read their tables as the principal that runs the statement, also when
-                            // the view reads the value.
+                            // read, see SqlUtil.collectTableColumnReads(). So do the views the sub-query reads, and a
+                            // value of the statement the sub-query reads as a table, with FROM @v, as such a value
+                            // does in the FROM clause of the view, see QueryModel.setViewNameExpr(). A sub-query the
+                            // statement writes, and one a value the statement declares holds that the view reads in
+                            // an expression, sit in the statement's text, not the view's, so they read their tables
+                            // as the principal that runs the statement. So does the sub-query of a PIVOT IN list,
+                            // whose values the statement takes while it compiles: the view lends none of the columns
+                            // it reads, and the views it reads keep their own names, as in a sub-query the statement
+                            // writes.
                             node.queryModel.setViewNameExpr(viewNameExpr);
                         }
                         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();

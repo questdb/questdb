@@ -509,7 +509,8 @@ public class SqlUtil {
      * of its source, and plans it as the view's own SELECT does, so the sub-query makes no read plan the
      * SELECT otherwise. A wildcard of such a sub-query lends the columns the scans of its plan read, and
      * no column its table gains later. The sub-query of a PIVOT IN list runs while the SELECT compiles,
-     * and leaves the plan, so this lists none of the columns it reads.
+     * and leaves the plan, so this lists none of the columns it reads, and a read of the view runs it as
+     * the reader.
      * <p>
      * This also adds {@code *} for the tables in {@code wildcardSources} whose wildcard the optimised
      * model keeps whole: the optimiser keeps every column of the sub-query the wildcard sits in, so the
@@ -2663,7 +2664,9 @@ public class SqlUtil {
         }
         if (node.queryModel != null) {
             final boolean hasReadPlannedOtherwise = wildcardSources.hasReadPlannedOtherwise;
+            wildcardSources.subQueryDepth++;
             collectTableColumnReads(engine, node.queryModel, depMap, wildcardSources, false);
+            wildcardSources.subQueryDepth--;
             wildcardSources.hasReadPlannedOtherwise = hasReadPlannedOtherwise;
         }
         for (int i = 0, n = node.args.size(); i < n; i++) {
@@ -3501,6 +3504,19 @@ public class SqlUtil {
             return null;
         }
 
+        // Checks the table the scan of a sub-query of an expression in another compile of the same SELECT reads, as
+        // checkTableId() does, unless the plan scans no table of the name, which it then records for the scans that
+        // follow: the plan drops a part of the SELECT that a read planned otherwise computes, such as a column of a
+        // sub-query the SELECT names none of, or an ORDER BY the SELECT orders again, and with it the sub-queries of
+        // that part, whose scans the plan does not record.
+        private void checkSubQueryTableId(TableToken tableToken, int tableId) {
+            if (tableIds.get(tableToken.getTableName()) == TABLE_ID_UNKNOWN) {
+                recordTableId(tableToken, tableId);
+            } else {
+                checkTableId(tableToken, tableId);
+            }
+        }
+
         // Finds the table the scan of another compile of the same SELECT reads out of date when the plan scans
         // a table of the same name with another id, several tables of the name, or none: the compiles saw
         // different tables. A view the SELECT reads that changed in between the other compile finds out of
@@ -3580,6 +3596,8 @@ public class SqlUtil {
         // hasReadPlannedOtherwise()
         private boolean hasReadPlannedOtherwise;
         private boolean isRecordingCompile;
+        // the number of sub-queries of expressions the walk of an optimised SELECT is in, see addScan()
+        private int subQueryDepth;
         // the number of times the walks of optimised SELECTs have reached a model, for the tests of their cost
         private long visitCount;
 
@@ -3679,6 +3697,8 @@ public class SqlUtil {
             if (tableId > -1) {
                 if (isRecordingCompile) {
                     compileRecord.recordTableId(tableToken, tableId);
+                } else if (subQueryDepth > 0) {
+                    compileRecord.checkSubQueryTableId(tableToken, tableId);
                 } else {
                     compileRecord.checkTableId(tableToken, tableId);
                 }
@@ -3699,6 +3719,7 @@ public class SqlUtil {
             visitedModels.clear();
             visitedTimestampModels.clear();
             hasReadPlannedOtherwise = false;
+            subQueryDepth = 0;
         }
 
         // The scan that reads its table through the table name node, or null when none does. A rewrite that moves
