@@ -354,8 +354,28 @@ public final class IntervalUtils {
             // The expression parses when it evaluates, against the "now" of the query: whether a
             // range starts after it ends, or expands to too many intervals, can depend on "now",
             // which the clock at compile time does not stand for. CompiledTickExpression.validate()
-            // parses it once as user SQL compiles, without the range order check.
-            return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
+            // parses it once as user SQL compiles, without the range order check. Build a
+            // probe-only IR when the dynamic elements and duration/repeat suffix parse cleanly so
+            // computeProbeBounds() can bound monotonic inversion without guessing [now-1d, now+6d].
+            return compileProbeOnlyTickExpr(
+                    timestampDriver,
+                    configuration,
+                    seq,
+                    lo,
+                    lim,
+                    effectiveSeq,
+                    elemListLo,
+                    elemListHi,
+                    isBareVar,
+                    durationSemicolon,
+                    durationHi,
+                    dayFilterMask,
+                    exchangeSchedule,
+                    numericTzOffset,
+                    tzRules,
+                    position,
+                    tmp
+            );
         }
         final boolean isBoundOnlyTimeList = mode == COMPILE_BOUND_ONLY;
 
@@ -410,8 +430,27 @@ public final class IntervalUtils {
                 if (timeOverrideCount < 0) {
                     // A time override that parseInterval() rejects but parseFloor()/parseAnyFormat()
                     // accepts (e.g. an ISO 'Z' or numeric offset suffix such as T15:00:00Z or
-                    // T15:00:00+01:00): parse it on every evaluation like a bind variable.
-                    return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
+                    // T15:00:00+01:00): parse it on every evaluation like a bind variable, keeping
+                    // a probe-only IR when the dynamic elements and duration parse cleanly.
+                    return compileProbeOnlyTickExpr(
+                            timestampDriver,
+                            configuration,
+                            seq,
+                            lo,
+                            lim,
+                            effectiveSeq,
+                            elemListLo,
+                            elemListHi,
+                            isBareVar,
+                            durationSemicolon,
+                            durationHi,
+                            dayFilterMask,
+                            exchangeSchedule,
+                            numericTzOffset,
+                            tzRules,
+                            position,
+                            tmp
+                    );
                 }
             }
 
@@ -3349,6 +3388,162 @@ public final class IntervalUtils {
         irList.add(tHi - tLo);
         irList.add(Long.MIN_VALUE);
         return 1;
+    }
+
+    /**
+     * Builds a probe-only {@link CompiledTickExpression} for a parse-on-evaluation expression so
+     * {@link CompiledTickExpression#computeProbeBounds} can bound its dynamic date variables,
+     * duration, repeating suffix, timezone, and day/calendar lookahead without guessing a fixed
+     * window. Falls back to an IR-less expression (for which {@code computeProbeBounds} returns
+     * {@code false}) whenever any part cannot be bounded cleanly.
+     */
+    private static CompiledTickExpression compileProbeOnlyTickExpr(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence rawSeq,
+            int rawLo,
+            int rawLim,
+            CharSequence effectiveSeq,
+            int elemListLo,
+            int elemListHi,
+            boolean isBareVar,
+            int durationSemicolon,
+            int durationHi,
+            int dayFilterMask,
+            LongList exchangeSchedule,
+            long numericTzOffset,
+            TimeZoneRules tzRules,
+            int position,
+            LongList tmp
+    ) {
+        final LongList irList = new LongList(16);
+        irList.add(0L);               // [0] header placeholder
+        irList.add(numericTzOffset);  // [1] numeric timezone offset
+        irList.add(0L);               // [2] element count placeholder
+        irList.add(0L);               // [3] time override count (0: full-day probe bounds)
+        irList.add(0L);               // [4] duration part count placeholder
+
+        int durationPartCount = 0;
+        long probeRepeatEncoded = 0L;
+        try {
+            if (durationSemicolon >= 0) {
+                final int secondSemicolon = compileFindCharOrNeg1(effectiveSeq, durationSemicolon + 1, durationHi, ';');
+                if (secondSemicolon < 0) {
+                    durationPartCount = compileDurationParts(
+                            timestampDriver, effectiveSeq, durationSemicolon + 1, durationHi, position, irList
+                    );
+                    if (durationPartCount < 0) {
+                        return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
+                    }
+                } else {
+                    final int thirdSemicolon = compileFindCharOrNeg1(effectiveSeq, secondSemicolon + 1, durationHi, ';');
+                    if (thirdSemicolon < 0
+                            || compileFindCharOrNeg1(effectiveSeq, thirdSemicolon + 1, durationHi, ';') >= 0
+                            || thirdSemicolon - secondSemicolon < 2) {
+                        return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
+                    }
+                    durationPartCount = compileDurationParts(
+                            timestampDriver, effectiveSeq, durationSemicolon + 1, secondSemicolon, position, irList
+                    );
+                    if (durationPartCount < 0) {
+                        return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
+                    }
+                    final char periodType = effectiveSeq.charAt(thirdSemicolon - 1);
+                    if (!isRepeatPeriodType(periodType)) {
+                        return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
+                    }
+                    final int period = Numbers.parseInt(effectiveSeq, secondSemicolon + 1, thirdSemicolon - 1);
+                    final int count = Numbers.parseInt(effectiveSeq, thirdSemicolon + 1, durationHi);
+                    if (count < 1) {
+                        return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
+                    }
+                    final long totalRepeat = (long) period * (long) (count - 1);
+                    if (totalRepeat < Integer.MIN_VALUE || totalRepeat > Integer.MAX_VALUE) {
+                        return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
+                    }
+                    if (totalRepeat != 0L) {
+                        probeRepeatEncoded = CompiledTickExpression.encodeDuration(periodType, (int) totalRepeat);
+                    }
+                }
+            }
+
+            final int elemCount = compileProbeOnlyVarElements(
+                    timestampDriver, effectiveSeq, elemListLo, elemListHi, isBareVar, position, irList
+            );
+            if (elemCount <= 0) {
+                return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
+            }
+
+            final boolean hasDurationWithExchange = exchangeSchedule != null && durationPartCount > 0;
+            final long header = CompiledTickExpression.HDR_PROBE_ONLY_BIT
+                    | CompiledTickExpression.encodeHeader(hasDurationWithExchange, dayFilterMask);
+            irList.setQuick(CompiledTickExpression.IR_HEADER_INDEX, header);
+            irList.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, elemCount);
+            irList.setQuick(CompiledTickExpression.IR_TIME_OVERRIDE_COUNT_INDEX, 0);
+            irList.setQuick(CompiledTickExpression.IR_DURATION_COUNT_INDEX, durationPartCount);
+            return new CompiledTickExpression(
+                    timestampDriver,
+                    configuration,
+                    irList,
+                    rawSeq.subSequence(rawLo, rawLim),
+                    position,
+                    tzRules,
+                    configuration.getDefaultDateLocale(),
+                    exchangeSchedule,
+                    tmp,
+                    probeRepeatEncoded
+            );
+        } catch (SqlException | NumericException e) {
+            return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
+        }
+    }
+
+    private static int compileProbeOnlyVarElements(
+            TimestampDriver timestampDriver,
+            CharSequence effectiveSeq,
+            int elemListLo,
+            int elemListHi,
+            boolean isBareVar,
+            int position,
+            LongList irList
+    ) throws SqlException {
+        if (isBareVar) {
+            return compileVarElement(timestampDriver, effectiveSeq, elemListLo, elemListHi, position, irList) ? 1 : -1;
+        }
+        int elemCount = 0;
+        int elementStart = elemListLo;
+        for (int i = elemListLo; i <= elemListHi; i++) {
+            final char c = i < elemListHi ? effectiveSeq.charAt(i) : ',';
+            if (c == '[' || c == '#' || c == '@' || c == ';') {
+                return -1;
+            }
+            if (c == ',') {
+                int es = elementStart;
+                int ee = i;
+                while (es < ee && Chars.isAsciiWhitespace(effectiveSeq.charAt(es))) {
+                    es++;
+                }
+                while (ee > es && Chars.isAsciiWhitespace(effectiveSeq.charAt(ee - 1))) {
+                    ee--;
+                }
+                if (es >= ee
+                        || effectiveSeq.charAt(es) != '$'
+                        || !compileVarElement(timestampDriver, effectiveSeq, es, ee, position, irList)) {
+                    return -1;
+                }
+                elemCount++;
+                elementStart = i + 1;
+            }
+        }
+        return elemCount;
+    }
+
+    private static boolean isRepeatPeriodType(char periodType) {
+        return switch (periodType) {
+            case PeriodType.YEAR, PeriodType.MONTH, PeriodType.DAY,
+                    PeriodType.HOUR, PeriodType.MINUTE, PeriodType.SECOND -> true;
+            default -> false;
+        };
     }
 
     /**

@@ -3409,13 +3409,13 @@ public final class WhereClauseParser implements Mutable {
                 f = arg;
             }
         }
+        if (!tickExpr.computeProbeBounds(executionContext, intervalScratch)) {
+            return false;
+        }
         tempInIntervals.clear();
         try {
             tickExpr.validate(executionContext, tempInIntervals);
         } catch (SqlException e) {
-            return false;
-        }
-        if (!tickExpr.computeProbeBounds(executionContext, intervalScratch)) {
             return false;
         }
         long envLo = intervalScratch.getLo();

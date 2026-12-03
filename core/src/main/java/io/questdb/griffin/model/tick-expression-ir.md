@@ -24,18 +24,19 @@ Each count takes a whole slot, so no count overflows its slot.
 
 ```
 bit 63                                                              bit 0
-          ┤BO ┤┤PF ┤     ┤DWE┤          ┤dayMask┤
- [63 .. 27] [26] [25] [24] [23] [22 .. 7] [6 .. 0]
+         ┤PO ┤┤BO ┤┤PF ┤     ┤DWE┤          ┤dayMask┤
+ [63 .. 28] [27] [26] [25] [24] [23] [22 .. 7] [6 .. 0]
 ```
 
 | Bits    | Name                     | Description                              |
 |---------|--------------------------|------------------------------------------|
+| 27      | `probeOnly`              | `evaluate()` parses the list; the IR only supplies `computeProbeBounds()` |
 | 26      | `boundOnly`              | `evaluate()` parses the list, the IR only bounds it, see below |
 | 25      | `parseFirst`             | `evaluate()` parses the list first, see below |
 | 23      | `hasDurationWithExchange`| Duration applied after exchange schedule |
 | 6 – 0   | `dayFilterMask`         | Bitmask of allowed days (Mon=bit 0, Sun=bit 6) |
 
-Bits 63–27, 24 and 22–7 are reserved (zero).
+Bits 63–28, 24 and 22–7 are reserved (zero).
 
 ## Expressions Parsed on Evaluation
 
@@ -60,6 +61,17 @@ Where those own extents exceed the interval cap, the compiler keeps the IR
 whose fixed dates are windows as long as the duration and sets `parseFirst`:
 `evaluate()` parses the list as its bind variable, and evaluates the IR only
 where the evaluation is lenient and the parse fails.
+
+The compiler sets `probeOnly` for a parse-on-evaluation expression whose
+elements are all dynamic date variables without per-element filters, timezones,
+or durations, and whose global duration/repeat suffix parses cleanly (e.g.
+`$todayT15:00:00Z#XNYS;1h` or `$today#Sat;1h;1d;2`): `evaluate()` parses the
+expression as its bind variable, JIT interval count bounds treat it like an
+expression without IR, and `computeProbeBounds()` uses its dynamic elements,
+duration, repeat stride, timezone, and day/calendar metadata to bound
+compile-time monotonic inversion. When an expression falls back to no IR
+(`ir == null`), `computeProbeBounds()` returns `false` so monotonic inversion
+keeps its residual row filter.
 
 The compiler sets `boundOnly` for a time list whose slots carry their own
 timezone (e.g. `[$today]T[09:00@Europe/London,10:00@America/New_York]`) over
@@ -304,7 +316,7 @@ and counts 3 only if two such clock changes can lie within a day of each other
 (`$today + 9h`) always lands at a constant local time of day and checks its
 exact endpoints via `countIntervals()`; only `$now` assumes an arbitrary time of
 day. Phase 5 only joins intervals. The method returns -1 (no bound) for an
-expression without IR or with `parseFirst`, for an exchange calendar, for any
+expression without IR or with `parseFirst` or `probeOnly`, for an exchange calendar, for any
 other range, and when the sum exceeds `cap`. A list with `boundOnly` gets the
 bound of its IR: the parse yields no more intervals than the IR bound.
 

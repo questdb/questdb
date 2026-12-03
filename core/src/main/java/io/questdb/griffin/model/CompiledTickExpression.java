@@ -106,6 +106,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     static final long TAG_SINGLE_VAR = 0x0000_0000_0000_0000L;
     static final long TAG_STATIC = 0x4000_0000_0000_0000L;
     // ---- Header (ir[0]) bits that IntervalUtils.compileTickExpr() sets ----
+    // evaluate() parses the expression as its bind variable, and the IR only supplies
+    // computeProbeBounds() with the dynamic elements, duration, repeat, timezone, and day/calendar
+    // metadata; JIT interval bounds treat it like ir == null.
+    static final long HDR_PROBE_ONLY_BIT = 1L << 27;
     // evaluate() parses the expression as its bind variable, and the IR only bounds its intervals, see
     // getMaxIntervalCount(). The compiler sets it for a time list whose slots carry their own timezone,
     // whose DST conversion and day filtering run per slot in the parser.
@@ -162,6 +166,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final boolean isBoundOnly;
     // see HDR_PARSE_FIRST_BIT
     private final boolean isParseFirst;
+    // see HDR_PROBE_ONLY_BIT
+    private final boolean isProbeOnly;
     // Extreme time-override offsets precomputed at compile time for O(1) duration-overflow checks
     // when every day-level range in the expression yields zero days.
     private final long maxTimeOffset;
@@ -178,6 +184,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final LongList preMergedStatic;
     private final int preMergedStaticCount;
     private final int preMergedStaticOff;
+    // Total repeating stride encoded as (unit << 32) | (totalOffset & 0xFFFFFFFFL) for probe-only
+    // repeating expressions (e.g. ';1h;1d;3' encodes +2d), or 0 when absent.
+    private final long probeRepeatEncoded;
     private final int timeOverrideCount;
     private final TimestampDriver timestampDriver;
     private final int toOff;
@@ -219,6 +228,21 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             LongList exchangeSchedule,
             LongList scratch
     ) {
+        this(timestampDriver, configuration, ir, expression, position, tzRules, dateLocale, exchangeSchedule, scratch, 0L);
+    }
+
+    CompiledTickExpression(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            LongList ir,
+            CharSequence expression,
+            int position,
+            TimeZoneRules tzRules,
+            DateLocale dateLocale,
+            LongList exchangeSchedule,
+            LongList scratch,
+            long probeRepeatEncoded
+    ) {
         this.timestampDriver = timestampDriver;
         this.configuration = configuration;
         this.ir = ir;
@@ -232,7 +256,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         long header = ir.getQuick(IR_HEADER_INDEX);
         this.isParseFirst = (header & HDR_PARSE_FIRST_BIT) != 0;
         this.isBoundOnly = (header & HDR_BOUND_ONLY_BIT) != 0;
-        this.parseSink = isParseFirst || isBoundOnly ? new StringSink() : null;
+        this.isProbeOnly = (header & HDR_PROBE_ONLY_BIT) != 0;
+        this.probeRepeatEncoded = probeRepeatEncoded;
+        this.parseSink = isParseFirst || isBoundOnly || isProbeOnly ? new StringSink() : null;
         this.elemCount = (int) ir.getQuick(IR_ELEM_COUNT_INDEX);
         this.timeOverrideCount = (int) ir.getQuick(IR_TIME_OVERRIDE_COUNT_INDEX);
         this.durationPartCount = (int) ir.getQuick(IR_DURATION_COUNT_INDEX);
@@ -243,7 +269,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         assert dayFilterMask == 0 || exchangeSchedule == null;
         this.numericTzOffset = ir.getQuick(IR_TZ_OFFSET_INDEX);
         this.hasElementSteps = dayFilterMask != 0 || numericTzOffset != Long.MIN_VALUE || tzRules != null;
-        this.nextDstCache = tzRules != null && !tzRules.hasFixedOffset()
+        this.nextDstCache = !isProbeOnly && tzRules != null && !tzRules.hasFixedOffset()
                 ? new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L}
                 : null;
         this.durationOff = IR_PREFIX_SIZE;
@@ -253,7 +279,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         long fixedDelta = 0L;
         long minPrefix = 0L;
         long maxPrefix = 0L;
-        if (durationPartCount > 0) {
+        if (!isProbeOnly && durationPartCount > 0) {
             hasFixedDelta = true;
             for (int i = 0; i < durationPartCount; i++) {
                 final long encoded = ir.getQuick(durationOff + i);
@@ -318,7 +344,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         int staticStart = -1;
         int staticCount = 0;
         long prevHi = Long.MIN_VALUE;
-        if (!isBoundOnly && !isParseFirst) {
+        if (!isBoundOnly && !isParseFirst && !isProbeOnly) {
             int p = elemOff;
             for (int i = 0; i < elemCount; i++) {
                 final long word = ir.getQuick(p);
@@ -396,6 +422,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.ir = null;
         this.isParseFirst = false;
         this.isBoundOnly = false;
+        this.isProbeOnly = false;
+        this.probeRepeatEncoded = 0L;
         this.maxTimeOffset = 0L;
         this.minTimeOffset = 0L;
         this.tzRules = null;
@@ -525,26 +553,19 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
     /**
      * Computes a bounding interval {@code [minLo, maxHi]} of this expression at {@code now},
-     * ignoring day/calendar filters, named-zone DST gaps, and reversed range order. For
-     * parse-on-evaluation expressions without IR, returns a {@code [now - 1d, now + 6d]} window
-     * covering timezone offsets and the next matching weekday. Used by compile-time monotonic
-     * inversion probing so overflowing shifts still keep their residual filter when
-     * {@link #validate} drops intervals at {@code now} (e.g. {@code $today#workday} on a weekend
-     * or {@code $today+10y#Fri}).
+     * ignoring day/calendar filters, named-zone DST gaps, and reversed range order. Compile-time
+     * monotonic inversion probing calls this method so overflowing shifts keep their residual
+     * filter when {@link #validate} drops intervals at {@code now} (e.g. {@code $today#workday} on
+     * a weekend or {@code $today+10y#Fri}).
      * <p>
      * Read-only: does not mutate {@code this.now} or any other instance field. Returns
-     * {@code false} when an endpoint, duration, timezone, or lookahead step overflows the
-     * timestamp range.
+     * {@code false} for parse-on-evaluation expressions without IR (because this method cannot
+     * bound their future offsets, durations, or day alignment statically) and whenever an endpoint,
+     * duration, repeat, timezone, or lookahead step overflows the timestamp range.
      */
     public boolean computeProbeBounds(long now, Interval out) {
         if (ir == null) {
-            final long day = timestampDriver.fromDays(1);
-            final long lookahead = timestampDriver.fromDays(6);
-            if (now <= Long.MIN_VALUE + day || now > Long.MAX_VALUE - lookahead) {
-                return false;
-            }
-            out.of(now - day, now + lookahead);
-            return true;
+            return false;
         }
         long dynLo = Long.MAX_VALUE;
         long dynHi = Long.MIN_VALUE;
@@ -611,19 +632,34 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // Static entries in IR are already in UTC and do not shift with now; apply timezone
         // adjustments and day/calendar lookahead only to the dynamic elements.
         if (dynLo <= dynHi) {
-            if (numericTzOffset != Long.MIN_VALUE) {
-                dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -numericTzOffset);
-                dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, -numericTzOffset);
-                if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
-                    return false;
+            if (isProbeOnly) {
+                // Probe-only IR leaves per-slot and ISO time-override offsets unparsed, so widen
+                // symmetrically by 24h plus any global numeric offset to cover both inherited and
+                // overridden zones.
+                long margin = timestampDriver.fromHours(24);
+                if (numericTzOffset != Long.MIN_VALUE) {
+                    margin += Math.abs(numericTzOffset);
                 }
-            }
-            if (tzRules != null || isBoundOnly) {
-                final long margin = timestampDriver.fromHours(24);
                 dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -margin);
                 dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, margin);
                 if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
                     return false;
+                }
+            } else {
+                if (numericTzOffset != Long.MIN_VALUE) {
+                    dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -numericTzOffset);
+                    dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, -numericTzOffset);
+                    if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
+                        return false;
+                    }
+                }
+                if (tzRules != null || isBoundOnly) {
+                    final long margin = timestampDriver.fromHours(24);
+                    dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -margin);
+                    dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, margin);
+                    if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
+                        return false;
+                    }
                 }
             }
             if (dayFilterMask != 0 || exchangeSchedule != null) {
@@ -665,7 +701,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      */
     public void evaluate(LongList outIntervals) {
         assert recordEvaluateCallForTesting();
-        if (ir == null || isBoundOnly) {
+        if (ir == null || isBoundOnly || isProbeOnly) {
             parse(outIntervals);
             return;
         }
@@ -771,7 +807,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      */
     @TestOnly
     public int getElementCount() {
-        return elemCount;
+        return isProbeOnly ? 0 : elemCount;
     }
 
     public String getExpression() {
@@ -801,7 +837,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * while the full filter handles clock-change splits.
      */
     public int getLeanIntervalCount(int maxIntervalCount) {
-        if (maxIntervalCount <= 1 || ir == null || isParseFirst || exchangeSchedule != null) {
+        if (maxIntervalCount <= 1 || ir == null || isParseFirst || isProbeOnly || exchangeSchedule != null) {
             return maxIntervalCount;
         }
         final boolean isContiguousRange = timeOverrideCount == 0
@@ -1023,7 +1059,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * the intervals that an IR would, so only tests tell the forms apart this way.
      */
     public boolean isParsedOnEvaluation() {
-        return ir == null || isParseFirst || isBoundOnly;
+        return ir == null || isParseFirst || isBoundOnly || isProbeOnly;
     }
 
     @Override
@@ -1219,7 +1255,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private int countBoundIntervals(int cap, boolean includeDstRepeats) {
-        if (ir == null || isParseFirst || exchangeSchedule != null) {
+        if (ir == null || isParseFirst || isProbeOnly || exchangeSchedule != null) {
             return -1;
         }
         final int perDayCount = Math.max(1, timeOverrideCount);
@@ -1763,20 +1799,43 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         long lo = spanLo;
         long hi = spanHi;
         if (durationPartCount > 0) {
-            final long durBase = hasDurationWithExchange ? spanHi : spanLo;
-            final long durEnd = applyDuration(durBase);
-            if (durEnd == Numbers.LONG_NULL) {
+            if (isProbeOnly) {
+                // Probe-only IR leaves time overrides unparsed, so apply the duration from both
+                // ends of the span to bound any time-of-day anchor and either duration sign.
+                final long loEnd = applyDuration(spanLo);
+                final long hiEnd = spanHi == spanLo ? loEnd : applyDuration(spanHi);
+                if (loEnd == Numbers.LONG_NULL || hiEnd == Numbers.LONG_NULL) {
+                    return false;
+                }
+                lo = Math.min(lo, Math.min(loEnd, hiEnd));
+                hi = Math.max(hi, Math.max(loEnd, hiEnd));
+            } else {
+                final long durBase = hasDurationWithExchange ? spanHi : spanLo;
+                final long durEnd = applyDuration(durBase);
+                if (durEnd == Numbers.LONG_NULL) {
+                    return false;
+                }
+                if (hasDurationWithExchange) {
+                    lo = Math.min(lo, durEnd);
+                    hi = Math.max(hi, durEnd);
+                } else {
+                    // Match emitDayInterval()/emitSingleVar(), whose duration upper end is inclusive
+                    // (durEnd - 1) rather than exclusive durEnd.
+                    lo = Math.min(lo, IntervalUtils.resolveDurationLo(durBase, durEnd));
+                    hi = Math.max(hi, IntervalUtils.resolveDurationHi(durBase, durEnd));
+                }
+            }
+        }
+        if (probeRepeatEncoded != 0L) {
+            final char repeatUnit = (char) ((probeRepeatEncoded >>> 32) & 0xFFFF);
+            final int repeatValue = (int) probeRepeatEncoded;
+            final long loRep = DateExpressionEvaluator.safeAdd(timestampDriver, lo, repeatUnit, repeatValue);
+            final long hiRep = DateExpressionEvaluator.safeAdd(timestampDriver, hi, repeatUnit, repeatValue);
+            if (loRep == Numbers.LONG_NULL || hiRep == Numbers.LONG_NULL) {
                 return false;
             }
-            if (hasDurationWithExchange) {
-                lo = Math.min(lo, durEnd);
-                hi = Math.max(hi, durEnd);
-            } else {
-                // Match emitDayInterval()/emitSingleVar(), whose duration upper end is inclusive
-                // (durEnd - 1) rather than exclusive durEnd.
-                lo = Math.min(lo, IntervalUtils.resolveDurationLo(durBase, durEnd));
-                hi = Math.max(hi, IntervalUtils.resolveDurationHi(durBase, durEnd));
-            }
+            lo = Math.min(lo, loRep);
+            hi = Math.max(hi, hiRep);
         }
         out.of(lo, hi);
         return true;
