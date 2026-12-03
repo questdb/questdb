@@ -598,17 +598,28 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             // the correlated values among the branches of a set operation on its right side, through wrappers that take
             // no view name, see QueryModelWrapper.setViewNameExpr(). A read of the view reads the shared models through
             // the view, whether its FROM clause or a sub-query of one of its expressions holds the join. The right side
-            // of the first view adds c of the first row of y, 5, to a; the sub-query of the second one has the values
-            // of c of the rows of y whose c is a + 4, or whose d is b + 6: 5 and 7 for the first row of x, 7 for the
-            // second one, so it keeps the rows of x whose a + 3 is less than 5.
-            final String fromViewSql = "SELECT t.k, l.v FROM (SELECT k, a FROM x) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y u LIMIT 1) l";
-            final String subQueryViewSql = "SELECT a FROM x WHERE a + 3 < (SELECT min(t2.c) FROM x t1 JOIN LATERAL "
-                    + "(SELECT c FROM y WHERE y.c = t1.a + 4 UNION ALL SELECT c FROM y WHERE y.d = t1.b + 6) t2 ON true)";
-            assertViewResult(fromViewSql, "{x=[a, k], y=[c]}", """
+            // of the first views adds c of the first row of y, 5, to a, or takes the first c of a row of y of the same
+            // k that is greater than a; the sub-query of the last one has the values of c of the rows of y whose c is
+            // a + 4, or whose d is b + 6: 5 and 7 for the first row of x, 7 for the second one, so it keeps the rows of
+            // x whose a + 3 is less than 5.
+            final String sumRows = """
                     k\tv
                     k1\t6
                     k1\t8
-                    """);
+                    """;
+            assertViewResult("SELECT t.k, l.v FROM (SELECT k, a FROM x) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y u LIMIT 1) l", "{x=[a, k], y=[c]}", sumRows);
+            assertViewResult("SELECT t.k, l.v FROM (SELECT k, a FROM x) t LEFT JOIN LATERAL (SELECT c + t.a v FROM y u LIMIT 1) l ON true", "{x=[a, k], y=[c]}", sumRows);
+            assertViewResult(
+                    "SELECT t.k, l.v FROM (SELECT k, a FROM x) t CROSS JOIN LATERAL (SELECT c v FROM y u WHERE u.k = t.k AND u.c > t.a LIMIT 1) l",
+                    "{x=[a, k], y=[c, k]}",
+                    """
+                            k\tv
+                            k1\t5
+                            k1\t5
+                            """
+            );
+            final String subQueryViewSql = "SELECT a FROM x WHERE a + 3 < (SELECT min(t2.c) FROM x t1 JOIN LATERAL "
+                    + "(SELECT c FROM y WHERE y.c = t1.a + 4 UNION ALL SELECT c FROM y WHERE y.d = t1.b + 6) t2 ON true)";
             assertViewResult(subQueryViewSql, "{x=[a, b], y=[c, d]}", "a\n1\n");
         });
     }
