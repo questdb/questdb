@@ -216,6 +216,60 @@ public class SymbolKeyTranslatorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBuildMapFillOrderTurnsAtOneKeyPer16Texts() throws Exception {
+        assertMemoryLeak(() -> {
+            // A build of 256 keys, which the cursor yields scrambled, and of which build key b holds the text of
+            // probe key 7 * b. Over a dictionary of 4,096 texts, they are exactly one key per 16 texts, and the
+            // fill looks them up in the dictionary's order; over a dictionary of 4,097 texts, they are fewer,
+            // and the fill looks them up in the cursor's order. Either way, each key looks its text up once.
+            // The key of rank r in ascending order is 16 * r + r % 16, 0 to 4,095.
+            final int[] keys = new int[256];
+            for (int i = 0; i < keys.length; i++) {
+                final int rank = (i * 167) % 256;
+                keys[i] = 16 * rank + rank % 16;
+            }
+            final boolean[] isHeld = new boolean[4_096];
+            for (int key : keys) {
+                isHeld[key] = true;
+            }
+            for (int buildDictionaryKeyCount : new int[]{4_096, 4_097}) {
+                final boolean isDictionaryOrder = buildDictionaryKeyCount == 4_096;
+                final String message = "build dictionary keys " + buildDictionaryKeyCount;
+                GeneratedDictionary probe = new GeneratedDictionary(300_000, 1);
+                GeneratedDictionary build = new GeneratedDictionary(buildDictionaryKeyCount, 7, true);
+                BuildKeys buildKeys = new BuildKeys(keys.length, keys);
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1 << 20);
+                     SymbolKeyTranslator translator = new SymbolKeyTranslator();
+                     SymbolKeyTranslator.View view = new SymbolKeyTranslator.View()) {
+                    translator.of(probe, build, true, UNKNOWN_REACH, true, buildKeys, SLOT_CACHE_CAPACITY, tracker, NOOP);
+                    Assert.assertTrue(message, translator.isBuildMapped());
+                    Assert.assertEquals(message, 1, buildKeys.toTopCalls);
+                    Assert.assertEquals(message, 256, buildKeys.nextCalls);
+                    Assert.assertNotNull(message, build.valueOfKeys);
+                    Assert.assertEquals(message, 256, build.valueOfKeys.size());
+                    for (int i = 0; i < 256; i++) {
+                        final int expectedKey = isDictionaryOrder ? 16 * i + i % 16 : keys[i];
+                        Assert.assertEquals(message + ", lookup " + i, expectedKey, build.valueOfKeys.getQuick(i));
+                    }
+                    Assert.assertEquals(message, 256, probe.keyOfCalls);
+                    Assert.assertEquals(message, 0, build.keyOfCalls);
+                    Assert.assertEquals(message, buildMapSize(256), translator.getSizeInBytes());
+                    Assert.assertEquals(message, translator.getSizeInBytes(), tracker.getUsed());
+                    view.of(translator, probe, build);
+                    for (int key = 0; key < 300_000; key++) {
+                        final boolean isMapped = key % 7 == 0 && key / 7 < 4_096 && isHeld[key / 7];
+                        Assert.assertEquals(message + ", key " + key, isMapped ? key / 7 : SymbolTable.VALUE_NOT_FOUND, view.translate(key));
+                    }
+                    Assert.assertEquals(message, 0, build.keyOfCalls);
+                    view.close();
+                    translator.close();
+                    Assert.assertEquals(message, 0, tracker.getUsed());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testBuildMapFillsADenseBuildInDictionaryOrder() throws Exception {
         assertMemoryLeak(() -> {
             // A build of 1,000 keys over a dictionary of 4,097 texts, at least one key per 16 texts, of which
@@ -484,6 +538,87 @@ public class SymbolKeyTranslatorTest extends AbstractCairoTest {
                     Assert.assertEquals(100 * expected, checksum);
                 }
                 Assert.assertEquals(0, minAllocated);
+            }
+        });
+    }
+
+    @Test
+    public void testCancellationAtEachCheckOfTheClearOfATwoChunkBitmap() throws Exception {
+        assertMemoryLeak(() -> {
+            // A build of 562,500 keys, every 16th key of a dictionary of 9,000,000 texts, exactly one key per 16
+            // of them, which the cursor yields scrambled, and of which build key b holds the text of probe key b
+            // in a probe dictionary of 10,000,000 texts. The fill's bitmap of the dictionary's keys takes
+            // 1,125,000 bytes, which it clears in two chunks, a MiB and the rest, with a check before each, then
+            // marks the cursor's keys, which spread over both chunks, and looks them up in the dictionary's
+            // order. A cancellation at either check of the clear fails the fill before the cursor rewinds, and
+            // one at the cursor's first check fails it before its first key; none looks a text up, each
+            // releases the map and the bitmap, and the translator opens again.
+            final int keyCount = 562_500;
+            final int[] keys = new int[keyCount];
+            for (int i = 0; i < keyCount; i++) {
+                keys[i] = 16 * (int) ((i * 7_919L) % keyCount);
+            }
+            GeneratedDictionary probe = new GeneratedDictionary(10_000_000, 1);
+            GeneratedDictionary build = new GeneratedDictionary(9_000_000, 1, true);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(64 << 20);
+                 SymbolKeyTranslator translator = new SymbolKeyTranslator();
+                 SymbolKeyTranslator.View view = new SymbolKeyTranslator.View()) {
+                CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(NOOP);
+                translator.of(probe, build, true, UNKNOWN_REACH, true, new BuildKeys(keyCount, keys), SLOT_CACHE_CAPACITY, tracker, counting);
+                Assert.assertTrue(translator.isBuildMapped());
+                // The clear's two checks, the cursor's 550, one per 1,024 of its keys, and the lookups' 550.
+                Assert.assertEquals(2 + 550 + 550, counting.getCheckCount());
+                // Each key once, in ascending order: 0, 16, 32, up to 8,999,984.
+                Assert.assertNotNull(build.valueOfKeys);
+                Assert.assertEquals(keyCount, build.valueOfKeys.size());
+                for (int i = 0; i < keyCount; i++) {
+                    if (build.valueOfKeys.getQuick(i) != 16 * i) {
+                        Assert.fail("lookup " + i + " of key " + build.valueOfKeys.getQuick(i));
+                    }
+                }
+                Assert.assertEquals(keyCount, probe.keyOfCalls);
+                Assert.assertEquals(buildMapSize(keyCount), translator.getSizeInBytes());
+                Assert.assertEquals(translator.getSizeInBytes(), tracker.getUsed());
+                translator.close();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                for (int tripAt = 1; tripAt <= 3; tripAt++) {
+                    final String message = "trip at " + tripAt;
+                    probe.keyOfCalls = 0;
+                    BuildKeys buildKeys = new BuildKeys(keyCount, keys);
+                    TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(tripAt);
+                    CairoException error = Assert.assertThrows(CairoException.class,
+                            () -> translator.of(probe, build, true, UNKNOWN_REACH, true, buildKeys, SLOT_CACHE_CAPACITY, tracker, breaker));
+                    Assert.assertTrue(message, error.isCancellation());
+                    Assert.assertEquals(message, tripAt < 3 ? 0 : 1, buildKeys.toTopCalls);
+                    Assert.assertEquals(message, 0, buildKeys.nextCalls);
+                    Assert.assertEquals(message, keyCount, build.valueOfKeys.size());
+                    Assert.assertEquals(message, 0, probe.keyOfCalls);
+                    Assert.assertEquals(message, 0, tracker.getUsed());
+                    Assert.assertEquals(message, 0, translator.getSizeInBytes());
+                    Assert.assertFalse(message, translator.isBuildMapped());
+                    Assert.assertFalse(message, translator.isFilledFromBuild());
+                }
+
+                // The same translator opens again and translates every key.
+                probe.keyOfCalls = 0;
+                translator.of(probe, build, true, UNKNOWN_REACH, true, new BuildKeys(keyCount, keys), SLOT_CACHE_CAPACITY, tracker, NOOP);
+                Assert.assertTrue(translator.isBuildMapped());
+                Assert.assertEquals(keyCount, probe.keyOfCalls);
+                Assert.assertEquals(buildMapSize(keyCount), translator.getSizeInBytes());
+                Assert.assertEquals(translator.getSizeInBytes(), tracker.getUsed());
+                view.of(translator, probe, build);
+                for (int key = 0; key < 10_000_000; key++) {
+                    final int expected = key % 16 == 0 && key < 9_000_000 ? key : SymbolTable.VALUE_NOT_FOUND;
+                    final int actual = view.translate(key);
+                    if (actual != expected) {
+                        Assert.fail("key " + key + " translated to " + actual + ", expected " + expected);
+                    }
+                }
+                Assert.assertEquals(0, build.keyOfCalls);
+                view.close();
+                translator.close();
+                Assert.assertEquals(0, tracker.getUsed());
             }
         });
     }

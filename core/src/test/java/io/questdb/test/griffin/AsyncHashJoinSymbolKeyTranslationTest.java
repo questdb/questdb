@@ -1478,6 +1478,27 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTwoSymbolPairsOfAFilteredBuildFillABuildMapEach() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            createManyTextTable();
+            // The filter keeps dk's rows 51 to 56: six staged keys, whose sym column holds dk.sym's keys 50 to
+            // 55, the texts k51 to k56, and whose sym3 column holds dk.sym3's keys 0 to 5, the texts s3_1 to
+            // s3_6. Each SYMBOL pair fills a build map of its own from the keys of its own column, which the
+            // six staged keys bound: at most an eighth of f.sym's 300,000 texts and of f.sym3's 50, from two
+            // probe rows, six entries in 32 slots each. A pair that read the other's column would find no
+            // build row for the March rows 51 to 56, which hold those texts in those pairs.
+            final String sql = "SELECT f.ts, f.sym, f.sym3, d.v FROM f JOIN dk d ON f.sym = d.sym AND f.sym3 = d.sym3"
+                    + SELECTIVE + " AND d.v BETWEEN 51 AND 56";
+            Assert.assertEquals(6, rowCount(assertTranslation(sql, join -> {
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                assertBuildMap(stage, 0, 8L * 32);
+                assertBuildMap(stage, 1, 8L * 32);
+            })));
+        });
+    }
+
+    @Test
     public void testTypesAndLayouts() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
