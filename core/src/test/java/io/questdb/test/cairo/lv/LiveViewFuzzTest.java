@@ -467,7 +467,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a seeding view restarted after a parquet conversion",
             "a seeding view restarted after a removal",
             "a filtered seeding view restarted",
-            "a resume that found rows below its root gone from the base"
+            "a resume that found rows below its root gone from the base",
+            "a sweep turn that skipped more than the one row it fed last where it re-opened the base"
     };
     private static final int SEED_RESUME_SHAPE_REBUILT = 2;
     private static final int SEED_RESUME_SHAPE_RESTART = 3;
@@ -486,6 +487,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             {2911813235356583669L, 8821627418422129891L}
     };
     private static final int SEED_RESUME_SHAPE_SHIFTED = 8;
+    private static final int SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS = 9;
     private static final String[] SYMBOLS = {
             "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH",
             "II", "JJ", "KK", "LL", "MM", "NN", "OO", "PP"
@@ -1506,17 +1508,21 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     public void testFuzzSeedParquetBase() throws Exception {
         // Differential fuzz over a SEED view whose pre-CREATE history lives in
         // parquet partitions. The seed sweep reads base partitions through a
-        // page-frame cursor and resumes across turns with skipRows(); when the view
-        // carries a WHERE, the filter is pushed down to the parquet row-group level,
-        // so a fully non-matching partition is pruned before the scan yields its
-        // rows. The skip must land on the same row the pruned scan next yields.
-        // A tiny per-turn budget maximises the number of skipRows() resumes.
+        // page-frame cursor, and each turn re-opens it at the last row the sweep fed
+        // and skips that row; when the view carries a WHERE, the filter is pushed
+        // down to the parquet row-group level, so a fully non-matching partition is
+        // pruned before the scan yields its rows. The skip must land on the same row
+        // the pruned scan next yields. A tiny per-turn budget maximises the number
+        // of turns. The questdb.fuzz.lv.seed.parquet.runs property sets the number
+        // of runs over every variant, 1 by default.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
         assertMemoryLeak(() -> {
-            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
-                runSeedParquetFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
-                        rnd.nextBoolean());
+            for (int run = 0, runs = Integer.getInteger("questdb.fuzz.lv.seed.parquet.runs", 1); run < runs; run++) {
+                for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
+                    runSeedParquetFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
+                            rnd.nextBoolean());
+                }
             }
         });
     }
@@ -1542,8 +1548,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     @Test
     public void testFuzzSeedResumeShapes() throws Exception {
         // Pinned seeds whose runs, between them, restart a seeding view after a removal, a back-dated row and a
-        // parquet conversion, restart a filtered one, resume on a base that lost rows below the root, and rebuild
-        // the view from the base. And the removal and restart the generator declines. A generator change that stops
+        // parquet conversion, restart a filtered one, resume on a base that lost rows below the root, rebuild
+        // the view from the base, and re-open the base in a turn at a timestamp where the sweep fed or the filter
+        // rejected more rows than the one it fed last. And the removal and restart the generator declines. A generator change that stops
         // producing a shape fails here.
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
@@ -2766,6 +2773,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
         if (stats.get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT) > 0) {
             shapes.add(SEED_RESUME_SHAPE_REBUILT);
+        }
+        // A turn that re-opened the base at the last row the sweep fed and skipped more rows there than that one:
+        // the turn before it fed rows tied with it, or the filter rejected rows at that timestamp ahead of it.
+        if (stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) > stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT)) {
+            shapes.add(SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS);
         }
     }
 
@@ -9856,9 +9868,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
         // A finite boundary makes the sweep open the parquet cursor AT the bound rather than at
         // the base's first row: whole partitions below it are culled and the first surviving one
-        // is binary-searched into. The per-turn skipRows() resume then has to land on the same
-        // row that culled-and-pruned scan next yields, which is the pairing this arm exists to
-        // check - so it is worth drawing all three modes here, not just BEGINNING.
+        // is binary-searched into. Every later turn re-opens it at the last row the sweep fed,
+        // and its skip there has to land on the same row that culled-and-pruned scan next
+        // yields, which is the pairing this arm exists to check - so it is worth drawing all
+        // three modes here, not just BEGINNING.
         final int startMode = rnd.nextInt(START_FROM_MODES);
         final long boundary = startBoundary(rnd, startMode, tsv, false);
         final String viewSql = "SELECT " + projection(variant, n) + " FROM base" + whereTail(withWhere, Numbers.LONG_NULL);

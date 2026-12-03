@@ -483,7 +483,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private final LiveViewCheckpointScanCost scanCost = new LiveViewCheckpointScanCost();
     // Reusable counter for the seed resume's checks, which count base rows on the pinned snapshot.
     private final RecordCursor.Counter seedResumeCounter = new RecordCursor.Counter();
-    // Reusable counter for the seed sweep's skipRows() resume positioning.
+    // Reusable counter for the seed sweep's skip of the rows at its last fed timestamp.
     private final RecordCursor.Counter seedSkipCounter = new RecordCursor.Counter();
     // One repair's change set decomposed into the closed anchor segments it touches, so
     // each of them is repaired over its own range instead of over one union range running
@@ -12707,16 +12707,16 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      *     content - its newest timestamp and how many of its rows sit at it - not by
      *     the base cursor offset it was sealed at, which counts rows of the snapshot
      *     its own sweep had pinned. Later turns continue from the in-memory window
-     *     state + offset ({@code getIncrementalCursor} preserves accumulated state
+     *     state and position ({@code getIncrementalCursor} preserves accumulated state
      *     across turns), so no per-turn restore is needed.</li>
      *     <li>The first turn pins ONE MVCC base snapshot (an
      *     {@link LiveViewInstance#getSeedBaseReader() instance-held reader}) at
      *     {@code sweepSeqTxn >= seedTargetSeqTxn} and every turn reads that same
-     *     snapshot; re-opening at the latest applied seqTxn each turn would make the
-     *     positional {@code skipRows()} resume unsound under concurrent out-of-order
-     *     base commits (they reorder physical rows below the swept prefix). Each turn
-     *     {@code skipRows()} past already-swept rows, feeds up to a row/duration
-     *     budget, commits the batch, applies it, and seals a boundary on the
+     *     snapshot; re-opening at the latest applied seqTxn each turn would let an
+     *     out-of-order base commit land rows below the swept prefix, which no later turn
+     *     reads. Each turn re-opens the snapshot at the last row the sweep fed and skips
+     *     the rows there it fed ({@link LiveViewInstance#setSeedPosition}), feeds up to a
+     *     row/duration budget, commits the batch, applies it, and seals a boundary on the
      *     checkpoint cadence. A resume settles what it owes the snapshot before the
      *     first row it feeds there ({@link #settleSeedResumeChecks}): its position on
      *     it, that it still holds the rows the sweep re-reads, and, for a snapshot
@@ -12812,14 +12812,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
 
         // Pin ONE stable base snapshot for the entire multi-turn sweep. Opened lazily
         // on the first turn (or after a fresh-snapshot re-arm) and held on the instance
-        // across turns. Re-opening the base at the latest applied seqTxn each turn (as
-        // this did before) makes the positional skipRows() resume unsound: an
-        // out-of-order base commit landing below the swept prefix between turns
-        // shifts physical row positions, so the next turn's skipRows(dataOffset) skips
-        // a different set - silently dropping the back-dated row and re-feeding the old
-        // boundary row (double-advancing the accumulators). Holding one snapshot keeps
-        // the physical order stable across turns; everything committed after it is
-        // handed to the ACTIVE phase's O3 detection from sweepSeqTxn + 1.
+        // across turns. Re-opening the base at the latest applied seqTxn each turn would
+        // have the turns read different snapshots: an out-of-order base commit between
+        // turns can land a row below the last row the sweep fed, which the next turn,
+        // re-opening at that row, never reads, or one tied with it, which shifts the rows
+        // the turn skips there. Holding one snapshot keeps the rows at and below the
+        // sweep's position fixed across turns; everything committed after it is handed to
+        // the ACTIVE phase's O3 detection from sweepSeqTxn + 1.
         //
         // Lazily null-guarded rather than folded into the isSeedResumeAttempted
         // block above: waitForApply can throw (apply-lag timeout), and the flag is
@@ -12870,6 +12869,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         resumePlan.setDegraded(false);
         long dataOffset = instance.getSeedDataOffset();
         assert dataOffset >= 0 : "seed sweep has no position to resume from [dataOffset=" + dataOffset + ']';
+        // Where this turn re-opens the pinned snapshot: the last row the sweep fed, by its timestamp and
+        // the rows at it the sweep fed. A sweep that has fed none opens it at the view's lower bound.
+        long lastFedTs = instance.getSeedLastFedTs();
+        long lastFedTsRows = instance.getSeedLastFedTsRows();
+        assert lastFedTs != Numbers.LONG_NULL || dataOffset == 0 : "seed sweep consumed rows it has no fed row to resume after";
 
         long batchMaxTs = Numbers.LONG_NULL;
         long lvRows = instance.getLvRowsTotal();
@@ -12907,10 +12911,19 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // single cursor call, with no turn budget able to interrupt it.
                 //
                 // BEGINNING persists Numbers.LONG_NULL (= Long.MIN_VALUE) as its boundary,
-                // which cullPartitions special-cases into a full scan. dataOffset counts rows
-                // of THIS cursor, and the bound plus the pinned snapshot are the same on every
-                // turn, so the row numbering skipRows() resumes on is stable.
-                try (RecordCursor pageCursor = pageFrameFactory.getCursorFromTimestamp(executionContext, viewLowerBoundTimestamp)) {
+                // which cullPartitions special-cases into a full scan.
+                //
+                // A turn after one that fed a row opens the snapshot at that row's timestamp
+                // instead, by the same cursor, and skips the rows there the sweep fed. Every row
+                // below it was consumed, and the rows at it sit together, ahead of every row
+                // the turn has yet to feed. Skipping every row the sweep consumed from the bound
+                // instead costs each turn the whole swept prefix again: a WHERE pushed down to a
+                // parquet partition's row groups prunes rows from the scan, and the skip then
+                // walks it row by row.
+                try (RecordCursor pageCursor = pageFrameFactory.getCursorFromTimestamp(
+                        executionContext,
+                        lastFedTs != Numbers.LONG_NULL ? lastFedTs : viewLowerBoundTimestamp
+                )) {
                     RecordCursor source = pageCursor;
                     if (filter != null) {
                         filteringCursor.of(source, filter, executionContext);
@@ -12926,9 +12939,27 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         // (super.of() calls baseCursor.toTop()), so skip past the
                         // already-swept rows AFTER it is built, not before. The
                         // window functions already hold the state for those rows.
-                        if (dataOffset > 0) {
-                            seedSkipCounter.set(dataOffset);
-                            pageCursor.skipRows(seedSkipCounter, RecordCursor.UNBOUNDED_ROW_COUNT);
+                        //
+                        // The rows the sweep fed at lastFedTs are the first ones there the
+                        // filter passes, so the skip counts them through the filter, below the
+                        // anchor dispatch, which would otherwise reset the partitions they open
+                        // again. The rows it rejected ahead of them were consumed too, and the
+                        // skip reads them on the way.
+                        long skippedRows = 0;
+                        if (lastFedTs != Numbers.LONG_NULL) {
+                            stats.inc(SEED_TURN_RESUME_COUNT);
+                            if (lastFedTsRows > 0) {
+                                seedSkipCounter.set(lastFedTsRows);
+                                if (filter != null) {
+                                    filteringCursor.skipRows(seedSkipCounter, RecordCursor.UNBOUNDED_ROW_COUNT);
+                                    skippedRows = filteringCursor.getBaseRowsConsumed();
+                                } else {
+                                    pageCursor.skipRows(seedSkipCounter, RecordCursor.UNBOUNDED_ROW_COUNT);
+                                    skippedRows = lastFedTsRows - seedSkipCounter.get();
+                                }
+                                assert seedSkipCounter.get() == 0 : "the pinned snapshot lost rows the seed sweep fed";
+                                stats.add(SEED_TURN_SKIPPED_ROWS, skippedRows);
+                            }
                         }
                         // Bound after the skip above, not before: wrapWindowOutput does not
                         // rewind, so it neither undoes the skip nor cares that it happened.
@@ -12939,6 +12970,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             if (batchMaxTs == Numbers.LONG_NULL || ts > batchMaxTs) {
                                 batchMaxTs = ts;
                             }
+                            // The view's designated timestamp is the base row's, so this is where
+                            // the next turn re-opens the snapshot.
+                            if (ts == lastFedTs) {
+                                lastFedTsRows++;
+                            } else {
+                                lastFedTs = ts;
+                                lastFedTsRows = 1;
+                            }
                             instance.setLatestSeenTs(ts);
                             // hasNext() already advanced the accumulators for this row, so the window
                             // state now leads the last durable commit. Mark it dirty like both
@@ -12946,7 +12985,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             // false while seeding and its SEEDING recovery never runs, so a
                             // mid-sweep failure (uncommitted WAL rows roll back, the accumulator
                             // advance does not) re-feeds the same rows next turn from the unchanged
-                            // dataOffset, double-advancing every window value from there on.
+                            // position, double-advancing every window value from there on.
                             windowStateDirty = true;
                             // Skip-write: rows already on disk (outPos below the
                             // floor) are recomputed to advance window state but
@@ -12968,8 +13007,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         // Capture the base-cursor advance BEFORE the cursor
                         // chain closes: windowCursor.close() cascades to
                         // filteringCursor.close(), which resets its
-                        // base-rows-consumed counter.
-                        dataOffset += (filter != null ? filteringCursor.getBaseRowsConsumed() : processedThisTurn);
+                        // base-rows-consumed counter. The rows the skip read were
+                        // consumed by an earlier turn, which counted them.
+                        dataOffset += (filter != null ? filteringCursor.getBaseRowsConsumed() - skippedRows : processedThisTurn);
                     }
                     if (appendedThisTurn > 0) {
                         commitLiveViewBlock(instance, walWriter, sweepSeqTxn);
@@ -12983,7 +13023,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
 
         instance.setLvRowsTotal(lvRows);
-        instance.setSeedDataOffset(dataOffset);
+        instance.setSeedPosition(dataOffset, lastFedTs, lastFedTsRows);
         if (appendedThisTurn > 0) {
             applyLiveViewWal(instance.getLiveViewToken());
         }
@@ -13212,9 +13252,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         if (isRootUsable) {
             instance.setLatestSeenTs(restoredSeedState.maxTimestamp);
             // Owed to the position check, which counts the pinned snapshot's rows.
-            instance.setSeedDataOffset(Numbers.LONG_NULL);
+            instance.clearSeedPosition();
         } else {
-            instance.setSeedDataOffset(0);
+            instance.setSeedPosition(0, Numbers.LONG_NULL, 0);
         }
         // The view's table holds the rows the resume re-reads, so rows fed below this count
         // are recomputed to advance state but not re-appended.
@@ -13401,7 +13441,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         .$(", rootOffset=").$(plan.getRootCursorOffset())
                         .$(", offset=").$(dataOffset).I$();
             }
-            instance.setSeedDataOffset(dataOffset);
+            // The next turn re-opens the snapshot at the key's timestamp and skips the root's rows
+            // there, of which the snapshot holds all or, after a removal of that timestamp's
+            // partition, none.
+            instance.setSeedPosition(dataOffset, keyTs, keyRowsRead < keyTsRows ? 0 : keyTsRows);
             instance.recordSeedCheckpointWritten(dataOffset, keyTs, Numbers.LONG_NULL);
             plan.settle(LiveViewSeedResumePlan.CHECK_POSITION);
         }
@@ -13583,9 +13626,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * A sweep turn ends wherever its row/duration budget runs out, which can cut
      * a timestamp tie in half: the root it seals then holds state for only part
      * of the rows at its {@code maxTimestamp}. That is sound for the sweep's own
-     * positional resume, which continues from the cursor offset rather than from
-     * the boundary timestamp, but it is not a boundary an O3 repair may anchor a
-     * forward replay at. The sweep's roots therefore do not outlive it: the
+     * resume, which skips the root's rows at that timestamp and feeds the rest, but
+     * it is not a boundary an O3 repair may anchor a forward replay at. The sweep's roots therefore do not outlive it: the
      * completion path retires them and seals one steady boundary over the
      * finished state, and the ACTIVE view starts from that alone.
      */

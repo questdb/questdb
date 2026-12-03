@@ -1014,6 +1014,32 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testRestartWithoutABaseChangeSkipsOnlyTheRowsAtEachTurnsLastFedTimestamp() throws Exception {
+        // Every turn re-opens the snapshot at the last row the sweep fed and skips that row, so the turns
+        // read one row each to get back to where the turn before them stopped, across the restart too.
+        // The first turn after it re-opens at the root's newest timestamp and skips the root's one row
+        // there; the seven turns that follow skip the sixth to the twelfth row. A skip of every row the
+        // sweep consumed would read 5 + 6 + ... + 12 = 68 rows after the restart.
+        oneRowTurns();
+        assertMemoryLeak(() -> {
+            createViewOverThreeDays("");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToOffset(job, 7);
+                // Turns two to seven each skipped the row the turn before them fed.
+                Assert.assertEquals(6, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT));
+                Assert.assertEquals(6, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS));
+                restart();
+                finish(job);
+                Assert.assertEquals(6 + 8, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT));
+                Assert.assertEquals(6 + 8, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS));
+                Assert.assertEquals(12, viewInstance().getLvRowsTotal());
+                assertNoRefreshFaults("lv");
+            }
+            assertViewEquals("base", "");
+        });
+    }
+
+    @Test
     public void testRestartWithoutRootAfterDropStopsTheView() throws Exception {
         // No root survives the restart, so the resume sweeps again from the first row and must re-read every
         // row on disk, three of which the base dropped. The view stops with its rows.
@@ -1078,11 +1104,19 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToOffset(job, 8);
                 Assert.assertEquals(8, viewInstance().getSeedCheckpointDataOffset());
+                // Turns two to four each skipped the row the turn before them fed last.
+                Assert.assertEquals(3, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT));
+                Assert.assertEquals(3, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS));
                 execute("TRUNCATE TABLE base");
                 execute("INSERT INTO base VALUES " + refill);
                 drainWalQueue();
                 restart();
                 finish(job);
+                // The first turn after the restart re-opens the base at the root's newest timestamp, where the
+                // refilled base holds no row to skip, and feeds the first two rows of the refill. The second
+                // re-opens at the second of them, skips it and feeds the third.
+                Assert.assertEquals(3 + 2, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT));
+                Assert.assertEquals(3 + 1, job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS));
                 assertNoRefreshFaults("lv");
             }
             execute("CREATE TABLE expected (ts TIMESTAMP, sym SYMBOL, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
