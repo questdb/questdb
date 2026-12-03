@@ -2207,13 +2207,18 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLimitWhileOwnerStealsStopsItsSteals() throws Exception {
+        assertLimitedOwnerLeavesForeignFrames(false, true);
+    }
+
+    @Test
     public void testLimitedOwnerLeavesForeignFramesToWorkers() throws Exception {
-        assertLimitedOwnerLeavesForeignFrames(false);
+        assertLimitedOwnerLeavesForeignFrames(false, false);
     }
 
     @Test
     public void testLocalLimitedOwnerReducesItsFramesWithoutStealing() throws Exception {
-        assertLimitedOwnerLeavesForeignFrames(true);
+        assertLimitedOwnerLeavesForeignFrames(true, false);
     }
 
     @Test
@@ -5076,13 +5081,18 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnorderedLimitWhileOwnerStealsStopsItsSteals() throws Exception {
+        assertUnorderedLimitedOwnerLeavesForeignFrames(false, true);
+    }
+
+    @Test
     public void testUnorderedLimitedOwnerLeavesForeignFramesToWorkers() throws Exception {
-        assertUnorderedLimitedOwnerLeavesForeignFrames(false);
+        assertUnorderedLimitedOwnerLeavesForeignFrames(false, false);
     }
 
     @Test
     public void testUnorderedLimitedOwnerReducesLocallyOnFullQueue() throws Exception {
-        assertUnorderedLimitedOwnerLeavesForeignFrames(true);
+        assertUnorderedLimitedOwnerLeavesForeignFrames(true, false);
     }
 
     @Test
@@ -6996,8 +7006,9 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
     // An owner under a CPU limit takes no frame of another query from its shard, which it would reduce on its group's
     // grant. It waits for workers to reduce the tasks it published or, when its group keeps parallel work local, reduces
-    // every frame itself.
-    private void assertLimitedOwnerLeavesForeignFrames(boolean isLocal) throws Exception {
+    // every frame itself. With isLimitedWhileStealing, the owner starts without a limit, which appears while it reduces
+    // the first of two frames of another query that it steals: it leaves the second to the workers.
+    private void assertLimitedOwnerLeavesForeignFrames(boolean isLocal, boolean isLimitedWhileStealing) throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1);
         setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
@@ -7010,8 +7021,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             final FiberRuntime reduceRuntime = new FiberRuntime(1);
             final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(engine, messageBus, reduceRuntime);
             final PageFrameReduceDispatcher previousDispatcher = messageBus.getPageFrameReduceDispatcher();
+            final AtomicBoolean isLimited = new AtomicBoolean(!isLimitedWhileStealing);
             final AtomicInteger foreignReduceCount = new AtomicInteger();
             final AtomicInteger limitedForeignReduceCount = new AtomicInteger();
+            final AtomicInteger ownerStealCount = new AtomicInteger();
             final PageFrameSequence<StatefulAtom> foreignSequence = new SyntheticPageFrameSequence<>(
                     engine,
                     configuration,
@@ -7022,6 +7035,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         foreignReduceCount.incrementAndGet();
                         if (Fiber.isDispatchLimited()) {
                             limitedForeignReduceCount.incrementAndGet();
+                        }
+                        if (ownerRuntime.isCurrentFiberOwned()) {
+                            ownerStealCount.incrementAndGet();
+                            isLimited.set(true);
                         }
                     },
                     () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
@@ -7060,15 +7077,19 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 final RingQueue<PageFrameReduceTask> queue = messageBus.getPageFrameReduceQueue(shard);
                 final MPSequence pubSeq = messageBus.getPageFrameReducePubSeq(shard);
                 final MCSequence subSeq = messageBus.getPageFrameReduceSubSeq(shard);
-                final long foreignCursor = pubSeq.next();
-                Assert.assertTrue(foreignCursor > -1);
-                queue.get(foreignCursor).of(foreignSequence, 0, false);
-                pubSeq.done(foreignCursor);
+                final int foreignTaskCount = isLimitedWhileStealing ? 2 : 1;
+                long foreignCursor = -1;
+                for (int i = 0; i < foreignTaskCount; i++) {
+                    foreignCursor = pubSeq.next();
+                    Assert.assertTrue(foreignCursor > -1);
+                    queue.get(foreignCursor).of(foreignSequence, 0, false);
+                    pubSeq.done(foreignCursor);
+                }
                 final FiberTask ownerTask = newCollectingTask(ownerSequence, collectedCount, failure);
                 Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, new FiberDispatchContext() {
                     @Override
                     public boolean isParallelWorkLimited() {
-                        return true;
+                        return isLimited.get();
                     }
 
                     @Override
@@ -7076,10 +7097,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         return isLocal;
                     }
                 }));
-                // The owner runs before any worker, with the foreign frame at the head of its shard.
+                // The owner runs before any worker, with the foreign frames at the head of its shard.
                 ownerRuntime.drain(1);
                 final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-                while (!ownerTask.isDone() || foreignReduceCount.get() == 0) {
+                while (!ownerTask.isDone() || foreignReduceCount.get() < foreignTaskCount) {
                     Assert.assertTrue(System.nanoTime() < deadline);
                     dispatcher.consumeOrdered(0, queue, subSeq, null);
                     reduceRuntime.drain(8);
@@ -7087,7 +7108,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 }
                 Assert.assertNull(failure.get());
                 Assert.assertEquals("the limited owner reduced another query's frame", 0, limitedForeignReduceCount.get());
-                Assert.assertEquals(1, foreignReduceCount.get());
+                Assert.assertEquals(foreignTaskCount, foreignReduceCount.get());
+                Assert.assertEquals("frames the owner stole", isLimitedWhileStealing ? 1 : 0, ownerStealCount.get());
                 Assert.assertEquals(3, collectedCount.get());
                 Assert.assertEquals(3, ownerReduceCount.get());
                 if (isLocal) {
@@ -7839,8 +7861,11 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     // As assertLimitedOwnerLeavesForeignFrames(), for an unordered query: the owner waits for the frames it published,
-    // and reduces a frame itself when the queue has no room for it.
-    private void assertUnorderedLimitedOwnerLeavesForeignFrames(boolean isQueueFull) throws Exception {
+    // and reduces a frame itself when the queue has no room for it. isLimitedWhileStealing works as there.
+    private void assertUnorderedLimitedOwnerLeavesForeignFrames(
+            boolean isQueueFull,
+            boolean isLimitedWhileStealing
+    ) throws Exception {
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE unordered_limited AS (
@@ -7872,8 +7897,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     (_, _, _, _, _, _) -> ownerReduceCount.incrementAndGet(),
                     1
             );
+            final AtomicBoolean isLimited = new AtomicBoolean(!isLimitedWhileStealing);
             final AtomicInteger foreignReduceCount = new AtomicInteger();
             final AtomicInteger limitedForeignReduceCount = new AtomicInteger();
+            final AtomicInteger ownerStealCount = new AtomicInteger();
             final UnorderedPageFrameSequence<StatefulAtom> foreignSequence = new UnorderedPageFrameSequence<>(
                     engine,
                     configuration,
@@ -7884,6 +7911,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         foreignReduceCount.incrementAndGet();
                         if (Fiber.isDispatchLimited()) {
                             limitedForeignReduceCount.incrementAndGet();
+                        }
+                        if (ownerRuntime.isCurrentFiberOwned()) {
+                            ownerStealCount.incrementAndGet();
+                            isLimited.set(true);
                         }
                     },
                     1
@@ -7910,14 +7941,19 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertEquals(2, ownerSequence.getFrameCount());
                 foreignSequence.of(foreignFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                 foreignSequence.prepareForDispatch();
-                final int foreignTaskCount = isQueueFull ? queue.getCycle() : 1;
+                final int foreignTaskCount = isQueueFull ? queue.getCycle() : isLimitedWhileStealing ? 2 : 1;
                 for (int i = 0; i < foreignTaskCount; i++) {
                     final long cursor = pubSeq.next();
                     Assert.assertTrue(cursor > -1);
                     queue.get(cursor).of(foreignSequence, 0);
                     pubSeq.done(cursor);
                 }
-                Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, limitedContext(true)));
+                Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, new FiberDispatchContext() {
+                    @Override
+                    public boolean isParallelWorkLimited() {
+                        return isLimited.get();
+                    }
+                }));
                 // The owner runs before any worker, with foreign frames at the head of the queue.
                 ownerRuntime.drain(1);
                 final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
@@ -7930,6 +7966,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertNull(failure.get());
                 Assert.assertEquals("the limited owner reduced another query's frame", 0, limitedForeignReduceCount.get());
                 Assert.assertEquals(foreignTaskCount, foreignReduceCount.get());
+                Assert.assertEquals("frames the owner stole", isLimitedWhileStealing ? 1 : 0, ownerStealCount.get());
                 Assert.assertEquals(2, ownerReduceCount.get());
                 if (isQueueFull) {
                     Assert.assertEquals("the owner published a frame", foreignTaskCount - 1, pubSeq.current());

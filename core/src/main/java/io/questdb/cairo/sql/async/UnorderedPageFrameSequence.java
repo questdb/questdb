@@ -150,7 +150,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
         final boolean isFiberSuspendable = isFiberSuspendable();
         final boolean canPark = dispatcher != null && isFiberSuspendable;
-        final boolean isStealing = isStealingAllowed();
+        boolean isStealing = isStealingAllowed();
         while (true) {
             final long observedProgress = canPark ? getProgressVersion() : 0;
             if (doneLatch.done(queuedCount)) {
@@ -158,6 +158,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             }
             if (isStealing && stealWork()) {
                 workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                isStealing = isStealingAllowed();
             } else if (canPark) {
                 awaitProgress(dispatcher, observedProgress, true);
             } else {
@@ -265,7 +266,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         // so that await() in close() properly drains in-flight tasks.
         final boolean isFiberSuspendable = isFiberSuspendable();
         final boolean canPark = dispatcher != null && isFiberSuspendable;
-        final boolean isStealing = isStealingAllowed();
+        boolean isStealing = isStealingAllowed();
         int publication = dispatcher != null
                 ? dispatcher.acquirePublication()
                 : PageFrameReduceDispatcher.PUBLICATION_ACQUIRED;
@@ -357,11 +358,13 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                                     break;
                                 }
                                 workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                                isStealing = isStealingAllowed();
                                 continue;
                             }
                             if (workStealingStrategy.shouldSteal(localCount)) {
                                 if (stealWork()) {
                                     workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                                    isStealing = isStealingAllowed();
                                 } else if (isFiberSuspendable) {
                                     yieldOrPause(true);
                                 }
@@ -402,6 +405,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                 workStealingStrategy.onBeforeDirectSteal();
                 if (stealWork()) {
                     workStealCircuitBreaker.init(circuitBreaker);
+                    isStealing = isStealingAllowed();
                     continue;
                 }
             }
@@ -421,6 +425,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             }
             if (isStealing && stealWork()) {
                 workStealCircuitBreaker.init(circuitBreaker);
+                isStealing = isStealingAllowed();
             } else if (canPark) {
                 awaitProgress(dispatcher, observedProgress, true);
             } else {

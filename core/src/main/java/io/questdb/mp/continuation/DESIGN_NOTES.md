@@ -220,9 +220,19 @@ takes nothing from a reduce queue. The queue holds every query's frames in
 turn, so a steal would run other queries' frames on the limited grant. Such an
 owner reduces the frames it could not publish itself, every frame when its
 dispatch context keeps parallel work local, and parks until workers reduce the
-frames it published. A frame of another query that an owner steals still runs
-in blocking mode under a limit (`isReducerSuspendable()`), which covers a limit
-that appears while the owner steals.
+frames it published. A limit can appear mid-query, so an owner reads it when a
+wait loop starts and again after each frame it steals; a steal costs far more
+than the read. A frame of another query that an owner claims as the limit
+appears runs in blocking mode (`isReducerSuspendable()`).
+
+The merge-shard queue of a stream GROUP BY follows the same rule. Without a
+limit, its owner takes shards even while it could park, since workers may stay
+busy reducing its later frames. Under a limit, it parks until helpers merge
+the shards it published, and it reads the limit on each pass of its wait,
+which merges a shard or parks. Owners of the other query-parallel queues take
+tasks only when they cannot park: in blocking mode, where an owner under a
+limit publishes nothing (`Fiber.isHoldingLimitedGrant()`), or while the
+dispatcher quiesces, when the drain must make progress.
 
 Foreign work temporarily replaces the owner's cancellation scope with the
 claimed frame sequence's cancellation signal plus the claimed query's signal,

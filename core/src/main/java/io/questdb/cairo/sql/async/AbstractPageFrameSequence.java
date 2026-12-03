@@ -113,7 +113,7 @@ abstract class AbstractPageFrameSequence {
 
     // An owner under a CPU limit may wait for its group's budget at any poll, and a stolen frame must not
     // wait with it: its query would stall on a budget that is not its own. Such an owner does not steal (see
-    // isStealingAllowed()), so this covers a limit that appears while an owner steals.
+    // isStealingAllowed()), so this covers a frame that an owner claims as a limit appears.
     static boolean isReducerSuspendable(
             AbstractPageFrameSequence frameSequence,
             @Nullable AbstractPageFrameSequence stealingFrameSequence
@@ -124,7 +124,8 @@ abstract class AbstractPageFrameSequence {
 
     // An owner under a CPU limit takes nothing from the shared reduce queue. The queue holds every query's frames in
     // turn, so a steal would reduce other queries' frames on its group's grant. It reduces the frames it did not publish
-    // itself and waits for helpers to reduce the frames it did. Hoist out of loops, as isFiberSuspendable().
+    // itself and waits for helpers to reduce the frames it did. Hoist out of loops, as isFiberSuspendable(), and read
+    // again after each task the owner steals: a limit may appear mid-query, and the steal costs far more than the read.
     protected static boolean isStealingAllowed() {
         return !Fiber.isDispatchLimited();
     }
