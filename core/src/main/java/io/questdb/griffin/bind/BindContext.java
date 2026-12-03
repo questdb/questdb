@@ -112,8 +112,8 @@ final class BindContext implements Mutable {
      * The objects the statement names besides the tables it binds, each as the statement writes it: the views it
      * expands, the objects its table-name functions and SHOW statements name, and a name in a FROM clause that a
      * function rather than a table answers. A view records them as dependencies with no columns, see
-     * {@link ViewReads}. Each is a string of its own, which outlives the tokens of the parsed text. Only the SELECT of
-     * a view definition records them, see {@link #addNamedObject}.
+     * {@link SqlBinder#getNamedObjects()}. Each is a string of its own, which outlives the tokens of the parsed text.
+     * Only the SELECT of a view definition records them, see {@link #addNamedObject}.
      */
     final ObjList<String> namedObjects = new ObjList<>();
     /**

@@ -22,9 +22,10 @@
  *
  ******************************************************************************/
 
-package io.questdb.griffin.bind;
+package io.questdb.griffin;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableReadAuthorizer;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.view.ViewGraph;
 import io.questdb.cairo.view.ViewRead;
@@ -42,14 +43,18 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 
 /**
- * The dependencies a view records, from the bound and optimised plan of its SELECT: every table the statement binds,
- * see {@link PlanTables}, but one only a sub-query reads whose values binding keeps, such as a PIVOT IN sub-query, see
- * {@link PlanTable#isReadByPlan()}, and every view, table-name function object and SHOW object binding met, each with
- * no column of its own, and for each table the columns the view reads from it and lends to its readers, see
- * {@code TableReadAuthorizer}:
+ * Walks the optimised plan of a query level of the SELECT a view or live view definition records, which the statement
+ * opens no cursor of: checks that the principal may read what each scan of the level reads, as the open of the scan's
+ * cursor would, see {@link TableReadAuthorizer}, and, for the statement's own level of a view, collects the
+ * dependencies the view records, see {@link #authorizeAndCollect}.
+ * <p>
+ * The dependencies of a view are every table the statement binds, see {@link PlanTables}, but one only a sub-query
+ * reads whose values binding keeps, such as a PIVOT IN sub-query, see {@link PlanTable#isReadByPlan()}, and every view,
+ * table-name function object and SHOW object binding met, each with no column of its own, and for each table the
+ * columns the view reads from it and lends to its readers:
  * <ul>
- *     <li>{@code *} alone for a table the statement reads every column of, see {@link WildcardReads}, which binding
- *     finds before any pass prunes a column;</li>
+ *     <li>{@code *} alone for a table the statement reads every column of, which binding finds before any pass prunes a
+ *     column;</li>
  *     <li>the columns each scan of the optimised plan reads.</li>
  * </ul>
  * A read of the view scans no column a reference of its text alone names, as a scan that reads its table through a
@@ -58,22 +63,21 @@ import io.questdb.std.str.StringSink;
  * the view lends none of its columns.
  * <p>
  * A scan of a view the SELECT reads reads its table through that view, and lends each column to no more reads than that
- * view does, see {@link ViewGraph#collectLentColumns}: a column that view lends to every read is lent to every read, and
- * one it lends only to the reads that set none of its OVERRIDABLE variables is lent, marked with
+ * view, as the SELECT bound it, does, see {@link ViewGraph#collectLentColumns}: a column that view lends to every read is
+ * lent to every read, and one it lends only to the reads that set none of its OVERRIDABLE variables is lent, marked with
  * {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}, only to such reads, as long as the SELECT sets none of them either. A
  * table keeps a column under one name: the plain name of a column another scan lends every read replaces its marked
- * name.
+ * name. The authorization, in turn, asks about the columns the view lends as it is defined at the time of the check.
  */
-final class ViewReads implements PlanVisitor {
+final class ViewDefinitionReads implements PlanVisitor {
     // the columns of a table the view a scan reads through lends to every read
     private final LowerCaseCharSequenceHashSet lentColumns = new LowerCaseCharSequenceHashSet();
     // the marked name of a column, to look up
     private final StringSink markedColumn = new StringSink();
     // and the ones it lends to the reads that set none of its OVERRIDABLE variables
     private final LowerCaseCharSequenceHashSet otherReadLentColumns = new LowerCaseCharSequenceHashSet();
-    private LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap;
-    private CairoEngine engine;
-    private PlanTables planTables;
+    // the scans of the query level the walk visits
+    private final ObjList<ScanPlan> scans = new ObjList<>();
     // the number of nodes the walks have visited over the life of this object, for the tests of their cost
     private long visitCount;
 
@@ -81,26 +85,45 @@ final class ViewReads implements PlanVisitor {
     public int visit(LogicalPlan plan) {
         visitCount++;
         if (plan instanceof ScanPlan scan) {
-            collectScan(scan, planTables.of(scan));
+            scans.add(scan);
         }
         return TreeWalk.CONTINUE;
     }
 
     private static LowerCaseCharSequenceHashSet addTable(
-            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap,
+            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
             CharSequence tableName
     ) {
-        LowerCaseCharSequenceHashSet columns = depMap.get(tableName);
+        LowerCaseCharSequenceHashSet columns = dependencies.get(tableName);
         if (columns == null) {
             columns = new LowerCaseCharSequenceHashSet();
-            depMap.put(Chars.toString(tableName), columns);
+            dependencies.put(Chars.toString(tableName), columns);
         }
         return columns;
     }
 
-    private void collectScan(ScanPlan scan, PlanTable table) {
+    private void authorizeScans(SqlExecutionContext executionContext, PlanTables planTables) throws SqlException {
+        for (int i = 0, n = scans.size(); i < n; i++) {
+            final ScanPlan scan = scans.getQuick(i);
+            TableReadAuthorizer.authorizeSelect(
+                    executionContext,
+                    scan.getTableToken(),
+                    scan.getViewRead(),
+                    scan.getAuthorizedColumnIndexes(),
+                    planTables.of(scan).getTableDescriptor(),
+                    scan.isUpdate()
+            );
+        }
+    }
+
+    private void collectScan(
+            CairoEngine engine,
+            ScanPlan scan,
+            PlanTable table,
+            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+    ) {
         final String tableName = scan.getTableToken().getTableName();
-        final LowerCaseCharSequenceHashSet columns = addTable(depMap, tableName);
+        final LowerCaseCharSequenceHashSet columns = addTable(dependencies, tableName);
         if (columns.contains("*")) {
             // "*" lends every column of the table
             return;
@@ -138,51 +161,73 @@ final class ViewReads implements PlanVisitor {
         return markedColumn;
     }
 
+    private void walk(LogicalPlan plan) {
+        scans.clear();
+        plan.walkTopDown(this);
+    }
+
     /**
-     * Adds to {@code depMap} the dependencies of the view whose SELECT the plan is, see {@link ViewReads}.
+     * Checks that the principal may read what each scan of the statement's own level of the SELECT of a view reads,
+     * and collects into {@code dependencies}, replacing what the map held, the dependencies the view records.
      *
      * @param plan                  the optimised plan of the SELECT
      * @param planTables            the tables binding acquired, with the facts binding recorded on them
-     * @param namedObjects          the objects binding met besides the tables, see {@link BindContext#namedObjects}
-     * @param everyColumnReadTables the names of the tables the SELECT reads every column of, see {@link WildcardReads}
-     * @param depMap                the dependency map of the view
+     * @param namedObjects          the objects binding met besides the tables, see
+     *                              {@link io.questdb.griffin.bind.SqlBinder#getNamedObjects()}
+     * @param everyColumnReadTables the names of the tables the SELECT reads every column of, see
+     *                              {@link io.questdb.griffin.bind.SqlBinder#getEveryColumnReadTables()}
      */
-    void collect(
-            CairoEngine engine,
+    void authorizeAndCollect(
+            SqlExecutionContext executionContext,
             LogicalPlan plan,
             PlanTables planTables,
             ObjList<String> namedObjects,
             LowerCaseCharSequenceHashSet everyColumnReadTables,
-            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap
-    ) {
-        for (int i = 0, n = planTables.getTableCount(); i < n; i++) {
-            final PlanTable table = planTables.getQuick(i);
-            if (table.isReadByPlan()) {
-                final String tableName = table.getTableToken().getTableName();
-                final LowerCaseCharSequenceHashSet columns = addTable(depMap, tableName);
-                if (everyColumnReadTables.contains(tableName)) {
-                    columns.add("*");
+            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+    ) throws SqlException {
+        try {
+            walk(plan);
+            authorizeScans(executionContext, planTables);
+            dependencies.clear();
+            for (int i = 0, n = planTables.getTableCount(); i < n; i++) {
+                final PlanTable table = planTables.getQuick(i);
+                if (table.isReadByPlan()) {
+                    final String tableName = table.getTableToken().getTableName();
+                    final LowerCaseCharSequenceHashSet columns = addTable(dependencies, tableName);
+                    if (everyColumnReadTables.contains(tableName)) {
+                        columns.add("*");
+                    }
                 }
             }
-        }
-        for (int i = 0, n = namedObjects.size(); i < n; i++) {
-            addTable(depMap, namedObjects.getQuick(i));
-        }
-        this.depMap = depMap;
-        this.engine = engine;
-        this.planTables = planTables;
-        try {
-            plan.walkTopDown(this);
+            for (int i = 0, n = namedObjects.size(); i < n; i++) {
+                addTable(dependencies, namedObjects.getQuick(i));
+            }
+            final CairoEngine engine = executionContext.getCairoEngine();
+            for (int i = 0, n = scans.size(); i < n; i++) {
+                final ScanPlan scan = scans.getQuick(i);
+                collectScan(engine, scan, planTables.of(scan), dependencies);
+            }
         } finally {
-            this.depMap = null;
-            this.engine = null;
-            this.planTables = null;
+            scans.clear();
         }
     }
 
     /**
-     * Returns the number of nodes of optimised plans the walks of {@link #collect} have visited over the life of this
-     * object. Tests check with it the cost of the walks.
+     * Checks that the principal may read what each scan of a query level of the SELECT of a view or live view
+     * definition reads.
+     */
+    void authorize(SqlExecutionContext executionContext, LogicalPlan plan, PlanTables planTables) throws SqlException {
+        try {
+            walk(plan);
+            authorizeScans(executionContext, planTables);
+        } finally {
+            scans.clear();
+        }
+    }
+
+    /**
+     * Returns the number of nodes of optimised plans the walks have visited over the life of this object. Tests check
+     * with it the cost of the walks.
      */
     long getVisitCount() {
         return visitCount;
