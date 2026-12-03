@@ -142,17 +142,19 @@ public final class QwpConstants {
     public static final int HEADER_SIZE = 12;
     /**
      * {@link #TYPE_INTERVAL} unit: the bounds are TIMESTAMP values, microseconds
-     * since the epoch.
+     * since the epoch, both inclusive.
      */
     public static final byte INTERVAL_UNIT_MICROS = 1;
     /**
      * {@link #TYPE_INTERVAL} unit: the bounds are TIMESTAMP_NS values,
-     * nanoseconds since the epoch.
+     * nanoseconds since the epoch, both inclusive.
      */
     public static final byte INTERVAL_UNIT_NANOS = 2;
     /**
-     * {@link #TYPE_INTERVAL} unit: the bounds are plain integers, as the
-     * {@code lo:hi} range that slices arrays makes them.
+     * {@link #TYPE_INTERVAL} unit: the bounds are plain integers, the operands
+     * of the {@code lo:hi} range that slices arrays. The range includes
+     * {@code lo} and excludes {@code hi}, so {@code arr[1:3]} takes the first
+     * two elements of {@code arr}.
      */
     public static final byte INTERVAL_UNIT_RAW = 0;
     /**
@@ -341,9 +343,11 @@ public final class QwpConstants {
      */
     public static final byte TYPE_INT = 0x04;
     /**
-     * Column type: INTERVAL, two int64 bounds, both inclusive. Query results
-     * carry it on a connection that negotiated {@link #VERSION_3}; ingress does
-     * not accept it. Wire format: the null flag and bitmap, a 1-byte unit
+     * Column type: INTERVAL, two int64 bounds. TIMESTAMP and TIMESTAMP_NS
+     * bounds are both inclusive; a raw {@code lo:hi} range excludes its upper
+     * bound, see {@link #INTERVAL_UNIT_RAW}. Query results carry it on a
+     * connection that negotiated {@link #VERSION_3}; ingress does not accept
+     * it. Wire format: the null flag and bitmap, a 1-byte unit
      * ({@link #INTERVAL_UNIT_RAW}, {@link #INTERVAL_UNIT_MICROS} or
      * {@link #INTERVAL_UNIT_NANOS}), then lo and hi, little-endian, for each
      * non-null value.
