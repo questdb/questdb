@@ -367,7 +367,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
         this.orderedFrameSequence = frameSequence;
         batch.addRows(reduceTask.getTaskRowCount());
         try {
-            if (frameSequence.isActive()) {
+            if (frameSequence.isTaskActive(reduceTask.getTaskIndex())) {
                 circuitBreaker.init(frameSequence.getCircuitBreaker());
                 PageFrameReduceJob.reduce(workerId, record, circuitBreaker, reduceTask, frameSequence, null);
             }
