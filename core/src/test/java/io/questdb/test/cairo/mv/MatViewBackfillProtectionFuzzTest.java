@@ -621,7 +621,8 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                 lengthHours = lengthHours == 6 ? 24 : 6;
                 delayHours = rnd.nextInt(3);
             }
-            case 1 -> refreshType = refreshType != PERIOD_MANUAL ? PERIOD_MANUAL : (rnd.nextBoolean() ? PERIOD_IMMEDIATE : PERIOD_EVERY);
+            case 1 ->
+                    refreshType = refreshType != PERIOD_MANUAL ? PERIOD_MANUAL : (rnd.nextBoolean() ? PERIOD_IMMEDIATE : PERIOD_EVERY);
             default -> {
                 lengthHours = lengthHours == 0 ? (rnd.nextBoolean() ? 6 : 24) : 0;
                 delayHours = lengthHours == 0 ? 0 : rnd.nextInt(3);
