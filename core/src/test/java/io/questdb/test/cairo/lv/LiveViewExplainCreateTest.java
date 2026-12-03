@@ -40,6 +40,7 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
     private static final String CACHED = "live view select may only use window functions that support incremental refresh; "
             + "this query requires caching or multi-pass evaluation";
     private static final String FALSE_FILTER = "live view select cannot have a WHERE clause that is always false";
+    private static final String IN_TYPE = "supported column types are VARCHAR, SYMBOL and STRING, found: ";
     private static final String NAMED_ORDER = "live view named WINDOW must ORDER BY ts";
     private static final String PREFIX = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS ";
     private static final String RANKING = "() without an anchored WINDOW; it has no finite out-of-order influence boundary. "
@@ -94,6 +95,9 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
             {"SELECT ts, sym, " + W + " a FROM base WHERE ts = '2024-01-01' AND ts = '2025-01-01'", "AND", TS_FILTER},
             {"SELECT ts, sym, " + W + " a FROM base WHERE ts IN '2024' AND px > 0 AND ts IN '2025'", "AND ts IN '2025'", TS_FILTER},
             {"SELECT ts, sym, " + W + " a FROM base WHERE px > 0 AND false", "false", FALSE_FILTER},
+            // the sub-query of a SYMBOL IN, indexed or not, yields no text
+            {"SELECT ts, sym, " + W + " a FROM base WHERE isym IN (SELECT 'A')", "'A'", IN_TYPE + "CHAR"},
+            {"SELECT ts, sym, " + W + " a FROM base WHERE sym NOT IN (SELECT 1)", "1)", IN_TYPE + "INT"},
             {"SELECT ts, sym, " + W + " a FROM base WHERE px <> px", "<>", FALSE_FILTER},
             {"SELECT ts, sym, sum(px) OVER (PARTITION BY sym order by ts desc ROWS 2 PRECEDING) s FROM base ORDER BY ts DESC", "ORDER BY ts DESC",
                     "live view select cannot ORDER BY the designated timestamp in descending order"},
@@ -172,6 +176,6 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
     }
 
     private void createBase() throws SqlException {
-        execute("CREATE TABLE base (ts TIMESTAMP, ts2 TIMESTAMP, sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE base (ts TIMESTAMP, ts2 TIMESTAMP, sym SYMBOL, px DOUBLE, isym SYMBOL INDEX) TIMESTAMP(ts) PARTITION BY DAY WAL");
     }
 }

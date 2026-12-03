@@ -1652,8 +1652,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             if (intervalSearch != null) {
                 attachIntervalSearch(args, 1, intervalSearch);
             }
-            if (count == 2 && scope.keySubqueryColumnIds.size() > 0 && overload.getFactory().isMembershipTest()) {
-                validateKeySubquery();
+            if (count == 2 && overload.getFactory().isMembershipTest()) {
+                validateSubqueryColumn();
             }
             if (requiresConditionalRebuild(overload, args)) {
                 scope.currentPreparation.isRebuildRequired = true;
@@ -2534,20 +2534,20 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
         }
     }
 
-    private void validateKeySubquery() throws SqlException {
-        if (!(arguments.getQuick(0) instanceof ColumnExpression column) || !ctx.scope().keySubqueryColumnIds.contains(column.getColumnId())
-                || !(arguments.getQuick(1) instanceof CursorExpression cursor) || cursor.isBoolean()) {
+    /**
+     * Rejects a sub-query of IN whose first column holds no text, at that column. The index, LATEST ON and the
+     * function read the column as text, and only NULL matches a column of untyped NULLs.
+     */
+    private void validateSubqueryColumn() throws SqlException {
+        if (!(arguments.getQuick(1) instanceof CursorExpression cursor) || cursor.isBoolean()) {
             return;
         }
-        final OutputSchema output = cursor.getPlan().getOutput();
-        final int type = output.getColumnType(0);
+        final int type = cursor.getPlan().getOutput().getColumnType(0);
         switch (ColumnType.tagOf(type)) {
-            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> {
+            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR, ColumnType.NULL -> {
             }
             default -> throw SqlException.position(SqlBinder.getOutputColumnPosition(cursor.getPlan(), 0))
-                    .put("unsupported column type: ")
-                    .put(output.getColumnName(0))
-                    .put(": ")
+                    .put("supported column types are VARCHAR, SYMBOL and STRING, found: ")
                     .put(ColumnType.nameOf(type));
         }
     }

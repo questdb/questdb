@@ -1030,31 +1030,6 @@ public final class SqlBinder implements Mutable {
         }
     }
 
-    /**
-     * Collects the columns whose IN (subquery) conjunct binds as a key subquery: the single
-     * SYMBOL LATEST BY key, otherwise the indexed columns of a plain scan.
-     */
-    private void collectKeySubqueryColumns(LogicalPlan source, LatestByPlan latest) {
-        if (!(source instanceof ScanPlan scan)) {
-            return;
-        }
-        final IntHashSet ids = ctx.scope().keySubqueryColumnIds;
-        final OutputSchema output = scan.getOutput();
-        if (latest != null) {
-            if (latest.getKeyColumnIds().size() == 1) {
-                final int id = latest.getKeyColumnIds().getQuick(0);
-                if (ColumnType.isSymbol(output.getColumnType(output.getColumnIndexById(id)))) {
-                    ids.add(id);
-                }
-            }
-        } else if (!scan.hasHint(ScanPlan.HINT_NO_INDEX)) {
-            final IntList indexed = scan.getIndexedColumnIds();
-            for (int i = 0, n = indexed.size(); i < n; i++) {
-                ids.add(indexed.getQuick(i));
-            }
-        }
-    }
-
     private boolean collectPredicateSource(ExpressionNode expression, OutputSchema output, @Nullable LogicalPlan source, CharSequence alias)
             throws SqlException {
         if (expression == null) {
@@ -1610,12 +1585,7 @@ public final class SqlBinder implements Mutable {
                 ctx.scope().hasWithin = false;
                 validateWithin(where, sourcePlan.getOutput(), sourceAlias(source), executionContext);
             }
-            collectKeySubqueryColumns(sourcePlan, latest);
-            try {
-                predicate = bindPredicate(where, sourcePlan, source, executionContext);
-            } finally {
-                ctx.scope().keySubqueryColumnIds.clear();
-            }
+            predicate = bindPredicate(where, sourcePlan, source, executionContext);
             if (predicate instanceof ConstantExpression constant && constant.getLongValue() != 0) {
                 predicate = null;
             }

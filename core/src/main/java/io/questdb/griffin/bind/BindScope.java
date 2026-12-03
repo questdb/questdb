@@ -96,7 +96,6 @@ final class BindScope implements Mutable {
     final ObjList<ExpressionNode> joinOnNodes;
     final ObjList<ExpressionNode> joinResidualNodes;
     final IntList joinResidualOrigins;
-    final IntHashSet keySubqueryColumnIds = new IntHashSet();
     final IntHashSet nonTimestampReferenceIds = new IntHashSet();
     final IntList orderOutputIndexes = new IntList();
     final IntList outerColumnIds = new IntList();
@@ -214,7 +213,6 @@ final class BindScope implements Mutable {
         intrinsicTimestampColumnIds.clear();
         joinDerivedEqualities.clear();
         joinNativeTimestampIds.clear();
-        keySubqueryColumnIds.clear();
         orderOutputIndexes.clear();
         outerColumnIds.clear();
         outerScopes.clear();

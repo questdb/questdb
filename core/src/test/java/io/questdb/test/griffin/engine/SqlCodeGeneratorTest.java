@@ -5948,7 +5948,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         " from" +
                         " long_sequence(20)" +
                         "), index(b) timestamp(k) partition by DAY")
-                .fails(35, "unsupported column type");
+                .fails(35, "supported column types are VARCHAR, SYMBOL and STRING, found: INT");
     }
 
     @Test
