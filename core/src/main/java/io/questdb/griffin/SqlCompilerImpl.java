@@ -266,6 +266,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     protected CharSequence sqlText;
     private boolean closed = false;
     private boolean isCompiledByLegacyPlanner;
+    // Whether the statement is the SELECT CREATE LIVE VIEW records, see optimise().
+    private boolean isLiveViewDefinitionCompile;
     // True when the wildcard of the last materialized view query parsed by compileMatViewQuery() is one the
     // parser added to a query written without SELECT, such as `base WHERE v > 0`.
     private boolean isMatViewWildcardArtificial;
@@ -4752,6 +4754,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (model.getModelType() != ExecutionModel.EXPLAIN) {
                 binder.setViewDefinitionCompile(viewDependencies != null);
                 viewDefinitionDependencies = viewDependencies;
+                // CairoEngine.createLiveView() compiles the SELECT of the view with the flag armed, and so does a
+                // refresh, which reads the base as the live view and opens the cursors of its plan.
+                isLiveViewDefinitionCompile = executionContext.isLiveViewCompile() && !executionContext.isLiveViewRefresh();
                 try {
                     compileExecutionModel0(executionContext, model);
                     if (viewDependencies != null) {
@@ -4762,6 +4767,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 } finally {
                     binder.setViewDefinitionCompile(false);
                     viewDefinitionDependencies = null;
+                    isLiveViewDefinitionCompile = false;
                 }
             } else {
                 compileExplainExecutionModel0(executionContext, ((ExplainModel) model).getInnerExecutionModel());
@@ -7242,10 +7248,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     /**
      * Optimises and authorizes every sub-query bound so far, in the order their binding finished, then the
      * statement's bound plan: every query of the statement is authorized before any of its factories is generated.
-     * A statement that records a view checks, after {@link #authorizeColumnAccess}, which an edition may override,
-     * that the principal may read what each scan of each of its query levels reads, as the open of the scan's cursor
-     * would, and collects the dependencies of the view from the statement's own level, see
-     * {@link ViewDefinitionReads}: the view statements open no cursor of their SELECT, whose open does work in
+     * A statement that records a view or a live view checks, after {@link #authorizeColumnAccess}, which an edition
+     * may override, that the principal may read what each scan of each of its query levels reads, as the open of the
+     * scan's cursor would, and collects the dependencies of a view from the statement's own level, see
+     * {@link ViewDefinitionReads}: these statements open no cursor of their SELECT, whose open does work in
      * proportion to the data. A sub-query whose rows binding consumes, see {@link #compileSubqueryFactory}, needs no
      * such check: binding opens its cursor.
      */
@@ -7256,6 +7262,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (viewDefinitionDependencies != null) {
             viewDefinitionReads.authorizeAndCollect(executionContext, root, planTables, binder.getNamedObjects(),
                     binder.getEveryColumnReadTables(), viewDefinitionDependencies);
+        } else if (isLiveViewDefinitionCompile) {
+            viewDefinitionReads.authorize(executionContext, root, planTables);
         }
         nonDeterministicCalls.reject(root, executionContext);
     }
@@ -7264,7 +7272,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         for (int i = 0, n = subqueries.size(); i < n; i++) {
             final Subquery subquery = subqueries.getQuick(i);
             optimiseSubquery(subquery, executionContext);
-            if (viewDefinitionDependencies != null) {
+            if (viewDefinitionDependencies != null || isLiveViewDefinitionCompile) {
                 viewDefinitionReads.authorize(executionContext, subquery.getRoot(), planTables);
             }
         }

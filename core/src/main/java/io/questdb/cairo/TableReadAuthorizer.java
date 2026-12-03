@@ -39,8 +39,8 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * Checks that the principal of a read may read what a scan reads of its table. The frames of a scan check it as its
- * cursor opens, and the view statements, which open no cursor of their SELECT, check it for each scan of each query
- * level of the SELECT, so the principal that records a view may read what the SELECT itself reads.
+ * cursor opens, and the view statements and CREATE LIVE VIEW, which open no cursor of their SELECT, check it for each
+ * scan of each query level of the SELECT, so the principal that records a view may read what the SELECT itself reads.
  */
 public final class TableReadAuthorizer {
     private static final FiberLocal<ObjList<CharSequence>> tlColumnNames = new FiberLocal<>(ObjList::new);
