@@ -176,6 +176,11 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
     // out of Chars.equalsIgnoreCase() on purpose: the JIT inlines that method into hot callers such as
     // ConcurrentHashMap.get(), and a larger body stops the JIT from inlining those callers in turn.
     private static boolean keyEquals(CharSequence key, CharSequence mapKey) {
+        // A map often holds the very instance it is looked up with, such as a key of another map whose keys it took:
+        // equal without reading a char, as Chars.equalsIgnoreCase() checks too.
+        if (key == mapKey) {
+            return true;
+        }
         if (key instanceof String s && mapKey instanceof String m) {
             final int len = s.length();
             if (len != m.length()) {
