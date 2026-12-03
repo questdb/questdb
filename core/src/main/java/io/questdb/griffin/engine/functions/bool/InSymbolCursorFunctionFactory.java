@@ -88,8 +88,8 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
                 ? cursorFunction.getRecordCursorFactory().getMetadata().getColumnType(0)
                 : ColumnType.NULL;
         if (ColumnType.isNull(zeroColumnType)) {
-            // only NULL matches a NULL sub-query; the function holds the sub-query it never reads, so that it is as
-            // constant as both its arguments, as the factory declares, see FunctionFactory.getConstness()
+            // only NULL matches a column of NULLs, and only when the sub-query returns a row; a NULL constant in place
+            // of the sub-query is one NULL
             if (valueFunction.isNullConstant() && cursorFunction.isConstant()) {
                 Misc.freeObjList(args);
                 return BooleanConstant.TRUE;
@@ -212,18 +212,26 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class StrInNullCursorFunc extends BooleanFunction implements BinaryFunction {
+    /**
+     * A value IN a sub-query of a NULL column, which holds NULL once the sub-query returns a row and nothing when it
+     * returns none.
+     */
+    private abstract static class InNullCursorFunc extends BooleanFunction implements BinaryFunction {
+        protected final Function valueArg;
         private final Function cursorArg;
-        private final Function valueArg;
+        private boolean hasNull;
+        private boolean isStateInherited;
+        private boolean isStateShared;
 
-        public StrInNullCursorFunc(Function valueArg, Function cursorArg) {
+        private InNullCursorFunc(Function valueArg, Function cursorArg) {
             this.valueArg = valueArg;
             this.cursorArg = cursorArg;
+            this.hasNull = cursorArg.isNullConstant();
         }
 
         @Override
         public boolean getBool(Record rec) {
-            return valueArg.getSymbol(rec) == null;
+            return hasNull && isNull(rec);
         }
 
         @Override
@@ -237,13 +245,52 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            valueArg.init(symbolTableSource, executionContext);
+            cursorArg.init(symbolTableSource, executionContext);
+            if (isStateInherited || cursorArg.isNullConstant()) {
+                return;
+            }
+            isStateShared = false;
+            try (RecordCursor cursor = cursorArg.getRecordCursorFactory().getCursor(executionContext)) {
+                hasNull = cursor.hasNext();
+            }
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return valueArg.isThreadSafe();
         }
 
         @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof InNullCursorFunc thatF) {
+                thatF.hasNull = hasNull;
+                thatF.isStateInherited = isStateShared = true;
+            }
+            BinaryFunction.super.offerStateTo(that);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
-            sink.val(valueArg).val(" in null");
+            sink.val(valueArg).val(" in ").val(cursorArg);
+            if (isStateShared) {
+                sink.val(" [state-shared]");
+            }
+        }
+
+        protected abstract boolean isNull(Record rec);
+    }
+
+    private static class StrInNullCursorFunc extends InNullCursorFunc {
+
+        public StrInNullCursorFunc(Function valueArg, Function cursorArg) {
+            super(valueArg, cursorArg);
+        }
+
+        @Override
+        protected boolean isNull(Record rec) {
+            return valueArg.getSymbol(rec) == null;
         }
     }
 
@@ -324,38 +371,15 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class SymbolInNullCursorFunc extends BooleanFunction implements BinaryFunction {
-        private final Function cursorArg;
-        private final Function valueArg;
+    private static class SymbolInNullCursorFunc extends InNullCursorFunc {
 
         public SymbolInNullCursorFunc(Function valueArg, Function cursorArg) {
-            this.valueArg = valueArg;
-            this.cursorArg = cursorArg;
+            super(valueArg, cursorArg);
         }
 
         @Override
-        public boolean getBool(Record rec) {
+        protected boolean isNull(Record rec) {
             return valueArg.getInt(rec) == SymbolTable.VALUE_IS_NULL;
-        }
-
-        @Override
-        public Function getLeft() {
-            return valueArg;
-        }
-
-        @Override
-        public Function getRight() {
-            return cursorArg;
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return valueArg.isThreadSafe();
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(valueArg).val(" in null");
         }
     }
 }

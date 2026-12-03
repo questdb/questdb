@@ -274,9 +274,9 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testNullCursorFunctionIsAsConstantAsItsArguments() throws Exception {
-        // a sub-query of a NULL column matches the NULL value alone, so the function never reads it, yet it holds the
-        // sub-query, which it closes, and is as constant as both arguments, as the factory declares: neither beside a
-        // sub-query, and as constant as the value beside a NULL constant
+        // a sub-query of a NULL column matches the NULL value once it returns a row, which the function reads as it
+        // initializes; it holds the sub-query, which it closes, and is as constant as both arguments, as the factory
+        // declares: neither beside a sub-query, and as constant as the value beside a NULL constant
         assertMemoryLeak(() -> {
             bindVariableService.clear();
             bindVariableService.setStr(0, "a");
@@ -290,13 +290,18 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                 try {
                     Assert.assertFalse(function.isConstant());
                     Assert.assertFalse(function.isRuntimeConstant());
+                    function.init(null, sqlExecutionContext);
+                    Assert.assertFalse(function.getBool(null));
+                    rhs.values.add(null);
+                    function.init(null, sqlExecutionContext);
                     Assert.assertEquals(value.isNullConstant(), function.getBool(null));
                     Assert.assertEquals(0, rhs.closeFactoryCount);
                 } finally {
                     function.close();
                 }
                 Assert.assertEquals(1, rhs.closeFactoryCount);
-                Assert.assertEquals(0, rhs.openCount);
+                Assert.assertEquals(2, rhs.openCount);
+                Assert.assertEquals(2, rhs.closeCount);
             }
             for (Function value : values) {
                 final ObjList<Function> args = new ObjList<>();
@@ -601,6 +606,112 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                         final String sql = query.replace("{col}", col).replace("{sub}", subquery[0]);
                         assertFailsAt(sql, sql.indexOf(subquery[0]) + subquery[0].indexOf(subquery[1]),
                                 "supported column types are VARCHAR, SYMBOL and STRING, found: " + subquery[2]);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSubqueryOfNoRowsHoldsNoNull() throws Exception {
+        // a sub-query holds the values of its rows: NULL when a row holds NULL, and nothing when it returns no row, so IN
+        // keeps no row and NOT IN every row, NULL included; a LEFT JOIN onto its rows answers the same
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, isym SYMBOL INDEX, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00Z', 'A', 'A'),
+                        ('2024-01-01T00:00:01Z', NULL, NULL),
+                        ('2024-01-01T00:00:02Z', 'B', 'B'),
+                        ('2024-01-01T00:00:03Z', NULL, NULL),
+                        ('2024-01-02T00:00:00Z', 'A', 'A')
+                    """);
+            execute("CREATE TABLE no_rows (s SYMBOL, v VARCHAR, st STRING)");
+            execute("CREATE TABLE nulls (s SYMBOL, v VARCHAR, st STRING)");
+            execute("INSERT INTO nulls VALUES (NULL, NULL, NULL), (NULL, NULL, NULL)");
+            execute("CREATE TABLE mixed (s SYMBOL, v VARCHAR, st STRING)");
+            execute("INSERT INTO mixed VALUES ('A', 'A', 'A'), (NULL, NULL, NULL)");
+            for (String source : new String[]{"no_rows", "nulls", "mixed"}) {
+                for (String column : new String[]{"NULL", "s", "v", "st"}) {
+                    final String subquery = "SELECT " + column + " FROM " + source;
+                    final String values = "(SELECT " + column + "::symbol k, 1 hit FROM " + source + ") d";
+                    for (String col : new String[]{"isym", "sym"}) {
+                        for (String op : new String[]{"IN", "NOT IN"}) {
+                            final String matched = "SELECT DISTINCT t.ts, t." + col + " FROM t LEFT JOIN " + values + " ON t." + col + " = d.k WHERE d.hit "
+                                    + ("IN".equals(op) ? "= 1" : "IS NULL") + " ORDER BY ts";
+                            final String filter = col + " " + op + " (" + subquery + ")";
+                            assertSqlCursors(matched, "SELECT ts, " + col + " FROM t WHERE " + filter);
+                            assertSqlCursors(
+                                    "SELECT max(ts) ts, " + col + " FROM (" + matched + ") GROUP BY " + col + " ORDER BY ts",
+                                    "SELECT * FROM (SELECT ts, " + col + " FROM t WHERE " + filter + " LATEST ON ts PARTITION BY " + col + ") ORDER BY ts"
+                            );
+                            assertSqlCursors(
+                                    "SELECT DISTINCT t.ts, d.hit IS " + ("IN".equals(op) ? "NOT " : "") + "NULL m FROM t LEFT JOIN " + values + " ON t." + col + " = d.k ORDER BY ts",
+                                    "SELECT ts, " + filter + " m FROM t"
+                            );
+                        }
+                    }
+                }
+            }
+            assertQuery("SELECT NULL IN (SELECT NULL FROM no_rows) a, NULL NOT IN (SELECT NULL FROM no_rows) b, "
+                    + "NULL IN (SELECT NULL FROM nulls) c, NULL NOT IN (SELECT NULL FROM nulls) d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc\td
+                            false\ttrue\ttrue\tfalse
+                            """);
+        });
+    }
+
+    @Test
+    public void testSubqueryThatLosesItsRowsHoldsNoNullOnTheNextRun() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, isym SYMBOL INDEX, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T00:00:00Z', 'A', 'A'),
+                        ('2024-01-01T00:00:01Z', NULL, NULL),
+                        ('2024-01-01T00:00:02Z', 'B', 'B')
+                    """);
+            execute("CREATE TABLE src (k INT, s SYMBOL)");
+            final String all = """
+                    ts
+                    2024-01-01T00:00:00.000000Z
+                    2024-01-01T00:00:01.000000Z
+                    2024-01-01T00:00:02.000000Z
+                    """;
+            final String nullRow = """
+                    ts
+                    2024-01-01T00:00:01.000000Z
+                    """;
+            final String notNull = """
+                    ts
+                    2024-01-01T00:00:00.000000Z
+                    2024-01-01T00:00:02.000000Z
+                    """;
+            for (String col : new String[]{"isym", "sym"}) {
+                for (String column : new String[]{"NULL", "s"}) {
+                    execute("INSERT INTO src VALUES (1, NULL), (2, NULL)");
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 0);
+                    try (
+                            RecordCursorFactory in = select("SELECT ts FROM t WHERE " + col + " IN (SELECT " + column + " FROM src WHERE k > $1)");
+                            RecordCursorFactory notIn = select("SELECT ts FROM t WHERE " + col + " NOT IN (SELECT " + column + " FROM src WHERE k > $1)")
+                    ) {
+                        assertRowsOnly(in, nullRow);
+                        assertRowsOnly(notIn, notNull);
+                        // the variable leaves the sub-query no row
+                        bindVariableService.setInt(0, 2);
+                        assertRowsOnly(in, "ts\n");
+                        assertRowsOnly(notIn, all);
+                        bindVariableService.setInt(0, 0);
+                        assertRowsOnly(in, nullRow);
+                        assertRowsOnly(notIn, notNull);
+                        // the table loses its rows
+                        execute("TRUNCATE TABLE src");
+                        assertRowsOnly(in, "ts\n");
+                        assertRowsOnly(notIn, all);
                     }
                 }
             }
