@@ -26,18 +26,33 @@ package io.questdb.test.cairo.mv;
 
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.test.AbstractCairoTest;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
  * {@code REFRESH LIMIT} on a materialized view that a period timer refreshes must cover the period's {@code LENGTH}
- * plus its {@code DELAY}, plus an hour for a {@code TIME ZONE} with daylight saving time: {@code ALTER ... SET REFRESH
- * LIMIT} and {@code ALTER ... SET REFRESH [IMMEDIATE | EVERY ...] PERIOD (...)} refuse a shorter limit. A MANUAL view
- * has no period timer and takes any limit. The minimum limits are worked out by hand: LENGTH 1d is 24 hours, LENGTH 1d
- * DELAY 2h 26 hours, LENGTH 90m DELAY 45m 2.25 hours, which rounds up to 3 hours.
+ * plus its {@code DELAY}, plus the largest step back of the clocks among the transitions of its {@code TIME ZONE}
+ * in the next two years: {@code ALTER ... SET REFRESH LIMIT} and {@code ALTER ... SET REFRESH [IMMEDIATE | EVERY ...]
+ * PERIOD (...)} refuse a shorter limit. A MANUAL view has no period timer and takes any limit. The minimum limits are
+ * worked out by hand: LENGTH 1d is 24 hours, LENGTH 1d DELAY 2h 26 hours, LENGTH 90m DELAY 45m 2.25 hours, which rounds up to
+ * 3 hours. The clock stands at 2024-09-10T12:00, and the transitions in the two years after it come from the IANA time
+ * zone database, in local dates: Europe/Berlin goes back an hour on 2024-10-27 and 2025-10-26, Australia/Lord_Howe half
+ * an hour on 2025-04-06 and 2026-04-05, Antarctica/Troll two hours on 2024-10-27 and 2025-10-26. Asia/Tokyo, whose
+ * last transition was in 1951, and Asia/Kolkata, whose last was in 1945, have none.
  */
 public class MatViewPeriodRefreshLimitTest extends AbstractCairoTest {
+    private static final String DST_MARGIN_1_HOUR = "1 hour";
     private static final String VIEW_SQL = "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h";
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // the zones' upcoming transitions count from the clock
+        setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T12:00:00.000000Z"));
+    }
 
     @Test
     public void testDelayCounts() throws Exception {
@@ -69,6 +84,18 @@ public class MatViewPeriodRefreshLimitTest extends AbstractCairoTest {
                     view_status
                     valid
                     """);
+        });
+    }
+
+    @Test
+    public void testDstMarginComesFromUpcomingTransitions() throws Exception {
+        // the clock in the summer of 2024: Berlin's next step back is on 2024-10-27; in the winter of 2024-2025 it is
+        // on 2025-10-26, inside the two years too
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseFloorPartialTimestamp("2025-01-15T12:00:00.000000Z"));
+            createView("REFRESH IMMEDIATE PERIOD (LENGTH 1d TIME ZONE 'Europe/Berlin')");
+            assertLimitRefused("24 HOURS", refusal(DST_MARGIN_1_HOUR, 24, 25));
+            assertLimitAccepted("25 HOURS", 25);
         });
     }
 
@@ -164,6 +191,41 @@ public class MatViewPeriodRefreshLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPeriodTimeZoneWithHalfHourStepBack() throws Exception {
+        // 24 hours and half an hour: 24.5 hours, rounded up
+        assertMemoryLeak(() -> {
+            createView("REFRESH IMMEDIATE PERIOD (LENGTH 1d TIME ZONE 'Australia/Lord_Howe')");
+            assertLimitRefused("24 HOURS", refusal("30 minutes", 24, 25));
+            assertLimitAccepted("25 HOURS", 25);
+        });
+    }
+
+    @Test
+    public void testPeriodTimeZoneWithTwoHourStepBack() throws Exception {
+        assertMemoryLeak(() -> {
+            createView("REFRESH IMMEDIATE PERIOD (LENGTH 1d TIME ZONE 'Antarctica/Troll')");
+            assertLimitRefused("25 HOURS", refusal("2 hours", 25, 26));
+            assertLimitAccepted("26 HOURS", 26);
+            // the margin counts for a new period too
+            assertPeriodRefused("ALTER MATERIALIZED VIEW price_1h SET REFRESH IMMEDIATE PERIOD (LENGTH 1d TIME ZONE 'Antarctica/Troll' DELAY 1h)", refusal("2 hours", 26, 27));
+        });
+    }
+
+    @Test
+    public void testPeriodTimeZoneWithoutUpcomingTransitionsNeedsNoMargin() throws Exception {
+        // Asia/Tokyo changed its clocks last in 1951: its rules are not a fixed offset, but no period lasts longer
+        assertMemoryLeak(() -> {
+            createView("REFRESH IMMEDIATE PERIOD (LENGTH 1d TIME ZONE 'Asia/Tokyo')");
+            assertLimitRefused("23 HOURS", 23, 24);
+            assertLimitAccepted("24 HOURS", 24);
+            assertPeriodRefused("ALTER MATERIALIZED VIEW price_1h SET REFRESH IMMEDIATE PERIOD (LENGTH 1d TIME ZONE 'Asia/Kolkata' DELAY 1h)", 24, 25);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH IMMEDIATE PERIOD (LENGTH 1d TIME ZONE 'Asia/Kolkata')");
+            drainWalQueue();
+            Assert.assertEquals("Asia/Kolkata", definition().getTimerTimeZone());
+        });
+    }
+
+    @Test
     public void testPeriodTimeZoneWithDaylightSavingTimeNeedsAnHourMore() throws Exception {
         assertMemoryLeak(() -> {
             createView("REFRESH IMMEDIATE PERIOD (LENGTH 1d TIME ZONE 'Europe/Berlin')");
@@ -208,7 +270,7 @@ public class MatViewPeriodRefreshLimitTest extends AbstractCairoTest {
             execute("ALTER MATERIALIZED VIEW price_1d SET REFRESH LIMIT 23 HOURS");
             drainWalQueue();
             final String sql = "ALTER MATERIALIZED VIEW price_1d SET REFRESH IMMEDIATE PERIOD (SAMPLE BY INTERVAL)";
-            assertExceptionNoLeakCheck(sql, sql.indexOf("PERIOD"), refusal(false, 23, 24));
+            assertExceptionNoLeakCheck(sql, sql.indexOf("PERIOD"), refusal(null, 23, 24));
         });
     }
 
@@ -228,7 +290,7 @@ public class MatViewPeriodRefreshLimitTest extends AbstractCairoTest {
     }
 
     private static void assertLimitRefused(String limit, int limitHours, int minLimitHours) throws Exception {
-        assertLimitRefused(limit, refusal(false, limitHours, minLimitHours));
+        assertLimitRefused(limit, refusal(null, limitHours, minLimitHours));
     }
 
     private static void assertLimitRefused(String limit, String message) throws Exception {
@@ -240,11 +302,11 @@ public class MatViewPeriodRefreshLimitTest extends AbstractCairoTest {
     }
 
     private static void assertLimitRefusedDst(String limit, int limitHours, int minLimitHours) throws Exception {
-        assertLimitRefused(limit, refusal(true, limitHours, minLimitHours));
+        assertLimitRefused(limit, refusal(DST_MARGIN_1_HOUR, limitHours, minLimitHours));
     }
 
     private static void assertPeriodRefused(String sql, int limitHours, int minLimitHours) throws Exception {
-        assertPeriodRefused(sql, refusal(false, limitHours, minLimitHours));
+        assertPeriodRefused(sql, refusal(null, limitHours, minLimitHours));
     }
 
     private static void assertPeriodRefused(String sql, String message) throws Exception {
@@ -255,7 +317,7 @@ public class MatViewPeriodRefreshLimitTest extends AbstractCairoTest {
     }
 
     private static void assertPeriodRefusedDst(String sql, int limitHours, int minLimitHours) throws Exception {
-        assertPeriodRefused(sql, refusal(true, limitHours, minLimitHours));
+        assertPeriodRefused(sql, refusal(DST_MARGIN_1_HOUR, limitHours, minLimitHours));
     }
 
     private static void createView(String refresh) throws Exception {
@@ -271,9 +333,10 @@ public class MatViewPeriodRefreshLimitTest extends AbstractCairoTest {
         return definition;
     }
 
-    private static String refusal(boolean hasDaylightSavingTime, int limitHours, int minLimitHours) {
+    // dstMargin is the zone's margin as the message states it, null for none
+    private static String refusal(@Nullable String dstMargin, int limitHours, int minLimitHours) {
         return "REFRESH LIMIT must cover PERIOD LENGTH plus DELAY"
-                + (hasDaylightSavingTime ? " plus 1 hour for daylight saving time in the TIME ZONE" : "")
+                + (dstMargin != null ? " plus " + dstMargin + " for daylight saving time in the TIME ZONE" : "")
                 + " for a materialized view that refreshes on a period timer [refreshLimitHours=" + limitHours
                 + ", minRefreshLimitHours=" + minLimitHours + ']';
     }

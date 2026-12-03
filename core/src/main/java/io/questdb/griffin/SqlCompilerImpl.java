@@ -1865,15 +1865,41 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     /**
+     * Returns the largest step back of the clocks, in seconds, among the transitions of the zone in the two years from
+     * {@code nowMicros}: the time by which a period in the zone can last longer in UTC than its {@code LENGTH}. That is
+     * an hour for most zones with daylight saving time, half an hour for Australia/Lord_Howe and two hours for
+     * Antarctica/Troll. A zone without upcoming transitions, such as one that ended daylight saving time decades ago,
+     * a fixed offset or no {@code TIME ZONE} gives 0. A later tzdata release can change the zone's transitions; the
+     * backfill check stays correct for a view whose limit falls short then, as for any view with a shorter limit.
+     */
+    private static long matViewPeriodDstMarginSeconds(@Nullable TimeZoneRules tzRules, long nowMicros) {
+        if (tzRules == null || tzRules.hasFixedOffset()) {
+            return 0;
+        }
+        final long horizonMicros = nowMicros + 2 * Micros.YEAR_MICROS_NONLEAP + Micros.DAY_MICROS;
+        long marginMicros = 0;
+        long transitionMicros = tzRules.getNextDST(nowMicros);
+        // a zone changes its clocks at most a few times a year; the bound guards the loop against odd rules
+        for (int i = 0; i < 16 && transitionMicros < horizonMicros; i++) {
+            final long stepBackMicros = tzRules.getOffset(transitionMicros - 1) - tzRules.getOffset(transitionMicros + 1);
+            marginMicros = Math.max(marginMicros, stepBackMicros);
+            transitionMicros = tzRules.getNextDST(transitionMicros + 1);
+        }
+        return marginMicros / Micros.SECOND_MICROS;
+    }
+
+    /**
      * Refuses a {@code REFRESH LIMIT} shorter than {@code PERIOD LENGTH} plus {@code DELAY} on a materialized view
      * whose period timer refreshes it, that is, any refresh type but {@code MANUAL}. A period completes {@code DELAY}
      * after its end, and the incremental refresh that runs then replaces nothing older than the limit, so a shorter
      * limit leaves the older buckets of the period to the period timer's refresh, which computes the period whole
      * from where the last one ended. Until it runs, backfill into those buckets has to wait, since the period refresh
      * would replace it, and when an incremental refresh wins the race at the period end, it records the period as
-     * refreshed and no refresh ever computes those buckets. A day in a {@code TIME ZONE} with daylight saving time
-     * lasts up to an hour longer in UTC, so such a period needs an hour more. A limit in months always covers a
-     * period, which is at most 24 hours long and has a shorter delay.
+     * refreshed and no refresh ever computes those buckets. A period in a {@code TIME ZONE} lasts longer in UTC when
+     * the clocks go back within it, so the limit also covers the largest such step of the zone's transitions in the
+     * next two years, see {@link #matViewPeriodDstMarginSeconds}: an hour for most zones with daylight saving time,
+     * none for a zone without upcoming transitions. A limit in months always covers a period, which is at most 24
+     * hours long and has a shorter delay.
      * <p>
      * The statement checks the definition that the view's WAL applied last: two statements that change the limit
      * and the period, run before the first applies, can still set a shorter limit. The WAL apply, which compiles the
@@ -1881,10 +1907,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * would suspend the view's WAL. The backfill check stays correct for such a view, as for one that an older version
      * set up: it refuses backfill into a period that no refresh computed.
      *
-     * @param position the position of the offending clause in the statement
+     * @param nowMicros the current time, from which the zone's upcoming transitions count
+     * @param position  the position of the offending clause in the statement
      */
     private static void validateMatViewRefreshLimitCoversPeriod(
             SqlExecutionContext executionContext,
+            long nowMicros,
             int refreshLimitHoursOrMonths,
             int refreshType,
             int periodLength,
@@ -1902,14 +1930,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         ) {
             return;
         }
-        final boolean hasDaylightSavingTime = periodTzRules != null && !periodTzRules.hasFixedOffset();
+        final long dstMarginSeconds = matViewPeriodDstMarginSeconds(periodTzRules, nowMicros);
         final long minLimitSeconds = (long) CreateMatViewOperation.matViewPeriodLengthSeconds(periodLength, periodLengthUnit, position)
                 + (periodDelay > 0 ? CreateMatViewOperation.matViewPeriodDelaySeconds(periodDelay, periodDelayUnit, position) : 0)
-                + (hasDaylightSavingTime ? Micros.HOUR_SECONDS : 0);
+                + dstMarginSeconds;
         if ((long) refreshLimitHoursOrMonths * Micros.HOUR_SECONDS < minLimitSeconds) {
             final SqlException e = SqlException.$(position, "REFRESH LIMIT must cover PERIOD LENGTH plus DELAY");
-            if (hasDaylightSavingTime) {
-                e.put(" plus 1 hour for daylight saving time in the TIME ZONE");
+            if (dstMarginSeconds > 0) {
+                e.put(" plus ");
+                if (dstMarginSeconds % Micros.HOUR_SECONDS == 0) {
+                    final long hours = dstMarginSeconds / Micros.HOUR_SECONDS;
+                    e.put(hours).put(hours == 1 ? " hour" : " hours");
+                } else {
+                    // the zones that step back by part of an hour do so by 30 minutes
+                    e.put((dstMarginSeconds + Micros.MINUTE_SECONDS - 1) / Micros.MINUTE_SECONDS).put(" minutes");
+                }
+                e.put(" for daylight saving time in the TIME ZONE");
             }
             throw e.put(" for a materialized view that refreshes on a period timer [refreshLimitHours=").put(refreshLimitHoursOrMonths)
                     .put(", minRefreshLimitHours=").put((minLimitSeconds + Micros.HOUR_SECONDS - 1) / Micros.HOUR_SECONDS)
@@ -3956,6 +3992,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final int limitHoursOrMonths = SqlParser.parseTtlHoursOrMonths(lexer);
                         validateMatViewRefreshLimitCoversPeriod(
                                 executionContext,
+                                configuration.getMicrosecondClock().getTicks(),
                                 limitHoursOrMonths,
                                 viewDefinition.getRefreshType(),
                                 viewDefinition.getPeriodLength(),
@@ -4130,6 +4167,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             }
                             validateMatViewRefreshLimitCoversPeriod(
                                     executionContext,
+                                    nowMicros,
                                     viewDefinition.getRefreshLimitHoursOrMonths(),
                                     refreshType,
                                     length,
