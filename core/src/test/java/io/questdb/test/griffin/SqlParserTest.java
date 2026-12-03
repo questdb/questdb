@@ -12421,6 +12421,8 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     {"SELECT * FROM (WITH w AS (SELECT 1 x) ", ";", "'select' or table name expected"},
                     {"SELECT * FROM (SELECT * FROM x LATEST ", ")", "'on' or 'by' expected"},
                     {"SELECT * FROM (SELECT * FROM x LATEST ON ts PARTITION ", ")", "'by' expected"},
+                    {"SELECT * FROM x LATEST ON ts PARTITION", "", "'by' expected"},
+                    {"SELECT * FROM (SELECT * FROM x PIVOT (sum(a) FOR a", "))", "'in' expected"},
                     {"WITH w AS (SELECT 1 x)", "", "'select', 'update' or 'insert' expected"},
                     {"WITH w AS (SELECT 1 x) ", ")", "'select', 'update' or 'insert' expected"},
                     {"WITH w AS (SELECT 1 x) ", "w", "'select', 'update' or 'insert' expected"},
@@ -12448,6 +12450,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
             }
             Assert.assertNull(engine.getTableTokenIfExists("y"));
             assertQuery("SELECT a FROM x").returns("a\n");
+            assertQuery("SELECT * FROM (DECLARE @x := 1 SELECT @x a)").noLeakCheck().expectSize().returns("a\n1\n");
         });
     }
 

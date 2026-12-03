@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.bool.InSymbolCursorFunctionFactory;
@@ -44,6 +45,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.std.CharSequenceHashSet;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
@@ -273,6 +275,43 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullCursorCloneTakesItsDonorsAnswer() throws Exception {
+        // a worker's clone takes whether the sub-query returned a row from the function that read it, and keeps that
+        // answer until the next offer; a function of another kind takes nothing
+        assertMemoryLeak(() -> {
+            final TestCursorFactory donorRhs = new TestCursorFactory(ColumnType.NULL);
+            final TestCursorFactory cloneRhs = new TestCursorFactory(ColumnType.NULL);
+            donorRhs.values.add(null);
+            try (
+                    Function clone = newInFunction(cloneRhs);
+                    Function donor = newInFunction(donorRhs);
+                    Function other = newInFunction(new TestCursorFactory(ColumnType.SYMBOL))
+            ) {
+                donor.init(null, sqlExecutionContext);
+                donor.offerStateTo(other);
+                Assert.assertFalse(Chars.contains(plan(donor), "[state-shared]"));
+                donor.offerStateTo(clone);
+                TestUtils.assertContains(plan(donor), "[state-shared]");
+                clone.init(null, sqlExecutionContext);
+                Assert.assertEquals(0, cloneRhs.openCount);
+                Assert.assertEquals(1, cloneRhs.initCount);
+                Assert.assertTrue(matches(clone, null));
+                Assert.assertFalse(matches(clone, "a"));
+                Assert.assertFalse(Chars.contains(plan(clone), "[state-shared]"));
+                donorRhs.values.clear();
+                donor.init(null, sqlExecutionContext);
+                Assert.assertFalse(Chars.contains(plan(donor), "[state-shared]"));
+                Assert.assertFalse(matches(donor, null));
+                Assert.assertTrue(matches(clone, null));
+                donor.offerStateTo(clone);
+                clone.init(null, sqlExecutionContext);
+                Assert.assertEquals(0, cloneRhs.openCount);
+                Assert.assertFalse(matches(clone, null));
+            }
+        });
+    }
+
+    @Test
     public void testNullCursorFunctionIsAsConstantAsItsArguments() throws Exception {
         // a sub-query of a NULL column matches the NULL value once it returns a row, which the function reads as it
         // initializes; it holds the sub-query, which it closes, and is as constant as both arguments, as the factory
@@ -310,6 +349,8 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                 final Function function = new InSymbolCursorFunctionFactory().newInstance(0, args, new IntList(), configuration, sqlExecutionContext);
                 Assert.assertEquals(value.isConstant(), function.isConstant());
                 Assert.assertEquals(value.isRuntimeConstant(), function.isRuntimeConstant());
+                Assert.assertEquals(value.isNullConstant(), function.getBool(null));
+                function.init(null, sqlExecutionContext);
                 Assert.assertEquals(value.isNullConstant(), function.getBool(null));
                 if (value.isNullConstant()) {
                     Assert.assertSame(BooleanConstant.TRUE, function);
@@ -665,6 +706,42 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSubqueryOfNullColumnShowsInThePlan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE no_rows (s SYMBOL)");
+            assertQuery("SELECT * FROM t WHERE sym IN (SELECT NULL FROM no_rows)")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Filter workers: 1
+                              filter: sym in cursor\s
+                                VirtualRecord
+                                  functions: [null]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: no_rows [state-shared]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
+                            """);
+            assertQuery("SELECT ts, sym IN (SELECT NULL FROM no_rows) m FROM t")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            VirtualRecord
+                              functions: [ts,sym in cursor\s
+                                VirtualRecord
+                                  functions: [null]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: no_rows]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
+                            """);
+        });
+    }
+
+    @Test
     public void testSubqueryThatLosesItsRowsHoldsNoNullOnTheNextRun() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, isym SYMBOL INDEX, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
@@ -876,6 +953,12 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
             }
         });
         return new InSymbolCursorFunctionFactory().newInstance(0, args, new IntList(), configuration, sqlExecutionContext);
+    }
+
+    private static CharSequence plan(Function function) {
+        final TextPlanSink sink = new TextPlanSink();
+        sink.val(function);
+        return sink.getSink();
     }
 
     private static CharSequenceHashSet valueSet(Function function) {
