@@ -1386,6 +1386,19 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testFuzzOperatorWalSuspensionDeclinesSeedingRestartAfterRemoval() throws Exception {
+        // Three runs of testFuzzOperatorWalSuspension whose last one removes a base partition while the view seeds,
+        // and then draws a restart of the still seeding view. The generator must decline the restart (see the
+        // restart guard in runOperatorSuspensionFuzz), or the view does not match its oracle.
+        final IntHashSet shapes = runOperatorSuspensionFuzzRuns(
+                TestUtils.generateRandom(LOG, 8208880644355856274L, -4276384366316802244L),
+                3
+        );
+        Assert.assertTrue(shapes.contains(SUSPENSION_SHAPE_REMOVAL_WHILE_SEEDING));
+        Assert.assertTrue(shapes.contains(SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_AFTER_REMOVAL));
+    }
+
+    @Test
     public void testFuzzOperatorWalSuspensionShapes() throws Exception {
         // Pinned seeds whose runs, between them, start or hold an episode in every shape the generator draws: a
         // refusal at a writer acquire, one at a commit, a refused restart rebuild, a refused seed commit, a
