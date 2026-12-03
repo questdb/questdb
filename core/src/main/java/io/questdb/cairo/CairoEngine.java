@@ -2703,6 +2703,9 @@ public class CairoEngine implements Closeable, WriterSource {
         try {
             return getReader(tableToken);
         } catch (CairoException e) {
+            if (!isRepairable(e)) {
+                throw e;
+            }
             // Cannot open reader on existing table is pretty bad.
             // In some messed states, for example after _meta file swap failure Reader cannot be opened
             // but writer can be. Opening writer fixes the table mess.
@@ -2848,10 +2851,7 @@ public class CairoEngine implements Closeable, WriterSource {
             validateDesiredMetadataVersion(tableToken, metadata, desiredVersion);
             return metadata;
         } catch (CairoException e) {
-            // A locked pool reports that another thread, such as a DROP or RENAME inside lockAll(),
-            // holds or takes the table's lock, not damaged files. A repair would take the writer that
-            // the lock holder locks next, and fail its statement.
-            if (tableToken.isWal() || e instanceof EntryLockedException) {
+            if (tableToken.isWal() || !isRepairable(e)) {
                 throw e;
             }
             tryRepairTable(tableToken, e);
@@ -4529,6 +4529,15 @@ public class CairoEngine implements Closeable, WriterSource {
             default:
                 throw SqlException.$(0, "use ddl()");
         }
+    }
+
+    // Tells whether an open of a table failed in a way that opening the table's writer may repair,
+    // such as a crash during a _meta swap. A locked pool means that another thread holds the table,
+    // as DROP, RENAME and the purge of a dropped table do, and a missing table directory means that
+    // a DROP or RENAME moved it away. A repair fixes neither: it would fail and log a critical
+    // error, or take the writer that the lock holder or a later INSERT needs.
+    private static boolean isRepairable(CairoException e) {
+        return !(e instanceof EntryLockedException) && !e.isTableDoesNotExist();
     }
 
     // Tells whether the token's name still maps to the token in the name registry. Throws when the
