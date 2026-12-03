@@ -3991,6 +3991,18 @@ public class CairoEngine implements Closeable, WriterSource {
         return walWriterPool.releaseCrashOrphanedTenants() + viewWalWriterPool.releaseCrashOrphanedTenants();
     }
 
+    /**
+     * Closes the WAL writers, view WAL writers included, that sit idle in their pools, and leaves the writers
+     * in use alone. A pooled WAL writer holds the lock of its WAL until it closes.
+     */
+    public void releaseIdleWalWriters() {
+        try {
+            walWriterPool.releaseIdle();
+        } finally {
+            viewWalWriterPool.releaseIdle();
+        }
+    }
+
     public boolean releaseInactive() {
         boolean useful = writerPool.releaseInactive();
         useful |= readerPool.releaseInactive();

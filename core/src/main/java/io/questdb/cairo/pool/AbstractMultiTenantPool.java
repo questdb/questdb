@@ -289,6 +289,16 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
     }
 
+    /**
+     * Closes every pooled tenant that no thread holds, however recently a thread returned it, and leaves the
+     * tenants in use with their holders. Unlike {@link #releaseAll()}, which shuts the pool down and detaches
+     * the tenants in use, this method suits a live pool.
+     */
+    public void releaseIdle() {
+        // releaseAll() takes its idle path, which skips the tenants in use, for any deadline below Long.MAX_VALUE
+        releaseAll(Long.MAX_VALUE - 1);
+    }
+
     public void unlock(TableToken tableToken) {
         unlock(tableToken, false);
     }
