@@ -185,6 +185,14 @@ public class TxReader implements Closeable, Mutable {
         clear();
     }
 
+    /**
+     * Unmaps and closes {@code _txn} while keeping the snapshot already loaded in memory.
+     */
+    public void closeTxnFile() {
+        requireInitialChecksumVerification();
+        Misc.free(roTxMemBase);
+    }
+
     public void dumpRawTxPartitionInfo(LongList container) {
         container.add(attachedPartitions);
     }
