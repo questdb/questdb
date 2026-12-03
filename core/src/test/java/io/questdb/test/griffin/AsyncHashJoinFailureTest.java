@@ -56,6 +56,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -747,21 +748,32 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 0);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, 256);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO, "0");
-        assertMemoryLimitInEachPhase(true, false);
+        assertMemoryLimitInEachPhase(true, false, null);
+    }
+
+    @Test
+    public void testMemoryLimitInEachPhaseOfAFilteredBuild() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, Long.MAX_VALUE);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO, "0");
+        // d's hot and warm rows, its rows of k1 to k49 and k0 and those of x1 to x20 hold 72 keys, at least
+        // one per 16 of its 1,052 texts, which fill the build map through a bitmap of d's keys once the
+        // probe reads 18 rows, where the 1,052 texts left t's 200 rows to the slots' caches. t holds hot,
+        // warm and k1 to k49 of them, so the map grows from 32 slots to 128 as it fills.
+        assertMemoryLimitInEachPhase(false, true, "w <= 700 OR w > 1_950 AND w <= 2_020");
     }
 
     @Test
     public void testMemoryLimitInEachPhaseOnOwner() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, Long.MAX_VALUE);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO, "0");
-        assertMemoryLimitInEachPhase(false, false);
+        assertMemoryLimitInEachPhase(false, false, null);
     }
 
     @Test
     public void testMemoryLimitInEachPhaseWithSlotCaches() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, Long.MAX_VALUE);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO, "0");
-        assertMemoryLimitInEachPhase(false, true);
+        assertMemoryLimitInEachPhase(false, true, null);
     }
 
     private static void assertCancelled(RecordCursorFactory factory, SqlExecutionCircuitBreaker breaker, String label) throws SqlException {
@@ -975,21 +987,24 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
     }
 
     // Sweeps the per-query memory limit over a LEFT join of t until the join fits, and counts the
-    // phase that each breach landed in. With isSlotCached, t holds 200 rows over a dictionary of about
+    // phase that each breach landed in. With isSparseProbe, t holds 200 rows over a dictionary of about
     // 60,000 texts, and d's 1,052 texts would fill the build map from 263 probe rows, so the slots
-    // translate t's keys through caches of their own, which grow as the owner joins.
-    private void assertMemoryLimitInEachPhase(boolean isInRounds, boolean isSlotCached) throws Exception {
+    // translate t's keys through caches of their own, which grow as the owner joins, unless a filter on
+    // d, null for none, keeps few enough keys to fill the map from t's rows.
+    private void assertMemoryLimitInEachPhase(boolean isInRounds, boolean isSparseProbe, @Nullable String buildFilter) throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+        final boolean isSlotCached = isSparseProbe && buildFilter == null;
         assertMemoryLeak(() -> {
             createLimitTables();
-            if (isSlotCached) {
+            if (isSparseProbe) {
                 createSparseLimitTable();
             }
             sqlExecutionContext.changePageFrameSizes(64, 64);
             // A translated SYMBOL key, a residual that makes the operator walk every pair on the
             // workers, and a payload of fixed-size columns, which the build copies.
-            final String sql = "SELECT t.v, t.s, d.w, d.k FROM t LEFT JOIN d ON t.s = d.s AND d.w > t.v - 1_000_000";
+            final String buildInput = buildFilter == null ? "d" : "(SELECT * FROM d WHERE " + buildFilter + ") d";
+            final String sql = "SELECT t.v, t.s, d.w, d.k FROM t LEFT JOIN " + buildInput + " ON t.s = d.s AND d.w > t.v - 1_000_000";
             final String expected = ordinary(sql, sqlExecutionContext);
             try (RecordCursorFactory factory = select(sql)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
@@ -1023,6 +1038,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                         Assert.assertEquals(isInRounds, stage.isBuiltInRounds());
                         Assert.assertTrue(join.getAtom().getContinuationCount() > 0);
                         Assert.assertEquals(isSlotCached, stage.isSymbolKeySlotCached(0));
+                        Assert.assertEquals(isSlotCached, !stage.isSymbolKeyBuildMapped(0));
                         break;
                     } catch (CairoException e) {
                         Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
@@ -1068,7 +1084,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                 Assert.assertEquals(expected, result(factory, sqlExecutionContext));
             }
             // The table still works on its own: createSparseLimitTable() added 1,000 rows to the 2,000.
-            assertQuery("SELECT count() FROM d").noLeakCheck().noRandomAccess().expectSize().returns(isSlotCached ? "count\n3000\n" : "count\n2000\n");
+            assertQuery("SELECT count() FROM d").noLeakCheck().noRandomAccess().expectSize().returns(isSparseProbe ? "count\n3000\n" : "count\n2000\n");
         });
     }
 

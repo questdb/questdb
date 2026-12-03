@@ -70,6 +70,8 @@ public class HashJoinSymbolKeySqllogicTest extends AbstractSqllogicTestRunner {
                     "SELECT e.v, e.sym, d.w FROM ev e JOIN dm d ON e.sym = d.sym ORDER BY e.v",
                     "SELECT e.v, e.sym, d.w FROM ev e LEFT JOIN dm d ON e.sym = d.sym ORDER BY e.v",
                     "SELECT e.v, e.sym, d.w FROM ev e LEFT JOIN dm d ON e.sym = d.sym LIMIT 2",
+                    "SELECT e.v, e.sym, d.w FROM ev e LEFT JOIN (SELECT * FROM dm WHERE w = 30) d ON e.sym = d.sym ORDER BY e.v",
+                    "SELECT e.v, e.sym, d.w FROM ev e JOIN dm d ON e.sym = d.sym WHERE d.w < 25 ORDER BY e.v",
             }) {
                 final String plan = explain(statement, sql);
                 TestUtils.assertContains(plan, "Async Hash Join workers: ");

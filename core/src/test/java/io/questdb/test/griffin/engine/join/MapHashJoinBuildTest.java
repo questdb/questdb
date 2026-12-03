@@ -44,6 +44,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.engine.join.FrozenHashJoinBuild;
 import io.questdb.griffin.engine.join.IntHashJoinBuild;
 import io.questdb.griffin.engine.join.MapHashJoinBuild;
+import io.questdb.griffin.engine.join.SymbolKeyTranslator;
 import io.questdb.griffin.engine.table.HashJoinBuildFrames;
 import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
@@ -63,8 +64,10 @@ import org.junit.Test;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -647,6 +650,83 @@ public class MapHashJoinBuildTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeyColumnCursorYieldsTheColumnOfEachKey() throws Exception {
+        assertMemoryLeak(() -> {
+            // Six daily partitions of 100 rows in frames of 20 rows, whose SYMBOL s repeats with INT i and with
+            // VARCHAR vc, NULL in each column included. The cursor over s yields s's key once per distinct
+            // staged key of the frozen build, a fixed-size and a var-size one, with s first or last, from
+            // the serial build's map and from a parallel build's maps, one per partition, and from a build
+            // that drops some rows. The model is the distinct staged keys of the rows the build keeps.
+            execute("CREATE TABLE t (s SYMBOL, i INT, vc VARCHAR, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t
+                    SELECT CASE WHEN x % 13 = 0 THEN NULL ELSE 's' || (x % 7) END,
+                           CASE WHEN x % 11 = 0 THEN NULL ELSE (x % 3)::INT END,
+                           CASE WHEN x % 17 = 0 THEN NULL ELSE 'k' || (x % 4) END,
+                           x, timestamp_sequence('2020-01-01', 864_000_000L)
+                    FROM long_sequence(600)
+                    """);
+            sqlExecutionContext.changePageFrameSizes(20, 20);
+            // The key columns of each layout, by the table's column index, and the position of s among them.
+            final int[][] keyColumns = {{0, 1}, {1, 0}, {0, 2}, {2, 0}};
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE)) {
+                for (int[] columns : keyColumns) {
+                    final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+                    final ListColumnFilter keyFilter = new ListColumnFilter();
+                    int symbolPosition = -1;
+                    for (int p = 0; p < columns.length; p++) {
+                        keyTypes.add(columns[p] == 0 ? ColumnType.SYMBOL : columns[p] == 1 ? ColumnType.INT : ColumnType.VARCHAR);
+                        keyFilter.add(columns[p] + 1);
+                        if (columns[p] == 0) {
+                            symbolPosition = p;
+                        }
+                    }
+                    try (RecordCursorFactory factory = select("t");
+                         HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(3), factory.getMetadata());
+                         MapHashJoinBuild build = new MapHashJoinBuild(configuration, keyTypes, true, 4, 1024, 16)) {
+                        final SymbolKeyTranslator.BuildKeyCursor cursor = build.newKeyColumnCursor(symbolPosition);
+                        final RecordSink buildSink = RecordSinkFactory.getInstance(configuration, new BytecodeAssembler(), factory.getMetadata(), keyFilter, null);
+                        frames.open(factory, ORDER_ASC, sqlExecutionContext);
+                        frames.loadFrames();
+                        for (LongPredicate keepValue : new LongPredicate[]{null, v -> v % 3 != 1}) {
+                            final List<Integer> expected = distinctKeySymbols(columns, keepValue);
+                            final LongPredicate keep = keepValue != null ? FrameBuilds.keepByValue(configuration, frames, 3, keepValue) : null;
+                            for (boolean isPartitioned : new boolean[]{false, true}) {
+                                final String label = "columns " + columns[0] + "," + columns[1] + ", filtered " + (keepValue != null)
+                                        + ", partitioned " + isPartitioned;
+                                final FrozenHashJoinBuild.RecordKeyed frozen = isPartitioned
+                                        ? FrameBuilds.buildMapPartitioned(configuration, build, frames, buildSink, 64, -1, keep, tracker, NOOP)
+                                        : FrameBuilds.buildMapSerial(configuration, build, frames, buildSink, keep, ORDER_ASC, tracker, NOOP);
+                                Assert.assertEquals(label, isPartitioned, build.getPartitionCount() > 1);
+                                Assert.assertEquals(label, expected.size(), frozen.getKeyCount());
+                                Assert.assertEquals(label, expected.size(), cursor.getKeyCount());
+                                // Two walks yield the same keys.
+                                for (int walk = 0; walk < 2; walk++) {
+                                    final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(NOOP);
+                                    final List<Integer> yielded = new ArrayList<>();
+                                    cursor.toTop(counting);
+                                    while (cursor.hasNext()) {
+                                        yielded.add(cursor.next());
+                                    }
+                                    Assert.assertFalse(label, cursor.hasNext());
+                                    yielded.sort(null);
+                                    Assert.assertEquals(label, expected, yielded);
+                                    // A check before the first key, as fewer keys than a build check's rows follow.
+                                    Assert.assertEquals(label, 1, counting.getCheckCount());
+                                }
+                                build.close();
+                                Assert.assertEquals(label, 0, tracker.getUsed());
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
     public void testMapChoiceFollowsTheKey() throws Exception {
         assertMemoryLeak(() -> {
             // Unordered8Map admits exactly these three, and compares the full type int, so a
@@ -926,6 +1006,39 @@ public class MapHashJoinBuildTest extends AbstractCairoTest {
             sink.append(probe.getRecord().getInt(0));
         }
         return sink.toString();
+    }
+
+    // The key of s, the table's SYMBOL column 0, in each distinct staged key of the given key columns over
+    // t's rows whose v the predicate keeps, every row for null; in ascending order.
+    private static List<Integer> distinctKeySymbols(int[] columns, LongPredicate keepValue) throws Exception {
+        final Set<String> stagedKeys = new HashSet<>();
+        final List<Integer> symbols = new ArrayList<>();
+        try (RecordCursorFactory factory = select("t");
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                if (keepValue != null && !keepValue.test(record.getLong(3))) {
+                    continue;
+                }
+                final StringBuilder stagedKey = new StringBuilder();
+                for (int column : columns) {
+                    switch (column) {
+                        case 0 -> stagedKey.append(record.getInt(0));
+                        case 1 -> stagedKey.append(record.getInt(1));
+                        default -> {
+                            final Utf8Sequence value = record.getVarcharA(2);
+                            stagedKey.append(value == null ? "<null>" : "'" + value + "'");
+                        }
+                    }
+                    stagedKey.append('|');
+                }
+                if (stagedKeys.add(stagedKey.toString())) {
+                    symbols.add(record.getInt(0));
+                }
+            }
+        }
+        symbols.sort(null);
+        return symbols;
     }
 
     private static IntList indexes(int... columns) {

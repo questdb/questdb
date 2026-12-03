@@ -142,6 +142,29 @@ public class PGAsyncHashJoinTest extends BasePGTest {
     }
 
     @Test
+    public void testNamedStatementOverAJoinedTableOfManyTextsUnderABoundFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            // fs.sym holds 300,000 texts, and dt's 100,000 are more than an eighth of them, so a build of
+            // every dt row translates the key through each worker's own caches, or through one shared
+            // cache once the join reads a row per text, while a bound filter that keeps 100 of dt's rows
+            // fills the map of their texts. One statement keeps 100 rows, then every row, then 100 again,
+            // and the client fetches 100 rows at a time, so each execution reads past its first rows.
+            execute("CREATE TABLE fs (sym SYMBOL CAPACITY 524288, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO fs SELECT 'k' || x, x, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(300_000)");
+            execute("CREATE TABLE dt AS (SELECT ('k' || x)::SYMBOL sym, x w FROM long_sequence(100_000))");
+            final String sql = "SELECT fs.ts, fs.sym, dt.w FROM fs JOIN dt ON fs.sym = dt.sym WHERE dt.w <= ?";
+            final long[] bounds = {100, 1_000_000, 100};
+            final StringSink expected = new StringSink();
+            final StringSink actual = new StringSink();
+            withServer(false, WorkerPoolMode.LEGACY, port -> readBoundInChunks(port, sql, bounds, expected, false));
+            withServer(true, WorkerPoolMode.LEGACY, port -> readBoundInChunks(port, sql, bounds, actual, true));
+            // Each pass over the bounds returns 100, 100,000 and 100 rows, twice per transfer format.
+            Assert.assertTrue(countLines(expected) > 2 * 2 * (100 + 100_000 + 100));
+            TestUtils.assertEquals(expected, actual);
+        });
+    }
+
+    @Test
     public void testNamedStatementsWithBindVariablesInOnAndWhere() throws Exception {
         assertNamedStatements(null);
     }
@@ -351,6 +374,43 @@ public class PGAsyncHashJoinTest extends BasePGTest {
                             plan.append(resultSet.getString(1)).append('\n');
                         }
                         Assert.assertEquals(plan.toString(), isParallel, plan.indexOf("Hash Join workers:") > -1);
+                    }
+                }
+                connection.commit();
+            }
+        }
+    }
+
+    // Executes the query's named statement with each bound value, twice over, in binary and text
+    // transfer, fetching 100 rows per Execute, and appends the rows to the sink.
+    private void readBoundInChunks(int port, String sql, long[] values, StringSink sink, boolean isParallel) throws Exception {
+        final StringSink rows = new StringSink();
+        for (boolean isBinary : new boolean[]{true, false}) {
+            try (Connection connection = getConnection(Mode.EXTENDED, port, isBinary, 1)) {
+                // pgjdbc fetches in chunks only outside autocommit.
+                connection.setAutoCommit(false);
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setFetchSize(100);
+                    for (int pass = 0; pass < 2; pass++) {
+                        for (long value : values) {
+                            statement.setLong(1, value);
+                            try (ResultSet resultSet = statement.executeQuery()) {
+                                rows.clear();
+                                printToSink(rows, resultSet, null);
+                            }
+                            sink.put(value).put('\n').put(rows);
+                        }
+                    }
+                }
+                try (PreparedStatement explain = connection.prepareStatement("EXPLAIN " + sql)) {
+                    explain.setLong(1, values[0]);
+                    try (ResultSet resultSet = explain.executeQuery()) {
+                        final StringBuilder plan = new StringBuilder();
+                        while (resultSet.next()) {
+                            plan.append(resultSet.getString(1)).append('\n');
+                        }
+                        Assert.assertEquals(plan.toString(), isParallel, plan.indexOf("Hash Join workers:") > -1);
+                        Assert.assertTrue(plan.toString(), plan.indexOf("symbolKeyJoin: true") > -1);
                     }
                 }
                 connection.commit();

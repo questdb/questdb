@@ -47,14 +47,15 @@ import org.jetbrains.annotations.TestOnly;
  * the translation opens filled from the build side instead: each build key looks its text up in
  * the probe dictionary once, the direction in which the serial join's SymbolTranslatingRecord
  * translates; see
- * {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, int, MemoryTracker, SqlExecutionCircuitBreaker)}.
+ * {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, BuildKeyCursor, int, MemoryTracker, SqlExecutionCircuitBreaker)}.
  * <p>
  * Every worker shares one translation, because an entry is a function of the two dictionaries
- * alone. The parallel hash join fills it from the build into a hash map, the build map, which
- * holds the build key of each probe key whose text the build dictionary holds, so it grows with
- * the build dictionary, not the probe one. Otherwise the translation is a cache, a dense, tracked
- * native array indexed by probe symbol key and sized by the probe dictionary: filled from the
- * build for the fused GROUP BY, or opened unresolved for either operator, in which case two
+ * and the frozen build alone. The parallel hash join fills it from the keys that its build holds
+ * into a hash map, the build map, which holds the build key of each probe key whose text a build
+ * row holds, so it grows with the build's keys, not the probe dictionary. Otherwise the
+ * translation is a cache, a dense, tracked native array indexed by probe symbol key and sized by
+ * the probe dictionary: filled from the build for the fused GROUP BY, or opened unresolved for
+ * either operator, in which case two
  * workers that fill the same entry write the same value, so the race is benign and no
  * synchronization is needed. The build map and a cache filled from the build hold no unresolved
  * entry, so the workers only read them. The owner opens either through {@link #of} before it
@@ -63,10 +64,10 @@ import org.jetbrains.annotations.TestOnly;
  * releases them and leaves the instance reusable.
  * <p>
  * Opening the shared translation costs work and memory, whatever the probe reads, so it opens only
- * for a probe that reads enough rows: for the parallel hash join, at least one row per four build
- * keys when it would fill the build map, and one row per probe key when it would open the cache
- * unresolved; for the fused GROUP BY, at least one row per 256 probe keys; see
- * {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, int, MemoryTracker, SqlExecutionCircuitBreaker)}.
+ * for a probe that reads enough rows: for the parallel hash join, at least one row per four keys
+ * of the build when it would fill the build map, and one row per probe key when it would open the
+ * cache unresolved; for the fused GROUP BY, at least one row per 256 probe keys; see
+ * {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, BuildKeyCursor, int, MemoryTracker, SqlExecutionCircuitBreaker)}.
  * For a probe of fewer rows, the translator allocates nothing, and each {@link View} translates
  * through a lazy cache of its own instead, as the ordinary join's SymbolTranslatingRecord does:
  * it opens on the view's first miss, keeps each probe key it resolves, and stops allocating once
@@ -110,6 +111,13 @@ public final class SymbolKeyTranslator implements QuietCloseable {
     // every probe key would. A smaller probe dictionary resolves its keys through a cache that it
     // sizes, which costs little.
     private static final int FILL_FROM_BUILD_MIN_PROBE_RATIO = 8;
+    // The parallel hash join's build map fills in the build dictionary's key order when the build holds at
+    // least one key per this many texts of its dictionary, and in the order that the build yields its keys
+    // otherwise. Over real symbol maps of 500,000 build texts, a lookup took 71 to 128 ns in the dictionary's
+    // order and 463 to 514 ns in a hash table's order while the build held a key per one to four texts, and
+    // the order made no consistent difference from a key per 16 texts on. The dictionary's order takes a
+    // bitmap of its keys, a bit per text, at most two bytes per build key.
+    private static final int FILL_IN_KEY_ORDER_MAX_TEXTS_PER_BUILD_KEY = 16;
     // The parallel hash join's build map opens only for a probe that reads at least one row per this
     // many build keys. The fill looks each build text up in the probe dictionary on the owner, as the
     // serial plan's build does, which took about 50 ns a text in a dictionary of 10M texts, while the
@@ -142,6 +150,10 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             MemoryTag.NATIVE_JOIN_MAP,
             false
     );
+    // The parallel hash join's keys of the frozen build, which a translation that left the views to
+    // their own caches keeps with its dictionaries for widen(); null otherwise.
+    @Nullable
+    private BuildKeyCursor buildKeyCursor;
     // The dictionaries of a translation that left the views to their own caches, which widen() opens
     // the shared translation over; null otherwise.
     @Nullable
@@ -205,6 +217,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         memoryTracker = null;
         probeKeyTable = null;
         buildKeyTable = null;
+        buildKeyCursor = null;
         isProbeDictionaryEligible = false;
         isParallelHashJoin = false;
     }
@@ -220,7 +233,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
 
     /**
      * True when the open translation is the build map, which the parallel hash join fills from the
-     * build dictionary; false for a cache, and once it is closed.
+     * keys of its frozen build; false for a cache, and once it is closed.
      */
     @TestOnly
     public boolean isBuildMapped() {
@@ -275,19 +288,21 @@ public final class SymbolKeyTranslator implements QuietCloseable {
      * <p>
      * The translation fills from the build when the caller found the probe dictionary eligible,
      * see {@link #isEligibleProbeDictionary(SymbolTable)}, and the probe dictionary holds at least
-     * eight times as many keys as the build dictionary: each build key looks its text up in the
-     * probe dictionary and records itself under the probe key it finds. An eligible probe
+     * eight times as many keys as the build fills from: each of those build keys looks its text up
+     * in the probe dictionary and records itself under the probe key it finds. An eligible probe
      * dictionary holds each text once, and keyOf() and valueOf() match texts exactly, so each
      * probe key then translates to the build key that resolving it lazily would have returned,
      * and VALUE_NOT_FOUND when no build text is its text. The parallel hash join fills the build
-     * map, whatever the build dictionary's size, and the fused GROUP BY fills its cache, only from
-     * a build dictionary of at most 32,768 keys, after it set every entry to VALUE_NOT_FOUND.
-     * Otherwise the cache opens unresolved, as {@link #of(int, MemoryTracker, SqlExecutionCircuitBreaker)}
-     * opens it.
+     * map from the keys that its frozen build holds, which the cursor yields, at most as many as
+     * the build dictionary's, whatever their count: a probe key whose text no build row holds reads
+     * VALUE_NOT_FOUND, under which the build holds no row either. The fused GROUP BY fills its cache
+     * from every key of a build dictionary of at most 32,768 keys, after it set every entry to
+     * VALUE_NOT_FOUND. Otherwise the cache opens unresolved, as
+     * {@link #of(int, MemoryTracker, SqlExecutionCircuitBreaker)} opens it.
      * <p>
      * It opens only for a probe that reads enough rows. For the parallel hash join that is at
-     * least one row per four build keys when it would fill the build map, as filling it costs
-     * about what the views' lookups of that many rows of distinct keys cost, and the serial plan
+     * least one row per four keys that it fills from when it would fill the build map, as filling
+     * it costs about what the views' lookups of that many rows of distinct keys cost, and the serial plan
      * pays the fill too, and one row per probe key when it would open the cache unresolved. For
      * the fused GROUP BY, which opened its cache for any probe before the views' caches existed,
      * it is one row per 256 probe keys. A probe of fewer rows leaves the translation to the views'
@@ -299,6 +314,9 @@ public final class SymbolKeyTranslator implements QuietCloseable {
      * @param isParallelHashJoin true for the parallel hash join, whose serial plan translates each
      *                           build key once, false for the fused GROUP BY, which opened the shared
      *                           cache for any probe before the views' caches existed
+     * @param buildKeyCursor     the keys of the parallel hash join's frozen build, which the
+     *                           translator keeps for {@link #widen(long, SqlExecutionCircuitBreaker)};
+     *                           null for the fused GROUP BY
      * @param slotCacheCapacity  the entries past which a view's own cache stops allocating
      */
     public void of(
@@ -307,18 +325,25 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             boolean isProbeDictionaryEligible,
             long probeRowCount,
             boolean isParallelHashJoin,
+            @Nullable BuildKeyCursor buildKeyCursor,
             int slotCacheCapacity,
             @Nullable MemoryTracker memoryTracker,
             SqlExecutionCircuitBreaker circuitBreaker
     ) {
+        assert isParallelHashJoin == (buildKeyCursor != null);
         final int probeKeyCount = probeKeyTable.getSymbolCount();
         final int buildKeyCount = buildKeyTable.getSymbolCount();
-        final boolean isFilled = isProbeDictionaryEligible && isFillableFromBuild(probeKeyCount, buildKeyCount, isParallelHashJoin);
+        // The build map takes the texts of the keys that the build holds, at most those of its
+        // dictionary; the fused GROUP BY's cache takes every text of the dictionary.
+        final int fillKeyCount = buildKeyCursor != null
+                ? (int) Math.min(buildKeyCursor.getKeyCount(), buildKeyCount)
+                : buildKeyCount;
+        final boolean isFilled = isProbeDictionaryEligible && isFillableFromBuild(probeKeyCount, fillKeyCount, isParallelHashJoin);
         final boolean isInProbeReach;
         if (!isParallelHashJoin) {
             isInProbeReach = isSharedCacheInProbeReach(probeKeyCount, probeRowCount, SHARED_CACHE_MAX_KEYS_PER_PROBE_ROW);
         } else if (isFilled) {
-            isInProbeReach = isSharedCacheInProbeReach(buildKeyCount, probeRowCount, JOIN_BUILD_MAP_MAX_BUILD_KEYS_PER_PROBE_ROW);
+            isInProbeReach = isSharedCacheInProbeReach(fillKeyCount, probeRowCount, JOIN_BUILD_MAP_MAX_BUILD_KEYS_PER_PROBE_ROW);
         } else {
             isInProbeReach = isSharedCacheInProbeReach(probeKeyCount, probeRowCount, JOIN_UNRESOLVED_CACHE_MAX_KEYS_PER_PROBE_ROW);
         }
@@ -328,6 +353,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             this.slotCacheCapacity = slotCacheCapacity;
             this.probeKeyTable = probeKeyTable;
             this.buildKeyTable = buildKeyTable;
+            this.buildKeyCursor = buildKeyCursor;
             this.isProbeDictionaryEligible = isProbeDictionaryEligible;
             this.isParallelHashJoin = isParallelHashJoin;
             isSlotCached = true;
@@ -341,7 +367,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         this.memoryTracker = memoryTracker;
         try {
             if (isParallelHashJoin) {
-                fillBuildMap(probeKeyTable, buildKeyTable, probeKeyCount, buildKeyCount, circuitBreaker);
+                fillBuildMap(probeKeyTable, buildKeyTable, probeKeyCount, buildKeyCount, buildKeyCursor, circuitBreaker);
             } else {
                 fillCache(probeKeyTable, buildKeyTable, probeKeyCount, buildKeyCount, circuitBreaker);
             }
@@ -355,7 +381,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
     /**
      * Reopens a translation that left the views to their own caches for a probe of more rows,
      * {@code probeRowCount}, over the same dictionaries, by the rule of
-     * {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, int, MemoryTracker, SqlExecutionCircuitBreaker)}:
+     * {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, BuildKeyCursor, int, MemoryTracker, SqlExecutionCircuitBreaker)}:
      * the shared translation opens, the build map, or the cache, filled from the build or
      * unresolved, once the rows reach it, and the translation stays as it is otherwise. Returns
      * true when the shared translation opened, after which the caller points every view at it, see
@@ -376,6 +402,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
                 isProbeDictionaryEligible,
                 probeRowCount,
                 isParallelHashJoin,
+                buildKeyCursor,
                 slotCacheCapacity,
                 memoryTracker,
                 circuitBreaker
@@ -383,9 +410,9 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         return !isSlotCached;
     }
 
-    // The parallel hash join's build map has no cap on the build keys, as it opens only for a probe
-    // of one row per four build keys; the fused GROUP BY's cache, which opens for a probe of one row
-    // per 256 probe keys, fills only from 32,768 build keys or fewer.
+    // The parallel hash join's build map has no cap on the keys it fills from, as it opens only for a
+    // probe of one row per four of them; the fused GROUP BY's cache, which opens for a probe of one
+    // row per 256 probe keys, fills only from 32,768 build keys or fewer.
     private static boolean isFillableFromBuild(int probeKeyCount, int buildKeyCount, boolean isParallelHashJoin) {
         return (isParallelHashJoin || buildKeyCount <= FILL_FROM_BUILD_MAX_KEY_COUNT)
                 && (long) buildKeyCount * FILL_FROM_BUILD_MIN_PROBE_RATIO <= probeKeyCount;
@@ -397,38 +424,108 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         return probeRowCount >= ((long) keyCount + maxKeysPerProbeRow - 1) / maxKeysPerProbeRow;
     }
 
-    // Fills the build map: each build key looks its text up in the probe dictionary and records
-    // itself under the probe key it finds, below probeKeyCount. The map grows with the build
-    // texts that the probe dictionary holds, a probe key that it lacks reads VALUE_NOT_FOUND, and
-    // one past probeKeyCount, which a concurrent writer added, resolves through the dictionaries.
+    // Fills the build map from the keys that the build holds: each looks its text up in the probe
+    // dictionary and records itself under the probe key it finds, below probeKeyCount. The map grows
+    // with the build's texts that the probe dictionary holds. A probe key that it lacks reads
+    // VALUE_NOT_FOUND, under which the build holds no row, as it holds none under the build key of a
+    // text that no build row holds; one past probeKeyCount, which a concurrent writer added, resolves
+    // through the dictionaries. A build of as many keys as its dictionary has texts holds every text,
+    // as an unfiltered build of a table that holds the texts of its rows alone does, so the fill walks
+    // the dictionary, in its order, and reads no key of the build.
     private void fillBuildMap(
             StaticSymbolTable probeKeyTable,
             StaticSymbolTable buildKeyTable,
             int probeKeyCount,
             int buildKeyCount,
+            BuildKeyCursor buildKeyCursor,
             SqlExecutionCircuitBreaker circuitBreaker
     ) {
         buildMap.setMemoryTracker(memoryTracker);
         buildMap.reopen();
         cacheKeyCount = probeKeyCount;
         isBuildMapped = true;
-        for (int buildKey = 0; buildKey < buildKeyCount; buildKey++) {
-            if ((buildKey & FILL_FROM_BUILD_CHECK_MASK) == 0) {
-                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+        final long buildCursorKeyCount = buildKeyCursor.getKeyCount();
+        if (buildCursorKeyCount >= buildKeyCount) {
+            for (int buildKey = 0; buildKey < buildKeyCount; buildKey++) {
+                if ((buildKey & FILL_FROM_BUILD_CHECK_MASK) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
+                putBuildKey(probeKeyTable, buildKeyTable, probeKeyCount, buildKey);
             }
-            final CharSequence value = buildKeyTable.valueOfOnce(buildKey);
-            // A key without a text is no probe text's build key, so it resolves nothing.
-            if (value == null) {
+        } else if (buildCursorKeyCount * FILL_IN_KEY_ORDER_MAX_TEXTS_PER_BUILD_KEY >= buildKeyCount) {
+            fillBuildMapInKeyOrder(probeKeyTable, buildKeyTable, probeKeyCount, buildKeyCount, buildKeyCursor, circuitBreaker);
+        } else {
+            fillBuildMapInCursorOrder(probeKeyTable, buildKeyTable, probeKeyCount, buildKeyCount, buildKeyCursor, circuitBreaker);
+        }
+    }
+
+    // Fills the build map from a build of fewer keys than one per FILL_IN_KEY_ORDER_MAX_TEXTS_PER_BUILD_KEY
+    // texts of its dictionary: each key that the cursor yields looks its text up, in the cursor's order.
+    private void fillBuildMapInCursorOrder(
+            StaticSymbolTable probeKeyTable,
+            StaticSymbolTable buildKeyTable,
+            int probeKeyCount,
+            int buildKeyCount,
+            BuildKeyCursor buildKeyCursor,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        int lookupCount = 0;
+        buildKeyCursor.toTop(circuitBreaker);
+        while (buildKeyCursor.hasNext()) {
+            final int buildKey = buildKeyCursor.next();
+            // NULL's key, VALUE_IS_NULL, has no text, and the dictionary holds no text past its keys.
+            if (buildKey < 0 || buildKey >= buildKeyCount) {
                 continue;
             }
-            final int probeKey = probeKeyTable.keyOf(value);
-            if (probeKey > -1 && probeKey < probeKeyCount) {
-                final long index = buildMap.keyIndex(probeKey + BUILD_MAP_KEY_SHIFT);
-                // An entry fills once, as a dictionary holds a text once. Should a build dictionary
-                // hold one twice, the entry takes the key that keyOf() picks, as resolving the probe
-                // key lazily does.
-                buildMap.putAt(index, probeKey + BUILD_MAP_KEY_SHIFT, index > -1 ? buildKey : buildKeyTable.keyOf(value));
+            if ((lookupCount++ & FILL_FROM_BUILD_CHECK_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             }
+            putBuildKey(probeKeyTable, buildKeyTable, probeKeyCount, buildKey);
+        }
+    }
+
+    // Fills the build map from a build of at least one key per FILL_IN_KEY_ORDER_MAX_TEXTS_PER_BUILD_KEY
+    // texts of its dictionary, in the dictionary's order: the keys that the cursor yields set their bits
+    // in a bitmap of the dictionary's keys, cleared a MiB at a time, which also drops their repeats, and
+    // each set bit looks its key's text up, in key order.
+    private void fillBuildMapInKeyOrder(
+            StaticSymbolTable probeKeyTable,
+            StaticSymbolTable buildKeyTable,
+            int probeKeyCount,
+            int buildKeyCount,
+            BuildKeyCursor buildKeyCursor,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        final long size = ((buildKeyCount + (long) Long.SIZE - 1) >>> 6) * Long.BYTES;
+        final long bitmapAddress = Unsafe.malloc(size, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
+        try {
+            for (long offset = 0; offset < size; offset += FILL_CHUNK_SIZE) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                Vect.memset(bitmapAddress + offset, Math.min(size - offset, FILL_CHUNK_SIZE), 0);
+            }
+            buildKeyCursor.toTop(circuitBreaker);
+            while (buildKeyCursor.hasNext()) {
+                final int buildKey = buildKeyCursor.next();
+                // NULL's key, VALUE_IS_NULL, has no text, and the dictionary holds no text past its keys.
+                if (buildKey > -1 && buildKey < buildKeyCount) {
+                    final long wordAddress = bitmapAddress + (long) (buildKey >>> 6) * Long.BYTES;
+                    Unsafe.putLong(wordAddress, Unsafe.getLong(wordAddress) | (1L << buildKey));
+                }
+            }
+            int lookupCount = 0;
+            for (long offset = 0; offset < size; offset += Long.BYTES) {
+                long word = Unsafe.getLong(bitmapAddress + offset);
+                while (word != 0) {
+                    final int buildKey = (int) ((offset << 3) + Long.numberOfTrailingZeros(word));
+                    word &= word - 1;
+                    if ((lookupCount++ & FILL_FROM_BUILD_CHECK_MASK) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    putBuildKey(probeKeyTable, buildKeyTable, probeKeyCount, buildKey);
+                }
+            }
+        } finally {
+            Unsafe.free(bitmapAddress, size, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
         }
     }
 
@@ -474,6 +571,24 @@ public final class SymbolKeyTranslator implements QuietCloseable {
                         ? buildKey
                         : buildKeyTable.keyOf(value));
             }
+        }
+    }
+
+    // Records the build key under the probe key of its text in the build map: a key without a text, or
+    // whose text the probe dictionary lacks below probeKeyCount, records nothing.
+    private void putBuildKey(StaticSymbolTable probeKeyTable, StaticSymbolTable buildKeyTable, int probeKeyCount, int buildKey) {
+        final CharSequence value = buildKeyTable.valueOfOnce(buildKey);
+        // A key without a text is no probe text's build key, so it resolves nothing.
+        if (value == null) {
+            return;
+        }
+        final int probeKey = probeKeyTable.keyOf(value);
+        if (probeKey > -1 && probeKey < probeKeyCount) {
+            final long index = buildMap.keyIndex(probeKey + BUILD_MAP_KEY_SHIFT);
+            // An entry fills once, as a dictionary holds a text once, unless the build yields its key
+            // again, as a composite key's column does. Should a build dictionary hold a text twice, the
+            // entry takes the key that keyOf() picks, as resolving the probe key lazily does.
+            buildMap.putAt(index, probeKey + BUILD_MAP_KEY_SHIFT, index > -1 ? buildKey : buildKeyTable.keyOf(value));
         }
     }
 
@@ -591,5 +706,29 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             }
             return buildKeyTable.keyOf(probeKeyTable.valueOf(probeKey));
         }
+    }
+
+    /**
+     * The keys of one SYMBOL key column that the parallel hash join's frozen build holds, in the build
+     * dictionary's key domain, from which the translation fills the build map. The cursor yields the key
+     * of every build row at least once, in any order: a key may come more than once, as the SYMBOL
+     * column of a composite key does, and so may NULL's key, {@link SymbolTable#VALUE_IS_NULL}. It reads
+     * the frozen build of the open execution, on the owner, while no probe task runs.
+     */
+    public interface BuildKeyCursor {
+        /**
+         * The most distinct keys that the cursor yields: the frozen build's key count.
+         */
+        long getKeyCount();
+
+        boolean hasNext();
+
+        int next();
+
+        /**
+         * Rewinds the cursor to the build's first key. The cursor checks the circuit breaker as it
+         * walks the build's storage, so that a walk of storage that holds few keys stays cancellable.
+         */
+        void toTop(SqlExecutionCircuitBreaker circuitBreaker);
     }
 }

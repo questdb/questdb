@@ -554,6 +554,16 @@ public final class IntHashJoinBuild implements Closeable {
     }
 
     /**
+     * A cursor over the distinct keys of the frozen build, each once, for a SYMBOL key's translation;
+     * see {@link SymbolKeyTranslator.BuildKeyCursor}. It reads the frozen build of whichever execution
+     * is open when it rewinds, so the caller keeps one for the build's life. It allocates no native
+     * memory.
+     */
+    public SymbolKeyTranslator.BuildKeyCursor newKeyCursor() {
+        return new KeyCursor();
+    }
+
+    /**
      * Reopens a closed skeleton for a fresh execution. The tracker charges every allocation of the
      * execution, and the breaker cancels the build, on the thread that opens it; a step on the frozen
      * build that may run on another thread, such as
@@ -968,6 +978,62 @@ public final class IntHashJoinBuild implements Closeable {
                 }
                 return head;
             }
+        }
+    }
+
+    // Walks the used slots of each partition's key table, a parallel build's, or the serial build's
+    // one table: a slot holds its key once, and its chain head, which counting the key rows leaves in
+    // place, is non-zero. A table presized by the build's rows may hold few keys in many slots, so
+    // the walk checks the breaker once per MiB of slots, as a rehash does.
+    private final class KeyCursor implements SymbolKeyTranslator.BuildKeyCursor {
+        private SqlExecutionCircuitBreaker circuitBreaker;
+        private int key;
+        private int partition;
+        private int slot;
+        private int slotCount;
+        private long slotsAddress;
+
+        @Override
+        public long getKeyCount() {
+            assert frozen != null;
+            return frozen.getKeyCount();
+        }
+
+        @Override
+        public boolean hasNext() {
+            while (true) {
+                while (slot < slotCount) {
+                    if ((slot & (IntHashJoinKeyTable.KEY_SLOTS_PER_CHECK - 1)) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    final long address = slotsAddress + (long) slot++ * SLOT_SIZE;
+                    if (Unsafe.getInt(address + 4) != 0) {
+                        key = Unsafe.getInt(address);
+                        return true;
+                    }
+                }
+                if (partition + 1 >= partitions.getPartitionCount()) {
+                    return false;
+                }
+                final IntHashJoinKeyTable table = tables.getQuick(++partition);
+                slotsAddress = table.slots.address;
+                slotCount = table.slotCount;
+                slot = 0;
+            }
+        }
+
+        @Override
+        public int next() {
+            return key;
+        }
+
+        @Override
+        public void toTop(SqlExecutionCircuitBreaker circuitBreaker) {
+            assert frozen != null;
+            this.circuitBreaker = circuitBreaker;
+            partition = -1;
+            slot = 0;
+            slotCount = 0;
         }
     }
 

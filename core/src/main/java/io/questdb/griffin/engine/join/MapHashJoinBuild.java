@@ -33,6 +33,7 @@ import io.questdb.cairo.SingleColumnType;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapProbeView;
+import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.map.OrderedMap;
 import io.questdb.cairo.map.Unordered8Map;
@@ -632,6 +633,20 @@ public final class MapHashJoinBuild implements Closeable {
     @TestOnly
     public boolean hasFrameRegions() {
         return partitions.hasFrameRegions();
+    }
+
+    /**
+     * A cursor over the SYMBOL column at this position of the staged key, read off every key of the
+     * frozen build, for that column's translation; see {@link SymbolKeyTranslator.BuildKeyCursor}. A
+     * column's key that several staged keys share comes once per staged key. It reads the frozen build
+     * of whichever execution is open when it rewinds, so the caller keeps one per SYMBOL key column for
+     * the build's life. It allocates no native memory.
+     *
+     * @param keyColumn the position of a SYMBOL column among the staged key's columns
+     */
+    public SymbolKeyTranslator.BuildKeyCursor newKeyColumnCursor(int keyColumn) {
+        assert keyTypes.getColumnType(keyColumn) == ColumnType.SYMBOL;
+        return new KeyColumnCursor(keyColumn);
     }
 
     /**
@@ -1236,6 +1251,61 @@ public final class MapHashJoinBuild implements Closeable {
                 final MapValue value = view.findValue();
                 return value != null ? value.getInt(0) : 0;
             }
+        }
+    }
+
+    // Walks the keys of each partition's map, a parallel build's, or the serial build's one map, through
+    // the map's own cursor, which nothing else of the frozen build reads, and checks the breaker once
+    // per as many keys as the build loops check it per rows.
+    private final class KeyColumnCursor implements SymbolKeyTranslator.BuildKeyCursor {
+        // The column's index in a map record, which lists the value, the chain head, before the key.
+        private final int recordColumn;
+        private SqlExecutionCircuitBreaker circuitBreaker;
+        @Nullable
+        private MapRecordCursor mapCursor;
+        private int partition;
+        private long yieldedCount;
+
+        private KeyColumnCursor(int keyColumn) {
+            this.recordColumn = CHAIN_HEAD_TYPE.getColumnCount() + keyColumn;
+        }
+
+        @Override
+        public long getKeyCount() {
+            assert frozen != null;
+            return frozen.getKeyCount();
+        }
+
+        @Override
+        public boolean hasNext() {
+            while (true) {
+                if (mapCursor != null && mapCursor.hasNext()) {
+                    if ((yieldedCount++ & (ROWS_PER_BREAKER_CHECK - 1)) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    return true;
+                }
+                if (partition + 1 >= partitions.getPartitionCount()) {
+                    mapCursor = null;
+                    return false;
+                }
+                mapCursor = maps.getQuick(++partition).getCursor();
+            }
+        }
+
+        @Override
+        public int next() {
+            assert mapCursor != null;
+            return mapCursor.getRecord().getInt(recordColumn);
+        }
+
+        @Override
+        public void toTop(SqlExecutionCircuitBreaker circuitBreaker) {
+            assert frozen != null;
+            this.circuitBreaker = circuitBreaker;
+            mapCursor = null;
+            partition = -1;
+            yieldedCount = 0;
         }
     }
 

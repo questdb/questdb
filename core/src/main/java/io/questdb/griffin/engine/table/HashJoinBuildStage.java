@@ -26,6 +26,8 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.Function;
@@ -192,6 +194,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     private final LongList roundTaskRowCounts = new LongList();
     private final long rowsPerPartition;
     private final ObjList<Slot> slots = new ObjList<>();
+    // Per SYMBOL key column, a cursor over the keys that the frozen build holds of it, from which a
+    // parallel hash join's translation fills its build map.
+    private final ObjList<SymbolKeyTranslator.BuildKeyCursor> symbolKeyBuildKeyCursors = new ObjList<>();
     // One shared translation cache per SYMBOL key column; empty when the key has none.
     private final ObjList<SymbolKeyTranslator> symbolKeyCaches = new ObjList<>();
     private final IntList symbolKeyBuildColumns = new IntList();
@@ -429,9 +434,20 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         if (isKeyStaged) {
             mapBuild = new MapHashJoinBuild(configuration, keyLayout.getKeyTypes(), hasPayload,
                     configuration.getSqlSmallMapKeyCapacity(), configuration.getSqlSmallMapPageSize(), 64, true);
+            // The staged key lists its columns in key order, as the layout lists the SYMBOL pairs.
+            final ColumnTypes keyTypes = keyLayout.getKeyTypes();
+            for (int c = 0, n = keyTypes.getColumnCount(); c < n; c++) {
+                if (keyTypes.getColumnType(c) == ColumnType.SYMBOL) {
+                    symbolKeyBuildKeyCursors.add(mapBuild.newKeyColumnCursor(c));
+                }
+            }
         } else {
             intBuild = new IntHashJoinBuild(hasPayload, 64, 64, true);
+            if (isSymbolKey) {
+                symbolKeyBuildKeyCursors.add(intBuild.newKeyCursor());
+            }
         }
+        assert symbolKeyBuildKeyCursors.size() == symbolKeyCaches.size();
         final boolean hasSymbolKey = symbolKeyProbeColumns.size() > 0;
         for (int i = -1; i < workerCount + outputSlotCount; i++) {
             // Sinks hold scratch state, so each slot probes and builds through ones of its own,
@@ -939,7 +955,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
 
     /**
      * True when the open cursor's translation of the key-th SYMBOL key pair is the build map, which
-     * a parallel hash join fills from the build dictionary; see {@link SymbolKeyTranslator}. False
+     * a parallel hash join fills from the keys of its frozen build; see {@link SymbolKeyTranslator}. False
      * until the cursor builds, and for a stage without that many SYMBOL key pairs.
      */
     @TestOnly
@@ -1623,10 +1639,11 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      * Opens each SYMBOL key column's translation for a probe of {@code probeRowCount} rows, and
      * gives every slot its own pair of symbol tables over it. A probe that reads enough rows per
      * key of the dictionaries, by the operator's rule, see
-     * {@link SymbolKeyTranslator#of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, int, MemoryTracker, SqlExecutionCircuitBreaker)},
-     * gets a shared translation: filled from the build dictionary when that one is small next to
-     * the probe dictionary, into a map of the build's texts for a parallel hash join and a cache
-     * sized by the probe dictionary for the fused GROUP BY, or else a cache that the slots fill;
+     * {@link SymbolKeyTranslator#of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, SymbolKeyTranslator.BuildKeyCursor, int, MemoryTracker, SqlExecutionCircuitBreaker)},
+     * gets a shared translation: filled from the build when it fills from few keys next to the
+     * probe dictionary, for a parallel hash join from the keys that its frozen build holds, into a
+     * map of their texts, and for the fused GROUP BY from the build dictionary, into a cache sized by
+     * the probe dictionary, or else a cache that the slots fill;
      * any other leaves each slot to translate through a lazy cache of its own, of at most
      * {@code cairo.sql.join.symbol.translation.cache.capacity} entries, which the server may
      * reload, so every execution reads it. Symbol tables are not
@@ -1653,6 +1670,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             // or the in-memory overlay of a live view, which can hold a text under two keys.
             final boolean isProbeDictionaryEligible = SymbolKeyTranslator.isEligibleProbeDictionary(probeSymbols.getSymbolTable(probeColumn));
             cache.of(ownerProbeTable, ownerBuildTable, isProbeDictionaryEligible, probeRowCount, isParallelHashJoin,
+                    isParallelHashJoin ? symbolKeyBuildKeyCursors.getQuick(key) : null,
                     configuration.getSqlJoinSymbolTranslationCacheCapacity(), memoryTracker, circuitBreaker);
             for (int i = 0, n = slots.size(); i < n; i++) {
                 final SymbolTable probeTable = i == 0 ? ownerProbeTable : probeSymbols.newSymbolTable(probeColumn);

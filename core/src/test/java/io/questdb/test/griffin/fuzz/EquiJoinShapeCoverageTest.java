@@ -428,6 +428,57 @@ public class EquiJoinShapeCoverageTest {
     }
 
     @Test
+    public void testJoinedInputOfAPaddedDictionaryTakesItsSelectiveFilter() {
+        // A joined input over a table whose sym dictionary its storage pads is now and then the table
+        // under a filter that keeps two of its sym texts: the first join of either type and a later
+        // join take it, the left input never does, and neither does an input over an unpadded table.
+        // It draws nothing of its own, so a seed draws the same query over either kind of table, but
+        // for those inputs.
+        final FuzzTable plainLeft = table("t0");
+        final FuzzTable plainRight = table("t1");
+        final FuzzTable paddedLeft = paddedTable("t0");
+        final FuzzTable paddedRight = paddedTable("t1");
+        final ObjList<FuzzTable> plainTables = new ObjList<>();
+        plainTables.add(plainLeft);
+        plainTables.add(plainRight);
+        final ObjList<FuzzTable> paddedTables = new ObjList<>();
+        paddedTables.add(paddedLeft);
+        paddedTables.add(paddedRight);
+        final Pattern selective = Pattern.compile("\\(SELECT \\* FROM (\\S+) WHERE sym IN \\('s1', '5'\\)\\) (l|r\\d*) ");
+        final Rnd rnd = new Rnd(0x5eed, 0x5e1e);
+        int innerFirstJoins = 0;
+        int leftFirstJoins = 0;
+        int laterJoins = 0;
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final long s0 = rnd.nextLong();
+            final long s1 = rnd.nextLong();
+            final String plain = EquiJoinClause.generate(new Rnd(s0, s1), plainLeft, plainRight, plainTables, null, false).sql();
+            final String padded = EquiJoinClause.generate(new Rnd(s0, s1), paddedLeft, paddedRight, paddedTables, null, false).sql();
+            Assert.assertFalse(plain, selective.matcher(plain).find());
+            final Matcher matcher = selective.matcher(padded);
+            while (matcher.find()) {
+                final String alias = matcher.group(2);
+                Assert.assertNotEquals(padded, "l", alias);
+                if (alias.equals("r")) {
+                    if (padded.contains(" l LEFT JOIN " + matcher.group())) {
+                        leftFirstJoins++;
+                    } else {
+                        Assert.assertTrue(padded, padded.contains(" l JOIN " + matcher.group()));
+                        innerFirstJoins++;
+                    }
+                } else {
+                    laterJoins++;
+                }
+            }
+            Assert.assertEquals(plain, selective.matcher(padded).replaceAll("$1 $2 "));
+        }
+        final String counts = "INNER first joins " + innerFirstJoins + ", LEFT first joins " + leftFirstJoins + ", later joins " + laterJoins;
+        Assert.assertTrue(counts, innerFirstJoins > 0);
+        Assert.assertTrue(counts, leftFirstJoins > 0);
+        Assert.assertTrue(counts, laterJoins > 0);
+    }
+
+    @Test
     public void testLimitMakesQueryNonDeterministicForMultisetAxes() {
         // A LIMIT without a total order may keep other rows on the storage shadow, which scans an
         // indexed input in another order, so only the parallel join axis compares its rows.
@@ -745,6 +796,13 @@ public class EquiJoinShapeCoverageTest {
         final boolean isLeft = Pattern.compile("\\bl\\.").matcher(condition).find();
         final boolean isRight = Pattern.compile("\\br\\.").matcher(condition).find();
         return isLeft ? (isRight ? 2 : 0) : (isRight ? 1 : 3);
+    }
+
+    // table(), whose storage pads its sym dictionary, as FuzzTableFactory pads a primary's.
+    private static FuzzTable paddedTable(String name) {
+        final FuzzTable plain = table(name);
+        return new FuzzTable(name, plain.getColumns(), "ts", FuzzTableFactory.ParquetMode.NONE, null, null, null,
+                new FuzzStorage(true, true, new ObjList<>(), 0, -1, true));
     }
 
     private static FuzzTable table(String name) {

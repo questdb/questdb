@@ -8,7 +8,8 @@
 # SYMBOL column holds 1,002 texts: the 1,000 of a day that the table drops, whose texts stay in the
 # dictionary, and two of its three rows. A probe of events reads fewer rows than one per 256 texts,
 # the bound of the fused GROUP BY and below the parallel hash join's, so each worker translates the
-# SYMBOL key through a cache of its own rather than through one that the dictionary sizes. The padding of the dictionary is QuestDB-specific. The queries above the
+# SYMBOL key through a cache of its own rather than through one that the dictionary sizes. Filters on
+# dims keep some of its rows, whose texts alone the parallel hash join looks up. The padding of the dictionary is QuestDB-specific. The queries above the
 # "QuestDB-specific" line follow DuckDB and PostgreSQL semantics, which join equal texts, and return
 # their expected rows; the SYMBOL columns are VARCHAR columns there. Below that line, QuestDB
 # deliberately differs:
@@ -69,6 +70,37 @@ SELECT d.w, count(*) FROM events e JOIN dims d ON e.sym = d.sym WHERE e.sym IS N
 ----
 20 1
 
+# A filter on the joined table keeps 'b' alone, whose text the joins look up.
+query ITI nosort
+SELECT e.v, e.sym, d.w FROM events e JOIN dims d ON e.sym = d.sym WHERE e.sym IS NOT NULL AND d.w < 25 ORDER BY e.v
+----
+2 b 20
+
+# A filtered joined sub-query keeps 'c' alone: LEFT keeps every events row, and 'b' finds no row.
+query ITI nosort
+SELECT e.v, e.sym, d.w FROM events e LEFT JOIN (SELECT * FROM dims WHERE w = 30) d ON e.sym = d.sym WHERE e.sym IS NOT NULL ORDER BY e.v
+----
+1 a NULL
+2 b NULL
+
+# An ON condition that restricts the joined table.
+query ITI nosort
+SELECT e.v, e.sym, d.w FROM events e LEFT JOIN dims d ON e.sym = d.sym AND d.w < 25 WHERE e.sym IS NOT NULL ORDER BY e.v
+----
+1 a NULL
+2 b 20
+
+# A filter that keeps no joined row: INNER returns none, and LEFT keeps every events row.
+query ITI nosort
+SELECT e.v, e.sym, d.w FROM events e JOIN (SELECT * FROM dims WHERE w < 0) d ON e.sym = d.sym ORDER BY e.v
+----
+
+query ITI nosort
+SELECT e.v, e.sym, d.w FROM events e LEFT JOIN (SELECT * FROM dims WHERE w < 0) d ON e.sym = d.sym WHERE e.sym IS NOT NULL ORDER BY e.v
+----
+1 a NULL
+2 b NULL
+
 # QuestDB-specific
 # ---------------------------------------------------------------------------------------------
 
@@ -98,3 +130,16 @@ SELECT d.w, count(*) FROM events e JOIN dims d ON e.sym = d.sym GROUP BY d.w ORD
 ----
 20 1
 40 1
+
+# A filter on the joined table that keeps its NULL row: events' NULL row meets it.
+query ITI nosort
+SELECT e.v, e.sym, d.w FROM events e JOIN (SELECT * FROM dims WHERE w > 35) d ON e.sym = d.sym ORDER BY e.v
+----
+3 NULL 40
+
+query ITI nosort
+SELECT e.v, e.sym, d.w FROM events e LEFT JOIN (SELECT * FROM dims WHERE w > 35) d ON e.sym = d.sym ORDER BY e.v
+----
+1 a NULL
+2 b NULL
+3 NULL 40

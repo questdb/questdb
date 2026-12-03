@@ -187,7 +187,15 @@ import java.util.concurrent.locks.LockSupport;
  *       dictionary's order, as a day's rows of devices that reported before do;
  *       {@code SYMBOL_10M_SHUFFLED_PREFIX_D2M} joins them with a dimension of 2,000,000 of the texts,
  *       more than an eighth of the column's, which the join translates through each worker's own
- *       cache below 10,000,000 rows.
+ *       cache below 10,000,000 rows. {@code SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_100},
+ *       {@code _WHERE_SIXTEENTH} and {@code _WHERE_HALF} join them with that dimension under a filter
+ *       on it that keeps 100 of its rows, 125,000 and 1,000,000: the join fills the map of the texts
+ *       that the kept rows hold, from a row per four of them, the first in the order the build holds
+ *       them, the others in the dictionary's. {@code SYMBOL_10M_SHUFFLED_PREFIX_D50K_DEAD_10} joins
+ *       them with {@code d50k_dead}, {@code d50k}'s rows under a dictionary that also holds 10 texts
+ *       of a day that the table dropped, whose 50,000 rows fill the map in the dictionary's order.
+ *       {@code SYMBOL_10M_PREFIX_D1250K_WHERE_100} joins fsym's first {@code probeRows} rows with a
+ *       dimension of 1,250,000 of its texts under a filter that keeps 100 of its rows.
  *       {@code PAGE_1K} and {@code PAGE_LARGE} read the first 1,001 rows of {@code SINGLE_1K} and
  *       {@code SINGLE_LARGE}, as an HTTP page of 1,000 rows without a row count does, and
  *       {@code FETCH_1K} and {@code FETCH_LARGE} read every row of them, as a JDBC client of fetch
@@ -303,7 +311,7 @@ public class ParallelHashJoinBenchmark {
     private static final String SYMBOL_10M_JOIN = "SELECT f.ts, f.sym, d.v FROM fsym f JOIN d1k d ON f.sym = d.sym";
     // fsym's first timestamp, 2024-01-01T00:00:00Z.
     private static final long SYMBOL_10M_START_MICROS = 1_704_067_200_000_000L;
-    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn", "dneg10", "dup200s", "d10", "dsym2m", "fsym_shuffled"};
+    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn", "dneg10", "dup200s", "d10", "dsym2m", "fsym_shuffled", "d1250k", "d50k_dead"};
 
     @Param({"HOUR"})
     public String factPartitionBy;
@@ -393,6 +401,9 @@ public class ParallelHashJoinBenchmark {
             "SYMBOL_10M_PREFIX_D10", "SYMBOL_10M_PREFIX_D1K", "SYMBOL_10M_PREFIX_D50K",
             "SYMBOL_10M_SHUFFLED_PREFIX_D10", "SYMBOL_10M_SHUFFLED_PREFIX_D1K", "SYMBOL_10M_SHUFFLED_PREFIX_D50K",
             "SYMBOL_10M_SHUFFLED_PREFIX_D2M",
+            "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_100", "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_SIXTEENTH",
+            "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_HALF", "SYMBOL_10M_SHUFFLED_PREFIX_D50K_DEAD_10",
+            "SYMBOL_10M_PREFIX_D1250K_WHERE_100",
             "SHORT_WINDOW_SYM", "SHORT_CROSS_SYM", "SHORT_SNOWFLAKE_SYM", "SHORT_WHERE_SYM",
             "SHORT_UNION_SYM", "SHORT_EXCEPT_SYM", "SHORT_INTERSECT_SYM", "SHORT_ASOF_SLAVE_SYM",
             "SHORT_WINDOW_VARCHAR", "SHORT_CROSS_VARCHAR", "SHORT_SNOWFLAKE_VARCHAR", "SHORT_WHERE_VARCHAR",
@@ -599,8 +610,9 @@ public class ParallelHashJoinBenchmark {
 
     // The tables that later revisions of the benchmark added: ds, the fact table's 64 SYMBOL texts,
     // and dn, its thousand VARCHAR texts, which the SHORT_* and FULL_* shapes join; dneg10 and
-    // dup200s, which the FANOUT_MISESTIMATE_LEFT* and FANOUT_200_SMALL_* shapes join; d10, dsym2m and
-    // fsym_shuffled, which the SYMBOL_10M_PREFIX_D10 and SYMBOL_10M_SHUFFLED_PREFIX_* shapes join.
+    // dup200s, which the FANOUT_MISESTIMATE_LEFT* and FANOUT_200_SMALL_* shapes join; d10, dsym2m,
+    // fsym_shuffled, d1250k and d50k_dead, which the SYMBOL_10M_PREFIX_D10, SYMBOL_10M_SHUFFLED_PREFIX_*
+    // and SYMBOL_10M_PREFIX_D1250K_* shapes join.
     // createTables() creates them with a new data set, and in a data directory of an earlier revision
     // of the benchmark, which lacks them, so that the large tables need not regenerate.
     private void createLateTables() throws SqlException {
@@ -637,6 +649,18 @@ public class ParallelHashJoinBenchmark {
             engine.execute("INSERT INTO fsym_shuffled SELECT 'k' || x, x, timestamp_sequence('2023-01-01', 1_000) FROM long_sequence(10_000_000)", ctx);
             engine.execute("INSERT INTO fsym_shuffled SELECT 'k' || (1 + x * 7_368_787 % 10_000_000), x, timestamp_sequence('2024-01-01', 500_000) "
                     + "FROM long_sequence(700_000)", ctx);
+        }
+        if (engine.getTableTokenIfExists("d1250k") == null) {
+            engine.execute("CREATE TABLE d1250k (sym SYMBOL CAPACITY 2097152, v LONG)", ctx);
+            engine.execute("INSERT INTO d1250k SELECT 'k' || x, x FROM long_sequence(1_250_000)", ctx);
+        }
+        if (engine.getTableTokenIfExists("d50k_dead") == null) {
+            // d50k's rows, after 10 rows of other texts in a day that the table then drops, which leaves
+            // their texts in its dictionary.
+            engine.execute("CREATE TABLE d50k_dead (sym SYMBOL CAPACITY 131072, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
+            engine.execute("INSERT INTO d50k_dead (sym, ts) SELECT 'dead' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(10)", ctx);
+            engine.execute("INSERT INTO d50k_dead SELECT 'k' || x, x, timestamp_sequence('2024-01-01', 1) FROM long_sequence(50_000)", ctx);
+            engine.execute("ALTER TABLE d50k_dead DROP PARTITION LIST '2023-12-01'", ctx);
         }
     }
 
@@ -746,6 +770,12 @@ public class ParallelHashJoinBenchmark {
         MicrosFormatUtils.appendDateTimeUSec(sink, SYMBOL_10M_START_MICROS + rows * 500_000);
         sink.put('\'');
         return sink.toString();
+    }
+
+    // fsym_shuffled's first probeRows rows of 2024 joined with dsym2m's first rows, as many as kept.
+    private String symbol10mShuffledFilteredSql(long keptRows) {
+        return "SELECT f.ts, f.sym, d.v FROM fsym_shuffled f JOIN dsym2m d ON f.sym = d.sym WHERE f.ts >= '2024-01-01' AND f.ts < "
+                + symbol10mPrefixBound(probeRows) + " AND d.v <= " + keptRows;
     }
 
     /**
@@ -1242,6 +1272,15 @@ public class ParallelHashJoinBenchmark {
                  "SYMBOL_10M_SHUFFLED_PREFIX_D2M" ->
                     "SELECT f.ts, f.sym, d.v FROM fsym_shuffled f JOIN " + symbol10mDimension(shape)
                             + " d ON f.sym = d.sym WHERE f.ts >= '2024-01-01' AND f.ts < " + symbol10mPrefixBound(probeRows);
+            // The same rows joined with dsym2m's first 100, 125,000 and 1,000,000 rows.
+            case "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_100" -> symbol10mShuffledFilteredSql(100);
+            case "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_SIXTEENTH" -> symbol10mShuffledFilteredSql(125_000);
+            case "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_HALF" -> symbol10mShuffledFilteredSql(1_000_000);
+            case "SYMBOL_10M_SHUFFLED_PREFIX_D50K_DEAD_10" -> "SELECT f.ts, f.sym, d.v FROM fsym_shuffled f JOIN d50k_dead d ON f.sym = d.sym "
+                    + "WHERE f.ts >= '2024-01-01' AND f.ts < " + symbol10mPrefixBound(probeRows);
+            // fsym's first probeRows rows joined with d1250k's first 100 rows.
+            case "SYMBOL_10M_PREFIX_D1250K_WHERE_100" -> "SELECT f.ts, f.sym, d.v FROM fsym f JOIN d1250k d ON f.sym = d.sym WHERE f.ts < "
+                    + symbol10mPrefixBound(probeRows) + " AND d.v <= 100";
             default -> throw new IllegalArgumentException("unknown shape: " + shape);
         };
     }

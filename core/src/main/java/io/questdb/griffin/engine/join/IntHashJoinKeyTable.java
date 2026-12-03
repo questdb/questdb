@@ -42,8 +42,9 @@ import org.jetbrains.annotations.Nullable;
 final class IntHashJoinKeyTable implements QuietCloseable {
     static final int MAX_SLOTS = 1 << 30;
     static final int SLOT_SIZE = 8;
-    // Rehashing is not bounded by a row; it checks the breaker once per MiB it touches.
-    private static final int KEY_SLOTS_PER_CHECK = (int) (HashJoinBuffer.COPY_CHUNK_SIZE / SLOT_SIZE);
+    // Rehashing is not bounded by a row; it checks the breaker once per MiB it touches, and so does a
+    // walk of the frozen build's keys.
+    static final int KEY_SLOTS_PER_CHECK = (int) (HashJoinBuffer.COPY_CHUNK_SIZE / SLOT_SIZE);
     private static final long MAX_BUFFER_SIZE = 1L << 48;
     // Read directly by the build and its frozen snapshots.
     final HashJoinBuffer slots = new HashJoinBuffer(MAX_BUFFER_SIZE);

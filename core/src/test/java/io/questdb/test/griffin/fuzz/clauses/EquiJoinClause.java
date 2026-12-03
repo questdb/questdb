@@ -93,7 +93,10 @@ import java.util.regex.Pattern;
  * An input is the table itself, a projection over it that renames some columns and may filter
  * (a probe or build filter that the operator steals), the table scanned backward under
  * {@code ORDER BY ts DESC} (a backward probe on the left, a sort that keeps the ordinary plan on
- * the right), or a {@code LIMIT} sub-query (a barrier that keeps the ordinary plan). A third of a
+ * the right), or a {@code LIMIT} sub-query (a barrier that keeps the ordinary plan). A joined
+ * input over a table whose {@code sym} dictionary its storage pads is now and then the table under
+ * a filter that keeps two of its {@code sym} texts: a build that holds two keys of a dictionary of
+ * 60,000 texts and more, whose texts alone the operator's SYMBOL key translation looks up. A third of a
  * star's INNER first joins read their two tables unfiltered, which lets the join swap its inputs
  * unless a parent of the join asks for its order, and the first join of a star joins the left table
  * with itself now and then, so its two inputs have the same size; the fuzz tables' sizes otherwise
@@ -288,12 +291,12 @@ public final class EquiJoinClause {
         // decides whether to swap, and leave every filter of the two tables out of the query, since
         // a filtered input never swaps. Other queries filter their inputs too often to swap much.
         final boolean isSwapProne = isStar && !isFirstLeftJoin && rnd.nextInt(3) == 0;
-        final Input l = isSwapProne ? tableInput(rnd, left) : pickInput(rnd, left, ctx);
+        final Input l = isSwapProne ? tableInput(rnd, left) : pickInput(rnd, left, false, ctx);
         final ObjList<Join> joins = new ObjList<>();
         // The first join's right table is the left one now and then, so that the two inputs of a
         // join that may swap them have the same size.
         final FuzzTable firstRight = isStar && rnd.nextInt(8) == 0 ? left : right;
-        final Input r = isSwapProne ? tableInput(rnd, firstRight) : pickInput(rnd, firstRight, ctx);
+        final Input r = isSwapProne ? tableInput(rnd, firstRight) : pickInput(rnd, firstRight, true, ctx);
         final int firstKeyPick = rnd.nextInt(KEY_PICKS);
         joins.add(new Join(RIGHT_ALIAS, isFirstLeftJoin, r, firstKeyPick, -1));
         double fanOut = Math.max(1, keyFanOut(firstKeyPick) * r.rowShare);
@@ -312,7 +315,7 @@ public final class EquiJoinClause {
                     keyPick = pickSelectiveKey(rnd);
                 }
             }
-            final Input input = isNarrowed ? narrowedInput(rnd, table) : pickInput(rnd, table, ctx);
+            final Input input = isNarrowed ? narrowedInput(rnd, table) : pickInput(rnd, table, true, ctx);
             joins.add(new Join("r" + (j + 1), isLeftJoin, input, keyPick, keySource));
             fanOut *= Math.max(1, keyFanOut(keyPick) * input.rowShare);
         }
@@ -829,6 +832,16 @@ public final class EquiJoinClause {
         return new Input(fromSql, table.getColumns(), table.getStorage(), false, false, false, NARROWED_SHARE);
     }
 
+    // The table under a filter that keeps the rows of two of its sym texts, two of the dictionary's many
+    // texts that a padded table holds: the parallel hash join's build of it holds few keys of a large
+    // dictionary, whose texts it looks up alone. The input reads the table's own columns, an interval
+    // may narrow it as it narrows the table, and the table's rows bound its rows, so it draws as the
+    // table itself does.
+    private static Input selectiveInput(String tableName, FuzzTable table) {
+        final String fromSql = "(SELECT * FROM " + tableName + " WHERE " + SYMBOL_KEY + " IN ('s1', '5'))";
+        return new Input(fromSql, table.getColumns(), table.getStorage(), true, true, false, 1);
+    }
+
     // The table itself, unfiltered.
     private static Input tableInput(Rnd rnd, FuzzTable table) {
         return new Input(FuzzNames.table(rnd, table.getName()), table.getColumns(), table.getStorage(), true, false, false, 1);
@@ -841,12 +854,18 @@ public final class EquiJoinClause {
      * 1/4 and filters on half the draws, so the planner resolves the outer names through it. The
      * backward scan sorts the rows by the designated timestamp, which the planner turns into a
      * backward scan of the table, and the {@code LIMIT} sub-query takes the first rows in
-     * timestamp order, the same set in every storage layout.
+     * timestamp order, the same set in every storage layout. A joined input over a table whose
+     * {@code sym} dictionary the factory padded, see {@link FuzzStorage}, takes the table's
+     * selective filter, see {@link #selectiveInput}, on one of the table's 30 draws, with no draw of
+     * its own, so that every query keeps the draws it made before.
      */
-    private static Input pickInput(Rnd rnd, FuzzTable table, BindContext ctx) {
+    private static Input pickInput(Rnd rnd, FuzzTable table, boolean isJoined, BindContext ctx) {
         final String tableName = FuzzNames.table(rnd, table.getName());
         final int pick = rnd.nextInt(40);
         if (pick < 30) {
+            if (isJoined && pick == 29 && table.getStorage().isJoinKeyDictionaryPadded()) {
+                return selectiveInput(tableName, table);
+            }
             return new Input(tableName, table.getColumns(), table.getStorage(), true, false, false, 1);
         }
         if (pick >= 38) {
@@ -993,8 +1012,11 @@ public final class EquiJoinClause {
         final String fromSql;
         // The table scanned in descending timestamp order.
         final boolean isBackward;
-        // A projection with a WHERE clause, which the input's filter runs.
+        // A projection with a WHERE clause, or the selective filter of a table, which the input's
+        // filter runs.
         final boolean isFiltered;
+        // The table's own columns in its own order, which an interval on its designated timestamp may
+        // narrow: the table itself, or its selective filter.
         final boolean isTable;
         final double rowShare;
         // The storage shape of the input's table, which names the columns it adds late.
