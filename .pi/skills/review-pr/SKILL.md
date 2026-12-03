@@ -9,7 +9,7 @@ metadata:
 
 # Review a QuestDB pull request
 
-**Version 4.1.** Each PR that changes this file raises it.
+**Version 4.2.** Each PR that changes this file raises it.
 
 **Usage:** `/review-pr [PR number or URL] [--range=<base>..<head>] [--level=0..3] [--block-at=critical|high|medium|low] [--body=<file>] [--prior=<file>,...]`
 
@@ -95,7 +95,12 @@ each falsifier `timeoutMs: 3600000` and, in its task, a budget of about 30 minut
 probe that needs longer reports what it has and marks the rest `unknown`. Step 3c uses
 fresh-context `risk-assessor` agents (`.pi/agents/risk-assessor.md`), one per finding
 it rates, each with `timeoutMs: 3600000`. Launch all of them as foreground calls (`async: false`; a parallel fanout
-still runs them at once).
+still runs them at once). Leave `cwd` out of every call and task. pi looks an agent up
+in the nearest `.pi/agents/` at or above the task's `cwd`: launched from the review's
+temporary directory, an agent fails with `Unknown agent`; launched from a worktree, it
+runs the definitions of that worktree's revision, which the change under review may
+lack or alter. Without a `cwd`, every agent starts in this repository, and its task
+names the worktrees and files it works on by absolute path.
 Each task is self-contained. Discovery agents and risk assessors change no file; a falsifier
 changes files only inside its own scratch worktree (Step 3b). The parent owns role selection,
 the private ledger, admission, severity, risk, synthesis, deduplication, and the report;
