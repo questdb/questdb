@@ -259,8 +259,11 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                         final boolean isMatViewStateExists = TableUtils.isMatViewStateFileExists(configuration, path, viewToken.getDirName());
                         if (isMatViewStateExists) {
                             try {
-                                viewStateFileReader.of(path.trimTo(pathLen).concat(viewToken.getDirName()).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
-                                viewStateReader.of(viewStateFileReader, viewToken);
+                                // a view's first state write creates the file before it commits a block: list the
+                                // view with the cleared state then, as with no file
+                                if (viewStateFileReader.ofCommitted(path.trimTo(pathLen).concat(viewToken.getDirName()).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$())) {
+                                    viewStateReader.of(viewStateFileReader, viewToken);
+                                }
                             } catch (CairoException e) {
                                 LOG.info().$("could not read materialized view state file [view=").$(viewToken)
                                         .$(", msg=").$safe(e.getFlyweightMessage())
