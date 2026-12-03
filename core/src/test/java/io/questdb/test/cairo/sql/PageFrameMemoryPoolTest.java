@@ -24,7 +24,12 @@
 
 package io.questdb.test.cairo.sql;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
@@ -35,10 +40,14 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.PartitionFrameDecoder;
+import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
@@ -46,6 +55,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -138,6 +148,385 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 drainWalQueue();
             });
         }
+    }
+
+    @Test
+    public void testCustomDecodeEmptyWindowDoesNotClaimCoverage() throws Exception {
+        assertMemoryLeak(() -> {
+            final int rows = 10;
+            final long state = allocCustomFrameState(rows, PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT);
+            final long baseBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final SyntheticCustomDecoder decoder = new SyntheticCustomDecoder(rows);
+            try {
+                for (int i = 0; i < rows; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 100L + i);
+                }
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+                try (PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig)) {
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(
+                            new SyntheticCustomFrame(state, 0, rows, 0, baseBuf, (long) rows * Long.BYTES)
+                    );
+                    addressCache.of(metadata, cursor);
+                    addressCache.add(0, cursor.next());
+                    pool.of(addressCache);
+
+                    // Empty-window bind on a custom-decode frame binds nullColumnAddresses
+                    // with currentDecodedFrameBuffers == null.
+                    final PageFrameMemory empty = pool.navigateTo(0, 0, 0);
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls);
+                    try {
+                        empty.getRowCount();
+                        Assert.fail("expected CairoException for undecoded inexact empty window");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "row count of an inexact page frame is unknown before decode");
+                    }
+
+                    // A subsequent full navigateTo(0) must NOT treat the empty-window null binding
+                    // as a fully-mapped native frame; it must decode and return real data.
+                    final PageFrameMemory full = pool.navigateTo(0);
+                    Assert.assertEquals(1, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(rows, full.getRowCount());
+                    final long pageAddr = full.getPageAddress(0);
+                    Assert.assertNotEquals(0, pageAddr);
+                    for (int i = 0; i < rows; i++) {
+                        Assert.assertEquals(1000L + i, Unsafe.getUnsafe().getLong(pageAddr + (long) i * Long.BYTES));
+                    }
+                }
+            } finally {
+                decoder.freeData();
+                Unsafe.free(baseBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(state, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testNavigateToLeadingRows() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Native and Parquet frames delegate to navigateTo(frameIndex, 0, maxRows).
+            createTable();
+            try (RecordCursorFactory factory = select("t");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration)) {
+                final int frameCount = loadFrames(factory, frameCursor, addressCache);
+                Assert.assertEquals(3, frameCount);
+                pool.of(addressCache);
+                // Frame 0 is Parquet (exact): leading 5 rows.
+                final PageFrameMemory parquetMem = pool.navigateToLeadingRows(0, 5);
+                Assert.assertEquals(ROWS_PER_DAY, parquetMem.getRowCount());
+                Assert.assertEquals(1, Unsafe.getUnsafe().getInt(parquetMem.getPageAddress(A)));
+                // Frame 2 is Native (stable): leading 5 rows, repeat visit hits isFrameStable.
+                final PageFrameMemory nativeMem = pool.navigateToLeadingRows(2, 5);
+                Assert.assertEquals(ROWS_PER_DAY, nativeMem.getRowCount());
+                Assert.assertSame(nativeMem, pool.navigateToLeadingRows(2, 10));
+            }
+
+            // 2. Exact & inexact custom-decode frames: maxRows <= 0, partial decode, fast hit,
+            // pool cache hit, cache widen, full-frame widen via navigateTo and recordAt,
+            // default PartitionFrameDecoder fallback, 0-column projection, 0-survivor frame,
+            // sourceRowRefsAddress, and exception cleanup.
+            final int rows = 10;
+            final long inexactState = allocCustomFrameState(rows, PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT);
+            final long exactState = allocCustomFrameState(rows, PartitionFrameState.WINDOW_HAS_DELTA);
+            final long baseBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final long srcRefsBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final long srcTsBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final SyntheticCustomDecoder decoder = new SyntheticCustomDecoder(rows);
+            try {
+                for (int i = 0; i < rows; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 100L + i);
+                    Unsafe.getUnsafe().putLong(srcRefsBuf + (long) i * Long.BYTES, i);
+                    Unsafe.getUnsafe().putLong(srcTsBuf + (long) i * Long.BYTES, 1000L + i);
+                }
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+
+                // Frame 0: inexact (10 input rows -> 5 survivors; leading 3 consumes 6 input rows).
+                // Frame 1: inexact (10 input rows -> 0 survivors).
+                // Frame 2: exact custom-decode (10 rows).
+                decoder.survivorsPerFrame = new int[]{5, 0, 10};
+                decoder.sourceRefsAddr = srcRefsBuf;
+                decoder.sourceTsAddr = srcTsBuf;
+                try (PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig, Long.MAX_VALUE);
+                     PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(
+                            new SyntheticCustomFrame(inexactState, 0, rows, 0, baseBuf, (long) rows * Long.BYTES),
+                            new SyntheticCustomFrame(inexactState, 0, rows, 0, baseBuf, (long) rows * Long.BYTES),
+                            new SyntheticCustomFrame(exactState, 0, rows, rows, baseBuf, (long) rows * Long.BYTES)
+                    );
+                    addressCache.of(metadata, cursor);
+                    addressCache.add(0, cursor.next());
+                    addressCache.add(1, cursor.next());
+                    addressCache.add(2, cursor.next());
+                    pool.of(addressCache);
+                    record.of(cursor);
+
+                    // maxRows <= 0 (0, -5, Integer.MIN_VALUE) on exact and inexact custom frames:
+                    // must not underflow decodeHi < decodeLo or claim coverage on later navigateTo.
+                    pool.navigateToLeadingRows(2, 0);
+                    pool.navigateToLeadingRows(2, -5);
+                    pool.navigateToLeadingRows(2, Integer.MIN_VALUE);
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls);
+                    final PageFrameMemory exactMem = pool.navigateToLeadingRows(2, 4);
+                    Assert.assertEquals(1, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(0, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(10, exactMem.getRowCount());
+
+                    pool.navigateToLeadingRows(0, 0);
+                    pool.navigateToLeadingRows(0, -5);
+                    Assert.assertEquals(0, decoder.decodeLeadingCalls);
+
+                    // Partial leading decode on inexact frame 0: maxRows=3 -> 3 survivors, consumed=6.
+                    // Must NOT hit empty-window null binding from navigateToLeadingRows(0, -5).
+                    decoder.activeFrame = 0;
+                    final PageFrameMemory partial = pool.navigateToLeadingRows(0, 3);
+                    Assert.assertEquals(1, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(3, partial.getRowCount());
+                    Assert.assertNotSame(IndexReader.SourceRowResolver.NONE, partial.getSourceRowResolver());
+                    for (int i = 0; i < 3; i++) {
+                        Assert.assertEquals(1000L + i, Unsafe.getUnsafe().getLong(partial.getPageAddress(0) + (long) i * Long.BYTES));
+                    }
+
+                    // Fast hit via isFrameMemoryCoveringLeadingRows (rowCount=3 >= maxRows).
+                    Assert.assertSame(partial, pool.navigateToLeadingRows(0, 3));
+                    Assert.assertSame(partial, pool.navigateToLeadingRows(0, 2));
+                    Assert.assertEquals(1, decoder.decodeLeadingCalls);
+
+                    // Direct widen on the currently bound frame (hits isFrameMemoryCoveringLeadingRows returning false).
+                    final PageFrameMemory directWiden = pool.navigateToLeadingRows(0, 4);
+                    Assert.assertEquals(2, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(4, directWiden.getRowCount());
+
+                    // Switch to frame 1 (0 survivors, consumed=10 -> full frame exhausted).
+                    decoder.activeFrame = 1;
+                    final PageFrameMemory emptyInexact = pool.navigateToLeadingRows(1, 3);
+                    Assert.assertEquals(3, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(0, emptyInexact.getRowCount());
+                    Assert.assertNotSame(IndexReader.SourceRowResolver.NONE, emptyInexact.getSourceRowResolver());
+                    // Repeat visit with larger maxRows hits fast path because decodedRowHi >= rowGroupHi!
+                    Assert.assertSame(emptyInexact, pool.navigateToLeadingRows(1, 8));
+                    Assert.assertEquals(3, decoder.decodeLeadingCalls);
+
+                    // Pool cache hit on frame 0 (switching back with maxRows=4 -> 0 extra decodes).
+                    decoder.activeFrame = 0;
+                    final PageFrameMemory hit0 = pool.navigateToLeadingRows(0, 4);
+                    Assert.assertEquals(3, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(4, hit0.getRowCount());
+
+                    // Pool cache hit on frame 1 (decodedRowHi >= rowGroupHi even though rowCount=0 < 8).
+                    decoder.activeFrame = 1;
+                    final PageFrameMemory hit1 = pool.navigateToLeadingRows(1, 8);
+                    Assert.assertEquals(3, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(0, hit1.getRowCount());
+
+                    // Widen frame 0 in place: ask for maxRows=5 (rowCount=4 < 5 && decodedRowHi=8 < 10).
+                    decoder.activeFrame = 0;
+                    final PageFrameMemory widened = pool.navigateToLeadingRows(0, 5);
+                    Assert.assertEquals(4, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(5, widened.getRowCount());
+
+                    // Fast hit on frame 0 with maxRows=9 (decodedRowHi=10 >= rowGroupHi=10).
+                    Assert.assertSame(widened, pool.navigateToLeadingRows(0, 9));
+                    Assert.assertEquals(4, decoder.decodeLeadingCalls);
+
+                    // Cold maxRows >= rowGroupHi - rowGroupLo delegates directly to full navigateTo(0, 0, Integer.MAX_VALUE).
+                    pool.clear();
+                    pool.of(addressCache);
+                    final int fullBefore = decoder.decodeSubframeCalls;
+                    final PageFrameMemory fullViaLeading = pool.navigateToLeadingRows(0, rows);
+                    Assert.assertEquals(4, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(fullBefore + 1, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(5, fullViaLeading.getRowCount());
+
+                    // Re-seed partial decode on frame 0 via fresh pool, then test full-frame widen
+                    // via navigateTo(0, record) AND partial sourceRowRefs (refs != 0, timestamps == 0).
+                    pool.clear();
+                    pool.of(addressCache);
+                    decoder.activeFrame = 0;
+                    decoder.sourceTsAddr = 0;
+                    final PageFrameMemory p2 = pool.navigateToLeadingRows(0, 2);
+                    Assert.assertEquals(5, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(2, p2.getRowCount());
+                    Assert.assertSame(IndexReader.SourceRowResolver.NONE, p2.getSourceRowResolver());
+                    decoder.sourceTsAddr = srcTsBuf;
+                    // navigateTo(0, record) sees decodedRowHi=4 < 10 and widens to full frame via 3-arg decodeSubframe!
+                    pool.navigateTo(0, record);
+                    Assert.assertEquals(fullBefore + 2, decoder.decodeSubframeCalls);
+                    record.setRowIndex(4);
+                    Assert.assertEquals(1004L, record.getTimestamp(0));
+
+                    // Exception during leading decode cleans up frameMemory and allows subsequent use.
+                    pool.clear();
+                    pool.of(addressCache);
+                    decoder.throwOnLeading = true;
+                    try {
+                        pool.navigateToLeadingRows(0, 2);
+                        Assert.fail("expected decode failure");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "synthetic leading decode failure");
+                    } finally {
+                        decoder.throwOnLeading = false;
+                    }
+                    // Pool remains usable after failure and re-decodes cleanly.
+                    final PageFrameMemory recovered = pool.navigateToLeadingRows(0, 2);
+                    Assert.assertEquals(2, recovered.getRowCount());
+
+                    // Zero-budget pool (isAccountingEnabled() == false) with a non-empty column list.
+                    final SyntheticCustomDecoder zeroBudgetDecoder = new SyntheticCustomDecoder(rows);
+                    zeroBudgetDecoder.survivorsPerFrame = new int[]{5, 0, 10};
+                    final CairoConfiguration zeroBudgetConfig = new DefaultTestCairoConfiguration(root) {
+                        @Override
+                        public PartitionFrameDecoder newPartitionFrameDecoder() {
+                            return zeroBudgetDecoder;
+                        }
+                    };
+                    try (PageFrameMemoryPool zeroBudgetPool = new PageFrameMemoryPool(zeroBudgetConfig, 0L)) {
+                        zeroBudgetPool.of(addressCache);
+                        final PageFrameMemory mem = zeroBudgetPool.navigateToLeadingRows(0, 2);
+                        Assert.assertEquals(2, mem.getRowCount());
+                        Assert.assertEquals(1000L, Unsafe.getUnsafe().getLong(mem.getPageAddress(0)));
+                        Assert.assertEquals(1001L, Unsafe.getUnsafe().getLong(mem.getPageAddress(0) + Long.BYTES));
+                    } finally {
+                        zeroBudgetDecoder.freeData();
+                    }
+
+                    // 0-column metadata (columns.size() == 0, e.g. SELECT 1 FROM t LIMIT 2) + zero-budget pool.
+                    final SyntheticCustomDecoder zeroColDecoder = new SyntheticCustomDecoder(rows);
+                    zeroColDecoder.survivorsPerFrame = new int[]{5, 0, 10};
+                    zeroColDecoder.columnCount = 0;
+                    final CairoConfiguration zeroColConfig = new DefaultTestCairoConfiguration(root) {
+                        @Override
+                        public PartitionFrameDecoder newPartitionFrameDecoder() {
+                            return zeroColDecoder;
+                        }
+                    };
+                    final GenericRecordMetadata emptyMeta = new GenericRecordMetadata();
+                    try (PageFrameAddressCache zeroColCache = new PageFrameAddressCache();
+                         PageFrameMemoryPool zeroBudgetPool = new PageFrameMemoryPool(zeroColConfig, 0L)) {
+                        final SyntheticCustomFrameCursor zeroColCursor = new SyntheticCustomFrameCursor(
+                                0, new SyntheticCustomFrame(inexactState, 0, rows, 0, baseBuf, (long) rows * Long.BYTES)
+                        );
+                        zeroColCache.of(emptyMeta, zeroColCursor);
+                        zeroColCache.add(0, zeroColCursor.next());
+                        zeroBudgetPool.of(zeroColCache);
+                        final PageFrameMemory zeroCol = zeroBudgetPool.navigateToLeadingRows(0, 2);
+                        Assert.assertEquals(2, zeroCol.getRowCount());
+                    } finally {
+                        zeroColDecoder.freeData();
+                    }
+
+                    // Default PartitionFrameDecoder methods (4-arg decodeSubframe delegates to 3-arg,
+                    // decodedInputRowCount returns -1 -> consumed = requestedRows).
+                    decoder.useDefaultLeading = true;
+                    pool.clear();
+                    pool.of(addressCache);
+                    final int beforeSubframe = decoder.decodeSubframeCalls;
+                    final PageFrameMemory fallback = pool.navigateToLeadingRows(0, 2);
+                    Assert.assertEquals(beforeSubframe + 1, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(5, fallback.getRowCount());
+                    // Because reportedInput was -1, consumed = requestedRows (10), so asking for 8 hits cache.
+                    Assert.assertSame(fallback, pool.navigateToLeadingRows(0, 8));
+                    Assert.assertEquals(beforeSubframe + 1, decoder.decodeSubframeCalls);
+                }
+            } finally {
+                decoder.freeData();
+                Unsafe.free(srcTsBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(srcRefsBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(baseBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(exactState, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(inexactState, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testNavigateToLeadingRowsContractViolations() throws Exception {
+        assertMemoryLeak(() -> {
+            final int rows = 10;
+            final long state = allocCustomFrameState(rows, PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT);
+            final long baseBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final SyntheticCustomDecoder decoder = new SyntheticCustomDecoder(rows);
+            try {
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+                try (PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig)) {
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(
+                            new SyntheticCustomFrame(state, 0, rows, 0, baseBuf, (long) rows * Long.BYTES)
+                    );
+                    addressCache.of(metadata, cursor);
+                    addressCache.add(0, cursor.next());
+                    pool.of(addressCache);
+
+                    // Violation 1: decodedInputRowCount < decodedRowCount.
+                    decoder.overrideDecodedRows = 4;
+                    decoder.overrideConsumedInput = 3;
+                    try {
+                        pool.navigateToLeadingRows(0, 4);
+                        Assert.fail("expected CairoException");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "decoder consumed input row count is out of bounds");
+                    }
+
+                    // Violation 2: decodedInputRowCount > requestedRows.
+                    decoder.overrideDecodedRows = 4;
+                    decoder.overrideConsumedInput = 11;
+                    try {
+                        pool.navigateToLeadingRows(0, 4);
+                        Assert.fail("expected CairoException");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "decoder consumed input row count is out of bounds");
+                    }
+
+                    // Violation 3: decodedRowCount < maxRows && decodedInputRowCount < requestedRows.
+                    decoder.overrideDecodedRows = 3;
+                    decoder.overrideConsumedInput = 6;
+                    try {
+                        pool.navigateToLeadingRows(0, 5);
+                        Assert.fail("expected CairoException");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "decoder stopped before reaching requested output rows or frame end");
+                    }
+
+                    // Every failed resource was released and the pool remains usable.
+                    Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
+                    decoder.overrideDecodedRows = -1;
+                    decoder.overrideConsumedInput = -2;
+                    final PageFrameMemory ok = pool.navigateToLeadingRows(0, 3);
+                    Assert.assertEquals(3, ok.getRowCount());
+                }
+                Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
+            } finally {
+                decoder.freeData();
+                Unsafe.free(baseBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(state, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
     }
 
     @Test
@@ -441,6 +830,368 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
             addressCache.add(frameCount++, frame);
         }
         return frameCount;
+    }
+
+    private static final int CUSTOM_HEADER_LONGS = 13;
+
+    private static long allocCustomFrameState(long rows, long flags) {
+        final long addr = Unsafe.malloc(customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+        final long summaries = addr + CUSTOM_HEADER_LONGS * Long.BYTES;
+        Unsafe.getUnsafe().putLong(addr, summaries);
+        Unsafe.getUnsafe().putLong(addr + Long.BYTES, 1);
+        Unsafe.getUnsafe().putLong(addr + 2 * Long.BYTES, rows);
+        Unsafe.getUnsafe().putLong(addr + 3 * Long.BYTES, 1);
+        Unsafe.getUnsafe().putLong(addr + 4 * Long.BYTES, rows);
+        Unsafe.getUnsafe().putLong(addr + 5 * Long.BYTES, rows);
+        for (int cell = 6; cell < CUSTOM_HEADER_LONGS; cell++) {
+            Unsafe.getUnsafe().putLong(addr + cell * Long.BYTES, 0);
+        }
+        Unsafe.getUnsafe().putLong(summaries, rows);
+        Unsafe.getUnsafe().putLong(summaries + Long.BYTES, 0);
+        Unsafe.getUnsafe().putLong(summaries + 2 * Long.BYTES, rows);
+        Unsafe.getUnsafe().putLong(summaries + 3 * Long.BYTES, flags);
+        return addr;
+    }
+
+    private static long customFrameStateBytes() {
+        return (CUSTOM_HEADER_LONGS + PartitionFrameState.SUMMARY_LONGS) * Long.BYTES;
+    }
+
+    private static class SyntheticCustomDecoder implements PartitionFrameDecoder {
+        private final DirectLongList viewBuf = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT);
+        private final int totalRows;
+        int activeFrame;
+        int allocatedResources;
+        int columnCount = 1;
+        int decodeLeadingCalls;
+        int decodeSubframeCalls;
+        int overrideConsumedInput = -2;
+        int overrideDecodedRows = -1;
+        int releasedResources;
+        long sourceRefsAddr;
+        long sourceTsAddr;
+        int[] survivorsPerFrame;
+        boolean throwOnLeading;
+        boolean useDefaultLeading;
+        private long dataAddr;
+        private int lastConsumedInput = -1;
+        private int lastDecodedRows;
+        private long nextResource = 1;
+
+        SyntheticCustomDecoder(int totalRows) {
+            this.totalRows = totalRows;
+            this.lastDecodedRows = totalRows;
+            this.dataAddr = Unsafe.malloc((long) totalRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            for (int i = 0; i < totalRows; i++) {
+                Unsafe.getUnsafe().putLong(dataAddr + (long) i * Long.BYTES, 1000L + i);
+            }
+        }
+
+        @Override
+        public void bind(long state) {
+            if (viewBuf.getAddress() == 0) {
+                viewBuf.reopen();
+            }
+        }
+
+        @Override
+        public void close() {
+            viewBuf.close();
+        }
+
+        void freeData() {
+            viewBuf.close();
+            if (dataAddr != 0) {
+                Unsafe.free(dataAddr, (long) totalRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                dataAddr = 0;
+            }
+        }
+
+        @Override
+        public long decodeFilteredSubframe(
+                RowGroupBuffers buffers,
+                int columnOffset,
+                int rowLo,
+                int rowHi,
+                long survivorRowsAddress,
+                long survivorRowCount,
+                boolean fillNulls
+        ) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi) {
+            decodeSubframeCalls++;
+            final int survivors = survivorsPerFrame != null ? survivorsPerFrame[activeFrame] : totalRows;
+            lastDecodedRows = overrideDecodedRows >= 0 ? overrideDecodedRows : Math.min(survivors, rowHi - rowLo);
+            lastConsumedInput = -1;
+            return install(buffers, rowLo, lastDecodedRows);
+        }
+
+        @Override
+        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+            if (useDefaultLeading) {
+                return PartitionFrameDecoder.super.decodeSubframe(buffers, rowLo, rowHi, maxRows);
+            }
+            if (throwOnLeading) {
+                throw CairoException.nonCritical().put("synthetic leading decode failure");
+            }
+            decodeLeadingCalls++;
+            final int requested = rowHi - rowLo;
+            final int survivors = survivorsPerFrame != null ? survivorsPerFrame[activeFrame] : totalRows;
+            final int kept = Math.min(survivors, maxRows);
+            lastDecodedRows = overrideDecodedRows >= 0 ? overrideDecodedRows : kept;
+            if (overrideConsumedInput >= -1) {
+                lastConsumedInput = overrideConsumedInput;
+            } else {
+                // Simulate 2:1 dedup until frame end.
+                lastConsumedInput = kept < maxRows ? requested : Math.min(requested, kept * 2);
+            }
+            return install(buffers, rowLo, lastDecodedRows);
+        }
+
+        @Override
+        public long decodedInputRowCount(long resource) {
+            if (useDefaultLeading) {
+                return PartitionFrameDecoder.super.decodedInputRowCount(resource);
+            }
+            return lastConsumedInput;
+        }
+
+        @Override
+        public long decodedRowCount(long resource) {
+            return lastDecodedRows;
+        }
+
+        @Override
+        public long materializeRemaining(
+                RowGroupBuffers buffers,
+                int columnOffset,
+                DirectIntList columns,
+                int rowLo,
+                int rowHi,
+                long survivorRowsAddress,
+                long survivorRowCount,
+                boolean fillNulls
+        ) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void prepareWindow(
+                int windowIndex,
+                DirectIntList projectionPairs,
+                int primaryColumnCount,
+                long baseViewsAddress,
+                int baseViewCount,
+                long baseDedupSortVersion,
+                long memoryTrackerAddress
+        ) {
+        }
+
+        @Override
+        public void releaseDecodeResource(long resource) {
+            releasedResources++;
+        }
+
+        @Override
+        public void releaseWindow() {
+        }
+
+        @Override
+        public long sourceRowRefsAddress(long resource) {
+            return lastDecodedRows > 0 ? sourceRefsAddr : 0;
+        }
+
+        @Override
+        public long sourceRowTimestampsAddress(long resource) {
+            return lastDecodedRows > 0 ? sourceTsAddr : 0;
+        }
+
+        private long install(RowGroupBuffers buffers, int rowLo, int count) {
+            allocatedResources++;
+            if (columnCount > 0) {
+                viewBuf.clear();
+                viewBuf.add(count > 0 ? dataAddr + (long) rowLo * Long.BYTES : 0);
+                viewBuf.add((long) count * Long.BYTES);
+                viewBuf.add(0);
+                viewBuf.add(0);
+                buffers.installExternalColumnViews(0, viewBuf.getAddress(), columnCount);
+            }
+            return nextResource++;
+        }
+    }
+
+    private static class SyntheticCustomFrame implements PageFrame {
+        private final long baseAddr;
+        private final long baseSize;
+        private final long partitionHi;
+        private final long partitionLo;
+        private final long rowCountLo;
+        private final long state;
+
+        SyntheticCustomFrame(long state, long partitionLo, long partitionHi, long rowCountLo, long baseAddr, long baseSize) {
+            this.state = state;
+            this.partitionLo = partitionLo;
+            this.partitionHi = partitionHi;
+            this.rowCountLo = rowCountLo;
+            this.baseAddr = baseAddr;
+            this.baseSize = baseSize;
+        }
+
+        @Override
+        public long getAuxPageAddress(int columnIndex) {
+            return 0;
+        }
+
+        @Override
+        public long getAuxPageSize(int columnIndex) {
+            return 0;
+        }
+
+        @Override
+        public int getColumnCount() {
+            return 1;
+        }
+
+        @Override
+        public byte getFormat() {
+            return PartitionFormat.NATIVE;
+        }
+
+        @Override
+        public IndexReader getIndexReader(int columnIndex, int direction) {
+            return null;
+        }
+
+        @Override
+        public long getPageAddress(int columnIndex) {
+            return columnIndex == 0 ? baseAddr : 0;
+        }
+
+        @Override
+        public long getPageSize(int columnIndex) {
+            return columnIndex == 0 ? baseSize : 0;
+        }
+
+        @Override
+        public int getParquetRowGroup() {
+            return 0;
+        }
+
+        @Override
+        public int getParquetRowGroupHi() {
+            return (int) partitionHi;
+        }
+
+        @Override
+        public int getParquetRowGroupLo() {
+            return (int) partitionLo;
+        }
+
+        @Override
+        public long getPartitionFrameState() {
+            return state;
+        }
+
+        @Override
+        public long getPartitionHi() {
+            return partitionHi;
+        }
+
+        @Override
+        public int getPartitionIndex() {
+            return 0;
+        }
+
+        @Override
+        public long getPartitionLo() {
+            return partitionLo;
+        }
+
+        @Override
+        public long getRowCountLo() {
+            return rowCountLo;
+        }
+    }
+
+    private static class SyntheticCustomFrameCursor implements PageFrameCursor {
+        private final ColumnMapping columnMapping = new ColumnMapping();
+        private final PageFrame[] frames;
+        private int index;
+
+        SyntheticCustomFrameCursor(PageFrame... frames) {
+            this(1, frames);
+        }
+
+        SyntheticCustomFrameCursor(int columnCount, PageFrame... frames) {
+            this.frames = frames;
+            for (int c = 0; c < columnCount; c++) {
+                columnMapping.addColumn(c, c, c);
+            }
+        }
+
+        @Override
+        public void calculateSize(RecordCursor.Counter counter) {
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public ColumnMapping getColumnMapping() {
+            return columnMapping;
+        }
+
+        @Override
+        public long getRemainingRowsInInterval() {
+            return 0;
+        }
+
+        @Override
+        public StaticSymbolTable getSymbolTable(int columnIndex) {
+            return null;
+        }
+
+        @Override
+        public boolean hasCustomFrames() {
+            return true;
+        }
+
+        @Override
+        public boolean isExternal() {
+            return false;
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return null;
+        }
+
+        @Override
+        public @Nullable PageFrame next(long skipTarget) {
+            if (index >= frames.length) {
+                return null;
+            }
+            return frames[index++];
+        }
+
+        @Override
+        public long size() {
+            return -1;
+        }
+
+        @Override
+        public boolean supportsSizeCalculation() {
+            return false;
+        }
+
+        @Override
+        public void toTop() {
+            index = 0;
+        }
     }
 
     // Reports the writer index of one column of its base cursor for another column.

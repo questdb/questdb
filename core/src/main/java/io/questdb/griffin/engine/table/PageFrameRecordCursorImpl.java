@@ -79,6 +79,10 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             return;
         }
         prepareRowCursorFactory();
+        if (rowsProducedSinceSkip >= maxRowsAfterSkip) {
+            isExhausted = true;
+            return;
+        }
 
         // Filters and indexes can select individual rows; pushdown pruning can drop whole
         // row groups. Neither permits accounting from the unfiltered frame spans.
@@ -104,7 +108,8 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         // and a partly consumed inexact partition, need frame-local counts instead. Exact
         // frames still contribute their spans without decoding or visiting their rows.
         if (!frameCursor.supportsSizeCalculation()
-                || (frameCount > 0 && frameCursor.hasInexactFrames())) {
+                || (frameCount > 0 && frameCursor.hasInexactFrames())
+                || maxRowsAfterSkip != RecordCursor.UNBOUNDED_ROW_COUNT) {
             if (frameCount == 0 && cachedSkipWalkTarget != NO_SKIP_WALK) {
                 dropSkipWalkFrames();
             }
@@ -112,7 +117,19 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             while (rowsProducedSinceSkip < maxRowsAfterSkip && (frame = frameCursor.next()) != null) {
                 this.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
                 frameAddressCache.add(frameCount, frame);
-                final long rowCount = frameRowCount(frame, frameCount);
+                final long rowCount;
+                if (!frame.isExactRowCount() && frame.getResolvedRowCount() == -1) {
+                    final long remaining = maxRowsAfterSkip - rowsProducedSinceSkip;
+                    final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
+                    if (remaining < frameSize) {
+                        assert remaining <= Integer.MAX_VALUE;
+                        rowCount = frameMemoryPool.navigateToLeadingRows(frameCount, (int) remaining).getRowCount();
+                    } else {
+                        rowCount = frameRowCount(frame, frameCount);
+                    }
+                } else {
+                    rowCount = frameRowCount(frame, frameCount);
+                }
                 frameCount++;
                 final long counted = Math.min(rowCount, maxRowsAfterSkip - rowsProducedSinceSkip);
                 counter.add(counted);
@@ -178,12 +195,11 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                 frameAddressCache.add(frameCount, frame);
                 final long remaining = maxRowsAfterSkip - rowsProducedSinceSkip;
                 final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
-                // The LIMIT clamp decodes only the leading rows of a frame on the assumption that
-                // they are the frame's first rows 1:1. A frame whose row count is inexact may drop
-                // rows anywhere, so it is decoded whole and the clamp applies to the yielded rows.
-                final long clampedHi = frame.isExactRowCount() ? Math.min(frameSize, remaining) : frameSize;
+                final long clampedHi = Math.min(frameSize, remaining);
                 final int inFrameHi = (int) Math.min(clampedHi, Integer.MAX_VALUE);
-                final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameCount++, inFrameHi);
+                final PageFrameMemory frameMemory = frame.isExactRowCount()
+                        ? frameMemoryPool.navigateTo(frameCount++, inFrameHi)
+                        : frameMemoryPool.navigateToLeadingRows(frameCount++, inFrameHi);
                 rowCursor = Misc.free(rowCursor);
                 rowCursor = rowCursorFactory.getCursor(frame, frameMemory);
                 if (rowCursor.hasNext()) {
@@ -253,16 +269,19 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
 
     @Override
     public void skipRows(Counter rowCount, long requestedMaxRowsAfterSkip) {
+        if (isExhausted) {
+            return;
+        }
         prepareRowCursorFactory();
 
-        // The clamp decodes only the leading [0, n) rows of a parquet frame, so it is
-        // sound only for a scan that yields the frame's rows 1:1 in ascending order.
-        // isEntity() is that guarantee; a scattered/index row cursor reports false.
+        // The clamp decodes only the leading rows of a frame, so it is sound only for a
+        // scan that yields the frame's rows 1:1 in ascending order. isEntity() is that
+        // guarantee; a scattered/index row cursor reports false.
         // Pushdown pruning does not forfeit the clamp: a page frame never spans more than
         // one row group, so pruning drops whole frames rather than rows inside a frame,
         // and every frame the scan does yield stays 1:1.
         final boolean canClamp = filter == null && rowCursorFactory.isEntity() && rowCursorFactory.isForwardScan();
-        final long postSkipMaxRows = canClamp ? requestedMaxRowsAfterSkip : RecordCursor.UNBOUNDED_ROW_COUNT;
+        final long postSkipMaxRows = canClamp ? Math.max(0, requestedMaxRowsAfterSkip) : RecordCursor.UNBOUNDED_ROW_COUNT;
         rowsProducedSinceSkip = 0;
 
         // The fast path below cuts frames at the skip target, so it must not run over frames a walk that
@@ -327,22 +346,32 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                 rowCount.dec();
             }
             if (rowCount.get() == 0) {
+                if (maxRowsAfterSkip == 0) {
+                    assert canClamp;
+                    rowCursor = Misc.free(rowCursor);
+                    isExhausted = true;
+                }
                 return;
             }
             rowCursor = Misc.free(rowCursor);
         }
 
         long skipTarget = rowCount.get();
-        if (skipTarget > 0) {
-            // A zero target makes next() below hand back the ordinary frames, leaving the cache cut as an
-            // ordinary walk cuts it. Every other skip is recorded, overwriting an earlier one: the frames
-            // it appends are cut where this skip lands and no longer where the earlier signature says, so
-            // the earlier one must not survive to match a later walk.
-            cachedSkipWalkFrameCount = frameCount;
-            cachedSkipWalkTarget = skipTarget;
+        if (skipTarget <= 0) {
+            if (maxRowsAfterSkip == 0) {
+                assert canClamp;
+                isExhausted = true;
+            }
+            return;
         }
+        // Record this skip walk so a later walk can tell whether the cached frames match its cut.
+        cachedSkipWalkFrameCount = frameCount;
+        cachedSkipWalkTarget = skipTarget;
         PageFrame pageFrame;
+        PageFrameMemory landingMemory = null;
+        long landingFrameSize = 0;
         while ((pageFrame = frameCursor.next(skipTarget)) != null) {
+            landingMemory = null;
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             long frameSize = pageFrame.getPartitionHi() - pageFrame.getPartitionLo();
             // A skip-only skeleton stands for a span the scan discards, so it must not take a slot in the
@@ -361,32 +390,62 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             // Only inexact frames whose row count no reader resolved before need materialization
             // to determine how many rows the skip consumes.
             if (!pageFrame.isExactRowCount()) {
-                frameSize = frameRowCount(pageFrame, frameCount - 1);
+                final long resolved = pageFrame.getResolvedRowCount();
+                if (resolved > -1) {
+                    frameSize = resolved;
+                } else if (canClamp && skipTarget < frameSize && maxRowsAfterSkip < frameSize - skipTarget) {
+                    final long needed = skipTarget + maxRowsAfterSkip;
+                    assert needed <= Integer.MAX_VALUE;
+                    landingMemory = frameMemoryPool.navigateToLeadingRows(frameCount - 1, (int) needed);
+                    frameSize = landingMemory.getRowCount();
+                } else {
+                    landingMemory = frameMemoryPool.navigateTo(frameCount - 1);
+                    frameSize = landingMemory.getRowCount();
+                }
             }
             if (frameSize > skipTarget) {
+                landingFrameSize = frameSize;
                 rowCount.dec(skipTarget);
                 break;
             }
             rowCount.dec(frameSize);
             skipTarget -= frameSize;
+            if (skipTarget == 0 && maxRowsAfterSkip == 0) {
+                assert canClamp;
+                rowCursor = Misc.free(rowCursor);
+                isExhausted = true;
+                return;
+            }
         }
 
-        final int frameIndex = frameCount - 1;
         // page frame is null when table has no partitions so there's nothing to skip
         if (pageFrame != null) {
-            final long frameSize = pageFrame.getPartitionHi() - pageFrame.getPartitionLo();
-            final long roomInFrame = frameSize - skipTarget;
-            final long takeFromFrame = Math.min(roomInFrame, maxRowsAfterSkip);
-            // The skipped frame prefix is never read, so the decode window starts at
-            // the skip landing row; the pool rebases published addresses to keep
-            // frame-relative row indexes valid. Only a forward 1:1 scan may do this.
-            final int inFrameLo = canClamp ? (int) Math.min(skipTarget, Integer.MAX_VALUE) : 0;
-            final int inFrameHi = (int) Math.min(skipTarget + takeFromFrame, Integer.MAX_VALUE);
-            // Inexact frames can lose rows anywhere in their declared span. Decode them
-            // whole, then jump in decoded-row coordinates rather than clamping input rows.
-            final PageFrameMemory frameMemory = pageFrame.isExactRowCount()
-                    ? frameMemoryPool.navigateTo(frameIndex, inFrameLo, inFrameHi)
-                    : frameMemoryPool.navigateTo(frameIndex);
+            if (maxRowsAfterSkip == 0) {
+                assert canClamp;
+                rowCursor = Misc.free(rowCursor);
+                isExhausted = true;
+                return;
+            }
+            final int frameIndex = frameCount - 1;
+            final PageFrameMemory frameMemory;
+            if (pageFrame.isExactRowCount()) {
+                final long roomInFrame = landingFrameSize - skipTarget;
+                final long takeFromFrame = Math.min(roomInFrame, maxRowsAfterSkip);
+                // The skipped frame prefix is never read, so the decode window starts at
+                // the skip landing row; the pool rebases published addresses to keep
+                // frame-relative row indexes valid. Only a forward 1:1 scan may do this.
+                final int inFrameLo = canClamp ? (int) Math.min(skipTarget, Integer.MAX_VALUE) : 0;
+                final int inFrameHi = (int) Math.min(skipTarget + takeFromFrame, Integer.MAX_VALUE);
+                frameMemory = frameMemoryPool.navigateTo(frameIndex, inFrameLo, inFrameHi);
+            } else if (landingMemory != null) {
+                frameMemory = landingMemory;
+            } else if (canClamp && maxRowsAfterSkip < landingFrameSize - skipTarget) {
+                final long needed = skipTarget + maxRowsAfterSkip;
+                assert needed <= Integer.MAX_VALUE;
+                frameMemory = frameMemoryPool.navigateToLeadingRows(frameIndex, (int) needed);
+            } else {
+                frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            }
             // move to frame, rowlo doesn't matter
             recordA.init(frameMemory);
             recordA.setRowIndex(0);

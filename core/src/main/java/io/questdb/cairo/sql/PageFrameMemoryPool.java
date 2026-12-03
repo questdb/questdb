@@ -685,6 +685,60 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         return buffers.rowCount;
     }
 
+    /**
+     * Navigates to the given frame and ensures at least {@code maxRows} leading surviving
+     * rows (or the entire frame when fewer survive) are decoded and addressable from row 0.
+     * For exact or non-custom frames, delegates to {@link #navigateTo(int, int, int)}.
+     */
+    public PageFrameMemory navigateToLeadingRows(int frameIndex, int maxRows) {
+        if (maxRows <= 0) {
+            return navigateTo(frameIndex, 0, 0);
+        }
+        if (addressCache.isFrameRowCountExact(frameIndex)) {
+            return navigateTo(frameIndex, 0, maxRows);
+        }
+        // PageFrameAddressCache rejects inexact frames without a custom decode.
+        assert usesCustomDecode(frameIndex);
+        if (frameMemory.frameIndex == frameIndex && isFrameMemoryCoveringLeadingRows(frameIndex, maxRows)) {
+            return frameMemory;
+        }
+        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
+        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        if (maxRows >= rowGroupHi - rowGroupLo) {
+            return navigateTo(frameIndex, 0, Integer.MAX_VALUE);
+        }
+        DecodedFrameBuffers parquetBuffers = tryHit(frameIndex, FRAME_MEMORY_MASK);
+        try {
+            if (parquetBuffers == null) {
+                prepareDecode(frameIndex);
+                parquetBuffers = acquireBuffer(frameIndex, FRAME_MEMORY_MASK);
+                decodeLeadingAndAccount(frameIndex, parquetBuffers, rowGroupLo, rowGroupHi, maxRows);
+            } else {
+                // Inexact frames never use row-filtered or frameRowLo > 0 decodes.
+                assert !parquetBuffers.isRowFiltered && parquetBuffers.decodedRowLo <= rowGroupLo;
+                if (parquetBuffers.rowCount < maxRows && parquetBuffers.decodedRowHi < rowGroupHi) {
+                    prepareDecode(frameIndex);
+                    decodeLeadingAndAccount(frameIndex, parquetBuffers, rowGroupLo, rowGroupHi, maxRows);
+                } else {
+                    prepareDecode(frameIndex);
+                }
+            }
+        } catch (Throwable th) {
+            frameMemory.clear();
+            throw th;
+        }
+        frameMemory.currentDecodedFrameBuffers = parquetBuffers;
+        frameMemory.pageAddresses = parquetBuffers.pageAddresses;
+        frameMemory.auxPageAddresses = parquetBuffers.auxPageAddresses;
+        frameMemory.pageSizes = parquetBuffers.pageSizes;
+        frameMemory.auxPageSizes = parquetBuffers.auxPageSizes;
+        frameMemory.columnTopRows = parquetBuffers.columnTopRows;
+        frameMemory.columnOffset = 0;
+        frameMemory.frameIndex = frameIndex;
+        frameMemory.frameFormat = getDecodedFrameFormat(frameIndex, addressCache.getFrameFormat(frameIndex));
+        return frameMemory;
+    }
+
     public void of(PageFrameAddressCache addressCache) {
         of(addressCache, ParquetDecodeHint.MONOTONIC);
     }
@@ -1133,6 +1187,18 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         return buffers;
     }
 
+    private void decodeLeadingAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, int rowLo, int rowHi, int maxRows) {
+        try {
+            partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
+            decodedFrameBuffers.decodeLeading(partitionFrameWindowContext.decoder(), decodeColumns, rowLo, rowHi, maxRows);
+        } catch (Throwable th) {
+            evictHalfInitialized(decodedFrameBuffers);
+            releasePartitionFrameWindow();
+            throw th;
+        }
+        accountDecode(decodedFrameBuffers);
+    }
+
     private void decodeRowFilteredAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, long slice) {
         final int sliceLo = Numbers.decodeLowInt(slice);
         final int sliceHi = Numbers.decodeHighInt(slice);
@@ -1275,10 +1341,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     // and its decoded window spans the requested rows. An empty-window binding
     // (currentDecodedFrameBuffers == null) never covers a non-empty request.
     private boolean isFrameMemoryCovering(int frameIndex, int inFrameRowLo, int inFrameRowHi) {
-        // A true native frame is fully mapped and always covers. A custom (cold-delta) frame also
-        // reports NATIVE but is served by a windowed decode buffer, so it must fall through to the
-        // window-bounds check below instead of claiming blanket coverage.
-        if (frameMemory.frameFormat == PartitionFormat.NATIVE && frameMemory.currentDecodedFrameBuffers == null) {
+        // A true native (or covered) frame is fully mapped and always covers. A custom (cold-delta)
+        // frame also reports NATIVE but is served by a windowed decode buffer, so it must fall
+        // through to the window-bounds check below instead of claiming blanket coverage (including
+        // after an empty-window null binding where currentDecodedFrameBuffers is null).
+        if (isFrameStable(frameIndex)) {
             return true;
         }
         final DecodedFrameBuffers buffers = frameMemory.currentDecodedFrameBuffers;
@@ -1290,6 +1357,19 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         final int decodeLo = (int) Math.min(rowGroupHi, rowGroupLo + (long) inFrameRowLo);
         final int decodeHi = (int) Math.min(rowGroupHi, rowGroupLo + (long) inFrameRowHi);
         return buffers.decodedRowLo <= decodeLo && buffers.decodedRowHi >= decodeHi;
+    }
+
+    private boolean isFrameMemoryCoveringLeadingRows(int frameIndex, int maxRows) {
+        assert !isFrameStable(frameIndex);
+        final DecodedFrameBuffers buffers = frameMemory.currentDecodedFrameBuffers;
+        if (buffers == null) {
+            return false;
+        }
+        assert buffers.frameIndex == frameIndex && !buffers.isRowFiltered;
+        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
+        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        assert buffers.decodedRowLo <= rowGroupLo;
+        return buffers.rowCount >= maxRows || buffers.decodedRowHi >= rowGroupHi;
     }
 
     private boolean isPartitionFrameDecodeActive() {
@@ -2324,6 +2404,55 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             decodedRowHi = rowHi;
             isRowFiltered = false;
             remapColumns(frameRowLo);
+        }
+
+        public void decodeLeading(PartitionFrameDecoder decoder, DirectIntList columns, int rowLo, int rowHi, int maxRows) {
+            releaseDecodeResources();
+            clearAddresses();
+            final long resource = decoder.decodeSubframe(rowGroupBuffers, rowLo, rowHi, maxRows);
+            retainDecodeResource(decoder, resource);
+            final int requestedRows = rowHi - rowLo;
+            final long reported = decodedRowCount(decoder, resource, requestedRows, 0);
+            final long reportedInput = decoder.decodedInputRowCount(resource);
+            final int consumedInputRows;
+            if (reportedInput < 0) {
+                consumedInputRows = requestedRows;
+            } else {
+                if (reportedInput < reported || reportedInput > requestedRows) {
+                    throw CairoException.critical(0)
+                            .put("decoder consumed input row count is out of bounds [frameIndex=").put(frameIndex)
+                            .put(", requested=").put(requestedRows)
+                            .put(", decoded=").put(reported)
+                            .put(", consumedInput=").put(reportedInput)
+                            .put(']');
+                }
+                if (reported < maxRows && reportedInput < requestedRows) {
+                    throw CairoException.critical(0)
+                            .put("decoder stopped before reaching requested output rows or frame end [frameIndex=").put(frameIndex)
+                            .put(", requested=").put(requestedRows)
+                            .put(", maxRows=").put(maxRows)
+                            .put(", decoded=").put(reported)
+                            .put(", consumedInput=").put(reportedInput)
+                            .put(']');
+                }
+                consumedInputRows = (int) reportedInput;
+            }
+            rowCount = reported;
+            sourceRowRefsAddress = decoder.sourceRowRefsAddress(resource);
+            sourceRowRefsRowCount = (int) rowCount;
+            sourceRowTimestampsAddress = decoder.sourceRowTimestampsAddress(resource);
+            sourceRowsKnown = sourceRowRefsRowCount == 0 || (sourceRowRefsAddress != 0 && sourceRowTimestampsAddress != 0);
+            if (columns.size() > 0) {
+                slotCount = (int) (columns.size() / 2);
+                decodedBytes = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
+            } else {
+                slotCount = 0;
+                decodedBytes = 0;
+            }
+            decodedRowLo = rowLo;
+            decodedRowHi = rowLo + consumedInputRows;
+            isRowFiltered = false;
+            remapColumns(0);
         }
 
         @Override
