@@ -141,11 +141,6 @@ final class GenerationFrame implements Closeable, Mutable {
      */
     private final ObjList<LogicalPlan> sharedPlans = new ObjList<>();
     /**
-     * A copy of the metadata of each shared factory the generator freed as part of a factory whose rows it proves empty,
-     * see {@link #emptiedSource}; null for any other entry.
-     */
-    private final ObjList<GenericRecordMetadata> emptiedMetadata = new ObjList<>();
-    /**
      * The rows of the parallel filter of {@link #masterSuffixScan}, which the LIMIT over the join controls; null until
      * the generator builds that filter, and when the scan has none.
      */
@@ -191,7 +186,6 @@ final class GenerationFrame implements Closeable, Mutable {
         placements.clear();
         placedScans.clear();
         placedTables.clear();
-        emptiedMetadata.clear();
         sharedConsumerCounts.clear();
         sharedConsumerEntries.clear();
         sharedConsumers.clear();
@@ -299,8 +293,8 @@ final class GenerationFrame implements Closeable, Mutable {
      * a table among them references, as the scan would. When the factory holds decorrelation domains that other
      * consumers share, the empty factory keeps the factory and opens those domains whenever it opens, so that their
      * consumers keep reading them. The empty factory copies the metadata container: closeable metadata may own lookup
-     * state the copy must not retain once the factory closes. The frame keeps a copy of the metadata of each shared
-     * factory this frees, for the source reads it builds later, see {@link #emptiedSource}.
+     * state the copy must not retain once the factory closes. A source read the generator builds later of a shared
+     * factory this frees reads no rows, see {@link #isFreed(int)}.
      */
     RecordCursorFactory emptied(int placementLo, int placementHi, RecordCursorFactory factory) {
         final RecordCursorFactory empty;
@@ -328,38 +322,26 @@ final class GenerationFrame implements Closeable, Mutable {
             if (domains != null) {
                 return new DomainKeepingEmptyRecordCursorFactory(metadata, frames, factory, domains);
             }
-            for (int i = 0, n = sharedFactories.size(); i < n; i++) {
-                final RecordCursorFactory shared = sharedFactories.getQuick(i);
-                emptiedMetadata.extendAndSet(i, isFreed(shared) ? emptiedMetadata.getQuiet(i) : GenericRecordMetadata.copyOfNew(shared.getMetadata()));
-            }
             empty = new EmptyTableRecordCursorFactory(metadata, frames);
         } catch (Throwable th) {
             Misc.freeObjList(frames, th);
             Misc.free(factory, th);
             throw th;
         }
-        final RecordCursorFactory result = SqlCodeGenerator.closeAfter(factory, empty);
-        for (int i = 0, n = sharedFactories.size(); i < n; i++) {
-            if (!isFreed(sharedFactories.getQuick(i))) {
-                emptiedMetadata.setQuick(i, null);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * A factory of no rows in place of the shared factory at {@code entry} when the generator freed it as part of a
-     * factory whose rows it proves empty, see {@link #emptied}; null when it did not. A source read the generator builds
-     * after that reads no rows: the master rows of its step hold none of the source's rows, so the domain may hold none.
-     */
-    @Nullable
-    RecordCursorFactory emptiedSource(int entry) {
-        final GenericRecordMetadata metadata = emptiedMetadata.getQuiet(entry);
-        return metadata != null ? new EmptyTableRecordCursorFactory(GenericRecordMetadata.copyOfNew(metadata)) : null;
+        return SqlCodeGenerator.closeAfter(factory, empty);
     }
 
     int getReferenceCount(int columnId) {
         return columnId < columnReferenceCounts.size() ? columnReferenceCounts.getQuick(columnId) : 0;
+    }
+
+    /**
+     * Whether the generator freed the shared factory at {@code entry} as part of a factory whose rows it proves empty,
+     * see {@link #emptied}. A source read of it reads no rows: the master rows of its step hold none of the source's
+     * rows, so its domain may hold none.
+     */
+    boolean isFreed(int entry) {
+        return isFreed(sharedFactories.getQuick(entry));
     }
 
     /**

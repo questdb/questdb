@@ -25,6 +25,14 @@
 package io.questdb.griffin.codegen;
 
 import io.questdb.ParanoiaState;
+import io.questdb.griffin.plan.logical.ReadPlan;
+import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
+import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
+import io.questdb.griffin.SqlUtil;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.IndexType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.EntityColumnFilter;
@@ -272,6 +280,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
+     * A factory of no rows with the read's output columns, for a source read of a source the generator freed.
+     */
+    private static RecordCursorFactory emptyRead(OutputSchema output) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int type = output.getColumnType(i);
+            metadata.add(new TableColumnMetadata(Chars.toString(output.getColumnName(i)), type, IndexType.NONE, 0, ColumnType.isSymbol(type), null));
+        }
+        return new EmptyTableRecordCursorFactory(metadata);
+    }
+
+    /**
      * Whether the planned property agrees with the factory's: a property operator planning leaves unknown agrees with
      * none.
      */
@@ -325,6 +345,31 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return "derived table token differs from the factory's";
         }
         return null;
+    }
+
+    /**
+     * Selects from {@code base}, the factory of a plan with output {@code baseOutput}, the column of that output each
+     * column of {@code output} pairs in {@code baseIds}, under the names of {@code output}. Consumes {@code base},
+     * including on failure.
+     */
+    private static RecordCursorFactory selectPaired(RecordCursorFactory base, OutputSchema baseOutput, OutputSchema output, IntList baseIds) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        final IntList mapping = new IntList(output.getColumnCount());
+        try {
+            final RecordMetadata baseMetadata = base.getMetadata();
+            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+                final int index = baseOutput.getColumnIndexById(baseIds.getQuick(i));
+                if (index < 0 || baseMetadata.getColumnType(index) != output.getColumnType(i)) {
+                    throw new IllegalStateException("shared factory differs from the plan its consumer reads");
+                }
+                mapping.add(index);
+                metadata.add(TableColumnMetadata.copyOf(baseMetadata, index, SqlUtil.toColumnName(output.getColumnName(i))));
+            }
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
+        }
+        return new SelectedRecordCursorFactory(metadata, mapping, base);
     }
 
     /**
@@ -387,6 +432,32 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
+     * Reads the rows of the read's producer through the columns the read pairs: through a shared cursor of the factory
+     * the frame holds for the producer, which the read builds when the generator has not reached the producer yet, or
+     * from a factory it builds for the producer's plan again, see {@link ReadPlan.Algorithm}.
+     */
+    private RecordCursorFactory generateDomainRead(GenerationFrame frame, DomainReadPlan read, SqlExecutionContext executionContext) throws SqlException {
+        final AggregatePlan producer = read.getProducer();
+        final RecordCursorFactory base;
+        if (read.getAlgorithm() == ReadPlan.Algorithm.REGENERATED) {
+            base = generateOperator(frame, producer, executionContext);
+        } else {
+            int entry = frame.sharedEntry(producer);
+            if (entry < 0) {
+                final RecordCursorFactory primary = generateOperator(frame, producer, executionContext);
+                try {
+                    entry = frame.addPendingProducer(producer, primary);
+                } catch (Throwable th) {
+                    Misc.free(primary, th);
+                    throw th;
+                }
+            }
+            base = frame.shareCursor(entry);
+        }
+        return selectPaired(base, producer.getOutput(), read.getOutput(), read.getTargetColumnIds());
+    }
+
+    /**
      * Builds a MASTER_SUFFIX LIMIT over the join, whose master scan's parallel filter wraps its LIMIT count in the count
      * the LIMIT sets. A master scan without a parallel filter reads all master rows, and the LIMIT runs the join once.
      */
@@ -425,6 +496,33 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             throw th;
         }
         return factory;
+    }
+
+    /**
+     * Reads the rows of the read's source through the columns the read pairs: through a shared cursor of the factory
+     * the frame holds for the source, which the generator built before the read, or from a factory it builds for the
+     * source's plan again, see {@link ReadPlan.Algorithm}. A read of a source the generator freed as part of a factory
+     * whose rows it proves empty reads no rows, see {@link GenerationFrame#isFreed(int)}. That build reads the head of the source's set
+     * operations through a shared cursor of the factory the frame holds for the head where operator planning records
+     * one, see {@link SourceReadPlan#getSharedHead()}.
+     */
+    private RecordCursorFactory generateSourceRead(GenerationFrame frame, SourceReadPlan read, SqlExecutionContext executionContext) throws SqlException {
+        final LogicalPlan source = read.getSource().getInput();
+        final RecordCursorFactory base;
+        if (read.getAlgorithm() == ReadPlan.Algorithm.REGENERATED) {
+            assert read.getSharedHead() == null || frame.sharedEntry(read.getSharedHead()) >= 0 : "source read builds its source again before its head";
+            base = generate(frame, source, executionContext);
+        } else {
+            final int entry = frame.sharedEntry(source);
+            if (entry < 0) {
+                throw new IllegalStateException("source read precedes its source");
+            }
+            if (frame.isFreed(entry)) {
+                return emptyRead(read.getOutput());
+            }
+            base = frame.shareSourceCursor(entry, read.getSource().getBindingAlias());
+        }
+        return selectPaired(base, source.getOutput(), read.getOutput(), read.getTargetColumnIds());
     }
 
     private RecordCursorFactory generateUnary(GenerationFrame frame, LogicalPlan plan, SqlExecutionContext executionContext) throws SqlException {
@@ -558,8 +656,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             case AggregatePlan aggregate when PlanToFactoryRules.postingDistinctScan(aggregate) instanceof ScanPlan scan ->
                     scanGenerator.generatePostingDistinct(frame, aggregate, scan, executionContext);
             case AggregatePlan aggregate -> aggregateGenerator.generateAggregate(frame, aggregate, executionContext);
-            case DomainReadPlan read -> aggregateGenerator.generateDomainRead(frame, read, executionContext);
-            case SourceReadPlan read -> aggregateGenerator.generateSourceRead(frame, read, executionContext);
+            case DomainReadPlan read -> generateDomainRead(frame, read, executionContext);
+            case SourceReadPlan read -> generateSourceRead(frame, read, executionContext);
             case HorizonJoinPlan horizon -> aggregateGenerator.generateHorizonJoin(frame, horizon, executionContext);
             case JoinPlan join -> joinGenerator.generateJoin(frame, join, executionContext);
             case WindowJoinPlan windowJoin ->

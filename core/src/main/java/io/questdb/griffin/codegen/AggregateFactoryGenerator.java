@@ -42,7 +42,6 @@ import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
@@ -85,7 +84,6 @@ import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
-import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
@@ -98,9 +96,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
-import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
-import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -213,31 +209,6 @@ public final class AggregateFactoryGenerator {
         }
         metadata.setTimestampIndex(output.getTimestampIndex());
         return metadata;
-    }
-
-    /**
-     * Selects from {@code base}, the factory of a plan with output {@code baseOutput}, the column of that output each
-     * column of {@code output} pairs in {@code baseIds}, under the names of {@code output}. Consumes {@code base},
-     * including on failure.
-     */
-    private static RecordCursorFactory selectPaired(RecordCursorFactory base, OutputSchema baseOutput, OutputSchema output, IntList baseIds) {
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        final IntList mapping = new IntList(output.getColumnCount());
-        try {
-            final RecordMetadata baseMetadata = base.getMetadata();
-            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                final int index = baseOutput.getColumnIndexById(baseIds.getQuick(i));
-                if (index < 0 || baseMetadata.getColumnType(index) != output.getColumnType(i)) {
-                    throw new IllegalStateException("shared factory differs from the plan its consumer reads");
-                }
-                mapping.add(index);
-                metadata.add(TableColumnMetadata.copyOf(baseMetadata, index, SqlUtil.toColumnName(output.getColumnName(i))));
-            }
-        } catch (Throwable th) {
-            Misc.free(base, th);
-            throw th;
-        }
-        return new SelectedRecordCursorFactory(metadata, mapping, base);
     }
 
     private static void sharedRecordFunctions(
@@ -837,56 +808,6 @@ public final class AggregateFactoryGenerator {
             }
             throw th;
         }
-    }
-
-    /**
-     * Reads the rows of the read's producer through the columns the read pairs: through a shared cursor of the factory
-     * the frame holds for the producer, which the read builds when the generator has not reached the producer yet, or
-     * from a factory it builds for the producer's plan again, see {@link ReadPlan.Algorithm}.
-     */
-    RecordCursorFactory generateDomainRead(GenerationFrame frame, DomainReadPlan read, SqlExecutionContext executionContext) throws SqlException {
-        final AggregatePlan producer = read.getProducer();
-        final RecordCursorFactory base;
-        if (read.getAlgorithm() == ReadPlan.Algorithm.REGENERATED) {
-            base = codeGenerator.generateOperator(frame, producer, executionContext);
-        } else {
-            int entry = frame.sharedEntry(producer);
-            if (entry < 0) {
-                final RecordCursorFactory primary = codeGenerator.generateOperator(frame, producer, executionContext);
-                try {
-                    entry = frame.addPendingProducer(producer, primary);
-                } catch (Throwable th) {
-                    Misc.free(primary, th);
-                    throw th;
-                }
-            }
-            base = frame.shareCursor(entry);
-        }
-        return selectPaired(base, producer.getOutput(), read.getOutput(), read.getTargetColumnIds());
-    }
-
-    /**
-     * Reads the rows of the read's source through the columns the read pairs: through a shared cursor of the factory
-     * the frame holds for the source, which the generator built before the read, or from a factory it builds for the
-     * source's plan again, see {@link ReadPlan.Algorithm}. That build reads the head of the source's set
-     * operations through a shared cursor of the factory the frame holds for the head where operator planning records
-     * one, see {@link SourceReadPlan#getSharedHead()}.
-     */
-    RecordCursorFactory generateSourceRead(GenerationFrame frame, SourceReadPlan read, SqlExecutionContext executionContext) throws SqlException {
-        final LogicalPlan source = read.getSource().getInput();
-        final RecordCursorFactory base;
-        if (read.getAlgorithm() == ReadPlan.Algorithm.REGENERATED) {
-            assert read.getSharedHead() == null || frame.sharedEntry(read.getSharedHead()) >= 0 : "source read builds its source again before its head";
-            base = codeGenerator.generate(frame, source, executionContext);
-        } else {
-            final int entry = frame.sharedEntry(source);
-            if (entry < 0) {
-                throw new IllegalStateException("source read precedes its source");
-            }
-            final RecordCursorFactory emptied = frame.emptiedSource(entry);
-            base = emptied != null ? emptied : frame.shareSourceCursor(entry, read.getSource().getBindingAlias());
-        }
-        return selectPaired(base, source.getOutput(), read.getOutput(), read.getTargetColumnIds());
     }
 
     /**

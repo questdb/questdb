@@ -8557,6 +8557,36 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralDomainReadsEmptiedInputOfManyTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, a INT, s SYMBOL, vc VARCHAR, u UUID, ip IPv4)");
+            execute("CREATE TABLE y (c INT)");
+            execute("CREATE TABLE o (k INT)");
+            execute("CREATE TABLE d (k INT)");
+            execute("""
+                    INSERT INTO x VALUES
+                    (1, 1, 'p', 'ab', '11111111-1111-1111-1111-111111111111', '1.1.1.1'),
+                    (2, 3, 'q', 'cd', '22222222-2222-2222-2222-222222222222', '2.2.2.2')
+                    """);
+            execute("INSERT INTO y VALUES (10), (20)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            execute("INSERT INTO d VALUES (1), (5)");
+            // the false ON empties t, so the domain reads none of its rows, whatever their types: every row of d meets
+            // NULL in t and o, and both rows of y pass
+            final String t = "(SELECT x.k, x.s, x.vc, x.u, x.ip, l.v FROM x CROSS JOIN LATERAL (SELECT c + x.a v FROM y ORDER BY c LIMIT 1) l) t";
+            assertQuery("SELECT t.s, t.vc, t.u, t.ip, l2.w, d.k dk FROM " + t + " JOIN o ON t.k = o.k RIGHT JOIN d ON d.k = t.k AND 1 = 0"
+                    + " CROSS JOIN LATERAL (SELECT count() w FROM y WHERE c > coalesce(t.v, 0)"
+                    + " AND (t.s IS NULL OR t.s <> 'q') AND (t.vc IS NULL OR t.vc <> 'cd')"
+                    + " AND (t.u IS NULL OR t.u <> '22222222-2222-2222-2222-222222222222') AND (t.ip IS NULL OR t.ip <> '2.2.2.2')) l2 ORDER BY dk")
+                    .returns("""
+                            s\tvc\tu\tip\tw\tdk
+                            \t\t\t\t2\t1
+                            \t\t\t\t2\t5
+                            """);
+        });
+    }
+
+    @Test
     public void testLateralDomainReadsInputEmptiedByFalseOn() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (k INT, a INT)");
