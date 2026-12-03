@@ -25,6 +25,9 @@
 package io.questdb.test.cutlass.qwp;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordBlock;
 import io.questdb.cairo.sql.SymbolTable;
@@ -99,6 +102,57 @@ public class QwpResultBatchBufferBlockTest {
             return SYMBOL_TABLE;
         }
     };
+
+    @Test
+    public void testAppendPageFrameReadsFrameAddresses() throws Exception {
+        // QWP egress hands appendPageFrame only frames that carry their column data, so it reads
+        // fixed-width columns from the frame's page addresses and never touches the record for
+        // them: a caller without a record must still get every value, NULL included. The oracle
+        // is the row path over the same values, served from Java arrays.
+        TestUtils.assertMemoryLeak(() -> {
+            final int rows = 100;
+            final long[] longs = new long[rows];
+            final double[] doubles = new double[rows];
+            for (int i = 0; i < rows; i++) {
+                longs[i] = i == 7 ? Numbers.LONG_NULL : i;
+                doubles[i] = i == 7 ? Double.NaN : i * 0.5;
+            }
+            final ObjList<QwpEgressColumnDef> columns = new ObjList<>();
+            addColumn(columns, "l", ColumnType.LONG);
+            addColumn(columns, "d", ColumnType.DOUBLE);
+            final long columnSize = (long) rows * Long.BYTES;
+            final long longColumn = Unsafe.malloc(columnSize, MemoryTag.NATIVE_DEFAULT);
+            final long doubleColumn = Unsafe.malloc(columnSize, MemoryTag.NATIVE_DEFAULT);
+            final long wireA = Unsafe.malloc(BUF_SIZE, MemoryTag.NATIVE_DEFAULT);
+            final long wireB = Unsafe.malloc(BUF_SIZE, MemoryTag.NATIVE_DEFAULT);
+            try (
+                    QwpResultBatchBuffer rowBuffer = new QwpResultBatchBuffer();
+                    QwpResultBatchBuffer frameBuffer = new QwpResultBatchBuffer();
+                    QwpEgressConnSymbolDict rowDict = new QwpEgressConnSymbolDict();
+                    QwpEgressConnSymbolDict frameDict = new QwpEgressConnSymbolDict()
+            ) {
+                for (int i = 0; i < rows; i++) {
+                    Unsafe.putLong(longColumn + 8L * i, longs[i]);
+                    Unsafe.putDouble(doubleColumn + 8L * i, doubles[i]);
+                }
+                final NativeFrame frame = new NativeFrame(new long[]{longColumn, doubleColumn}, columnSize, rows);
+                rowBuffer.beginBatch(columns, null, rowDict);
+                frameBuffer.beginBatch(columns, null, frameDict);
+                final ArrayRecord record = new ArrayRecord(longs, doubles);
+                for (int r = 0; r < rows; r++) {
+                    rowBuffer.appendRow(record.of(r));
+                }
+                frameBuffer.appendPageFrame(frame, null, 0, rows);
+                Assert.assertEquals(rows, frameBuffer.getRowCount());
+                assertEmitsMatch(rowBuffer, frameBuffer, rows, true, wireA, wireB);
+            } finally {
+                Unsafe.free(longColumn, columnSize, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(doubleColumn, columnSize, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(wireA, BUF_SIZE, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(wireB, BUF_SIZE, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
 
     @Test
     public void testGatheredRows() throws Exception {
@@ -326,6 +380,113 @@ public class QwpResultBatchBufferBlockTest {
         }
         Assert.assertEquals("rows taken", rowTaken, blockTaken);
         return rowTaken;
+    }
+
+    // the LONG column 0 and the DOUBLE column 1, served from Java arrays
+    private static class ArrayRecord implements Record {
+        private final double[] doubles;
+        private final long[] longs;
+        private int row;
+
+        ArrayRecord(long[] longs, double[] doubles) {
+            this.longs = longs;
+            this.doubles = doubles;
+        }
+
+        @Override
+        public double getDouble(int col) {
+            Assert.assertEquals(1, col);
+            return doubles[row];
+        }
+
+        @Override
+        public long getLong(int col) {
+            Assert.assertEquals(0, col);
+            return longs[row];
+        }
+
+        ArrayRecord of(int row) {
+            this.row = row;
+            return this;
+        }
+    }
+
+    // a NATIVE page frame over column memory the test owns, one address per column
+    private static class NativeFrame implements PageFrame {
+        private final long[] addresses;
+        private final long columnSize;
+        private final long rowCount;
+
+        NativeFrame(long[] addresses, long columnSize, long rowCount) {
+            this.addresses = addresses;
+            this.columnSize = columnSize;
+            this.rowCount = rowCount;
+        }
+
+        @Override
+        public long getAuxPageAddress(int columnIndex) {
+            return 0;
+        }
+
+        @Override
+        public long getAuxPageSize(int columnIndex) {
+            return 0;
+        }
+
+        @Override
+        public int getColumnCount() {
+            return addresses.length;
+        }
+
+        @Override
+        public byte getFormat() {
+            return PartitionFormat.NATIVE;
+        }
+
+        @Override
+        public IndexReader getIndexReader(int columnIndex, int direction) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long getPageAddress(int columnIndex) {
+            return addresses[columnIndex];
+        }
+
+        @Override
+        public long getPageSize(int columnIndex) {
+            return columnSize;
+        }
+
+        @Override
+        public int getParquetRowGroup() {
+            return -1;
+        }
+
+        @Override
+        public int getParquetRowGroupHi() {
+            return -1;
+        }
+
+        @Override
+        public int getParquetRowGroupLo() {
+            return -1;
+        }
+
+        @Override
+        public long getPartitionHi() {
+            return rowCount;
+        }
+
+        @Override
+        public int getPartitionIndex() {
+            return 0;
+        }
+
+        @Override
+        public long getPartitionLo() {
+            return 0;
+        }
     }
 
     // rows [firstRow, firstRow + rowCount) of the result: consecutive data rows, or, gathered, the

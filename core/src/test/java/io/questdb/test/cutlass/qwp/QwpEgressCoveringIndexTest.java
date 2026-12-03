@@ -52,14 +52,14 @@ import java.util.Arrays;
  * A covering-index (POSTING INCLUDE) projection over one symbol key must return the same rows on
  * every egress path as the plan without the covering index ({@code no_covering}).
  * <p>
- * QWP egress streams a factory that supports page frames through its page-frame path. A covering
- * single-key scan produces metadata-only frames: their raw column addresses are zero placeholders,
- * and only the page-frame memory pool's covered decode holds the values. The egress read the raw
- * addresses, so every fixed-width and SYMBOL column came back NULL with the right row count. The
- * tests here compare the covering plan with the {@code no_covering} plan over QWP, HTTP /exp and
- * pgwire, for every column type a covering index can include, a covered SYMBOL column, column tops,
- * NULLs, writes after the index was built (in order and O3), a key absent from some partitions and
- * Parquet partitions.
+ * A covering single-key scan supports page frames but produces them metadata-only: their raw column
+ * addresses are zero placeholders, and only a covered decode holds the values. A QWP egress that read
+ * those addresses shipped every fixed-width and SYMBOL column as NULL with the right row count. QWP
+ * egress now takes page frames only from factories whose frames carry their column data, so this scan
+ * streams through its record cursor. The tests here compare the covering plan with the
+ * {@code no_covering} plan over QWP, HTTP /exp and pgwire, for every column type a covering index can
+ * include, a covered SYMBOL column, column tops, NULLs, writes after the index was built (in order and
+ * O3), a key absent from some partitions and Parquet partitions.
  */
 public class QwpEgressCoveringIndexTest extends AbstractQwpBootstrapTest {
     private static final String COLUMNS = "ts, sym, s2, b, bt, sh, ch, i, l, f, d, dt, tn, vc, st, bin, u, l256, ip, g1, g2, g4, g8, d64, d128, d256, arr, late";

@@ -180,6 +180,11 @@ public class QwpEgressBlockFillTest extends AbstractBootstrapTest {
                 }
                 assertBlockFillMatchesRowFill(sqls, "?qwp_max_batch_rows=1000", 0, -1);
                 assertBlockFillMatchesRowFill(sqls, "", 0, -1);
+                // columns alone: the scan supports page frames but makes them metadata-only, so
+                // the stream takes its cursor, whose blocks fill the batch
+                final String columnsOnly = "select ts, sym, s2, b, sh, i, l, f, d, g6, u, l256, dc128 from cv where sym = 'R'";
+                assertPlanContains(serverMain, columnsOnly, "CoveringIndex");
+                assertBlockFillMatchesRowFill(new String[]{columnsOnly}, "", 0, -1);
                 // a var-size column: no blocks, row by row
                 assertBlockFillMatchesRowFill(new String[]{"select ts, v, d * 2 dd from cv where sym = 'R'"}, "", 0, -1, false);
             }
