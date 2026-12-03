@@ -43,6 +43,7 @@ import io.questdb.cutlass.http.processors.LineHttpProcessorState;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.network.Net;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.MicrosecondClock;
@@ -1014,6 +1015,46 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                                 0
                                 """,
                         "select count() from materialized_views();"
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewsReloadOnServerStartUnreadableDefinitionFile() throws Exception {
+        // The view's _mv file is cut inside its header: the load logs the read failure and skips the view, creating no
+        // state for it, while the other view loads.
+        TestUtils.assertMemoryLeak(() -> {
+            String viewDirName;
+            try (final TestServerMain main1 = startMainPortsDisabled()) {
+                executeWithRewriteTimestamp(main1);
+                createMatView(main1);
+                execute(main1, "create materialized view price_1d as (select sym, last(price) as price, ts from base_price sample by 1d) partition by month");
+                execute(main1, "insert into base_price values('gbpusd', 1.320, '2024-09-10T12:01')");
+                drainWalAndMatViewQueues(main1.getEngine());
+                viewDirName = main1.getEngine().verifyTableName("price_1h").getDirName();
+            }
+
+            final FilesFacade ff = TestFilesFacadeImpl.INSTANCE;
+            final long fd = ff.openRW(dbPath.trimTo(dbPathLen).concat(viewDirName).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).$(), CairoConfiguration.O_NONE);
+            Assert.assertTrue(fd > -1);
+            try {
+                Assert.assertTrue(ff.truncate(fd, 8));
+            } finally {
+                ff.close(fd);
+            }
+
+            try (final TestServerMain main2 = startMainPortsDisabled()) {
+                capture.waitForRegex("could not load materialized view \\[view=price_1h~\\d+, msg=block file too small");
+                Assert.assertNull(main2.getEngine().getMatViewStateStore().getViewState(main2.getEngine().verifyTableName("price_1h")));
+                drainMatViewQueue(main2.getEngine());
+                assertSql(
+                        main2,
+                        """
+                                view_name
+                                price_1d
+                                """,
+                        "select view_name from materialized_views();"
                 );
             }
         });
