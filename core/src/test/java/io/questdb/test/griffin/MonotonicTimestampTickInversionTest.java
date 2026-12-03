@@ -54,6 +54,7 @@ import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.date.TimestampAddFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampAddWithTimezoneFunctionFactory;
+import io.questdb.griffin.engine.functions.date.TimestampCeilFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.date.ToTimezoneTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.date.ToUTCTimestampFunctionFactory;
@@ -1756,6 +1757,141 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNestedConstantShiftOpenLowerPreservesUnderflowAndCeilWrap() throws Exception {
+        // When a non-zero-origin floor widens a multi-interval TICK predicate to [LONG_NULL, hi],
+        // a nested negative constant shift must keep lo open and grade SUPERSET when reachable
+        // inputs can hit LONG_NULL or wrap, so inner ::TIMESTAMP_NS underflow errors and
+        // timestamp_ceil wraparound rows still run through the residual filter, while safe nested
+        // chains keep their filter-free fast path.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_underflow (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_underflow VALUES ('1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z')");
+            execute("CREATE TABLE t_ceil (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_ceil VALUES ('2262-04-11T23:47:00.000000Z', '2262-04-11T23:47:00.000000Z')");
+            execute("CREATE TABLE t_safe (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_safe VALUES
+                    ('2026-12-01T23:30:00.000000Z', '2026-12-01T23:30:00.000000Z'),
+                    ('2026-12-02T12:00:00.000000Z', '2026-12-02T12:00:00.000000Z'),
+                    ('2026-12-05T12:00:00.000000Z', '2026-12-05T12:00:00.000000Z')
+                    """);
+            final long beforeOrigin = parseMicros("2026-12-01T12:00:00.000000Z");
+            final long onOrigin = parseMicros("2026-12-02T12:00:00.000000Z");
+            try {
+                final String[] underflowWrappers = {
+                        "dateadd('h', -1, (ts - 10_000_000_000_000_000L)::TIMESTAMP_NS)",
+                        "to_timezone((ts - 10_000_000_000_000_000L)::TIMESTAMP_NS, '-05:00')",
+                        "to_utc((ts - 10_000_000_000_000_000L)::TIMESTAMP_NS, '+05:00')",
+                        "(ts - 10_000_000_000_000_000L)::TIMESTAMP_NS - 3_600_000_000_000L",
+                        "(ts - 10_000_000_000_000_000L)::TIMESTAMP_NS + (-3_600_000_000_000L)",
+                        "dateadd('h', -1, (ts - 10_000_000_000_000_000L)::TIMESTAMP_NS, 'UTC')",
+                        "dateadd('h', -1, timestamp_floor('1m', (ts - 10_000_000_000_000_000L)::TIMESTAMP_NS))"
+                };
+                for (String wrapper : underflowWrappers) {
+                    final String sql = "SELECT count() FROM t_underflow WHERE timestamp_floor('1d', "
+                            + wrapper
+                            + ", '2026-12-02T00:00:00.000000000Z') IN '[$today, $today+2d]'";
+                    setCurrentMicros(onOrigin);
+                    try (RecordCursorFactory factory = select(sql)) {
+                        planSink.of(factory, sqlExecutionContext);
+                        Assert.assertTrue("expected residual row filter for " + wrapper + "\n" + planSink.getSink(), Chars.contains(planSink.getSink(), "ilter"));
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            cursor.hasNext();
+                            Assert.fail("expected ImplicitCastException for " + wrapper);
+                        } catch (ImplicitCastException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                        }
+                    }
+
+                    // Cached factory compiled before the floor origin must retain the filter across the origin.
+                    setCurrentMicros(beforeOrigin);
+                    try (RecordCursorFactory factory = select(sql)) {
+                        planSink.of(factory, sqlExecutionContext);
+                        Assert.assertTrue("expected residual row filter before origin for " + wrapper + "\n" + planSink.getSink(), Chars.contains(planSink.getSink(), "ilter"));
+                        setCurrentMicros(onOrigin);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            cursor.hasNext();
+                            Assert.fail("expected ImplicitCastException on cached factory for " + wrapper);
+                        } catch (ImplicitCastException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                        }
+                    }
+                }
+
+                // timestamp_ceil wraparound behind a negative constant shift and non-zero-origin floor
+                final String[] ceilPredicates = {
+                        "timestamp_floor('1d', dateadd('s', -30, timestamp_ceil('m', {ts}::TIMESTAMP_NS)), '2026-12-02T00:00:00.000000000Z') IN '[$today, $today+2d]'",
+                        "timestamp_floor('1d', dateadd('s', -30, timestamp_ceil('m', {ts}::TIMESTAMP_NS), 'UTC'), '2026-12-02T00:00:00.000000000Z') IN '[$today, $today+2d]'"
+                };
+                for (String template : ceilPredicates) {
+                    final String sql = "SELECT count() FROM t_ceil WHERE " + template.replace("{ts}", "ts");
+                    final String controlSql = "SELECT count() FROM t_ceil WHERE " + template.replace("{ts}", "ts2");
+                    setCurrentMicros(onOrigin);
+                    assertQuery(controlSql).noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("ilter")
+                            .returns("count\n1\n");
+
+                    setCurrentMicros(beforeOrigin);
+                    try (RecordCursorFactory factory = select(sql)) {
+                        planSink.of(factory, sqlExecutionContext);
+                        Assert.assertTrue("expected residual row filter before origin\n" + planSink.getSink(), Chars.contains(planSink.getSink(), "ilter"));
+                        setCurrentMicros(onOrigin);
+                        assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n1\n");
+                    }
+                }
+
+                // Safe nested chains whose inner floor is 0 (no underflow possible) stay filter-free EXACT.
+                setCurrentMicros(onOrigin);
+                final String[][] safeExactCases = {
+                        {
+                                "timestamp_floor('1d', dateadd('h', -1, {ts}::TIMESTAMP_NS), '2026-12-02T00:00:00.000000000Z') IN '[$today, $today+2d]'",
+                                "count\n2\n"
+                        },
+                        {
+                                "timestamp_floor('1d', dateadd('h', -1, dateadd('h', -1, {ts})), '2026-12-02T00:00:00.000000Z') IN '[$today, $today+2d]'",
+                                "count\n2\n"
+                        },
+                        {
+                                "timestamp_floor('1d', dateadd('h', -1, {ts}::TIMESTAMP_NS, 'UTC'), '2026-12-02T00:00:00.000000000Z') IN '[$today, $today+2d]'",
+                                "count\n2\n"
+                        },
+                        {
+                                "timestamp_ceil('m', {ts}::TIMESTAMP_NS) IN '$today'",
+                                "count\n1\n"
+                        }
+                };
+                for (String[] c : safeExactCases) {
+                    assertQuery("SELECT count() FROM t_safe WHERE " + c[0].replace("{ts}", "ts2"))
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(c[1]);
+                    assertQuery("SELECT count() FROM t_safe WHERE " + c[0].replace("{ts}", "ts"))
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanNotContaining("ilter")
+                            .returns(c[1]);
+                }
+
+                // Calendar timestamp_ceil has no fixed size and keeps its residual filter on TICK predicates.
+                assertQuery("SELECT count() FROM t_safe WHERE timestamp_ceil('M', ts) IN '[$today, 2027-01-01]'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("ilter")
+                        .returns("count\n3\n");
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testNonZeroOriginFloorCachedSelectAcrossOrigin() throws Exception {
         // A non-zero-origin floor widens any interval straddling its origin to [LONG_NULL, hi].
         // When compiled before the origin (where hi < origin drops to empty), chains whose inner
@@ -2564,6 +2700,28 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         Assert.assertEquals(Long.MIN_VALUE - negShift + 1L, io.getLo());
         Assert.assertEquals(-negShift, io.getHi());
 
+        // 6-arg invertConstantShift(..., keepOpenLower, keepOpenUpper): keeps the flagged open end
+        // untouched and grades SUPERSET instead of truncating it to a finite cutoff.
+        io.of(Numbers.LONG_NULL, 0L);
+        Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, MonotonicTimestampFunction.invertConstantShift(io, negShift, Long.MIN_VALUE + 1, Long.MAX_VALUE, true, false));
+        Assert.assertEquals(Numbers.LONG_NULL, io.getLo());
+        Assert.assertEquals(-negShift, io.getHi());
+
+        io.of(Numbers.LONG_NULL, 0L);
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, negShift, 0L, Long.MAX_VALUE, false, false));
+        Assert.assertEquals(Long.MIN_VALUE - negShift + 1L, io.getLo());
+        Assert.assertEquals(-negShift, io.getHi());
+
+        io.of(0L, Long.MAX_VALUE);
+        Assert.assertEquals(MonotonicTimestampFunction.SUPERSET, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L, Long.MAX_VALUE, false, true));
+        Assert.assertEquals(-posShift, io.getLo());
+        Assert.assertEquals(Long.MAX_VALUE, io.getHi());
+
+        io.of(0L, Long.MAX_VALUE);
+        Assert.assertEquals(MonotonicTimestampFunction.EXACT, MonotonicTimestampFunction.invertConstantShift(io, posShift, 0L, Long.MAX_VALUE, false, false));
+        Assert.assertEquals(-posShift, io.getLo());
+        Assert.assertEquals(Long.MAX_VALUE - posShift, io.getHi());
+
         // shiftedFloor boundary checks: null shift, wrapping positive shift, non-wrapping positive
         // shift, saturating negative shift, and exact negative shift.
         Assert.assertEquals(Long.MIN_VALUE + 1L, MonotonicTimestampFunction.shiftedFloor(0L, Numbers.LONG_NULL, Long.MAX_VALUE));
@@ -2701,6 +2859,21 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 io.of(0L, Long.MAX_VALUE + negShift - 1L);
                 Assert.assertEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
                 Assert.assertEquals(Long.MAX_VALUE - 1L, io.getHi());
+            }
+
+            // TimestampCeilFunction.isExactForFiniteIntervals reports true for fixed-size units
+            // and false for calendar units without a fixed bucket size.
+            final ObjList<Function> ceilFixedArgs = new ObjList<>();
+            ceilFixedArgs.add(CharConstant.newInstance('h'));
+            ceilFixedArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            try (Function fn = new TimestampCeilFunctionFactory().newInstance(0, ceilFixedArgs, positions(2), configuration, sqlExecutionContext)) {
+                Assert.assertTrue(((MonotonicTimestampFunction) fn).isExactForFiniteIntervals(io));
+            }
+            final ObjList<Function> ceilMonthArgs = new ObjList<>();
+            ceilMonthArgs.add(CharConstant.newInstance('M'));
+            ceilMonthArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            try (Function fn = new TimestampCeilFunctionFactory().newInstance(0, ceilMonthArgs, positions(2), configuration, sqlExecutionContext)) {
+                Assert.assertFalse(((MonotonicTimestampFunction) fn).isExactForFiniteIntervals(io));
             }
 
             // End-to-end TICK inversion: shift hitting Long.MIN_VALUE and non-zero-origin floor

@@ -2593,6 +2593,80 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampCeilWrappedBoundsAndNestedOpenUpper() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_ceil (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_ceil VALUES
+                    ('2022-01-02T12:00:00.000000Z', '2022-01-02T12:00:00.000000Z'),
+                    ('2262-04-11T23:47:00.000000Z', '2262-04-11T23:47:00.000000Z')
+                    """);
+            // For fixedSize = 60_000_000_000L (1m in nanos), timestamp_ceil wraps the top partial
+            // bucket [2262-04-11T23:47:00Z, Long.MAX_VALUE] to wrapped = -9_223_371_993_709_551_616L.
+            // A finite BETWEEN bracketing wrapped must keep the residual filter and match that row.
+            final String bracketSql = "SELECT count() FROM t_ceil WHERE timestamp_ceil('m', ts::TIMESTAMP_NS) "
+                    + "BETWEEN -9_223_372_019_999_999_999L::TIMESTAMP_NS AND '2026-12-02T00:00:00.000000000Z'::TIMESTAMP_NS";
+            final String bracketControlSql = "SELECT count() FROM t_ceil WHERE timestamp_ceil('m', ts2::TIMESTAMP_NS) "
+                    + "BETWEEN -9_223_372_019_999_999_999L::TIMESTAMP_NS AND '2026-12-02T00:00:00.000000000Z'::TIMESTAMP_NS";
+            assertQuery(bracketControlSql).noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+            assertQuery(bracketSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("filter:")
+                    .returns("count\n2\n");
+
+            // A finite BETWEEN strictly below wrapped (lo <= wrapped && wrapped > hi) cannot match
+            // the wrapped top bucket, so timestamp_ceil inverts it to an exact filter-free scan.
+            assertQuery("SELECT count() FROM t_ceil WHERE timestamp_ceil('m', ts::TIMESTAMP_NS) "
+                    + "BETWEEN -9_223_372_019_999_999_999L::TIMESTAMP_NS AND -9_223_372_000_000_000_000L::TIMESTAMP_NS")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanNotContaining("filter:")
+                    .returns("count\n0\n");
+
+            // A finite BETWEEN above wrapped (lo > wrapped) cannot match the wrapped top bucket,
+            // so timestamp_ceil inverts it to an exact filter-free interval scan.
+            assertQuery("SELECT count() FROM t_ceil WHERE timestamp_ceil('m', ts::TIMESTAMP_NS) BETWEEN '2022-01-01' AND '2022-01-03'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t_ceil")
+                    .withPlanNotContaining("filter:")
+                    .returns("count\n1\n");
+
+            // A nested timestamp_ceil without an inner widening cast keeps filter-free open-upper pruning.
+            assertQuery("SELECT count() FROM t_ceil WHERE timestamp_ceil('m', dateadd('h', 1, ts)) >= '2022-01-01'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t_ceil")
+                    .withPlanNotContaining("filter:")
+                    .returns("count\n2\n");
+
+            // On a nested widening cast, an open upper bound on timestamp_ceil must keep hi open
+            // and grade SUPERSET so an out-of-range row still throws ImplicitCastException.
+            execute("CREATE TABLE t_ceil_ovf (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_ceil_ovf VALUES
+                    ('2022-01-02T12:00:00.000000Z'),
+                    ('2300-01-01T00:00:00.000000Z')
+                    """);
+            assertExceptionNoLeakCheck(
+                    "SELECT count() FROM t_ceil_ovf WHERE timestamp_ceil('m', ts::TIMESTAMP_NS) >= '2026-12-02T00:00:00.000000000Z'",
+                    -1,
+                    "inconvertible value"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT count() FROM t_ceil_ovf WHERE timestamp_floor('1d', timestamp_ceil('m', ts::TIMESTAMP_NS), '2026-12-02T00:00:00.000000000Z') >= '2026-12-01T00:00:00.000000000Z'",
+                    -1,
+                    "inconvertible value"
+            );
+        });
+    }
+
+    @Test
     public void testTimezoneOpenLowerWraparoundKeepsFilter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
@@ -3434,6 +3508,117 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     -1,
                     "inconvertible value"
             );
+        });
+    }
+
+    @Test
+    public void testWideningCastNestedShiftOpenBoundsAndNullUnderflow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tm (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO tm VALUES
+                    (1, '2022-06-01T00:00:00.000000Z'),
+                    (2, '2300-06-01T00:00:00.000000Z')
+                    """);
+            // Positive shifts wrapping a widening cast must keep hi open and grade SUPERSET so the
+            // year-2300 row still throws ImplicitCastException instead of being pruned away.
+            final String[] openUpperQueries = {
+                    "SELECT count() FROM tm WHERE dateadd('h', 1, ts::TIMESTAMP_NS) >= '2022-01-01T00:00:00.000000000Z'",
+                    "SELECT count() FROM tm WHERE dateadd('h', 1, ts::TIMESTAMP_NS, 'UTC') >= '2022-01-01T00:00:00.000000000Z'",
+                    "SELECT count() FROM tm WHERE to_timezone(ts::TIMESTAMP_NS, '+02:00') >= '2022-01-01T00:00:00.000000000Z'",
+                    "SELECT count() FROM tm WHERE (ts::TIMESTAMP_NS + 3_600_000_000_000L) >= '2022-01-01T00:00:00.000000000Z'",
+                    "SELECT count() FROM tm WHERE (ts::TIMESTAMP_NS - (-3_600_000_000_000L)) >= '2022-01-01T00:00:00.000000000Z'",
+                    "SELECT count() FROM tm WHERE dateadd('h', 1, timestamp_floor('1m', ts::TIMESTAMP_NS)) >= '2022-01-01T00:00:00.000000000Z'",
+                    "SELECT count() FROM tm WHERE dateadd('h', 1, (ts::TIMESTAMP_NS)::TIMESTAMP) >= '2022-01-01T00:00:00.000000Z'"
+            };
+            for (String sql : openUpperQueries) {
+                assertExceptionNoLeakCheck(sql, -1, "inconvertible value");
+            }
+
+            // Direct and safe nested dateadd(..., 'UTC') bounds still take the exact filter-free path.
+            execute("CREATE TABLE t_safe (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("INSERT INTO t_safe VALUES ('2022-06-01T00:00:00.000000Z');");
+            assertQuery("SELECT count() FROM t_safe WHERE dateadd('h', -1, ts, 'UTC') <= '2026-12-02T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t_safe")
+                    .withPlanNotContaining("filter:")
+                    .returns("count\n1\n");
+            assertQuery("SELECT count() FROM t_safe WHERE dateadd('h', 1, ts, 'UTC') >= '2022-01-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t_safe")
+                    .withPlanNotContaining("filter:")
+                    .returns("count\n1\n");
+            assertQuery("SELECT count() FROM t_safe WHERE dateadd('h', -1, ts::TIMESTAMP_NS, 'UTC') <= '2026-12-02T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t_safe")
+                    .withPlanNotContaining("filter:")
+                    .returns("count\n1\n");
+            assertQuery("SELECT count() FROM t_safe WHERE dateadd('h', -1, ts::TIMESTAMP_NS, 'America/Phoenix') <= '2026-12-02T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t_safe")
+                    .withPlanNotContaining("filter:")
+                    .returns("count\n1\n");
+
+            // Negative shift in dateadd(..., 'UTC') or narrowing-over-widening cast preserves
+            // ImplicitCastException from an inner underflowing widening cast.
+            execute("CREATE TABLE t_1970 (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("INSERT INTO t_1970 VALUES ('1970-01-01T00:00:00.000000Z');");
+            assertExceptionNoLeakCheck(
+                    "SELECT count() FROM t_1970 WHERE timestamp_floor('1d', dateadd('h', -1, (ts - 10_000_000_000_000_000L)::TIMESTAMP_NS, 'UTC'), '2026-12-02T00:00:00.000000000Z') <= '2026-12-04T00:00:00.000000000Z'",
+                    -1,
+                    "inconvertible value"
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT count() FROM t_1970 WHERE timestamp_floor('1d', dateadd('h', -1, ((ts - 10_000_000_000_000_000L)::TIMESTAMP_NS)::TIMESTAMP), '2026-12-02T00:00:00.000000Z') <= '2026-12-04T00:00:00.000000Z'",
+                    -1,
+                    "inconvertible value"
+            );
+
+            // Pure nested negative shifts without a widening cast exclude rows hitting Long.MIN_VALUE
+            // (SQL NULL) or wrapping past Long.MIN_VALUE cleanly.
+            execute("CREATE TABLE t_ns (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY;");
+            execute("INSERT INTO t_ns VALUES ('1970-01-01T00:00:00.000000000Z', '1970-01-01T00:00:00.000000000Z');");
+            final String nullUnderflowSql = "SELECT count() FROM t_ns WHERE timestamp_floor('1d', dateadd('h', -1, ts - 9_223_368_436_854_775_808L), '1700-01-01T00:00:00.000000000Z') <= '1700-01-02T00:00:00.000000000Z'";
+            final String nullUnderflowControl = "SELECT count() FROM t_ns WHERE timestamp_floor('1d', dateadd('h', -1, ts2 - 9_223_368_436_854_775_808L), '1700-01-01T00:00:00.000000000Z') <= '1700-01-02T00:00:00.000000000Z'";
+            assertQuery(nullUnderflowControl).noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertQuery(nullUnderflowSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanNotContaining("filter:")
+                    .returns("count\n0\n");
+
+            // Narrowing cast without an inner widening cast reports no cast overflow/underflow.
+            assertQuery("SELECT count() FROM t_ns WHERE dateadd('h', -1, ts::TIMESTAMP) <= '2026-12-02T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("filter:")
+                    .returns("count\n1\n");
+            assertQuery("SELECT count() FROM t_ns WHERE dateadd('h', 1, ts::TIMESTAMP) >= '1969-01-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("filter:")
+                    .returns("count\n1\n");
+
+            final String tzUnderflowWrapSql = "SELECT count() FROM t_ns WHERE dateadd('d', -55_000, dateadd('d', -55_000, ts), 'America/Phoenix') <= '1900-01-01T00:00:00.000000000Z'";
+            final String tzUnderflowWrapControl = "SELECT count() FROM t_ns WHERE dateadd('d', -55_000, dateadd('d', -55_000, ts2), 'America/Phoenix') <= '1900-01-01T00:00:00.000000000Z'";
+            assertQuery(tzUnderflowWrapControl).noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertQuery(tzUnderflowWrapSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("filter:")
+                    .returns("count\n0\n");
         });
     }
 

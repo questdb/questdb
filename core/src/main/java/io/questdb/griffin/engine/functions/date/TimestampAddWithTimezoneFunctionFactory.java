@@ -193,7 +193,14 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
                 // A fixed-offset zone cancels out identically across 64-bit wraparound:
                 // ((x + c) + k) - c == x + k for every non-null timestamp x.
                 if (timeZoneRules.hasFixedOffset()) {
-                    return MonotonicTimestampFunction.invertConstantShift(io, rawShift, minTimestamp, maxTimestamp);
+                    return MonotonicTimestampFunction.invertConstantShift(
+                            io,
+                            rawShift,
+                            minTimestamp,
+                            maxTimestamp,
+                            hasOpenLowerCastUnderflow(),
+                            hasOpenUpperCastOverflow()
+                    );
                 }
             }
             // a positive local add near the domain max overflows the long boundary and wraps to a

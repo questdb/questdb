@@ -108,7 +108,14 @@ public class AddLongToTimestampFunctionFactory implements FunctionFactory {
             if (k == Numbers.LONG_NULL) {
                 return NONE;
             }
-            return MonotonicTimestampFunction.invertConstantShift(io, k, shiftInputFloor(), shiftInputCeiling(getType()));
+            return MonotonicTimestampFunction.invertConstantShift(
+                    io,
+                    k,
+                    shiftInputFloor(),
+                    shiftInputCeiling(getType()),
+                    hasOpenLowerCastUnderflow(),
+                    hasOpenUpperCastOverflow()
+            );
         }
 
         @Override

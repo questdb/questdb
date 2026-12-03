@@ -104,6 +104,24 @@ public interface MonotonicTimestampFunction {
      * shift can actually reach a storable overflow or underflow value.
      */
     static int invertConstantShift(Interval io, long shift, long minTimestamp, long maxTimestamp) {
+        return invertConstantShift(io, shift, minTimestamp, maxTimestamp, false, false);
+    }
+
+    /**
+     * Inverts {@code [lo, hi]} for {@code arg + shift}. When {@code keepOpenLower} or
+     * {@code keepOpenUpper} is true (because an inner widening cast can throw on out-of-range
+     * inputs), the method leaves the corresponding open sentinel ({@link Numbers#LONG_NULL} /
+     * {@link Long#MAX_VALUE}) untouched and grades {@link #SUPERSET} instead of truncating it to
+     * a finite bound that would prune rows expected to throw at runtime.
+     */
+    static int invertConstantShift(
+            Interval io,
+            long shift,
+            long minTimestamp,
+            long maxTimestamp,
+            boolean keepOpenLower,
+            boolean keepOpenUpper
+    ) {
         if (shift == Numbers.LONG_NULL) {
             return NONE;
         }
@@ -122,15 +140,20 @@ public interface MonotonicTimestampFunction {
         }
         long lo = inLo;
         long hi = inHi;
+        int soundness = EXACT;
         if (lo != Numbers.LONG_NULL) {
             if ((shift > 0 && lo <= Long.MIN_VALUE + shift) || (shift < 0 && lo >= Long.MAX_VALUE + shift)) {
                 return NONE;
             }
             lo -= shift;
         } else if (shift < 0) {
-            // arg == Long.MIN_VALUE - shift maps to Long.MIN_VALUE (LONG_NULL), which is SQL NULL
-            // and never satisfies <= hi; the first valid preimage timestamp is one tick higher.
-            lo = Long.MIN_VALUE - shift + 1;
+            if (keepOpenLower) {
+                soundness = SUPERSET;
+            } else {
+                // arg == Long.MIN_VALUE - shift maps to Long.MIN_VALUE (LONG_NULL), which is SQL NULL
+                // and never satisfies <= hi; the first valid preimage timestamp is one tick higher.
+                lo = Long.MIN_VALUE - shift + 1;
+            }
         }
         if (hi != Long.MAX_VALUE) {
             if ((shift > 0 && hi <= Long.MIN_VALUE + shift) || (shift < 0 && hi >= Long.MAX_VALUE + shift)) {
@@ -138,10 +161,14 @@ public interface MonotonicTimestampFunction {
             }
             hi -= shift;
         } else if (shift > 0) {
-            hi = Long.MAX_VALUE - shift;
+            if (keepOpenUpper) {
+                soundness = SUPERSET;
+            } else {
+                hi = Long.MAX_VALUE - shift;
+            }
         }
         io.of(lo, hi);
-        return EXACT;
+        return soundness;
     }
 
     /**
@@ -364,6 +391,26 @@ public interface MonotonicTimestampFunction {
      * be constant or runtime-constant.
      */
     Function getTimestampArg();
+
+    /**
+     * Returns whether an inner layer in this chain can throw on an open lower bound (a widening
+     * {@code TIMESTAMP -> TIMESTAMP_NS} cast wrapping a monotonic sub-expression). Outer constant
+     * shifts check this so they leave {@link Numbers#LONG_NULL} open and grade {@link #SUPERSET}
+     * rather than truncating it to a finite cutoff that would prune underflowing rows.
+     */
+    default boolean hasOpenLowerCastUnderflow() {
+        return getTimestampArg() instanceof MonotonicTimestampFunction m && m.hasOpenLowerCastUnderflow();
+    }
+
+    /**
+     * Returns whether an inner layer in this chain can throw on an open upper bound (a widening
+     * {@code TIMESTAMP -> TIMESTAMP_NS} cast). Outer constant shifts and {@code timestamp_ceil}
+     * check this so they leave {@link Long#MAX_VALUE} open and grade {@link #SUPERSET} rather
+     * than truncating it to a finite cutoff that would prune overflowing rows.
+     */
+    default boolean hasOpenUpperCastOverflow() {
+        return getTimestampArg() instanceof MonotonicTimestampFunction m && m.hasOpenUpperCastOverflow();
+    }
 
     /**
      * Inverts value ranges of this function's result into the ranges of its timestamp argument,

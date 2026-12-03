@@ -89,6 +89,19 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory 
         }
 
         @Override
+        public boolean hasOpenLowerCastUnderflow() {
+            // newInstance unwraps identity casts, so a micro source always widens to nano.
+            return (ColumnType.isTimestampMicro(leftTimestampType) && arg instanceof MonotonicTimestampFunction)
+                    || MonotonicTimestampFunction.super.hasOpenLowerCastUnderflow();
+        }
+
+        @Override
+        public boolean hasOpenUpperCastOverflow() {
+            return ColumnType.isTimestampMicro(leftTimestampType)
+                    || MonotonicTimestampFunction.super.hasOpenUpperCastOverflow();
+        }
+
+        @Override
         public boolean preservesTimestampOrder() {
             return ColumnType.isTimestampNano(leftTimestampType) && ColumnType.isTimestampMicro(getType());
         }
