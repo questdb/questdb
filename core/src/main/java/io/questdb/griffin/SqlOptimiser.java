@@ -259,6 +259,9 @@ public class SqlOptimiser implements Mutable {
     private final ObjectPool<QueryModel> queryModelPool;
     // Reusable hash set for collecting referenced column aliases during pass-through optimization
     private final LowerCaseCharSequenceHashSet referencedAliasesSet = new LowerCaseCharSequenceHashSet();
+    // 0-based indices of undefined $n binds skipped by isTextJoinFilterValue() (bare vs in an expression).
+    private final IntList skippedUndefinedExprBindIndexes = new IntList();
+    private final IntList skippedUndefinedTextBindIndexes = new IntList();
     private final ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
     // Second stack, separate from sqlNodeStack because some operations
     // call methods that clear and reuse sqlNodeStack.
@@ -467,6 +470,8 @@ public class SqlOptimiser implements Mutable {
         nullingAnchorByExecPos.clear();
         nullingAnchorByModelPos.clear();
         nullingExecPosByModel.clear();
+        skippedUndefinedExprBindIndexes.clear();
+        skippedUndefinedTextBindIndexes.clear();
         expressionNodePool.clear();
         characterStore.clear();
         tablesSoFar.clear();
@@ -6447,19 +6452,32 @@ public class SqlOptimiser implements Mutable {
 
     private boolean hasUndefinedBindOrNonConstantLeaf(
             ExpressionNode node,
-            @Nullable BindVariableService bindVariableService
+            @Nullable BindVariableService bindVariableService,
+            @Nullable IntList outUndefinedBindIndexes
     ) {
+        final int initialSize = outUndefinedBindIndexes != null ? outUndefinedBindIndexes.size() : 0;
+        boolean hasUndefinedBind = false;
         sqlNodeStack2.clear();
         while (node != null) {
             if (node.type == ExpressionNode.QUERY || node.type == LITERAL) {
                 sqlNodeStack2.clear();
+                if (outUndefinedBindIndexes != null) {
+                    outUndefinedBindIndexes.setPos(initialSize);
+                }
                 return true;
             }
             if (node.type == BIND_VARIABLE) {
                 final Function bind = SqlUtil.getBindVariableFunction(bindVariableService, node.token);
                 if (bind == null || ColumnType.isUndefined(bind.getType())) {
-                    sqlNodeStack2.clear();
-                    return true;
+                    hasUndefinedBind = true;
+                    if (outUndefinedBindIndexes == null) {
+                        sqlNodeStack2.clear();
+                        return true;
+                    }
+                    final int index = SqlUtil.getIndexedBindVariableIndex(node.token);
+                    if (index >= 0) {
+                        outUndefinedBindIndexes.add(index);
+                    }
                 }
             }
             if (node.lhs != null) {
@@ -6476,7 +6494,7 @@ public class SqlOptimiser implements Mutable {
                 node = null;
             }
         }
-        return false;
+        return hasUndefinedBind;
     }
 
     private boolean hasUnsupportedFunctionOrOperationInEquals(
@@ -7266,14 +7284,21 @@ public class SqlOptimiser implements Mutable {
         }
         if (node.type == BIND_VARIABLE) {
             final Function bind = SqlUtil.getBindVariableFunction(sqlExecutionContext.getBindVariableService(), node.token);
+            if (bind == null || ColumnType.isUndefined(bind.getType())) {
+                final int index = SqlUtil.getIndexedBindVariableIndex(node.token);
+                if (index >= 0) {
+                    skippedUndefinedTextBindIndexes.add(index);
+                }
+                return false;
+            }
             // Exclude CHAR bind variables: a CHAR bind can hold (char) 0 at runtime (including on
             // re-execution), where non-indexed SYMBOL/STRING match both NULL and "\u0000" while
             // VARCHAR and indexed SYMBOL match NULL only.
-            return bind != null && ColumnType.isSymbolOrStringOrVarchar(bind.getType());
+            return ColumnType.isSymbolOrStringOrVarchar(bind.getType());
         }
         // Reject expressions with undefined bind variables, columns or subqueries before calling
         // functionParser so probing never mutates bindVariableService or compiles a subquery.
-        if (hasUndefinedBindOrNonConstantLeaf(node, sqlExecutionContext.getBindVariableService())) {
+        if (hasUndefinedBindOrNonConstantLeaf(node, sqlExecutionContext.getBindVariableService(), skippedUndefinedExprBindIndexes)) {
             return false;
         }
         Function function = null;
@@ -7313,7 +7338,7 @@ public class SqlOptimiser implements Mutable {
         }
         // Reject expressions with undefined bind variables, columns or subqueries before calling
         // functionParser so probing never mutates bindVariableService or compiles a subquery.
-        if (hasUndefinedBindOrNonConstantLeaf(node, sqlExecutionContext.getBindVariableService())) {
+        if (hasUndefinedBindOrNonConstantLeaf(node, sqlExecutionContext.getBindVariableService(), null)) {
             return false;
         }
         Function function = null;
@@ -17194,14 +17219,37 @@ public class SqlOptimiser implements Mutable {
         return failure;
     }
 
+    boolean hasInferredTextBindForSkippedTransitiveFilter(@Nullable BindVariableService bindVariableService) {
+        if (bindVariableService == null) {
+            return false;
+        }
+        for (int i = 0, n = skippedUndefinedTextBindIndexes.size(); i < n; i++) {
+            final Function bind = bindVariableService.getFunction(skippedUndefinedTextBindIndexes.getQuick(i));
+            if (bind != null && ColumnType.isSymbolOrStringOrVarchar(bind.getType())) {
+                return true;
+            }
+        }
+        for (int i = 0, n = skippedUndefinedExprBindIndexes.size(); i < n; i++) {
+            final Function bind = bindVariableService.getFunction(skippedUndefinedExprBindIndexes.getQuick(i));
+            if (bind != null && !ColumnType.isUndefined(bind.getType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     IQueryModel optimise(
             @Transient final IQueryModel model,
             @Transient SqlExecutionContext sqlExecutionContext,
             SqlParserCallback sqlParserCallback
     ) throws SqlException {
-        if (optimiseDepth == 0 && bareNoArgCallPositions != null) {
-            bareNoArgCallNames.clear();
-            bareNoArgCallPositions.clear();
+        if (optimiseDepth == 0) {
+            if (bareNoArgCallPositions != null) {
+                bareNoArgCallNames.clear();
+                bareNoArgCallPositions.clear();
+            }
+            skippedUndefinedExprBindIndexes.clear();
+            skippedUndefinedTextBindIndexes.clear();
         }
         if (!model.isOptimisable()) {
             return model;

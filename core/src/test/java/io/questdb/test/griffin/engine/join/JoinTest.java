@@ -10876,7 +10876,158 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testTransitiveFilterMixedTextSkipsNonTextAndUntypedValues() throws Exception {
+    public void testTransitiveFilterMixedTextInferredBindVariables() throws Exception {
+        assertMemoryLeak(() -> {
+            createTransitiveFilterTables();
+            execute("CREATE TABLE ref_vc (ticker VARCHAR, name VARCHAR)");
+            execute("INSERT INTO ref_vc VALUES ('S1', 'n1'), ('S5', 'n5'), ('S9', 'n9')");
+            execute("CREATE TABLE trades_idx (sym SYMBOL INDEX, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO trades_idx VALUES ('S1', 1.0, '2024-01-01T00:00:00Z'), ('S5', 5.0, '2024-01-01T00:00:01Z'), ('S5', 15.0, '2024-01-01T00:00:02Z'), ('S9', 9.0, '2024-01-01T00:00:03Z')");
+            execute("CREATE TABLE tf_char_l (sym SYMBOL, ch CHAR, id INT)");
+            execute("INSERT INTO tf_char_l VALUES ('5', '5', 1), ('s2', 's', 3)");
+
+            final String select = "SELECT l.id lid, r.id rid FROM ";
+
+            // Bare undefined bind variable on SYMBOL -> VARCHAR: Pass 1 infers STRING, Pass 2 copies to vk
+            bindVariableService.clear();
+            final String symToVkQuery = select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid";
+            final String symToVkPlan = queryResult("EXPLAIN " + symToVkQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("inferred STRING bind should be copied to vk:\n" + symToVkPlan, symToVkPlan.contains("$0::string=vk"));
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(symToVkQuery)) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "5");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setStr(0, "s2");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n3\t3\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setStr(0, "");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n4\t4\n", cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setStr(0, null);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n5\t5\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // Bare undefined bind variable on VARCHAR -> indexed SYMBOL: Pass 1 infers STRING (unchanged by Pass 2)
+            // and Pass 2 enables the deferred indexed symbol scan on trades_idx.sym
+            bindVariableService.clear();
+            final String vcToSymIdxQuery = "SELECT r.name, t.px FROM ref_vc r JOIN trades_idx t ON r.ticker = t.sym WHERE r.ticker = $1 ORDER BY t.px";
+            final String vcToSymIdxPlan = queryResult("EXPLAIN " + vcToSymIdxQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected indexed symbol scan in plan:\n" + vcToSymIdxPlan, vcToSymIdxPlan.contains("Index forward scan on: sym"));
+            Assert.assertTrue("expected transitive filter on sym in plan:\n" + vcToSymIdxPlan, vcToSymIdxPlan.contains("sym=$0::string"));
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(vcToSymIdxQuery)) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "S5");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("name\tpx\nn5\t5.0\nn5\t15.0\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // Explicit text cast over an undefined bind variable ($1::VARCHAR): Pass 1 infers STRING, Pass 2 copies
+            bindVariableService.clear();
+            final String castVarcharQuery = select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::VARCHAR ORDER BY lid";
+            final String castVarcharPlan = queryResult("EXPLAIN " + castVarcharQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected transitive filter for $1::VARCHAR in plan:\n" + castVarcharPlan, castVarcharPlan.contains("vk=$0::string::varchar"));
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(castVarcharQuery)) {
+                bindVariableService.setStr(0, "5");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("lid\trid\n1\t1\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // DECLARE alias wrapping an undefined bind variable (single text use -> copied)
+            bindVariableService.clear();
+            final String declareTextQuery = "DECLARE @x := $1 " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = @x ORDER BY lid";
+            final String declareTextPlan = queryResult("EXPLAIN " + declareTextQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected transitive filter for DECLARE @x := $1 in plan:\n" + declareTextPlan, declareTextPlan.contains("$0::string=vk"));
+
+            // Reused undefined bind variable inferred as INT by another predicate must not be copied to vk
+            // or change its inferred type. (AND operands evaluate right-to-left after concatFilters, so
+            // l.id = $1 infers INT first.)
+            bindVariableService.clear();
+            final String multiUseIntQuery = select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 AND l.id = $1 ORDER BY lid";
+            final String multiUseIntPlan = queryResult("EXPLAIN " + multiUseIntQuery);
+            Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+            Assert.assertFalse("INT-inferred bind must not be copied to vk:\n" + multiUseIntPlan, multiUseIntPlan.contains("vk=$0::int"));
+            Assert.assertFalse("INT-inferred bind must not be copied to vk:\n" + multiUseIntPlan, multiUseIntPlan.contains("$0::int=vk"));
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(multiUseIntQuery)) {
+                Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+                bindVariableService.setInt(0, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    // tf_l row id=1 has sym='5' != 1 -> 0 rows; must not fail with ImplicitCastException on 's2'
+                    assertCursor("lid\trid\n", cursor, factory.getMetadata(), true);
+                }
+            }
+
+            // DECLARE alias reused with INT predicate must not be copied to vk
+            bindVariableService.clear();
+            final String declareIntQuery = "DECLARE @x := $1 " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = @x AND l.id = @x ORDER BY lid";
+            final String declareIntPlan = queryResult("EXPLAIN " + declareIntQuery);
+            Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+            Assert.assertFalse("INT-inferred DECLARE bind must not be copied to vk:\n" + declareIntPlan, declareIntPlan.contains("vk=$0::int"));
+            Assert.assertFalse("INT-inferred DECLARE bind must not be copied to vk:\n" + declareIntPlan, declareIntPlan.contains("$0::int=vk"));
+
+            // Reused undefined bind variable inferred as CHAR must not be copied to vk
+            bindVariableService.clear();
+            final String multiUseCharQuery = select + "tf_char_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 AND l.ch < $1 ORDER BY lid";
+            final String multiUseCharPlan = queryResult("EXPLAIN " + multiUseCharQuery);
+            Assert.assertEquals(ColumnType.CHAR, bindVariableService.getFunction(0).getType());
+            Assert.assertFalse("CHAR-inferred bind must not be copied to vk:\n" + multiUseCharPlan, multiUseCharPlan.contains("$0::char=vk"));
+            Assert.assertFalse("CHAR-inferred bind must not be copied to vk:\n" + multiUseCharPlan, multiUseCharPlan.contains("vk=$0::char"));
+
+            // Cast to CHAR over an undefined bind ($1::CHAR) stays skipped after Pass 1 infers STRING
+            bindVariableService.clear();
+            final String castCharPlan = queryResult("EXPLAIN " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::CHAR ORDER BY lid");
+            Assert.assertFalse("$1::CHAR must not be copied to vk:\n" + castCharPlan, castCharPlan.contains("::char=vk"));
+            Assert.assertFalse("$1::CHAR must not be copied to vk:\n" + castCharPlan, castCharPlan.contains("vk=$0::string::char"));
+
+            // Probing a cast over an undefined bind variable must not mutate bindVariableService
+            // before another predicate infers its type (e.g. l.id = $1 infers INT, not DOUBLE),
+            // and $1::INT must remain skipped in Pass 2 as well.
+            bindVariableService.clear();
+            final String castIntPlan = queryResult("EXPLAIN " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::INT AND l.id = $1 ORDER BY lid");
+            Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+            Assert.assertFalse("$1::INT must not be copied to vk:\n" + castIntPlan, castIntPlan.contains("vk=$0::int"));
+            Assert.assertFalse("$1::INT must not be copied to vk:\n" + castIntPlan, castIntPlan.contains("$0::int=vk"));
+
+            // INSERT INTO ... SELECT also retries once with inferred text binds
+            execute("CREATE TABLE ins_dst (name VARCHAR, px DOUBLE)");
+            bindVariableService.clear();
+            final String insPlan = queryResult("EXPLAIN INSERT INTO ins_dst " + vcToSymIdxQuery);
+            Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+            Assert.assertTrue("expected indexed symbol scan in INSERT SELECT plan:\n" + insPlan, insPlan.contains("Index forward scan on: sym"));
+            bindVariableService.clear();
+            try (SqlCompiler compiler = engine.getSqlCompiler(); var op = compiler.compile("INSERT INTO ins_dst " + vcToSymIdxQuery, sqlExecutionContext).popInsertOperation()) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "S5");
+                op.execute(sqlExecutionContext).await();
+            }
+            assertQuery("SELECT name, px FROM ins_dst ORDER BY px")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("name\tpx\nn5\t5.0\nn5\t15.0\n");
+        });
+    }
+
+    @Test
+    public void testTransitiveFilterMixedTextSkipsNonTextValues() throws Exception {
         assertMemoryLeak(() -> {
             createTransitiveFilterTables();
             final String select = "SELECT l.id lid, r.id rid FROM ";
@@ -10980,24 +11131,6 @@ public class JoinTest extends AbstractCairoTest {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     assertCursor("lid\trid\n5\t5\n6\t6\n", cursor, factory.getMetadata(), true);
                 }
-            }
-
-            // Untyped / undefined bind variable must be skipped at compile time
-            bindVariableService.clear();
-            final String untypedPlan = queryResult("EXPLAIN " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1 ORDER BY lid");
-            Assert.assertFalse("untyped bind variable must not be copied to vk:\n" + untypedPlan, untypedPlan.contains("=vk"));
-            Assert.assertFalse("untyped bind variable must not be copied to vk:\n" + untypedPlan, untypedPlan.contains("filter: vk="));
-
-            bindVariableService.clear();
-            final String untypedCastPlan = queryResult("EXPLAIN " + select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::VARCHAR ORDER BY lid");
-            Assert.assertFalse("cast over untyped bind variable must not be copied to vk:\n" + untypedCastPlan, untypedCastPlan.contains("=vk"));
-            Assert.assertFalse("cast over untyped bind variable must not be copied to vk:\n" + untypedCastPlan, untypedCastPlan.contains("filter: vk="));
-
-            // Probing a cast over an undefined bind variable must not mutate bindVariableService
-            // before another predicate infers its type (e.g. l.id = $1 infers INT, not DOUBLE).
-            bindVariableService.clear();
-            try (RecordCursorFactory ignored = select(select + "tf_l l JOIN tf_r r ON l.sym = r.vk WHERE l.sym = $1::INT AND l.id = $1 ORDER BY lid")) {
-                Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
             }
         });
     }

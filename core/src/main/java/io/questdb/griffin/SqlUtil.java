@@ -1125,12 +1125,8 @@ public class SqlUtil {
         if (Chars.startsWith(token, ':')) {
             return bindVariableService.getFunction(token);
         }
-        try {
-            final int index = Numbers.parseInt(token, 1, token.length());
-            return index > 0 ? bindVariableService.getFunction(index - 1) : null;
-        } catch (NumericException e) {
-            return null;
-        }
+        final int index = getIndexedBindVariableIndex(token);
+        return index >= 0 ? bindVariableService.getFunction(index) : null;
     }
 
     /**
@@ -1178,6 +1174,18 @@ public class SqlUtil {
             return -1;
         }
         return metadata.getColumnIndexQuiet(columnName, 1, columnName.length() - 1);
+    }
+
+    public static int getIndexedBindVariableIndex(CharSequence token) {
+        if (token != null && token.length() > 1 && token.charAt(0) == '$') {
+            try {
+                final int index = Numbers.parseInt(token, 1, token.length());
+                return index > 0 ? index - 1 : -1;
+            } catch (NumericException ignored) {
+                return -1;
+            }
+        }
+        return -1;
     }
 
     /**
