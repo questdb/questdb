@@ -2605,9 +2605,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
             CharSequence existingName = GenericLexer.immutableOf(tok);
 
-            tok = expectToken(lexer, "'to' expected");
+            tok = expectToken(lexer, "'to'");
             if (!isToKeyword(tok)) {
-                throw SqlException.$(lexer.lastTokenPosition(), "'to' expected'");
+                throw SqlException.$(lexer.lastTokenPosition(), "'to' expected");
             }
 
             tok = unquote(expectToken(lexer, "new column name"));

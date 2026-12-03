@@ -2974,7 +2974,7 @@ public class SqlParser {
                         model.setPartitionBy(partitionBy);
                         tok = optTok(lexer);
                     } else if (isTimestampKeyword(tok)) {
-                        tok = tok(lexer, "timestamp column name expected");
+                        tok = tok(lexer, "timestamp column name");
                         CharSequence columnName = GenericLexer.immutableOf(unquote(tok));
                         if (!TableUtils.isValidColumnName(columnName, configuration.getMaxFileNameLength())) {
                             throw SqlException.$(lexer.getPosition(), "timestamp column name contains invalid characters");
@@ -2982,7 +2982,7 @@ public class SqlParser {
                         model.setTimestampColumnName(columnName);
                         tok = optTok(lexer);
                     } else if (isFormatKeyword(tok)) {
-                        tok = tok(lexer, "timestamp format expected");
+                        tok = tok(lexer, "timestamp format");
                         CharSequence format = GenericLexer.immutableOf(unquote(tok));
                         model.setTimestampFormat(format);
                         tok = optTok(lexer);
@@ -3000,7 +3000,7 @@ public class SqlParser {
                         }
                         tok = optTok(lexer);
                     } else if (isDelimiterKeyword(tok)) {
-                        tok = tok(lexer, "timestamp character expected");
+                        tok = tok(lexer, "delimiter character");
                         CharSequence delimiter = GenericLexer.immutableOf(unquote(tok));
                         if (delimiter == null || delimiter.length() != 1) {
                             throw SqlException.$(lexer.getPosition(), "delimiter is empty or contains more than 1 character");
@@ -4605,7 +4605,7 @@ public class SqlParser {
         expectTok(lexer, tok, "index");
         int indexColumnPosition = lexer.lastTokenPosition();
 
-        if (isFieldTerm(tok = tok(lexer, ") | , expected")) || isParquetKeyword(tok)) {
+        if (isFieldTerm(tok = tok(lexer, ") | ,")) || isParquetKeyword(tok)) {
             model.setIndexType(configuration.getDefaultSymbolIndexType(), indexColumnPosition, configuration.getIndexValueBlockSize());
             return tok;
         }
@@ -4622,7 +4622,7 @@ public class SqlParser {
                 throw SqlException.position(typePosition).put("unknown index type: ").put(tok);
             }
             if (indexType == IndexType.POSTING) {
-                tok = tok(lexer, ") | , expected");
+                tok = tok(lexer, ") | ,");
                 if (SqlKeywords.isDeltaKeyword(tok)) {
                     indexType = IndexType.POSTING_DELTA;
                 } else if (SqlKeywords.isEfKeyword(tok)) {
@@ -4631,7 +4631,7 @@ public class SqlParser {
                     lexer.unparseLast();
                 }
             }
-            tok = tok(lexer, ") | , expected");
+            tok = tok(lexer, ") | ,");
             if (isFieldTerm(tok) || isParquetKeyword(tok)) {
                 model.setIndexType(indexType, indexColumnPosition, configuration.getIndexValueBlockSize());
                 return tok;
@@ -5288,14 +5288,14 @@ public class SqlParser {
         // restores the scope once this returns.
         withScope = model.getWithClauses();
 
-        tok = tok(lexer, "'select', 'with', 'declare' or table name expected");
+        tok = tok(lexer, "'select', 'with', 'declare' or table name");
 
         // [declare]
         // Over the client's variables, the statement's own block reads them as its earlier
         // declarations, and a declaration of the same name replaces one.
         if (isDeclareKeyword(tok)) {
             parseDeclare(lexer, model, sqlParserCallback, isTopLevel, false);
-            tok = tok(lexer, "'select', 'with', or table name expected");
+            tok = tok(lexer, "'select', 'with', or table name");
         }
 
         // Merge external declares with the query's own declares.
@@ -5311,7 +5311,7 @@ public class SqlParser {
         // [with]
         if (isWithKeyword(tok)) {
             parseWithClauses(lexer, model.getWithClauses(), sqlParserCallback, model.getDecls());
-            tok = tok(lexer, "'select' or table name expected");
+            tok = tok(lexer, "'select' or table name");
         } else if (topWithClauses != null) {
             model.getWithClauses().putAll(topWithClauses);
         }
@@ -5478,7 +5478,7 @@ public class SqlParser {
         fromModel.setModelPosition(modelPosition);
         updateQueryModel.setIsUpdate(true);
         fromModel.setIsUpdate(true);
-        tok = tok(lexer, "UPDATE, WITH or table name expected");
+        tok = tok(lexer, "UPDATE, WITH or table name");
 
         // [update]
         if (isUpdateKeyword(tok)) {
@@ -7720,7 +7720,7 @@ public class SqlParser {
     }
 
     private void parseTableName(GenericLexer lexer, QueryModel model) throws SqlException {
-        CharSequence tok = tok(lexer, "expected a table name");
+        CharSequence tok = tok(lexer, "table name");
         tok = sansPublicSchema(tok, lexer);
         final int position = lexer.lastTokenPosition();
         final ExpressionNode tableNameExpr = nextQuotableLiteral(tok, position);
@@ -7972,9 +7972,9 @@ public class SqlParser {
         updateQueryModel.setTableNameExpr(tableNameExpr);
         fromModel.setTableNameExpr(tableNameExpr);
 
-        tok = tok(lexer, "AS, SET or table alias expected");
+        tok = tok(lexer, "AS, SET or table alias");
         if (isAsKeyword(tok)) {
-            tok = tok(lexer, "table alias expected");
+            tok = tok(lexer, "table alias");
             if (isSetKeyword(tok)) {
                 throw SqlException.$(lexer.lastTokenPosition(), "table alias expected");
             }
@@ -7986,7 +7986,7 @@ public class SqlParser {
             assertNameIsQuotedOrNotAKeyword(tok, lexer.lastTokenPosition());
             ExpressionNode tableAliasExpr = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.LITERAL, tableAlias, 0, 0);
             updateQueryModel.setAlias(tableAliasExpr);
-            tok = tok(lexer, "SET expected");
+            tok = tok(lexer, "SET");
         }
 
         if (!isSetKeyword(tok)) {
@@ -8133,7 +8133,7 @@ public class SqlParser {
                         ? parseQueryVariables(lexer, executionContext, sqlParserCallback)
                         : null;
         parseWithClauses(lexer, topLevelWithModel, sqlParserCallback, decls);
-        CharSequence tok = tok(lexer, "'select', 'update' or name expected");
+        CharSequence tok = tok(lexer, "'select', 'update' or name");
         if (isSelectKeyword(tok)) {
             return parseSelect(lexer, sqlParserCallback, decls);
         }

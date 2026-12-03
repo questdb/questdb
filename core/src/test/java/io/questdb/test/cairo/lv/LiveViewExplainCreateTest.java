@@ -132,8 +132,7 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             createBase();
             final String create = PREFIX + "(";
-            // the parser appends " expected" to the list of the tokens it expects, which already ends in it
-            final String message = "'select', 'with', 'declare' or table name expected" + " expected";
+            final String message = "'select', 'with', 'declare' or table name expected";
             assertRejectedAt(create, create.length(), message);
             assertRejectedAt("EXPLAIN " + create, "EXPLAIN ".length() + create.length(), message);
         });
