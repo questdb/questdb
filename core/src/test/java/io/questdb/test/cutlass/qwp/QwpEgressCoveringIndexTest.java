@@ -113,8 +113,9 @@ public class QwpEgressCoveringIndexTest extends AbstractQwpBootstrapTest {
     @Test
     public void testSmallDecimalsMatchRowPath() throws Exception {
         // DECIMAL8/16/32 travel as DECIMAL64 on the wire. The record blocks of a filter and of a
-        // single-key covering scan hold them at 1, 2 and 4 bytes per value, so the block fill must
-        // widen them per row, as the row fill does, rather than read 8 bytes per value.
+        // single-key covering scan hold them at 1, 2 and 4 bytes per value, strided or gathered by
+        // row indexes, so the block fill must widen them per row, as the row fill does, rather
+        // than read 8 bytes per value.
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startFragmented(
                     PropertyKey.SHARED_QUERY_WORKER_COUNT.getEnvVarName(), "2",
@@ -151,6 +152,7 @@ public class QwpEgressCoveringIndexTest extends AbstractQwpBootstrapTest {
                 // the unscaled values the client receives, in timestamp order
                 final StringSink filterExpected = new StringSink();
                 final StringSink coveringExpected = new StringSink();
+                final StringSink selectiveExpected = new StringSink();
                 final long[][] boundaryRows = {
                         {99, 9_999, 999_999_999},
                         {-99, -9_999, -999_999_999},
@@ -167,6 +169,9 @@ public class QwpEgressCoveringIndexTest extends AbstractQwpBootstrapTest {
                             + '\n';
                     filterExpected.put(x).put(values);
                     coveringExpected.put(x * 1_000_000).put(values);
+                    if (x % 3 != 0) {
+                        selectiveExpected.put(x).put(values);
+                    }
                     if (x == 1_000) {
                         for (int b = 0; b < boundaryRows.length; b++) {
                             final long[] row = boundaryRows[b];
@@ -175,6 +180,7 @@ public class QwpEgressCoveringIndexTest extends AbstractQwpBootstrapTest {
                                     : "|" + row[0] + '|' + row[1] + '|' + row[2] + '\n';
                             filterExpected.put(10_001 + b).put(boundaryValues);
                             coveringExpected.put(1_000_000_001L + b).put(boundaryValues);
+                            selectiveExpected.put(10_001 + b).put(boundaryValues);
                         }
                     }
                 }
@@ -182,9 +188,15 @@ public class QwpEgressCoveringIndexTest extends AbstractQwpBootstrapTest {
                 final String coveringSql = "SELECT /*+ use_index */ ts, d2, d4, d9 FROM t WHERE sym = 'k'";
                 assertPlanContains(serverMain, coveringSql, "CoveringIndex");
                 assertSmallDecimalsMatchRowPath(serverMain, coveringSql, coveringExpected.toString());
+                // every row of the frame: the blocks give each column strided from the frame's rows
                 final String filterSql = "SELECT x, d2, d4, d9 FROM t WHERE x > 0";
                 assertPlanContains(serverMain, filterSql, "Filter workers");
                 assertSmallDecimalsMatchRowPath(serverMain, filterSql, filterExpected.toString());
+                // a third of the generated rows dropped, the boundary rows kept: the blocks give the
+                // DECIMAL columns, which the filter does not gather, through the selected rows' indexes
+                final String selectiveSql = "SELECT x, d2, d4, d9 FROM t WHERE x % 3 <> 0 OR x > 10_000";
+                assertPlanContains(serverMain, selectiveSql, "Filter workers");
+                assertSmallDecimalsMatchRowPath(serverMain, selectiveSql, selectiveExpected.toString());
             }
         });
     }
