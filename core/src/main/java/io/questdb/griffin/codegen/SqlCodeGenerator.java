@@ -25,17 +25,13 @@
 package io.questdb.griffin.codegen;
 
 import io.questdb.ParanoiaState;
-import io.questdb.griffin.plan.logical.ReadPlan;
-import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
-import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
-import io.questdb.griffin.SqlUtil;
-import io.questdb.cairo.TableColumnMetadata;
-import io.questdb.cairo.IndexType;
-import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntityColumnFilter;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -50,12 +46,15 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.TableFunctionSources;
+import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
+import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -76,6 +75,7 @@ import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -286,7 +286,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final int type = output.getColumnType(i);
-            metadata.add(new TableColumnMetadata(Chars.toString(output.getColumnName(i)), type, IndexType.NONE, 0, ColumnType.isSymbol(type), null));
+            metadata.add(new TableColumnMetadata(SqlUtil.toColumnName(output.getColumnName(i)), type, IndexType.NONE, 0, ColumnType.isSymbol(type), null));
         }
         return new EmptyTableRecordCursorFactory(metadata);
     }
@@ -501,10 +501,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     /**
      * Reads the rows of the read's source through the columns the read pairs: through a shared cursor of the factory
      * the frame holds for the source, which the generator built before the read, or from a factory it builds for the
-     * source's plan again, see {@link ReadPlan.Algorithm}. A read of a source the generator freed as part of a factory
-     * whose rows it proves empty reads no rows, see {@link GenerationFrame#isFreed(int)}. That build reads the head of
-     * the source's set operations through a shared cursor of the factory the frame holds for the head where operator
-     * planning records one, see {@link SourceReadPlan#getSharedHead()}.
+     * source's plan again, see {@link ReadPlan.Algorithm}. That build reads the head of the source's set operations
+     * through a shared cursor of the factory the frame holds for the head where operator planning records one, see
+     * {@link SourceReadPlan#getSharedHead()}. A read of a source the generator freed as part of a factory whose rows it
+     * proves empty reads no rows, see {@link GenerationFrame#isFreed(int)}.
      */
     private RecordCursorFactory generateSourceRead(GenerationFrame frame, SourceReadPlan read, SqlExecutionContext executionContext) throws SqlException {
         final LogicalPlan source = read.getSource().getInput();
