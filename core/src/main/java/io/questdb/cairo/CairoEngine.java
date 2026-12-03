@@ -597,8 +597,8 @@ public class CairoEngine implements Closeable, WriterSource {
      * through MapValue setters that cover only narrow fixed-width types, so
      * {@code supportsCheckpointState()} stays false even though it does carry a partition Map. The
      * pass-count reject, by contrast, is
-     * defensive - multi-pass / lead / percent_rank shapes compile to a cached factory and
-     * are caught upstream by {@link #validateLiveViewFactory}, so no GA function reaches
+     * defensive - multi-pass / lead / percent_rank shapes compile to a cached window, which
+     * the shape check refuses first, see {@link #validateLiveViewFactory}, so no GA function reaches
      * it; a ZERO_PASS stub lacking snapshot support is the only way to exercise its wording.
      * <p>
      * A non-{@link WindowFunction#ZERO_PASS} function needs caching or a lookahead pass
@@ -610,7 +610,7 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public static void validateLiveViewWindowFunction(WindowFunction f, int position) throws SqlException {
         // unreachable in practice: a multi-pass / lead / percent_rank shape compiles to
-        // a cached factory and is caught upstream by validateLiveViewFactory; only a
+        // a cached window, which the shape check refuses first; only a
         // ZERO_PASS stub reaches here (see the javadoc). Kept as a defensive backstop.
         if (f.getPassCount() != WindowFunction.ZERO_PASS) {
             throw SqlException.$(position, "live view select may only use window functions that support incremental refresh");
@@ -1743,9 +1743,12 @@ public class CairoEngine implements Closeable, WriterSource {
                     executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
                 }
                 try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
-                    final LiveViewCompiledPlan plan = validateLiveViewFactory(factory, baseTableToken, op.getViewNamePosition());
+                    final LiveViewCompiledPlan plan = validateLiveViewFactory(factory, baseTableToken, op.getViewNamePosition(),
+                            compiler.isCompiledByLegacyPlanner());
                     metadata = GenericRecordMetadata.copyOfNew(factory.getMetadata());
-                    validateLiveViewTimestamp(metadata, baseTimestampName, op.getViewNamePosition());
+                    if (compiler.isCompiledByLegacyPlanner()) {
+                        validateLiveViewTimestamp(metadata, baseTimestampName, op.getViewNamePosition());
+                    }
                     validateLiveViewColumnTypes(metadata, op.getSelectColumnPositions());
 
                     // Resolved by the same helper the repair's uniqueness check reads, so the pair the
@@ -4636,19 +4639,20 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
-     * Validates the compiled SELECT shape against the live-view contract and returns the
-     * decomposed plan, so the caller can resolve the base scan's column dependencies and
-     * the refresh path can rebuild the same chain over WAL segment rows.
+     * Decomposes the compiled SELECT into the nodes the refresh path rebuilds over WAL segment rows, so the caller
+     * can resolve the base scan's column dependencies, and checks the window functions against the per-function
+     * contract.
      * <p>
-     * The shape grammar itself lives in {@link LiveViewCompiledPlan}, which both this
-     * validator and {@code LiveViewRefreshJob} walk; what stays here is everything that
-     * needs more than the tree's shape - the per-window-function contract, and the leaf
-     * scan's own properties.
+     * The new planner checks the plan's shape, its scan and its designated timestamp before it generates the
+     * factories, see {@code LiveViewPlanShape}. The legacy planner builds no plan, so for a SELECT it compiled the
+     * factories answer instead: {@link LiveViewCompiledPlan} rejects a shape it cannot decompose, and this rejects a
+     * scan the refresh cannot drive.
      */
     private static LiveViewCompiledPlan validateLiveViewFactory(
             RecordCursorFactory factory,
             TableToken baseTableToken,
-            int position
+            int position,
+            boolean isCompiledByLegacyPlanner
     ) throws SqlException {
         final LiveViewCompiledPlan plan = LiveViewCompiledPlan.of(factory, position);
 
@@ -4660,6 +4664,15 @@ public class CairoEngine implements Closeable, WriterSource {
         }
 
         final PageFrameRecordCursorFactory pfrcf = plan.getPageFrameFactory();
+        TableToken scannedToken = pfrcf.getTableToken();
+        // unreachable in practice: the SELECT is compiled against the declared base
+        // table, so the scanned token always matches it. Kept as a defensive backstop.
+        if (scannedToken == null || !scannedToken.equals(baseTableToken)) {
+            throw SqlException.$(position, "live view select must read from the declared base table");
+        }
+        if (!isCompiledByLegacyPlanner) {
+            return plan;
+        }
         if (pfrcf.hasFilter() || pfrcf.usesIndex()) {
             // Defensive: the planner is supposed to have suppressed indexed-symbol key
             // extraction for live view compiles, so the planner shouldn't produce an indexed
@@ -4681,12 +4694,6 @@ public class CairoEngine implements Closeable, WriterSource {
             // refresh drives rows in ascending WAL arrival order, so an order-sensitive window
             // would compute in the opposite order and silently persist.
             throw SqlException.$(position, "live view select cannot ORDER BY the designated timestamp in descending order");
-        }
-        TableToken scannedToken = pfrcf.getTableToken();
-        // unreachable in practice: the SELECT is compiled against the declared base
-        // table, so the scanned token always matches it. Kept as a defensive backstop.
-        if (scannedToken == null || !scannedToken.equals(baseTableToken)) {
-            throw SqlException.$(position, "live view select must read from the declared base table");
         }
         return plan;
     }
@@ -4713,10 +4720,8 @@ public class CairoEngine implements Closeable, WriterSource {
      * disk row below it from both tiers. Reject at CREATE: the alternative is a view that
      * silently corrupts its own reads.
      * <p>
-     * Comparing names is exact here. An alias or an expression in the projection fronts the
-     * scan with a {@code SelectedRecordCursorFactory} / {@code VirtualRecordCursorFactory},
-     * which {@link #validateLiveViewFactory} already rejects, so every projected column is a
-     * plain base column carrying its base name.
+     * Checks a SELECT the legacy planner compiled, by the names the factories carry. The new
+     * planner checks its plan by column id instead, see {@code LiveViewPlanShape}.
      */
     private static void validateLiveViewTimestamp(
             RecordMetadata metadata,

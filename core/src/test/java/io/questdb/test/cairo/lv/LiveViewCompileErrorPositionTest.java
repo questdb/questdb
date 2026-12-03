@@ -640,12 +640,13 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                 final String sql = PREFIX + c[0];
                 assertCreateRejected(sql, SqlException.class, positionOf(sql, c[1]), c[2]);
             }
-            // createLiveView's own checks after the compile point into the statement already, and keep
-            // doing so: a missing designated timestamp at the view name, a column no table stores at the column
+            // the plan check points into the statement as well: a missing designated timestamp at the SELECT
+            // that lacks it, and createLiveView's own check after the compile, a column no table stores, at the column
+            final String noTimestamp = PREFIX + "SELECT sym, " + W + " s FROM base";
             assertCreateRejected(
-                    PREFIX + "SELECT sym, " + W + " s FROM base",
+                    noTimestamp,
                     SqlException.class,
-                    "CREATE LIVE VIEW ".length(),
+                    positionOf(noTimestamp, "SELECT"),
                     "live view select must project the base table's designated timestamp 'ts' as a plain column"
             );
             final String nullColumn = PREFIX + "SELECT ts, sym, NULL n, " + W + " s FROM base";

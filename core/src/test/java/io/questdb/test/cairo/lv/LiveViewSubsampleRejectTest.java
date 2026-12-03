@@ -141,7 +141,7 @@ public class LiveViewSubsampleRejectTest extends AbstractLiveViewTest {
             assertException(
                     CREATE_PREFIX + SELECT_PREFIX + "sdt(ts, v, 0.5) OVER w AS keep FROM base " +
                             "WINDOW w AS (PARTITION BY k ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1d', ts))",
-                    17,
+                    (CREATE_PREFIX + SELECT_PREFIX).length(),
                     "live view select may only use window functions that support incremental refresh; " +
                             "this query requires caching or multi-pass evaluation"
             );
@@ -222,7 +222,7 @@ public class LiveViewSubsampleRejectTest extends AbstractLiveViewTest {
                 final String method = ALL_SUBSAMPLE_METHODS.getQuick(methodIndex);
                 assertException(
                         CREATE_PREFIX + "SELECT ts, v FROM base SUBSAMPLE " + method,
-                        17,
+                        (CREATE_PREFIX + "SELECT ts, v FROM base SUBSAMPLE ").length(),
                         "live view select must be a plain windowed scan of the base table; " +
                                 "this query shape is not supported yet"
                 );
