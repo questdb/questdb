@@ -467,9 +467,6 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
         Assert.fail("expected " + factoryClass.getSimpleName() + " in base chain of " + factory.getClass().getSimpleName());
     }
 
-    // A GROUP BY function whose init() allocates state and then throws after the cursor has
-    // reopened its allocator, standing in for any Function.init failure on the cursor open path.
-    // Everything else behaves like count(*).
     /**
      * The factory's first shared cursor opens the primary and owns it until getCursor() takes it over: a second shared
      * cursor that closes first leaves the primary open, so getCursor() opens the base no second time, and the owner
@@ -554,6 +551,9 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
         }
     }
 
+    // A GROUP BY function whose init() allocates state and then throws after the cursor has
+    // reopened its allocator, standing in for any Function.init failure on the cursor open path.
+    // Everything else behaves like count(*).
     private static class ThrowingInitCountGroupByFunction extends CountLongConstGroupByFunction {
         private GroupByAllocator allocator;
 

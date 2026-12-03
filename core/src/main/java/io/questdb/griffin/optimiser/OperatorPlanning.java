@@ -83,8 +83,9 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
-import java.util.Objects;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.Objects;
 
 /**
  * Owns the order-sensitive physical operators. Once {@link AccessPathPlanning} has planned the inputs of a node, it
