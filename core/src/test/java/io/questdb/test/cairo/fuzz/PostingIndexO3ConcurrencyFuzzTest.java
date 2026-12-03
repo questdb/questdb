@@ -81,6 +81,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
     public void testCoveringPostingO3NativeSpillFuzz() throws Exception {
         Rnd rnd = generateRandom(LOG);
         forcePostingSpill(rnd);
+        lowerPostingDirectKeyFloor(rnd);
         // the PostingSealPurgeJob of the pool meets faults of its log, which it reopens on its retry schedule
         setPurgeLogFaultProbability(0.2);
         // Native-only (no parquet): exercises O3CopyJob.updateIndex on per-partition
@@ -122,6 +123,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
     public void testCoveringPostingParquetO3SpillFuzz() throws Exception {
         Rnd rnd = generateRandom(LOG);
         forcePostingSpill(rnd);
+        lowerPostingDirectKeyFloor(rnd);
         // the PostingSealPurgeJob of the pool meets faults of its log, which it reopens on its retry schedule
         setPurgeLogFaultProbability(0.2);
         // Parquet rewrite: O3PartitionJob.updateParquetIndexes runs on the workers
@@ -177,6 +179,7 @@ public class PostingIndexO3ConcurrencyFuzzTest extends AbstractFuzzTest {
     public void testCoveringPostingSquashSpillFuzz() throws Exception {
         Rnd rnd = generateRandom(LOG);
         forcePostingSpill(rnd);
+        lowerPostingDirectKeyFloor(rnd);
         // the PostingSealPurgeJob of the pool meets faults of its log, which it reopens on its retry schedule
         setPurgeLogFaultProbability(0.2);
         // Maximal split/squash churn: split-min-size=1, max-splits=1 means every O3

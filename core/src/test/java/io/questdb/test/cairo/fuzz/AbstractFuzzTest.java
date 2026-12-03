@@ -201,6 +201,10 @@ public class AbstractFuzzTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, TestUtils.randomSymbolIndexTypeName(setUpRnd));
+        // Draws from the set-up Rnd, so that the seeds a test pins still generate the same transactions
+        if (setUpRnd.nextBoolean()) {
+            lowerPostingDirectKeyFloor(setUpRnd);
+        }
         super.setUp();
         fuzzer.withDb(engine, sqlExecutionContext);
     }
@@ -304,6 +308,14 @@ public class AbstractFuzzTest extends AbstractCairoTest {
     protected void haltWorkerPool() {
         sharedWorkerPool.halt();
         fuzzer.setHasPoolColumnPurgeJob(false);
+    }
+
+    // The symbols of a fuzz table stay far below PostingIndexWriter.DIRECT_KEY_FLOOR. A floor of a few dozen IDs
+    // puts the keys of sparse POSTING batches in compact slots, which a batch that turns dense moves to direct slots.
+    protected void lowerPostingDirectKeyFloor(Rnd rnd) {
+        final int floor = rnd.nextInt(65);
+        node1.setProperty(PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, floor);
+        LOG.info().$("posting index direct key floor [floor=").$(floor).I$();
     }
 
     protected void runFuzz(Rnd rnd) throws Exception {

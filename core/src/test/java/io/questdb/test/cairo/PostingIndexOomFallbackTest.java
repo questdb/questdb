@@ -150,6 +150,30 @@ public class PostingIndexOomFallbackTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDirectKeyFloorFollowsDebugProperty() throws Exception {
+        // The fuzz tests lower the floor through the property, so that the few symbols of their tables take
+        // compact slots
+        node1.setProperty(PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, 64);
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    long row = 0;
+                    // The key below the floor keeps its own slot, and the ten keys above it take compact slots
+                    addRow(writer, model, 63, row++);
+                    for (int i = 0; i < 10; i++) {
+                        addRow(writer, model, 1_000 + 337 * i, row++);
+                    }
+                    Assert.assertEquals(10, writer.getSparseKeyCountForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
     public void testDirectKeyFloorIndexesSparseBatchByKey() throws Exception {
         assertMemoryLeak(() -> {
             // Every 16th ID below the floor, in random order: too sparse to index by key above the floor

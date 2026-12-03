@@ -82,9 +82,10 @@ import static io.questdb.cairo.idx.PostingIndexUtils.*;
  */
 public class PostingIndexWriter implements IndexWriter {
     // add() indexes a batch by key while its highest key is below DIRECT_KEY_FLOOR, however few of
-    // those IDs it uses. Below it, slots indexed by key are faster than compact slots, which add a hash
-    // lookup to every row; above it, the smaller compact slots are (PostingIndexWriterBatchBenchmark).
-    // The direct range of such a batch grows to DIRECT_KEY_FLOOR slots, 17 MiB, at most.
+    // those IDs it uses, because compact slots add a hash lookup to every row
+    // (PostingIndexWriterBatchBenchmark). Above it, compact slots spend that lookup so that the memory
+    // grows with the IDs the batch uses, not with its highest ID. The direct range of such a batch
+    // grows to DIRECT_KEY_FLOOR slots, 17 MiB, at most.
     public static final int DIRECT_KEY_FLOOR = 1 << 18;
     // Safety ceiling for the batch output buffer when fsst_compress reports
     // produced=0 (a single value didn't fit, grow and retry). 64 MiB is
@@ -283,7 +284,7 @@ public class PostingIndexWriter implements IndexWriter {
     // batch has a compact slot from directKeyLimit up, in sparseKeySlots; the on-disk index
     // keeps its original ID.
     // DIRECT_KEY_FLOOR, unless a test lowers it
-    private int directKeyFloor = DIRECT_KEY_FLOOR;
+    private int directKeyFloor;
     private int directKeyLimit;
     private long flushHeaderBuf;
     private int flushHeaderBufCapacity;
@@ -383,6 +384,7 @@ public class PostingIndexWriter implements IndexWriter {
     public PostingIndexWriter(CairoConfiguration configuration, byte rowIdEncoding) {
         this.alignedBitWidthThreshold = configuration.getPostingIndexAlignedBitWidthThreshold();
         this.configuration = configuration;
+        this.directKeyFloor = configuration.getPostingIndexDirectKeyFloor();
         this.indexCommitMode = configuration.getCommitMode();
         this.ff = configuration.getFilesFacade();
         this.indexerSpillBytesMax = configuration.getPostingIndexerSpillBytesMax();
