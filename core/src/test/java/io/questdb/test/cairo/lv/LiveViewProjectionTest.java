@@ -25,8 +25,11 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.lv.LiveViewCompiledPlan;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -58,6 +61,7 @@ import org.junit.Test;
  */
 public class LiveViewProjectionTest extends AbstractLiveViewTest {
 
+    private static final String ANCHORED_FRAME = "PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00'";
     private static final String FRAME = "PARTITION BY sym ORDER BY ts ROWS 10 PRECEDING";
 
     /**
@@ -201,6 +205,63 @@ public class LiveViewProjectionTest extends AbstractLiveViewTest {
                     instance.isInvalid()
             );
         });
+    }
+
+    @Test
+    public void testDuplicateWindowCallsRepeatOneResult() throws Exception {
+        // The planner computes equal window calls once and repeats the result in the projection
+        // above the window. Each pair is the view's SELECT and a plain SELECT over the base that
+        // computes the same rows: ANCHOR DAILY '00:00' resets the window at each UTC midnight,
+        // as a PARTITION BY on the day would.
+        final String day = "PARTITION BY sym, timestamp_floor('1d', ts) ORDER BY ts";
+        final String[][] selects = {
+                {"SELECT ts, sym, sum(px) OVER (" + FRAME + ") a, sum(px) OVER (" + FRAME + ") b FROM base", null},
+                {"SELECT ts, sym, sum(px) OVER w a, sum(px) OVER w b FROM base WINDOW w AS (" + FRAME + ")", null},
+                {"SELECT ts, sym, sum(px) OVER w a, sum(px) OVER (" + FRAME + ") b FROM base WINDOW w AS (" + FRAME + ")", null},
+                {
+                        "SELECT ts, sym, sum(px) OVER w a, sum(px) OVER w b FROM base WINDOW w AS (" + ANCHORED_FRAME + ")",
+                        "SELECT ts, sym, sum(px) OVER w a, sum(px) OVER w b FROM base WINDOW w AS (" + day + ")"
+                },
+                {
+                        "SELECT ts, sum(px) OVER w a, sym, sum(px) OVER w b, count(px) OVER v c, count(px) OVER v d, px FROM base "
+                                + "WINDOW w AS (" + ANCHORED_FRAME + "), v AS (" + FRAME + ")",
+                        "SELECT ts, sum(px) OVER w a, sym, sum(px) OVER w b, count(px) OVER v c, count(px) OVER v d, px FROM base "
+                                + "WINDOW w AS (" + day + "), v AS (" + FRAME + ")"
+                }
+        };
+        for (String[] pair : selects) {
+            final String select = pair[0];
+            final String reference = pair[1] != null ? pair[1] : select;
+            assertMemoryLeak(() -> {
+                createBase();
+                insertFourRows();
+                drainWalQueue();
+                execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + select);
+                refresh();
+                assertViewMatches(reference);
+
+                execute("""
+                        INSERT INTO base (ts, sym, px) VALUES
+                          ('2026-08-07T12:00:04.000000Z','A',16.0),
+                          ('2026-08-08T00:30:00.000000Z','A',5.0),
+                          ('2026-08-08T00:31:00.000000Z','B',7.0)""");
+                refresh();
+                execute("INSERT INTO base (ts, sym, px) VALUES ('2026-08-07T12:00:00.500000Z','B',-3.0)");
+                refresh();
+                assertViewMatches(reference);
+
+                restartLiveViewsAndRecover();
+                execute("""
+                        INSERT INTO base (ts, sym, px) VALUES
+                          ('2026-08-08T00:32:00.000000Z','A',2.0),
+                          ('2026-08-07T12:00:05.000000Z','B',4.0)""");
+                refresh();
+                assertViewMatches(reference);
+                execute("DROP LIVE VIEW lv");
+                execute("DROP TABLE base");
+                drainWalQueue();
+            });
+        }
     }
 
     @Test
@@ -429,6 +490,40 @@ public class LiveViewProjectionTest extends AbstractLiveViewTest {
                             2026-08-07T12:00:04.000000Z\tB\t4.0
                             """);
             assertMatchesRecompute(viewSql);
+        });
+    }
+
+    @Test
+    public void testLegacyPlannerRejectsAMappingWithoutAWindow() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createBase();
+            final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS SELECT ts, sym AS s FROM base";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("lv"), "live view select must contain at least one window function");
+            Assert.assertNull(engine.getTableTokenIfExists("lv"));
+        });
+    }
+
+    @Test
+    public void testLegacyPlannerTracesAnAliasThroughTheInputMapping() throws Exception {
+        // The legacy planner maps the alias under the window, between the base scan and the window: the view column
+        // and the partition key it names trace through that mapping to the base column, while a window result traces
+        // to none.
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createBase();
+            final String select = "SELECT ts, sym AS s, avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS 2 PRECEDING) a FROM base";
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    RecordCursorFactory factory = select(compiler, select, sqlExecutionContext)
+            ) {
+                final LiveViewCompiledPlan plan = LiveViewCompiledPlan.of(factory, 0);
+                final int symIndex = plan.getBaseScanMetadata().getColumnIndex("sym");
+                Assert.assertEquals(-1, plan.getWindowInputMetadata().getColumnIndexQuiet("sym"));
+                Assert.assertEquals(symIndex, plan.traceOutputColumnToBaseScan(factory.getMetadata().getColumnIndex("s")));
+                Assert.assertEquals(symIndex, plan.traceWindowInputColumnToBaseScan(plan.getWindowInputMetadata().getColumnIndex("s")));
+                Assert.assertEquals(-1, plan.traceOutputColumnToBaseScan(factory.getMetadata().getColumnIndex("a")));
+            }
         });
     }
 
@@ -1540,6 +1635,12 @@ public class LiveViewProjectionTest extends AbstractLiveViewTest {
         execute("CREATE LIVE VIEW lv_probe FLUSH EVERY 1s START FROM NOW AS " + selectSql);
         execute("DROP LIVE VIEW lv_probe");
         drainWalQueue();
+    }
+
+    private void assertViewMatches(String reference) throws Exception {
+        assertNoRefreshFaults("lv");
+        Assert.assertFalse(engine.getLiveViewRegistry().getViewInstance("lv").isInvalid());
+        TestUtils.assertSqlCursors(engine, sqlExecutionContext, reference, "SELECT * FROM lv", LOG);
     }
 
     private void assertAllNullCaseViewMatches(String select) throws Exception {

@@ -29,11 +29,14 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.std.Files;
+import io.questdb.std.ObjList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
@@ -423,6 +426,46 @@ public class LiveViewValidationTest extends AbstractCairoTest {
             Assert.assertNull("the dotted form must not survive as a literal name",
                     engine.getLiveViewRegistry().getViewInstance("public.lv"));
             execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testCreateRejectsASelectOverAnotherTableThanItsBase() throws Exception {
+        // A RENAME that swaps another table in under the base table's name after CREATE resolves the base, and before
+        // it compiles the SELECT, leaves the SELECT reading a table the view is not declared over. Both planners
+        // compile it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE other (ts TIMESTAMP, sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS "
+                    + "SELECT ts, sym, avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS 2 PRECEDING) a FROM base";
+            for (String isLegacyPlanner : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, isLegacyPlanner);
+                try (BaseSwappingExecutionContext context = new BaseSwappingExecutionContext()) {
+                    try {
+                        execute(sql, context);
+                        Assert.fail("CREATE must fail under legacy planner " + isLegacyPlanner);
+                    } catch (SqlException e) {
+                        Assert.assertEquals("live view select must read from the declared base table", Chars.toString(e.getFlyweightMessage()));
+                        Assert.assertEquals(sql.indexOf(" lv ") + 1, e.getPosition());
+                    }
+                    Assert.assertTrue(context.isSwapped);
+                }
+                Assert.assertNull(engine.getTableTokenIfExists("lv"));
+                Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                for (String table : new String[]{"base", "other"}) {
+                    final ObjList<LiveViewInstance> views = new ObjList<>();
+                    engine.getLiveViewRegistry().getViewsForBaseTable(table, views);
+                    Assert.assertEquals(0, views.size());
+                }
+            }
+            // the swaps cancel out, and the view creates over the base table
+            execute(sql);
+            final ObjList<LiveViewInstance> views = new ObjList<>();
+            engine.getLiveViewRegistry().getViewsForBaseTable("base", views);
+            Assert.assertEquals(1, views.size());
+            Assert.assertEquals("lv", views.getQuick(0).getDefinition().getViewName());
+            Assert.assertEquals(engine.getTableTokenIfExists("base"), views.getQuick(0).getDefinition().getBaseTableToken());
         });
     }
 
@@ -1355,6 +1398,32 @@ public class LiveViewValidationTest extends AbstractCairoTest {
                     "position " + pos + " must point at '" + offendingToken + "' in: " + fullSql,
                     pos >= 0 && fullSql.startsWith(offendingToken, pos)
             );
+        }
+    }
+
+    // Swaps the tables base and other when the compile CREATE makes of the SELECT of a live view resolves base, as a
+    // concurrent RENAME would.
+    private static final class BaseSwappingExecutionContext extends SqlExecutionContextImpl {
+        private boolean isSwapped;
+
+        private BaseSwappingExecutionContext() {
+            super(engine, 1);
+            with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+        }
+
+        @Override
+        public TableToken getTableTokenIfExists(CharSequence tableName) {
+            if (!isSwapped && isLiveViewCreateCompile() && Chars.equalsIgnoreCase("base", tableName)) {
+                isSwapped = true;
+                try {
+                    execute("RENAME TABLE base TO swap");
+                    execute("RENAME TABLE other TO base");
+                    execute("RENAME TABLE swap TO other");
+                } catch (SqlException e) {
+                    throw new AssertionError(e);
+                }
+            }
+            return super.getTableTokenIfExists(tableName);
         }
     }
 }

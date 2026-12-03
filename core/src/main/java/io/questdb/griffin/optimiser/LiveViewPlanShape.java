@@ -44,9 +44,9 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
 
 /**
- * Rejects, for the compile that creates a live view, an optimised plan its incremental refresh cannot drive. The
- * refresh rebuilds the plan's operators over the rows of each WAL segment, which it can do for per-row operators over a
- * forward scan of the base table only:
+ * Rejects, for the compiles CREATE LIVE VIEW and EXPLAIN CREATE LIVE VIEW make of the SELECT of a live view, an
+ * optimised plan its incremental refresh cannot drive. The refresh rebuilds the plan's operators over the rows of each
+ * WAL segment, which it can do for per-row operators over a forward scan of the base table only:
  * <pre>
  * [Project]      output projection
  * Window         streaming
@@ -56,20 +56,19 @@ import io.questdb.std.Chars;
  * </pre>
  * A sort the input order already delivers builds nothing and stands above them. The view's designated timestamp is the
  * base table's, passed through under its own name. Each reject points at the operator or column that breaks the shape,
- * and at the start of the SELECT when what the SELECT lacks has no position of its own.
+ * and at the SELECT when what the SELECT lacks has no position of its own.
  * <p>
  * The legacy planner builds no plan, so {@code CairoEngine.createLiveView} checks what it compiles on the factories.
  */
 public final class LiveViewPlanShape {
-    // The compile CREATE runs reads the SELECT text alone, which starts here.
-    private static final int SELECT_POSITION = 0;
-
     /**
      * Rejects the plan, whose tables {@code tables} holds, when it is a live view's and the refresh cannot drive it.
+     *
+     * @param selectPosition the position of the SELECT the plan is of
      */
-    public void reject(LogicalPlan root, PlanTables tables, SqlExecutionContext executionContext) throws SqlException {
-        // EXPLAIN plans the SELECT without creating anything, and a refresh compiles what CREATE accepted.
-        if (!executionContext.isLiveViewCreateCompile()) {
+    public void reject(LogicalPlan root, PlanTables tables, int selectPosition, SqlExecutionContext executionContext) throws SqlException {
+        // a refresh compiles what CREATE accepted
+        if (!executionContext.isLiveViewDefinitionCompile()) {
             return;
         }
         LogicalPlan node = root;
@@ -87,7 +86,7 @@ public final class LiveViewPlanShape {
                 throw SqlException.$(node.getPosition(), "live view select must be a plain windowed scan of the base table; ")
                         .put(describe(node)).put(" is not supported yet");
             }
-            throw SqlException.$(SELECT_POSITION, "live view select must contain at least one window function");
+            throw SqlException.$(selectPosition, "live view select must contain at least one window function");
         }
         rejectCachedWindow(window);
         node = window.getChild();
@@ -102,25 +101,30 @@ public final class LiveViewPlanShape {
             throw SqlException.$(node.getPosition(), "live view select must be a simple scan of a single WAL base table; " +
                     "joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet");
         }
-        if (scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES) {
-            // unreachable in practice: the binder hints a live view's scan away from every index, so the refresh, which
-            // applies the residual filter row by row, never meets a predicate an index access path holds instead
-            throw SqlException.$(scan.getPosition(), "live view select produced an indexed row cursor factory unexpectedly");
-        }
         if (scan.getIntervalScan() != ScanPlan.IntervalScan.NONE) {
             // The intervals hold the predicate on the designated timestamp in the scan rather than in a residual filter,
-            // which the refresh never sees, so every base row would slip through.
-            throw SqlException.$(filter != null ? filter.getPosition() : scan.getPosition(),
-                    "live view select cannot filter on the designated timestamp yet");
+            // which the refresh never sees, so every base row would slip through. Intervals that contradict each other
+            // leave an empty scan, which reads no WAL segment either.
+            assert filter != null : "only a WHERE gives a live view's scan intervals";
+            throw SqlException.$(filter.getPosition(), "live view select cannot filter on the designated timestamp yet");
         }
+        if (filter != null && scan.getResidualAlgorithm() == FilterPlan.Algorithm.FOLDED_FALSE) {
+            // The WHERE fuses into the scan under it, which the generator replaces with an empty table when the WHERE
+            // folds to false, and an empty table reads no WAL segment.
+            throw SqlException.$(filter.getPosition(), "live view select cannot have a WHERE clause that is always false");
+        }
+        // The binder hints a live view's scan away from every index, so the refresh, which applies the residual filter
+        // row by row, never meets a predicate an index access path holds instead, and only the intervals rejected above
+        // leave an empty scan.
+        assert scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES : scan.getAccessPath();
         if (scan.getScanDirection() != SortDirection.ASCENDING) {
-            // unreachable in practice: only a sort the scan delivers reads it backwards, and a window between them that
-            // reads the order needs the cache, see rejectCachedWindow, while one that does not keeps the sort. The
-            // refresh drives rows in ascending WAL order, so an order-sensitive window would compute backwards.
-            throw SqlException.$(orderPosition > -1 ? orderPosition : scan.getPosition(),
-                    "live view select cannot ORDER BY the designated timestamp in descending order");
+            // A window that orders by the designated timestamp descending streams over the backward scan an ORDER BY
+            // of it reads, while the refresh drives rows in ascending WAL order. Only such a sort reads the scan
+            // backwards: a window alone that orders so needs the cache, see rejectCachedWindow.
+            assert orderPosition > -1 : "a backward scan without the ORDER BY that reads it";
+            throw SqlException.$(orderPosition, "live view select cannot ORDER BY the designated timestamp in descending order");
         }
-        rejectTimestamp(root, outputProjection, scan, tables.of(scan));
+        rejectTimestamp(root, outputProjection, scan, tables.of(scan), selectPosition);
     }
 
     private static CharSequence describe(LogicalPlan node) {
@@ -147,31 +151,25 @@ public final class LiveViewPlanShape {
     }
 
     /**
-     * Whether the column of {@code plan} is the designated timestamp of {@code scan}, which every operator on the way
-     * passes through unchanged.
+     * The column of {@code scan} the designated timestamp {@code columnId} of {@code plan} passes through from, or -1
+     * when a projection on the way casts it, as {@code ts::timestamp ts ... ORDER BY ts} does. A projection designates
+     * a column, which the ORDER BY it keeps may name through a cast, and a window designates its input's.
      */
-    private static boolean isBaseTimestamp(LogicalPlan plan, int columnId, ScanPlan scan) {
+    private static int baseColumnId(LogicalPlan plan, int columnId, ScanPlan scan) {
         while (plan != scan) {
-            switch (plan) {
-                case ProjectPlan project -> {
-                    final BoundExpression expression = project.getExpressions().getQuick(project.getOutput().getColumnIndexById(columnId));
-                    if (!(expression instanceof ColumnExpression column) || column.isCast()) {
-                        return false;
-                    }
-                    columnId = column.getColumnId();
+            if (plan instanceof ProjectPlan project) {
+                final BoundExpression expression = project.getExpressions().getQuick(project.getOutput().getColumnIndexById(columnId));
+                assert expression instanceof ColumnExpression : "a projection designates a computed column";
+                final ColumnExpression column = (ColumnExpression) expression;
+                if (column.isCast()) {
+                    return -1;
                 }
-                case WindowPlan window -> {
-                    if (window.getFunctionColumnIds().contains(columnId)) {
-                        return false;
-                    }
-                }
-                default -> {
-                    // the sorts and the filter the shape admits pass their input's columns through
-                }
+                columnId = column.getColumnId();
             }
+            assert !(plan instanceof WindowPlan window) || !window.getFunctionColumnIds().contains(columnId) : "a window designates its result";
             plan = plan.inputAt(0);
         }
-        return columnId == scan.getNativeTimestampColumnId();
+        return columnId;
     }
 
     /**
@@ -180,18 +178,13 @@ public final class LiveViewPlanShape {
      * first such function.
      */
     private static void rejectCachedWindow(WindowPlan window) throws SqlException {
-        if (window.getAlgorithm() == WindowPlan.Algorithm.STREAMING) {
-            return;
-        }
-        int position = window.getPosition();
         for (int i = 0, n = window.getFunctions().size(); i < n; i++) {
             if (!OperatorPlanning.isStreamedWindow(window.getSpecs().getQuick(i), window.getFunctions().getQuick(i))) {
-                position = window.getFunctions().getQuick(i).getPosition();
-                break;
+                throw SqlException.$(window.getFunctions().getQuick(i).getPosition(), "live view select may only use window functions that support "
+                        + "incremental refresh; this query requires caching or multi-pass evaluation");
             }
         }
-        throw SqlException.$(position, "live view select may only use window functions that support incremental refresh; " +
-                "this query requires caching or multi-pass evaluation");
+        assert window.getAlgorithm() == WindowPlan.Algorithm.STREAMING : "a cached window over streamed functions";
     }
 
     /**
@@ -204,7 +197,8 @@ public final class LiveViewPlanShape {
             LogicalPlan root,
             ProjectPlan outputProjection,
             ScanPlan scan,
-            PlanTable table
+            PlanTable table,
+            int selectPosition
     ) throws SqlException {
         final CharSequence baseName = table.getColumnName(table.getTimestampIndex());
         final OutputSchema output = root.getOutput();
@@ -212,17 +206,24 @@ public final class LiveViewPlanShape {
         // Computing a new column over the timestamp leaves no designated timestamp, even aliased back to its name, so
         // the message asks for the plain column rather than naming what was found.
         if (timestampIndex < 0) {
-            throw SqlException.$(SELECT_POSITION, "live view select must project the base table's designated timestamp '")
+            throw SqlException.$(selectPosition, "live view select must project the base table's designated timestamp '")
                     .put(baseName).put("' as a plain column");
         }
+        final int timestampId = output.getColumnId(timestampIndex);
+        final int baseColumnId = baseColumnId(root, timestampId, scan);
         final CharSequence name = output.getColumnName(timestampIndex);
-        if (!isBaseTimestamp(root, output.getColumnId(timestampIndex), scan) || !Chars.equalsIgnoreCase(name, baseName)) {
-            final int position = outputProjection != null
-                    ? outputProjection.getExpressions().getQuick(outputProjection.getOutput().getColumnIndexById(output.getColumnId(timestampIndex))).getPosition()
-                    : SELECT_POSITION;
-            throw SqlException.$(position, "live view select cannot override the designated timestamp; expected '")
-                    .put(baseName).put("', got '").put(name).put('\'');
+        if (baseColumnId == scan.getNativeTimestampColumnId() && Chars.equalsIgnoreCase(name, baseName)) {
+            return;
         }
+        // the binder projects the SELECT list, and no rewrite takes a projection over a window away
+        assert outputProjection != null : "no output projection";
+        final int position = outputProjection.getExpressions().getQuick(outputProjection.getOutput().getColumnIndexById(timestampId)).getPosition();
+        if (baseColumnId < 0) {
+            throw SqlException.$(position, "live view select must project the base table's designated timestamp '")
+                    .put(baseName).put("' as a plain column");
+        }
+        throw SqlException.$(position, "live view select cannot override the designated timestamp; expected '")
+                .put(baseName).put("', got '").put(name).put('\'');
     }
 
 }

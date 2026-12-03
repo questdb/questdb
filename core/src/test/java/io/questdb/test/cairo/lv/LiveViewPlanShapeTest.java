@@ -86,25 +86,6 @@ public class LiveViewPlanShapeTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testExplainPlansAShapeCreateRejects() throws Exception {
-        // EXPLAIN creates nothing, so it prints the plan of a SELECT that CREATE rejects: the SELECT's own plan under
-        // the statement's line.
-        assertMemoryLeak(() -> {
-            createBase();
-            final String select = "SELECT ts, sym, " + W + " a FROM base ORDER BY sym";
-            final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
-            final StringBuilder expected = new StringBuilder("QUERY PLAN\nCreate live view\n");
-            final String[] selectPlanLines = selectPlan.split("\n");
-            for (int i = 1; i < selectPlanLines.length; i++) {
-                expected.append("    ").append(selectPlanLines[i]).append('\n');
-            }
-            TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
-            TestUtils.assertEquals(expected, sink);
-            Assert.assertNull(engine.getTableTokenIfExists("lv"));
-        });
-    }
-
-    @Test
     public void testLegacyPlannerChecksTheFactories() throws Exception {
         // The legacy planner builds no plan, so CREATE checks the factories it generates, at the view name.
         assertMemoryLeak(() -> {

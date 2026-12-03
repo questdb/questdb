@@ -531,8 +531,8 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
         // The parser refuses a variable only while it parses the SELECT that CREATE LIVE VIEW stores, and drops
         // that state however the parse ends. A compiler goes back to its pool and parses whatever comes next, so
         // after a refusal and after an armed compile that succeeds it takes variables again, in a statement and
-        // in a bare expression. The live view compile flag alone, which EXPLAIN's code generation sets, arms
-        // nothing.
+        // in a bare expression. The live view compile flag alone, which EXPLAIN CREATE LIVE VIEW sets, arms no
+        // refusal.
         assertMemoryLeak(() -> {
             createTables();
             final String select = "SELECT ts, sym, $1 v, " + W + " s FROM base";

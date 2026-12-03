@@ -69,25 +69,6 @@ public class LiveViewWindowCallRulesTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testExplainPlansACallCreateRejects() throws Exception {
-        // EXPLAIN creates nothing, so it applies none of the rules CREATE applies, and prints the plan of the SELECT
-        // under the statement's line.
-        assertMemoryLeak(() -> {
-            createBase();
-            final String select = "SELECT ts, sym, lead(px) OVER (PARTITION BY sym ORDER BY ts " + ROWS + ") n FROM base";
-            final String selectPlan = TestUtils.printSqlToString(engine, sqlExecutionContext, "EXPLAIN " + select, sink);
-            final StringBuilder expected = new StringBuilder("QUERY PLAN\nCreate live view\n");
-            final String[] selectPlanLines = selectPlan.split("\n");
-            for (int i = 1; i < selectPlanLines.length; i++) {
-                expected.append("    ").append(selectPlanLines[i]).append('\n');
-            }
-            TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + PREFIX + select, sink);
-            TestUtils.assertEquals(expected, sink);
-            Assert.assertNull(engine.getTableTokenIfExists("lv"));
-        });
-    }
-
-    @Test
     public void testLeadIsRejectedAtTheCall() throws Exception {
         assertMemoryLeak(() -> {
             createBase();

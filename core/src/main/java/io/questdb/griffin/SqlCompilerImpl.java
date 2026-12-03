@@ -268,8 +268,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     protected CharSequence sqlText;
     private boolean closed = false;
     private boolean isCompiledByLegacyPlanner;
-    // Whether the statement is the SELECT CREATE LIVE VIEW records, see optimise().
-    private boolean isLiveViewDefinitionCompile;
     // True when the wildcard of the last materialized view query parsed by compileMatViewQuery() is one the
     // parser added to a query written without SELECT, such as `base WHERE v > 0`.
     private boolean isMatViewWildcardArtificial;
@@ -4756,9 +4754,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (model.getModelType() != ExecutionModel.EXPLAIN) {
                 binder.setViewDefinitionCompile(viewDependencies != null);
                 viewDefinitionDependencies = viewDependencies;
-                // CairoEngine.createLiveView() compiles the SELECT of the view with the flag armed, and so does a
-                // refresh, which reads the base as the live view and opens the cursors of its plan.
-                isLiveViewDefinitionCompile = executionContext.isLiveViewCompile() && !executionContext.isLiveViewRefresh();
                 try {
                     compileExecutionModel0(executionContext, model);
                     if (viewDependencies != null) {
@@ -4769,7 +4764,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 } finally {
                     binder.setViewDefinitionCompile(false);
                     viewDefinitionDependencies = null;
-                    isLiveViewDefinitionCompile = false;
                 }
             } else {
                 compileExplainExecutionModel0(executionContext, ((ExplainModel) model).getInnerExecutionModel());
@@ -7026,12 +7020,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * Generates the plan {@link #compileQuery} prepared; every consumer of a sub-query generates its own copy of it.
      * Closes every preparation generation did not adopt.
      */
-    private RecordCursorFactory generatePlan(SqlExecutionContext executionContext) throws SqlException {
+    private RecordCursorFactory generatePlan(int selectPosition, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory factory;
         try {
             planTables.refresh(executionContext);
             optimiser.planAccessPaths(root, codeGenerator.getGenerationDepth(), executionContext.isTimestampRequired(), executionContext);
-            liveViewPlanShape.reject(root, planTables, executionContext);
+            liveViewPlanShape.reject(root, planTables, selectPosition, executionContext);
             factory = codeGenerator.generate(root, executionContext);
         } catch (Throwable th) {
             final Throwable failure = closePrepared(th);
@@ -7265,7 +7259,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (viewDefinitionDependencies != null) {
             viewDefinitionReads.authorizeAndCollect(executionContext, root, planTables, binder.getNamedObjects(),
                     binder.getEveryColumnReadTables(), viewDefinitionDependencies);
-        } else if (isLiveViewDefinitionCompile) {
+        } else if (executionContext.isLiveViewCreateCompile()) {
             viewDefinitionReads.authorize(executionContext, root, planTables);
         }
         nonDeterministicCalls.reject(root, executionContext);
@@ -7275,7 +7269,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         for (int i = 0, n = subqueries.size(); i < n; i++) {
             final Subquery subquery = subqueries.getQuick(i);
             optimiseSubquery(subquery, executionContext);
-            if (viewDefinitionDependencies != null || isLiveViewDefinitionCompile) {
+            if (viewDefinitionDependencies != null || executionContext.isLiveViewCreateCompile()) {
                 viewDefinitionReads.authorize(executionContext, subquery.getRoot(), planTables);
             }
         }
@@ -8461,7 +8455,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             SqlExecutionContext executionContext,
             boolean generateProgressLogger
     ) throws SqlException {
-        RecordCursorFactory factory = subquery != null ? generateSubquery(subquery, executionContext) : generatePlan(executionContext);
+        RecordCursorFactory factory = subquery != null ? generateSubquery(subquery, executionContext)
+                : generatePlan(queryModel.getModelPosition(), executionContext);
         try {
             final ObjList<ViewDefinition> views = queryModel.getReferencedViews();
             if (views.size() > 0) {

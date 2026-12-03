@@ -1233,7 +1233,7 @@ final class WindowBinder {
                 final ExpressionNode node = bindScope.windowNodes.getQuick(i);
                 final WindowSpec spec = bindScope.windowLevelSpecs.getQuick(specIndex++);
                 if (spec.isCheckpointed()) {
-                    if (isLiveViewCreateQuery(executionContext)) {
+                    if (isLiveViewDefinitionQuery(executionContext)) {
                         LiveViewCheckpointFunctionCompiler.validateCall(spec, node.token, bindScope.windowInput.getOutput(), node.position);
                     }
                     LiveViewCheckpointFunctionCompiler.validateRange(spec, node.token, bindScope.windowInput.getOutput(), node.position);
@@ -1256,7 +1256,7 @@ final class WindowBinder {
                 bottomWindow = null;
             }
         }
-        if (isLiveViewCreateQuery(executionContext)) {
+        if (isLiveViewDefinitionQuery(executionContext)) {
             validateUnreadLiveViewWindows(model, input.getOutput(), true, executionContext);
         }
         resolveWindowAliasReferences(source, executionContext);
@@ -1407,12 +1407,12 @@ final class WindowBinder {
     }
 
     /**
-     * Whether the block binding now is the SELECT a live view refreshes, in the compile CREATE checks it in, see
-     * {@link SqlExecutionContext#isLiveViewCreateCompile()}: the window calls the refresh keeps state for are its own.
-     * A sub-query of an expression runs whole each time the refresh evaluates the expression.
+     * Whether the block binding now is the SELECT a live view refreshes, in a compile that checks it, see
+     * {@link SqlExecutionContext#isLiveViewDefinitionCompile()}: the window calls the refresh keeps state for are its
+     * own. A sub-query of an expression runs whole each time the refresh evaluates the expression.
      */
-    boolean isLiveViewCreateQuery(SqlExecutionContext executionContext) {
-        return executionContext.isLiveViewCreateCompile() && ctx.isStatementQuery();
+    boolean isLiveViewDefinitionQuery(SqlExecutionContext executionContext) {
+        return executionContext.isLiveViewDefinitionCompile() && ctx.isStatementQuery();
     }
 
     /**
@@ -1524,7 +1524,7 @@ final class WindowBinder {
             } else if (syntax.getOrderBy().size() > 0) {
                 position = syntax.getOrderBy().getQuick(0).position;
             } else {
-                position = 0;
+                position = model.getModelPosition();
             }
             LiveViewCheckpointFunctionCompiler.validateUnreadWindow(name, spec, syntax.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE,
                     syntax.getPartitionBy().size(), position, input);
