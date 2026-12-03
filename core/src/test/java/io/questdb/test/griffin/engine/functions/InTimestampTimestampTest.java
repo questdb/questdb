@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.jit.JitUtil;
@@ -524,6 +525,101 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 }
                 setCurrentMicros(NOW_0300);
                 assertRangeQueryCompiles(jitFilter);
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testCompiledTickExprIsNonDeterministic() throws Exception {
+        // EqTimestampCompiledTickExprFunction reports isNonDeterministic() == true so
+        // RecordCursorFactory determinism propagation, SAMPLE BY FILL validation, and
+        // live view ANCHOR EXPRESSION purity checks treat date-variable TICK literals
+        // as non-deterministic while static TICK literals remain deterministic.
+        final int jitMode = sqlExecutionContext.getJitMode();
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t (
+                        ts TIMESTAMP,
+                        tm TIMESTAMP,
+                        tm_ns TIMESTAMP_NS,
+                        b BOOLEAN,
+                        sym SYMBOL,
+                        x LONG
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2025-01-01T00:00:00.000000Z', '2025-01-01T00:00:00.000000Z', '2025-01-01T00:00:00.000000000Z', false, 'a', 1L),
+                        ('2025-01-01T02:00:00.000000Z', '2025-01-01T02:00:00.000000Z', '2025-01-01T02:00:00.000000000Z', false, 'a', 2L)
+                    """);
+            drainWalQueue();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-01T12:00:00.000000Z"));
+            try {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    // QueryProgress wraps top-level factories and keeps the interface default;
+                    // unwrap it so the assertion exercises EqTimestampCompiledTickExprFunction.isNonDeterministic().
+                    assertFactoryNonDeterministic("SELECT * FROM t WHERE tm IN '$today'", true, mode);
+                    assertFactoryNonDeterministic("SELECT * FROM t WHERE tm NOT IN '$today'", true, mode);
+                    assertFactoryNonDeterministic("SELECT * FROM t WHERE tm_ns IN '$today'", true, mode);
+                    assertFactoryNonDeterministic("SELECT * FROM t WHERE tm IN '2025-01-01'", false, mode);
+                    assertFactoryNonDeterministic("SELECT * FROM t WHERE tm_ns IN '2025-01-01'", false, mode);
+                    assertFactoryNonDeterministic("SELECT '2025-01-01T00:00:00.000000Z'::timestamp IN '$today'", true, mode);
+                    assertFactoryNonDeterministic("SELECT '2025-01-01T00:00:00.000000Z'::timestamp IN '2025-01-01'", false, mode);
+                    assertFactoryNonDeterministic("SELECT * FROM t WHERE '2025-01-01T00:00:00.000000Z'::timestamp IN '$today'", true, mode);
+                }
+
+                // SAMPLE BY FILL rejects date-variable TICK expressions as non-deterministic
+                final String fillSql = "SELECT ts, first(b) FROM t SAMPLE BY 1h FILL('2025-01-01T00:00:00.000000Z'::timestamp IN '$today')";
+                assertQuery(fillSql)
+                        .noLeakCheck()
+                        .fails(fillSql.indexOf("IN"), "fill value must be a constant expression");
+                final String fillNotInSql = "SELECT ts, first(b) FROM t SAMPLE BY 1h FILL('2025-01-01T00:00:00.000000Z'::timestamp NOT IN '$today')";
+                assertQuery(fillNotInSql)
+                        .noLeakCheck()
+                        .fails(fillNotInSql.indexOf("NOT"), "fill value must be a constant expression");
+
+                // Static TICK literal in SAMPLE BY FILL folds and fills the gap bucket
+                assertQuery("SELECT ts, first(b) FROM t SAMPLE BY 1h FILL('2025-01-01T00:00:00.000000Z'::timestamp IN '2025-01-01')")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\tfirst
+                                2025-01-01T00:00:00.000000Z\tfalse
+                                2025-01-01T01:00:00.000000Z\ttrue
+                                2025-01-01T02:00:00.000000Z\tfalse
+                                """);
+
+                // Live view ANCHOR EXPRESSION rejects date-variable TICK expressions as non-deterministic
+                final String lvSql = """
+                        CREATE LIVE VIEW lv_tick FLUSH EVERY 1s START FROM NOW AS
+                        SELECT ts, tm, sym, sum(x) OVER w AS s FROM t
+                        WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION switch(tm IN '$today', true, 1L, 0L))
+                        """;
+                assertExceptionNoLeakCheck(
+                        lvSql,
+                        lvSql.indexOf("ANCHOR"),
+                        "ANCHOR EXPRESSION must be deterministic"
+                );
+
+                // Static TICK literal in live view ANCHOR EXPRESSION compiles cleanly
+                execute("""
+                        CREATE LIVE VIEW lv_static FLUSH EVERY 1s START FROM NOW AS
+                        SELECT ts, tm, sym, sum(x) OVER w AS s FROM t
+                        WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION switch(tm IN '2025-01-01', true, 1L, 0L))
+                        """);
+                execute("DROP LIVE VIEW lv_static");
+
+                // Table remains usable after rejected queries and DDL
+                assertQuery("SELECT count() FROM t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n2\n");
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
                 setCurrentMicros(-1);
@@ -5818,6 +5914,18 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 "count\tmin\tmax\n" + expectedRow + "\n",
                 bindVariableService -> bindVariableService.setStr(0, tickExpr)
         ));
+    }
+
+    private static void assertFactoryNonDeterministic(String sql, boolean expected, int jitMode) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+            Assert.assertNotNull(sql, inner);
+            Assert.assertEquals(
+                    sql + " [" + inner.getClass().getSimpleName() + ", jitMode=" + jitMode + "]",
+                    expected,
+                    inner.isNonDeterministic()
+            );
+        }
     }
 
     private static void assertPlanContains(RecordCursorFactory factory, String expected) {
