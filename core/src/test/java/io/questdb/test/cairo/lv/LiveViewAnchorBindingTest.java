@@ -142,6 +142,40 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAnchoredAndUnanchoredCallsOverTheSameFrameStayApart() throws Exception {
+        // last_value(x) over the same frame, anchored and not, in either order: the merge of equal calls keeps them
+        // apart. The sum restarts at each midnight; last_value reads the row.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String window = " FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00')";
+            final String unanchored = "last_value(x) OVER (PARTITION BY sym ORDER BY ts) b";
+            execute(String.format(PREFIX, "lv0") + "SELECT ts, sum(x) OVER w a, last_value(x) OVER w c, " + unanchored + window);
+            execute(String.format(PREFIX, "lv1") + "SELECT ts, " + unanchored + ", sum(x) OVER w a, last_value(x) OVER w c" + window);
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T01:00:00.000000Z', 'a', 1, 1),
+                    ('2024-01-01T03:00:00.000000Z', 'a', 2, 1),
+                    ('2024-01-02T01:00:00.000000Z', 'a', 4, 1),
+                    ('2024-01-02T03:00:00.000000Z', 'a', 8, 2)""");
+            refresh("lv0", "lv1");
+            for (String viewName : viewNames(2)) {
+                assertNoRefreshFaults(viewName);
+                assertQuery("SELECT ts, a, b, c FROM " + viewName + " ORDER BY ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\ta\tb\tc
+                                2024-01-01T01:00:00.000000Z\t1.0\t1\t1
+                                2024-01-01T03:00:00.000000Z\t3.0\t2\t2
+                                2024-01-02T01:00:00.000000Z\t4.0\t4\t4
+                                2024-01-02T03:00:00.000000Z\t12.0\t8\t8
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testAnchorTakesAnyExpressionTheSelectTakes() throws Exception {
         // CASE, IN and BETWEEN anchors, which the parser rewrites into forms of its own. Each anchor steps once,
         // between the first two rows, so the sums are 1, then 2 and 2 + 4.

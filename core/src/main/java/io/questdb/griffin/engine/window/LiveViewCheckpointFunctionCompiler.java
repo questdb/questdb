@@ -1091,9 +1091,11 @@ public final class LiveViewCheckpointFunctionCompiler {
      * passes and compiles to the {@link #hasStatelessCurrentRowShape stateless} family.
      */
     private static boolean hasLaggingRowsEnd(CharSequence functionName, WindowSpec window) {
+        assert window.getRowsHiKind() != WindowExpression.PRECEDING || window.getRowsHi() != Long.MIN_VALUE
+                : "ExpressionParser refuses a frame ending at UNBOUNDED PRECEDING";
         return isLastValueRespectingNulls(functionName, window)
                 && window.getFramingMode() == WindowExpression.FRAMING_ROWS
-                && (window.getRowsHiKind() == WindowExpression.PRECEDING && window.getRowsHi() != Long.MIN_VALUE
+                && (window.getRowsHiKind() == WindowExpression.PRECEDING
                 || window.getRowsHiKind() == WindowExpression.CURRENT && window.getExclusionKind() == WindowExpression.EXCLUDE_CURRENT_ROW);
     }
 

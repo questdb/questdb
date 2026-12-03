@@ -196,6 +196,17 @@ public class LiveViewWindowCallRulesTest extends AbstractLiveViewTest {
             // last_value over a ROWS frame ending below the current row keeps the rows behind it, unless it skips NULLs
             assertCreated("SELECT ts, sym, last_value(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) l FROM base");
             assertCreated("SELECT ts, sym, last_value(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) l FROM base");
+            // ending at the current row, it keeps no state at all
+            assertCreated("SELECT ts, sym, last_value(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) l FROM base");
+            // a frame starting at the current row passes the rule, and the check of the factories names what sum() lacks
+            assertRejectedAt("SELECT ts, sym, sum(px) OVER (PARTITION BY sym ORDER BY ts ROWS CURRENT ROW) s FROM base", "CREATE LIVE VIEW ".length(),
+                    "live view select cannot use window function sum(); incremental snapshot is not supported for this function yet");
+            // no frame ends at UNBOUNDED PRECEDING, inline or named
+            final String endMessage = "frame end cannot be UNBOUNDED PRECEDING, use UNBOUNDED FOLLOWING";
+            assertRejected("SELECT ts, sym, last_value(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED PRECEDING) l "
+                    + "FROM base", "PRECEDING) l", endMessage);
+            assertRejected("SELECT ts, sym, last_value(px) OVER w l FROM base "
+                    + "WINDOW w AS (PARTITION BY sym ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED PRECEDING)", "PRECEDING)", endMessage);
             assertRejected("SELECT ts, sym, last_value(px) IGNORE NULLS OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) l FROM base",
                     "last_value", unboundedStart("last_value"));
             // a RANGE end is a time offset, which names no row
@@ -217,6 +228,17 @@ public class LiveViewWindowCallRulesTest extends AbstractLiveViewTest {
             assertRejected("SELECT ts, sym, " + read + "u AS (PARTITION BY sym ORDER BY ts DESC " + ROWS + ")", "ts DESC",
                     "live view named WINDOW must ORDER BY ts ASC");
             assertRejected("SELECT ts, sym, " + read + "u AS (PARTITION BY sym ORDER BY ts)", "sym ORDER BY ts)", BARE);
+            assertCreated("SELECT ts, sym, " + read + "u AS (ORDER BY ts)");
+            // nothing binds the ORDER BY of a window no call reads: it names the designated timestamp or it does not
+            assertRejected("SELECT ts, sym, " + read + "u AS (PARTITION BY sym ORDER BY nosuch " + ROWS + ")", "nosuch",
+                    "live view named WINDOW must ORDER BY ts");
+            assertRejected("SELECT ts, sym, " + read + "u AS (PARTITION BY sym ORDER BY timestamp_floor('1s', ts) " + ROWS + ")",
+                    "timestamp_floor('1s'", "live view named WINDOW must ORDER BY ts");
+            // without PARTITION BY the reject points at the ORDER BY, and without either at the SELECT
+            assertRejected("SELECT ts, sym, " + read + "u AS (ORDER BY px " + ROWS + ")", "px " + ROWS,
+                    "live view named WINDOW must ORDER BY ts");
+            assertRejected("SELECT ts, sym, " + read + "u AS (" + ROWS + ")", "SELECT",
+                    "live view named WINDOW must ORDER BY ts");
             // a SELECT without window calls reads none of its windows
             assertRejected("SELECT ts, sym, px FROM base WINDOW u AS (PARTITION BY sym ORDER BY px " + ROWS + ")", "px " + ROWS,
                     "live view named WINDOW must ORDER BY ts");
@@ -227,6 +249,41 @@ public class LiveViewWindowCallRulesTest extends AbstractLiveViewTest {
                     "ANCHOR", "live view anchored WINDOW 'u' is not referenced by any window function; an ANCHOR bounds the state of the calls "
                             + "over its window, so it has nothing to reset. A window inheriting from it, e.g. WINDOW w2 AS (u ORDER BY ts), "
                             + "does not carry its ANCHOR either - the call has to name it directly, e.g. OVER u");
+        });
+    }
+
+    @Test
+    public void testPlainSelectAnswersNoLiveViewRule() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T00:00:00.000000Z', NULL, 'a', 1.0),
+                    ('2024-01-01T00:00:01.000000Z', NULL, 'b', 2.0),
+                    ('2024-01-01T00:00:02.000000Z', NULL, 'a', 3.0)""");
+            drainWalQueue();
+            assertQuery("SELECT ts, sym, px FROM base WINDOW u AS (PARTITION BY sym ORDER BY px)")
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym\tpx
+                            2024-01-01T00:00:00.000000Z\ta\t1.0
+                            2024-01-01T00:00:01.000000Z\tb\t2.0
+                            2024-01-01T00:00:02.000000Z\ta\t3.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testWindowOverARightJoinAnswersTheShapeRule() throws Exception {
+        // A RIGHT JOIN drops the designated timestamp, so the ORDER BY rule has none to ask for, and the plan shape
+        // check refuses the window, which needs a cache to order the rows of the join by c.px.
+        assertMemoryLeak(() -> {
+            createBase();
+            assertRejected("SELECT b.ts, b.sym, sum(b.px) OVER w s FROM base b RIGHT JOIN base c ON (sym) "
+                            + "WINDOW w AS (PARTITION BY b.sym ORDER BY c.px " + ROWS + ")",
+                    "sum(b.px)", "live view select may only use window functions that support incremental refresh; "
+                            + "this query requires caching or multi-pass evaluation");
         });
     }
 
@@ -271,9 +328,13 @@ public class LiveViewWindowCallRulesTest extends AbstractLiveViewTest {
     }
 
     private static void assertRejected(String select, String token, String message) {
-        final String sql = PREFIX + select;
-        final int position = sql.indexOf(token, PREFIX.length());
+        final int position = (PREFIX + select).indexOf(token, PREFIX.length());
         Assert.assertTrue(token, position > -1);
+        assertRejectedAt(select, position, message);
+    }
+
+    private static void assertRejectedAt(String select, int position, String message) {
+        final String sql = PREFIX + select;
         try {
             execute(sql);
             Assert.fail("expected a reject: " + sql);

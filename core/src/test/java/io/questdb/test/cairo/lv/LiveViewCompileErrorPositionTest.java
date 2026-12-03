@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -758,6 +759,21 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                 assertCreateRejected(sql, SqlException.class, positionOf(sql, c[1]), "ANCHOR EXPRESSION must be deterministic; " + c[2] + "() is not allowed");
                 assertLiveViewCompileFlagReset();
             }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantAnchorCallIsRefusedAtTheCall() throws Exception {
+        // A runtime constant is the same for every row of one run, not across runs. The parser refuses the
+        // sub-queries and bind variables an anchor could take one from, and the functions that make one are
+        // non-deterministic too; the test function of dev mode is a runtime constant alone.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+            createBase();
+            final String sql = anchored("ts::long + test_rt_const_ts_counter('2024-01-01T00:00:00.000000Z')::long");
+            assertCreateRejected(sql, SqlException.class, positionOf(sql, "test_rt_const_ts_counter"),
+                    "ANCHOR EXPRESSION must be deterministic; test_rt_const_ts_counter() is not allowed");
+            assertLiveViewCompileFlagReset();
         });
     }
 
