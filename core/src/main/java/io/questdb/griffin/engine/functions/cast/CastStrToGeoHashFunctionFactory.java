@@ -103,8 +103,9 @@ public class CastStrToGeoHashFunctionFactory implements FunctionFactory {
             Misc.freeObjList(args);
             return result;
         }
+        final Function result = new Func(geoType, value, argPosition);
         Misc.free(args.getQuick(1));
-        return new Func(geoType, value, argPosition);
+        return result;
     }
 
     public static class Func extends AbstractCastToGeoHashFunction {

@@ -64,13 +64,15 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory 
                 Misc.free(args.getQuick(1));
                 return arg;
             }
+            final Function result = new Func(arg, leftTimestampType, rightTimestampType);
             Misc.free(args.getQuick(1));
-            return new Func(arg, leftTimestampType, rightTimestampType);
+            return result;
         }
         // Non-timestamp source (e.g. long): reinterpret its raw value as the
         // target timestamp type.
+        final Function result = new CastLongToTimestampFunctionFactory.Func(arg, rightTimestampType);
         Misc.free(args.getQuick(1));
-        return new CastLongToTimestampFunctionFactory.Func(arg, rightTimestampType);
+        return result;
     }
 
     public static class Func extends AbstractCastToTimestampFunction implements MonotonicTimestampFunction {

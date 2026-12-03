@@ -175,7 +175,7 @@ public class MatchStrFunctionFactory implements FunctionFactory {
 
         @Override
         public void toPlan(PlanSink sink) {
-            sink.val(fun).val(" ~ ").val(pattern.toString());
+            sink.val(fun).val(" ~ ").val(pattern);
         }
     }
 }

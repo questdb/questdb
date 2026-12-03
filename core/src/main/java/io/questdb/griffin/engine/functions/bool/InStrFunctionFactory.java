@@ -66,17 +66,6 @@ public class InStrFunctionFactory implements FunctionFactory {
             return BooleanConstant.FALSE;
         }
 
-        // try to append cast to STR for first argument
-        args.setQuick(
-                0,
-                CaseCommon.getCastFunction(
-                        args.getQuick(0),
-                        argPositions.getQuick(0),
-                        ColumnType.STRING,
-                        configuration,
-                        sqlExecutionContext
-                )
-        );
         boolean allConst = true;
         for (int i = 1; i < n; i++) {
             Function func = args.getQuick(i);
@@ -102,6 +91,19 @@ public class InStrFunctionFactory implements FunctionFactory {
                 }
             }
         }
+
+        // try to append cast to STR for first argument, after the checks above: the cast can replace
+        // the argument with a constant and close it
+        args.setQuick(
+                0,
+                CaseCommon.getCastFunction(
+                        args.getQuick(0),
+                        argPositions.getQuick(0),
+                        ColumnType.STRING,
+                        configuration,
+                        sqlExecutionContext
+                )
+        );
 
         if (allConst) {
             final CharSequenceHashSet set = new CharSequenceHashSet();

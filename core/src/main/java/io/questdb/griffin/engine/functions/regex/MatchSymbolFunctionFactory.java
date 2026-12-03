@@ -328,7 +328,7 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
 
         @Override
         public void toPlan(PlanSink sink) {
-            sink.val(symbolFun).val(" ~ ").val(pattern.toString());
+            sink.val(symbolFun).val(" ~ ").val(pattern);
         }
     }
 }

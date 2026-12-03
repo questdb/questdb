@@ -34,6 +34,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.*;
+import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -181,6 +182,10 @@ public class CastGeoHashToGeoHashFunctionFactory implements FunctionFactory {
         int srcType = value.getType();
         int targetType = args.getQuick(1).getType();
         final Function result = newInstance(position, value, targetType, srcType);
+        if (result != value && result instanceof ConstantFunction) {
+            // the cast of a constant is a new constant that keeps nothing of the value
+            Misc.free(value);
+        }
         Misc.free(args.getQuick(1));
         return result;
     }

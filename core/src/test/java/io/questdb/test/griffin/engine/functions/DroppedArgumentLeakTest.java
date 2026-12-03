@@ -47,8 +47,28 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEqBooleanNull() throws Exception {
+        assertNoLeak("NULL = json_extract(v, '$.i')::boolean", "false");
+    }
+
+    @Test
+    public void testEqByteNull() throws Exception {
+        assertNoLeak("NULL = json_extract(v, '$.i')::int::byte", "false");
+    }
+
+    @Test
+    public void testEqShortNull() throws Exception {
+        assertNoLeak("NULL = json_extract(v, '$.i')::short", "false");
+    }
+
+    @Test
     public void testGeoDistanceNullPoint() throws Exception {
         assertNoLeak("geo_distance_meters(null, 1.0, json_extract(v, '$.n')::double, 1.0)", "null");
+    }
+
+    @Test
+    public void testLevelTwoPriceNullTarget() throws Exception {
+        assertNoLeak("l2price(NULL, json_extract(v, '$.n')::double, 1.0)", "null");
     }
 
     @Test
@@ -62,8 +82,42 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMatchBindVariablePattern() throws Exception {
+        assertNoLeakWithBindVariable("v ~ json_extract($1, '$.p')", "{\"p\":\"abc\"}", "true");
+    }
+
+    @Test
+    public void testMatchBindVariablePatternPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v VARCHAR)");
+            bindVariableService.setStr(0, "{\"p\":\"abc\"}");
+            assertQuery("SELECT v ~ json_extract($1, '$.p') r FROM x")
+                    .noLeakCheck()
+                    .assertsPlanContaining("v ~ json_extract(");
+        });
+    }
+
+    @Test
     public void testMatchNullPattern() throws Exception {
         assertNoLeak("json_extract(v, '$.a') ~ null", "false");
+    }
+
+    @Test
+    public void testRegexpReplaceBindVariablePattern() throws Exception {
+        assertNoLeakWithBindVariable(
+                "regexp_replace(v, json_extract($1, '$.p'), 'y')",
+                "{\"p\":\"abc\"}",
+                "{\"a\":\"y,def\",\"i\":1,\"n\":1.5,\"t\":\"2020-01-01T00:00:00.000000Z\"}"
+        );
+    }
+
+    @Test
+    public void testRegexpReplaceBindVariableReplacement() throws Exception {
+        assertNoLeakWithBindVariable(
+                "regexp_replace(v, 'abc', json_extract($1, '$.p'))",
+                "{\"p\":\"y\"}",
+                "{\"a\":\"y,def\",\"i\":1,\"n\":1.5,\"t\":\"2020-01-01T00:00:00.000000Z\"}"
+        );
     }
 
     @Test
@@ -141,7 +195,20 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
             boolean supportsRandomAccess,
             boolean checkCursorMemory
     ) throws Exception {
+        assertNoLeak(expression, null, expectedValue, supportsRandomAccess, checkCursorMemory);
+    }
+
+    private void assertNoLeak(
+            String expression,
+            String bindValue,
+            String expectedValue,
+            boolean supportsRandomAccess,
+            boolean checkCursorMemory
+    ) throws Exception {
         assertMemoryLeak(() -> {
+            if (bindValue != null) {
+                bindVariableService.setStr(0, bindValue);
+            }
             execute("CREATE TABLE x (v VARCHAR)");
             execute("""
                     INSERT INTO x VALUES ('{"a":"abc,def","i":1,"n":1.5,"t":"2020-01-01T00:00:00.000000Z"}')
@@ -155,5 +222,12 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
             }
             assertion.returns("r\n" + expectedValue + "\n");
         });
+    }
+
+    // json_extract() over the bind variable $1 is a runtime constant that owns native memory. It
+    // allocates its result buffers in init() and keeps them until the factory closes, which is more
+    // than the cursor may keep after it closes.
+    private void assertNoLeakWithBindVariable(String expression, String bindValue, String expectedValue) throws Exception {
+        assertNoLeak(expression, bindValue, expectedValue, true, false);
     }
 }

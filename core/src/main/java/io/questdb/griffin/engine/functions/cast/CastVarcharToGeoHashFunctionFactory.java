@@ -80,8 +80,9 @@ public class CastVarcharToGeoHashFunctionFactory implements FunctionFactory {
             Misc.freeObjList(args);
             return result;
         }
+        final Function result = new Func(geoType, value, argPosition);
         Misc.free(args.getQuick(1));
-        return new Func(geoType, value, argPosition);
+        return result;
     }
 
     private static long parseGeoHash(Utf8Sequence value, int position, int typeBits) throws SqlException {

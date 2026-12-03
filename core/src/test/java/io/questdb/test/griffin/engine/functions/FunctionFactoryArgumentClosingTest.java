@@ -31,6 +31,7 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.FunctionExtension;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
@@ -62,6 +63,7 @@ import io.questdb.griffin.engine.functions.columns.VarcharColumn;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.ByteConstant;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
+import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.DateConstant;
 import io.questdb.griffin.engine.functions.constants.Decimal64Constant;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
@@ -73,6 +75,7 @@ import io.questdb.griffin.engine.functions.constants.IntervalConstant;
 import io.questdb.griffin.engine.functions.constants.Long128Constant;
 import io.questdb.griffin.engine.functions.constants.Long256Constant;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.constants.ShortConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
@@ -96,6 +99,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.Closeable;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -105,7 +110,8 @@ import java.util.TreeMap;
  * {@link Function#close()}. When newInstance() throws, no probe may be closed. When it returns,
  * the test closes the returned function, and then every probe must be closed exactly once.
  * <p>
- * Each argument is tried as a column, as a constant with a value and as a NULL constant.
+ * Each argument is tried as a column, as a constant with a value, as a NULL constant of its type,
+ * and as the NULL literal, which FunctionParser passes to a parameter of any type.
  */
 public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
     private static final String CLOSED_ON_THROW = "closes an argument and throws";
@@ -336,14 +342,34 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         };
     }
 
-    // the column, the first value and the last value, which is the NULL constant for types that have one
+    // NullConstant is final, so the probe is a proxy that answers like NullConstant.NULL
+    private static Function nullLiteral(Probe p) {
+        return (Function) Proxy.newProxyInstance(
+                Function.class.getClassLoader(),
+                new Class<?>[]{ConstantFunction.class, FunctionExtension.class},
+                (proxy, method, methodArgs) -> {
+                    if ("close".equals(method.getName()) && method.getParameterCount() == 0) {
+                        p.onClose();
+                        return null;
+                    }
+                    try {
+                        return method.invoke(NullConstant.NULL, methodArgs);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }
+        );
+    }
+
+    // the first two variants and the last two, which are the NULL constants for types that have one
     private static ObjList<Variant> reduced(ObjList<Variant> variants) {
-        if (variants.size() <= 3) {
+        if (variants.size() <= 4) {
             return variants;
         }
         final ObjList<Variant> reduced = new ObjList<>();
         reduced.add(variants.getQuick(0));
         reduced.add(variants.getQuick(1));
+        reduced.add(variants.getQuick(variants.size() - 2));
         reduced.add(variants.getLast());
         return reduced;
     }
@@ -375,25 +401,7 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
         };
     }
 
-    private static Function uuidConstant(Probe p, long lo, long hi) {
-        return new UuidConstant(lo, hi) {
-            @Override
-            public void close() {
-                p.onClose();
-            }
-        };
-    }
-
-    private static Function varcharConstant(Probe p, String value) {
-        return new VarcharConstant(value) {
-            @Override
-            public void close() {
-                p.onClose();
-            }
-        };
-    }
-
-    private static ObjList<Variant> variantsOf(short typeTag, boolean isArray) {
+    private static ObjList<Variant> typedVariantsOf(short typeTag, boolean isArray) {
         final ObjList<Variant> v = new ObjList<>();
         if (isArray) {
             if (typeTag != ColumnType.DOUBLE) {
@@ -794,6 +802,32 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
             }
         }
         return v;
+    }
+
+    private static Function uuidConstant(Probe p, long lo, long hi) {
+        return new UuidConstant(lo, hi) {
+            @Override
+            public void close() {
+                p.onClose();
+            }
+        };
+    }
+
+    private static Function varcharConstant(Probe p, String value) {
+        return new VarcharConstant(value) {
+            @Override
+            public void close() {
+                p.onClose();
+            }
+        };
+    }
+
+    private static ObjList<Variant> variantsOf(short typeTag, boolean isArray) {
+        final ObjList<Variant> variants = typedVariantsOf(typeTag, isArray);
+        if (variants != null) {
+            variants.add(constant("NULL", FunctionFactoryArgumentClosingTest::nullLiteral));
+        }
+        return variants;
     }
 
     private static ObjList<Variant> withoutColumns(ObjList<Variant> variants) {
