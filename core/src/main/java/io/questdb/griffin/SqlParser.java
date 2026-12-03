@@ -3384,6 +3384,31 @@ public class SqlParser {
         if (hasParens) {
             expectTok(lexer, ")");
         }
+        // Trim whitespace between the query and any wrapping parentheses so the
+        // captured SELECT text round-trips cleanly. SHOW CREATE LIVE VIEW re-emits
+        // the definition as "AS (\n<sql>\n)"; without trimming, re-parsing that
+        // output would fold the surrounding newlines into the stored SQL and
+        // accumulate more whitespace on every round-trip.
+        final CharSequence content = lexer.getContent();
+        int selectTextStart = selectStart;
+        int selectTextEnd = lexer.getPosition() - (hasParens ? 1 : 0);
+        while (selectTextStart < selectTextEnd && isLexerWhitespace(content.charAt(selectTextStart))) {
+            selectTextStart++;
+        }
+        while (selectTextEnd > selectTextStart && isLexerWhitespace(content.charAt(selectTextEnd - 1))) {
+            selectTextEnd--;
+        }
+        builder.setSelectSql(Chars.toString(content, selectTextStart, selectTextEnd), selectTextStart);
+        builder.setSelectModel(queryModel);
+
+        // Hand any trailing token to the edition grammar hook, as CREATE TABLE / VIEW /
+        // MATERIALIZED VIEW already do. Enterprise consumes OWNED BY '<principal>' here; the OSS
+        // default rejects whatever is left over, which is what a bare trailing token did before
+        // this hook existed. SHOW CREATE LIVE VIEW emits no OWNED BY clause: QuestDB records no owner.
+        // The hook runs before the checks below, so a statement that does not parse fails as such.
+        tok = optTok(lexer);
+        final CreateLiveViewOperationBuilder operationBuilder = parseCreateLiveViewExt(lexer, executionContext, sqlParserCallback, tok, builder);
+
         // A live view freezes its output schema at CREATE, but persists the SELECT text
         // verbatim and recompiles it whenever the base metadata drifts. A wildcard in the
         // top-level projection would re-expand against the new base metadata, so a base
@@ -3407,22 +3432,6 @@ public class SqlParser {
             }
             builder.addSelectColumnPosition(ast.position);
         }
-        // Trim whitespace between the query and any wrapping parentheses so the
-        // captured SELECT text round-trips cleanly. SHOW CREATE LIVE VIEW re-emits
-        // the definition as "AS (\n<sql>\n)"; without trimming, re-parsing that
-        // output would fold the surrounding newlines into the stored SQL and
-        // accumulate more whitespace on every round-trip.
-        final CharSequence content = lexer.getContent();
-        int selectTextStart = selectStart;
-        int selectTextEnd = lexer.getPosition() - (hasParens ? 1 : 0);
-        while (selectTextStart < selectTextEnd && isLexerWhitespace(content.charAt(selectTextStart))) {
-            selectTextStart++;
-        }
-        while (selectTextEnd > selectTextStart && isLexerWhitespace(content.charAt(selectTextEnd - 1))) {
-            selectTextEnd--;
-        }
-        builder.setSelectSql(Chars.toString(content, selectTextStart, selectTextEnd), selectTextStart);
-        builder.setSelectModel(queryModel);
 
         // extract base table name from query model
         final QueryModel from = queryModel.getNestedModel();
@@ -3457,12 +3466,7 @@ public class SqlParser {
         // build the LiveViewWindow without re-parsing the SELECT.
         builder.setAnchorSpec(captureAnchoredWindow(queryModel));
 
-        // Hand any trailing token to the edition grammar hook, as CREATE TABLE / VIEW /
-        // MATERIALIZED VIEW already do. Enterprise consumes OWNED BY '<principal>' here; the OSS
-        // default rejects whatever is left over, which is what a bare trailing token did before
-        // this hook existed. SHOW CREATE LIVE VIEW emits no OWNED BY clause: QuestDB records no owner.
-        tok = optTok(lexer);
-        return parseCreateLiveViewExt(lexer, executionContext, sqlParserCallback, tok, builder);
+        return operationBuilder;
     }
 
     private LiveViewDefinition.LvAnchorSpec captureAnchoredWindow(QueryModel queryModel) throws SqlException {

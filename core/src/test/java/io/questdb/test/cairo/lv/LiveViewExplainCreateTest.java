@@ -176,15 +176,23 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
 
     @Test
     public void testExplainRejectsAStrayParenthesisAfterTheSelect() throws Exception {
+        // the statement must parse before the live view rules read it: the first ')' closes the parentheses, and what
+        // follows them is a syntax error, though the SELECT inside them reads no table
         assertMemoryLeak(() -> {
             createBase();
-            // the first ')' closes the parentheses, and the SELECT inside them reads no table
             final String closedEarly = PREFIX + "(SELECT ts, sym, " + W + " a) FROM base)";
-            assertRejectedAt(closedEarly, closedEarly.indexOf("SELECT"), SINGLE_TABLE);
-            assertRejectedAt("EXPLAIN " + closedEarly, "EXPLAIN ".length() + closedEarly.indexOf("SELECT"), SINGLE_TABLE);
+            assertRejectedAt(closedEarly, closedEarly.indexOf("FROM base"), "unexpected token [FROM]");
+            assertRejectedAt("EXPLAIN " + closedEarly, "EXPLAIN ".length() + closedEarly.indexOf("FROM base"), "unexpected token [FROM]");
             final String closedTwice = PREFIX + "(SELECT ts, sym, " + W + " a FROM base))";
             assertRejectedAt(closedTwice, closedTwice.length() - 1, "unexpected token [)]");
             assertRejectedAt("EXPLAIN " + closedTwice, "EXPLAIN ".length() + closedTwice.length() - 1, "unexpected token [)]");
+            final String joinedTwice = PREFIX + "(SELECT ts, sym, " + W + " a FROM base b, base c))";
+            assertRejectedAt(joinedTwice, joinedTwice.length() - 1, "unexpected token [)]");
+            final String wildcard = PREFIX + "SELECT * FROM base junk junk";
+            assertRejectedAt(wildcard, wildcard.lastIndexOf("junk"), "unexpected token [junk]");
+            final String unpartitioned = PREFIX + "(SELECT ts, sym, sum(px) OVER w s FROM base WINDOW w AS (ORDER BY ts " + ANCHOR + "))";
+            assertRejectedAt(unpartitioned, unpartitioned.indexOf("ANCHOR"), "live view anchored WINDOW requires PARTITION BY");
+            assertRejectedAt(unpartitioned + " junk", unpartitioned.length() + 1, "unexpected token [junk]");
         });
     }
 
