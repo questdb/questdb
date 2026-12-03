@@ -413,11 +413,17 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     // Returns true when the current compile is the one CairoEngine.createLiveView makes of the SELECT
-    // a CREATE LIVE VIEW stores: a live view compile outside any refresh, with the determinism guard
-    // armed. CREATE applies the live view rules on this compile alone; a refresh compiles what CREATE
-    // accepted.
+    // a CREATE LIVE VIEW stores: a definition compile with the determinism guard armed.
     default boolean isLiveViewCreateCompile() {
-        return isLiveViewCompile() && !isLiveViewRefresh() && !allowNonDeterministicFunctions();
+        return isLiveViewDefinitionCompile() && !allowNonDeterministicFunctions();
+    }
+
+    // Returns true when the current compile plans the SELECT a CREATE LIVE VIEW statement defines: the
+    // compile CREATE makes of it, or the one EXPLAIN CREATE LIVE VIEW makes. Both apply the rules on
+    // the window calls of the SELECT and on the shape of its plan; a refresh compiles what CREATE
+    // accepted.
+    default boolean isLiveViewDefinitionCompile() {
+        return isLiveViewCompile() && !isLiveViewRefresh();
     }
 
     // Returns true when the current compile is the CREATE-time or refresh-time

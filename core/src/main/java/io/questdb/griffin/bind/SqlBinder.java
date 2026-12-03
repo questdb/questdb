@@ -639,7 +639,7 @@ public final class SqlBinder implements Mutable {
         if (!windowBinder.isAggregationFree(model, source) || model.isDistinct() && aggregateBinder.isDistinctRewritten(model, source)) {
             windowBinder.validateWindowAggregation(model, source);
         }
-        if (!hasWindows && model.getNamedWindows().size() > 0 && windowBinder.isLiveViewCreateQuery(executionContext)) {
+        if (!hasWindows && model.getNamedWindows().size() > 0 && windowBinder.isLiveViewDefinitionQuery(executionContext)) {
             windowBinder.validateUnreadLiveViewWindows(model, input.getOutput(), false, executionContext);
         }
         if (hasWindows) {

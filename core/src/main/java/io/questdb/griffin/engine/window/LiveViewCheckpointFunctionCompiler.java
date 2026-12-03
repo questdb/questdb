@@ -808,7 +808,7 @@ public final class LiveViewCheckpointFunctionCompiler {
      * @param isAnchored     whether the window has an ANCHOR
      * @param partitionCount the number of the window's PARTITION BY expressions
      * @param position       the position of the window's ANCHOR, else of its first PARTITION BY or
-     *                       ORDER BY expression, else 0
+     *                       ORDER BY expression, else of the SELECT
      * @param input          the input of the window
      */
     public static void validateUnreadWindow(

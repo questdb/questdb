@@ -7026,12 +7026,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * Generates the plan {@link #compileQuery} prepared; every consumer of a sub-query generates its own copy of it.
      * Closes every preparation generation did not adopt.
      */
-    private RecordCursorFactory generatePlan(SqlExecutionContext executionContext) throws SqlException {
+    private RecordCursorFactory generatePlan(int selectPosition, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory factory;
         try {
             planTables.refresh(executionContext);
             optimiser.planAccessPaths(root, codeGenerator.getGenerationDepth(), executionContext.isTimestampRequired(), executionContext);
-            liveViewPlanShape.reject(root, planTables, executionContext);
+            liveViewPlanShape.reject(root, planTables, selectPosition, executionContext);
             factory = codeGenerator.generate(root, executionContext);
         } catch (Throwable th) {
             final Throwable failure = closePrepared(th);
@@ -8461,7 +8461,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             SqlExecutionContext executionContext,
             boolean generateProgressLogger
     ) throws SqlException {
-        RecordCursorFactory factory = subquery != null ? generateSubquery(subquery, executionContext) : generatePlan(executionContext);
+        RecordCursorFactory factory = subquery != null ? generateSubquery(subquery, executionContext)
+                : generatePlan(queryModel.getModelPosition(), executionContext);
         try {
             final ObjList<ViewDefinition> views = queryModel.getReferencedViews();
             if (views.size() > 0) {

@@ -3363,10 +3363,13 @@ public class SqlParser {
             // balanced; otherwise the stored SQL keeps the leading '(' but drops
             // the trailing ')', and recompiling it later fails with "')' expected".
             selectStart = lexer.getPosition();
-        } else {
+            tok = SqlUtil.fetchNext(lexer);
+        }
+        if (tok != null) {
             lexer.unparseLast();
         }
-        final QueryModel queryModel = parseDml(lexer, lexer.getPosition(), sqlParserCallback);
+        // The query starts at its first token, as it does where CREATE compiles the stored text on its own.
+        final QueryModel queryModel = parseDml(lexer, lexer.lastTokenPosition(), sqlParserCallback);
         if (hasParens) {
             expectTok(lexer, ")");
         }

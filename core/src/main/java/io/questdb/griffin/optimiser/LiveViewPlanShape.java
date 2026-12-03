@@ -44,9 +44,9 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
 
 /**
- * Rejects, for the compile that creates a live view, an optimised plan its incremental refresh cannot drive. The
- * refresh rebuilds the plan's operators over the rows of each WAL segment, which it can do for per-row operators over a
- * forward scan of the base table only:
+ * Rejects, for the compiles CREATE LIVE VIEW and EXPLAIN CREATE LIVE VIEW make of the SELECT of a live view, an
+ * optimised plan its incremental refresh cannot drive. The refresh rebuilds the plan's operators over the rows of each
+ * WAL segment, which it can do for per-row operators over a forward scan of the base table only:
  * <pre>
  * [Project]      output projection
  * Window         streaming
@@ -56,20 +56,19 @@ import io.questdb.std.Chars;
  * </pre>
  * A sort the input order already delivers builds nothing and stands above them. The view's designated timestamp is the
  * base table's, passed through under its own name. Each reject points at the operator or column that breaks the shape,
- * and at the start of the SELECT when what the SELECT lacks has no position of its own.
+ * and at the SELECT when what the SELECT lacks has no position of its own.
  * <p>
  * The legacy planner builds no plan, so {@code CairoEngine.createLiveView} checks what it compiles on the factories.
  */
 public final class LiveViewPlanShape {
-    // The compile CREATE runs reads the SELECT text alone, which starts here.
-    private static final int SELECT_POSITION = 0;
-
     /**
      * Rejects the plan, whose tables {@code tables} holds, when it is a live view's and the refresh cannot drive it.
+     *
+     * @param selectPosition the position of the SELECT the plan is of
      */
-    public void reject(LogicalPlan root, PlanTables tables, SqlExecutionContext executionContext) throws SqlException {
-        // EXPLAIN plans the SELECT without creating anything, and a refresh compiles what CREATE accepted.
-        if (!executionContext.isLiveViewCreateCompile()) {
+    public void reject(LogicalPlan root, PlanTables tables, int selectPosition, SqlExecutionContext executionContext) throws SqlException {
+        // a refresh compiles what CREATE accepted
+        if (!executionContext.isLiveViewDefinitionCompile()) {
             return;
         }
         LogicalPlan node = root;
@@ -87,7 +86,7 @@ public final class LiveViewPlanShape {
                 throw SqlException.$(node.getPosition(), "live view select must be a plain windowed scan of the base table; ")
                         .put(describe(node)).put(" is not supported yet");
             }
-            throw SqlException.$(SELECT_POSITION, "live view select must contain at least one window function");
+            throw SqlException.$(selectPosition, "live view select must contain at least one window function");
         }
         rejectCachedWindow(window);
         node = window.getChild();
@@ -120,7 +119,7 @@ public final class LiveViewPlanShape {
             throw SqlException.$(orderPosition > -1 ? orderPosition : scan.getPosition(),
                     "live view select cannot ORDER BY the designated timestamp in descending order");
         }
-        rejectTimestamp(root, outputProjection, scan, tables.of(scan));
+        rejectTimestamp(root, outputProjection, scan, tables.of(scan), selectPosition);
     }
 
     private static CharSequence describe(LogicalPlan node) {
@@ -204,7 +203,8 @@ public final class LiveViewPlanShape {
             LogicalPlan root,
             ProjectPlan outputProjection,
             ScanPlan scan,
-            PlanTable table
+            PlanTable table,
+            int selectPosition
     ) throws SqlException {
         final CharSequence baseName = table.getColumnName(table.getTimestampIndex());
         final OutputSchema output = root.getOutput();
@@ -212,14 +212,14 @@ public final class LiveViewPlanShape {
         // Computing a new column over the timestamp leaves no designated timestamp, even aliased back to its name, so
         // the message asks for the plain column rather than naming what was found.
         if (timestampIndex < 0) {
-            throw SqlException.$(SELECT_POSITION, "live view select must project the base table's designated timestamp '")
+            throw SqlException.$(selectPosition, "live view select must project the base table's designated timestamp '")
                     .put(baseName).put("' as a plain column");
         }
         final CharSequence name = output.getColumnName(timestampIndex);
         if (!isBaseTimestamp(root, output.getColumnId(timestampIndex), scan) || !Chars.equalsIgnoreCase(name, baseName)) {
             final int position = outputProjection != null
                     ? outputProjection.getExpressions().getQuick(outputProjection.getOutput().getColumnIndexById(output.getColumnId(timestampIndex))).getPosition()
-                    : SELECT_POSITION;
+                    : selectPosition;
             throw SqlException.$(position, "live view select cannot override the designated timestamp; expected '")
                     .put(baseName).put("', got '").put(name).put('\'');
         }
