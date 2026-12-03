@@ -105,7 +105,7 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
                 // text. It filters the aggregate, so the inner GROUP BY scans the whole table and
                 // runs in parallel when enabled.
                 final String subquery = "(SELECT k, " + agg + " r FROM t)";
-                final String expected = aggregate[1] == STATE
+                final String expected = STATE.equals(aggregate[1])
                         ? """
                         ak\tbk
                         a\ta
@@ -178,7 +178,7 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
                 // Equal values must fall into one group: keys a and c share STATE, keys a and b
                 // share BARCLAYS, keys d and e share an inlined value. Key j's value, of the same
                 // length, forms a group of its own.
-                final String expected = aggregate[1] == STATE
+                final String expected = STATE.equals(aggregate[1])
                         ? """
                         r\tis_null\tc
                         \tfalse\t1
@@ -217,7 +217,7 @@ public class VarcharAggregateConsumersTest extends AbstractCairoTest {
                 final String agg = String.format(aggregate[0], input);
                 // '^([^ ]+).*$' with '$1' keeps the first space-delimited word. The empty value
                 // has no match and stays empty; NULL stays NULL. Both print as empty.
-                final String firstWordOfA = aggregate[1] == STATE ? "STATE" : "BARCLAYS";
+                final String firstWordOfA = STATE.equals(aggregate[1]) ? "STATE" : "BARCLAYS";
                 assertQuery("SELECT k, regexp_replace(" + agg + ", '^([^ ]+).*$', '$1') r FROM t ORDER BY k")
                         .noLeakCheck()
                         .expectSize()
