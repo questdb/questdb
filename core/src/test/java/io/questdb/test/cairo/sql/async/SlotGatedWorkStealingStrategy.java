@@ -79,6 +79,12 @@ public class SlotGatedWorkStealingStrategy extends AdaptiveWorkStealingStrategy 
     }
 
     @Override
+    public boolean isOwnerDeferred() {
+        final CountDownLatch acquired = testAcquireLatch();
+        return acquired != null && acquired.getCount() > 0;
+    }
+
+    @Override
     public void onBeforeOwnerStep() {
         awaitWorkerSlotAcquisition();
     }

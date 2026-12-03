@@ -32,6 +32,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public interface WorkStealingStrategy {
 
+    /**
+     * Returns true when {@link #onBeforeOwnerStep()} may hold the owner back until a worker claims
+     * a frame, so a dispatch cannot reserve a frame for the owner and must offer workers every
+     * unclaimed frame.
+     */
+    default boolean isOwnerDeferred() {
+        return false;
+    }
+
     WorkStealingStrategy of(AtomicInteger startedCounter);
 
     /**

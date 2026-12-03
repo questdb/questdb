@@ -4791,6 +4791,114 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnorderedSingleFrameDispatchPublishesTicketWhenOwnerDeferred() throws Exception {
+        // When a strategy defers the owner to workers, even a single-frame dispatch must publish a
+        // ticket so a worker can claim the only frame while the owner waits in onBeforeOwnerStep().
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE deferred_single_tab AS (SELECT x FROM long_sequence(1))");
+            final Thread testThread = Thread.currentThread();
+            final CountDownLatch ownerWaiting = new CountDownLatch(1);
+            final CountDownLatch workerReduced = new CountDownLatch(1);
+            final AtomicInteger ownerReduceCount = new AtomicInteger();
+            final AtomicInteger workerReduceCount = new AtomicInteger();
+            final AtomicReference<Throwable> ownerError = new AtomicReference<>();
+            final WorkStealingStrategy deferredStrategy = new WorkStealingStrategy() {
+                @Override
+                public boolean isOwnerDeferred() {
+                    return workerReduced.getCount() > 0;
+                }
+
+                @Override
+                public WorkStealingStrategy of(AtomicInteger startedCounter) {
+                    return this;
+                }
+
+                @Override
+                public void onBeforeOwnerStep() {
+                    ownerWaiting.countDown();
+                    TestUtils.await(workerReduced);
+                }
+
+                @Override
+                public boolean shouldSteal(int finishedCount) {
+                    return true;
+                }
+            };
+            final FactoryProvider deferredProvider = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                        @NotNull CairoConfiguration configuration,
+                        int workerCount,
+                        @NotNull StatefulAtom atom
+                ) {
+                    return deferredStrategy;
+                }
+            };
+            final CairoConfiguration deferredConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FactoryProvider getFactoryProvider() {
+                    return deferredProvider;
+                }
+            };
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(deferredConfiguration);
+                    RecordCursorFactory factory = select("SELECT * FROM deferred_single_tab");
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            deferredConfiguration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                                if (Thread.currentThread() == testThread) {
+                                    workerReduceCount.incrementAndGet();
+                                    workerReduced.countDown();
+                                } else {
+                                    ownerReduceCount.incrementAndGet();
+                                }
+                            },
+                            4
+                    )
+            ) {
+                frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                Assert.assertEquals(1, frameSequence.getFrameCount());
+                final Thread owner = new Thread(() -> {
+                    try {
+                        frameSequence.dispatchAndAwait();
+                    } catch (Throwable th) {
+                        ownerError.set(th);
+                    } finally {
+                        ownerWaiting.countDown();
+                    }
+                });
+                owner.start();
+                final RingQueue<UnorderedPageFrameReduceTask> queue = bus.getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = bus.getUnorderedPageFrameReduceSubSeq();
+                try {
+                    TestUtils.await(ownerWaiting);
+                    Assert.assertEquals(1, queuedTicketCount(bus));
+                    Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                } finally {
+                    workerReduced.countDown();
+                    owner.join();
+                }
+                if (ownerError.get() != null) {
+                    throw new AssertionError(ownerError.get());
+                }
+                Assert.assertEquals(1, workerReduceCount.get());
+                Assert.assertEquals(0, ownerReduceCount.get());
+                Assert.assertEquals(0, queuedTicketCount(bus));
+            }
+        });
+    }
+
+    @Test
     public void testUnorderedTailCompletionCanBeReused() throws Exception {
         assertUnorderedTailCompletion(TailCompletionScenario.HEALTHY_REUSE);
     }

@@ -551,11 +551,13 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         }
     }
 
-    // Tickets the dispatch needs: one per unclaimed frame, less the frame the owner reduces next,
-    // and at most one per worker.
+    // Tickets the dispatch needs: one per unclaimed frame, less the frame the owner reduces next
+    // unless the strategy defers the owner to workers, and at most one per worker.
     private int getTicketTarget() {
         final long state = claimState.get();
-        return Math.min((int) (state >>> 32) - (int) state - 1, ticketLimit);
+        final int unclaimed = (int) (state >>> 32) - (int) state;
+        final int target = workStealingStrategy.isOwnerDeferred() ? unclaimed : unclaimed - 1;
+        return Math.min(target, ticketLimit);
     }
 
     private boolean hasCircuitBreakerInterruptionBeenSuperseded(
