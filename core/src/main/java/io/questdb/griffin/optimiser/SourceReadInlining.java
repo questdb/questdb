@@ -119,7 +119,7 @@ final class SourceReadInlining implements OptimiserPass {
      */
     private ProjectPlan inline(SourceReadPlan read) {
         final OutputSchema sourceOutput = read.getSource().getInput().getOutput();
-        final LogicalPlan copy = copier.copy(read.getSource().getInput());
+        final LogicalPlan copy = copier.copy(read.getSource().getInput(), null);
         final ProjectPlan project = planNodes.projects.next().of(copy, read.getPosition());
         final OutputSchema output = read.getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {

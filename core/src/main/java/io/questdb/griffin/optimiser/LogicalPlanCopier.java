@@ -47,7 +47,6 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanFactRecorder;
 import io.questdb.griffin.plan.logical.PlanNodePools;
-import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
@@ -55,7 +54,6 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
-import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
@@ -65,6 +63,7 @@ import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Copies plan subtrees before physical planning and renames the columns plan nodes read. {@link #copy} copies the facts
@@ -88,11 +87,14 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     private final ObjList<AggregatePlan> copiedProducers = new ObjList<>();
     private final ObjList<DomainReadPlan> copiedReads = new ObjList<>();
     private final ObjList<SourceReadPlan> copiedSourceReads = new ObjList<>();
-    private final PlanVisitor nodeColumnIds = this::assignNodeColumnIds;
     private final ObjList<JoinInput> originalInputs = new ObjList<>();
     private final ObjList<AggregatePlan> originalProducers = new ObjList<>();
     private final PlanNodePools planNodes;
     private final PlanFactRecorder sourceFacts = ParanoiaState.PLAN_PARANOIA_MODE ? new PlanFactRecorder() : null;
+    /**
+     * The join inputs the copy in progress reads instead of copying, see {@link #copy}; null when it copies them all.
+     */
+    private @Nullable ObjList<JoinInput> readInputs;
     private IntIntHashMap remappedIds;
 
     LogicalPlanCopier(OptimiserContext context, PlanNodePools planNodes, IntIntHashMap columnIds) {
@@ -104,6 +106,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     @Override
     public void clear() {
         clearCopies();
+        readInputs = null;
         remappedIds = null;
     }
 
@@ -143,7 +146,19 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         }
     }
 
-    private int assignNodeColumnIds(LogicalPlan plan) {
+    /**
+     * Gives a fresh id to each column the subtree defines, inputs first; of an input the copy reads, see
+     * {@link #readInputs}, only to its output columns, which the read defines.
+     */
+    private void assignTreeColumnIds(LogicalPlan plan) {
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            final LogicalPlan input = plan.inputAt(i);
+            if (readInputOf(input) != null) {
+                assignColumnIds(input.getOutput());
+            } else {
+                assignTreeColumnIds(input);
+            }
+        }
         if (plan instanceof JoinPlan join) {
             for (int i = 0, n = join.getInputs().size(); i < n; i++) {
                 final UnnestSpec unnest = join.getInputs().getQuick(i).getUnnest();
@@ -153,7 +168,6 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             }
         }
         assignColumnIds(plan.getOutput());
-        return TreeWalk.CONTINUE;
     }
 
     private void clearCopies() {
@@ -287,10 +301,9 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                 yield readClone;
             }
             case SourceReadPlan read -> {
-                final SourceReadPlan readClone = planNodes.sourceReads.next().of(read.getSource(), read.getPosition());
+                final SourceReadPlan readClone = planNodes.nextSourceRead(read.getSource(), read.getPosition());
                 readClone.getTargetColumnIds().addAll(read.getTargetColumnIds());
                 copiedSourceReads.add(readClone);
-                planNodes.recordSharedSource();
                 yield readClone;
             }
             case LatestByPlan latest -> {
@@ -443,9 +456,39 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         }
         remap(copy, columnIds);
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
-            copy.replaceInput(i, copyTree(plan.inputAt(i)));
+            final LogicalPlan input = plan.inputAt(i);
+            final JoinInput readInput = readInputOf(input);
+            copy.replaceInput(i, readInput != null ? readInput(readInput) : copyTree(input));
         }
         return copy;
+    }
+
+    /**
+     * A source read of every output column of the input, under the ids {@link #assignTreeColumnIds} gave them.
+     */
+    private SourceReadPlan readInput(JoinInput input) {
+        final SourceReadPlan read = planNodes.nextSourceRead(input, input.getPosition());
+        final OutputSchema output = input.getInput().getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            read.addColumn(remapColumnId(output.getColumnId(i), columnIds), i, output.isVisible(i));
+        }
+        return read;
+    }
+
+    /**
+     * The join input of {@link #readInputs} whose plan is {@code input}, which the copy reads instead of copying; null
+     * when there is none.
+     */
+    private @Nullable JoinInput readInputOf(LogicalPlan input) {
+        if (readInputs != null) {
+            for (int i = 0, n = readInputs.size(); i < n; i++) {
+                final JoinInput readInput = readInputs.getQuick(i);
+                if (readInput.getInput() == input) {
+                    return readInput;
+                }
+            }
+        }
+        return null;
     }
 
     private void shareCopiedSources() {
@@ -467,82 +510,31 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     }
 
     /**
-     * Copies the subtree, giving the columns it defines fresh ids.
+     * Copies the subtree, giving the columns it defines fresh ids. Reads the rows of each input of the join
+     * {@code plan} that {@code readInputs} holds, when it is not null, through a source read of the input, which pairs a
+     * column of its own with each output column of the input, instead of copying the input's plan, see
+     * {@link SourceReadPlan}; the copy of the join then designates the timestamp its steps deliver, as a source read
+     * designates none.
      */
-    LogicalPlan copy(LogicalPlan plan) {
+    LogicalPlan copy(LogicalPlan plan, @Nullable ObjList<JoinInput> readInputs) {
         columnIds.clear();
         clearCopies();
+        this.readInputs = readInputs;
         if (sourceFacts != null) {
             sourceFacts.rename(columnIds);
         }
-        plan.walkBottomUp(nodeColumnIds);
+        assignTreeColumnIds(plan);
         final LogicalPlan copy = copyTree(plan);
         shareCopiedSources();
         if (sourceFacts != null) {
             PlanVerifier.verifyCopy(plan, copy, sourceFacts, copiedFacts);
         }
-        return copy;
-    }
-
-    /**
-     * Copies the join as {@link #copy} does, but reads the rows of each input {@code readInputs} holds through a source
-     * read of the input, which pairs a column of its own with each output column of the input, instead of copying the
-     * input's plan, see {@link SourceReadPlan}.
-     */
-    JoinPlan copyReadingInputs(JoinPlan join, ObjList<JoinInput> readInputs) {
-        columnIds.clear();
-        clearCopies();
-        if (sourceFacts != null) {
-            sourceFacts.rename(columnIds);
-        }
-        final ObjList<JoinInput> inputs = join.getInputs();
-        for (int i = 0, n = inputs.size(); i < n; i++) {
-            final LogicalPlan input = inputs.getQuick(i).getInput();
-            if (input != null) {
-                if (readInputs.indexOf(inputs.getQuick(i)) > -1) {
-                    assignColumnIds(input.getOutput());
-                } else {
-                    input.walkBottomUp(nodeColumnIds);
-                }
-            }
-        }
-        assignNodeColumnIds(join);
-        final JoinPlan copy = (JoinPlan) cloneNode(join);
-        remap(copy, columnIds);
-        for (int i = 0, n = inputs.size(); i < n; i++) {
-            final JoinInput input = inputs.getQuick(i);
-            final LogicalPlan plan = input.getInput();
-            if (plan == null) {
-                continue;
-            }
-            copy.getInputs().getQuick(i).setInput(readInputs.indexOf(input) > -1 ? readInput(input) : copyTree(plan));
-        }
-        copy.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(copy, copy.getOrderedInputs().size()));
-        shareCopiedSources();
-        if (sourceFacts != null) {
-            for (int i = 0, n = inputs.size(); i < n; i++) {
-                final JoinInput input = inputs.getQuick(i);
-                if (input.getInput() != null && readInputs.indexOf(input) < 0) {
-                    PlanVerifier.verifyCopy(input.getInput(), copy.getInputs().getQuick(i).getInput(), sourceFacts, copiedFacts);
-                }
-            }
+        if (readInputs != null) {
+            final JoinPlan join = (JoinPlan) copy;
+            join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, join.getOrderedInputs().size()));
+            this.readInputs = null;
         }
         return copy;
-    }
-
-    /**
-     * A source read of every output column of the input, under the ids {@link #copyReadingInputs} gave them.
-     */
-    private SourceReadPlan readInput(JoinInput input) {
-        final SourceReadPlan read = planNodes.sourceReads.next().of(input, input.getPosition());
-        final OutputSchema output = input.getInput().getOutput();
-        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-            final int columnId = output.getColumnId(i);
-            read.getOutput().add(remapColumnId(columnId, columnIds), output.getColumnName(i), output.getColumnType(i), output.isVisible(i));
-            read.getTargetColumnIds().add(columnId);
-        }
-        planNodes.recordSharedSource();
-        return read;
     }
 
     /**

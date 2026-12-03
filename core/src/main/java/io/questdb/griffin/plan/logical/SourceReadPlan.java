@@ -42,6 +42,16 @@ public final class SourceReadPlan extends ReadPlan {
     private LogicalPlan sharedHead;
     private JoinInput source;
 
+    /**
+     * Reads the column at {@code index} of the source's output through a column of its own, {@code columnId}, of the
+     * same name and type.
+     */
+    public void addColumn(int columnId, int index, boolean isVisible) {
+        final OutputSchema sourceOutput = source.getInput().getOutput();
+        getOutput().add(columnId, sourceOutput.getColumnName(index), sourceOutput.getColumnType(index), isVisible);
+        getTargetColumnIds().add(sourceOutput.getColumnId(index));
+    }
+
     @Override
     public void clear() {
         super.clear();

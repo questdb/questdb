@@ -126,7 +126,7 @@ final class DecorrelationDomains implements Mutable {
      * ordered before the step that holds the read; an input that is not copies. A prefix with a step that matches rows
      * by designated timestamp copies every input, since a source read keeps no timestamp order.
      */
-    private JoinPlan copyPrefix(JoinPlan prefix) {
+    private LogicalPlan copyPrefix(JoinPlan prefix) {
         readInputs.clear();
         final ObjList<JoinInput> inputs = prefix.getInputs();
         final ObjList<JoinInput> ordered = ctx.master().getOrderedInputs();
@@ -227,16 +227,11 @@ final class DecorrelationDomains implements Mutable {
      * {@link #outerIds} holds, in that order, each paired with the source column it reads.
      */
     private SourceReadPlan readSource(JoinInput source, int position) {
-        final SourceReadPlan read = planNodes.sourceReads.next().of(source, position);
+        final SourceReadPlan read = planNodes.nextSourceRead(source, position);
         final OutputSchema sourceOutput = source.getInput().getOutput();
         for (int i = 0, n = domainOuterIds.size(); i < n; i++) {
-            final int outerId = domainOuterIds.getQuick(i);
-            final int sourceColumnId = ctx.masterColumn(outerId);
-            final int index = sourceOutput.getColumnIndexById(sourceColumnId);
-            read.getOutput().add(context.newColumnId(), sourceOutput.getColumnName(index), sourceOutput.getColumnType(index), false);
-            read.getTargetColumnIds().add(sourceColumnId);
+            read.addColumn(context.newColumnId(), sourceOutput.getColumnIndexById(ctx.masterColumn(domainOuterIds.getQuick(i))), false);
         }
-        planNodes.recordSharedSource();
         return read;
     }
 

@@ -247,6 +247,16 @@ public final class PlanNodePools implements Mutable {
     }
 
     /**
+     * A read of the rows of the join input, see {@link SourceReadPlan}, which the caller gives its columns, see
+     * {@link SourceReadPlan#addColumn}; records that the statement reads a shared source, see
+     * {@link #recordSharedSource()}.
+     */
+    public SourceReadPlan nextSourceRead(JoinInput source, int position) {
+        recordSharedSource();
+        return sourceReads.next().of(source, position);
+    }
+
+    /**
      * Records that the statement reads the rows of a node from another place in its plan: a decorrelation domain reads
      * its master input, see {@link SourceReadPlan}, or another consumer reads a domain, see {@link DomainReadPlan}.
      */

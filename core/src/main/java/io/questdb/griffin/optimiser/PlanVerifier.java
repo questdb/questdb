@@ -256,7 +256,8 @@ public final class PlanVerifier {
     /**
      * Fails when a node of the copy differs from its source in a fact, see {@link PlanFactRecorder}:
      * {@code sourceFacts} holds the renaming of the copy and pairs each plan object of the source with its copy, and
-     * {@code copiedFacts} records the copy.
+     * {@code copiedFacts} records the copy. A source read of a node of the source stands in the copy for the node's
+     * subtree, see {@link LogicalPlanCopier#copy}.
      */
     public static void verifyCopy(LogicalPlan source, LogicalPlan copy, PlanFactRecorder sourceFacts, PlanFactRecorder copiedFacts) {
         verifyCopy(source, copy, sourceFacts, copiedFacts, source);
@@ -381,6 +382,9 @@ public final class PlanVerifier {
 
     private static void verifyCopy(LogicalPlan source, LogicalPlan copy, PlanFactRecorder sourceFacts, PlanFactRecorder copiedFacts,
                                    LogicalPlan root) {
+        if (copy instanceof SourceReadPlan read && read.getTarget() == source) {
+            return;
+        }
         sourceFacts.record(source);
         copiedFacts.record(copy);
         final String fact = sourceFacts.firstDifference(copiedFacts);

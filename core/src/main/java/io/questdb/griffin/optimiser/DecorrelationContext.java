@@ -402,10 +402,10 @@ final class DecorrelationContext implements Mutable {
 
     /**
      * A copy of the join under fresh column ids that reads each input {@code readInputs} holds through a source read,
-     * see {@link LogicalPlanCopier#copyReadingInputs}.
+     * see {@link LogicalPlanCopier#copy}.
      */
-    JoinPlan copyReadingInputs(JoinPlan join, ObjList<JoinInput> readInputs) {
-        return copier.copyReadingInputs(join, readInputs);
+    LogicalPlan copyReadingInputs(JoinPlan join, ObjList<JoinInput> readInputs) {
+        return copier.copy(join, readInputs);
     }
 
     /**

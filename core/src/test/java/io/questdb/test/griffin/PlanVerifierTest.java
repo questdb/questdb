@@ -364,6 +364,26 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopyReadsInput() {
+        // A source read of an input of the join stands in the copy for the input's subtree, but not a read of another
+        // input; the join still compares fact by fact
+        final JoinPlan original = join(source(), source(3, 4));
+        final JoinPlan copy = join(source(), sourceRead(original.getInputs().getQuick(1)));
+        final IntIntHashMap renamedIds = new IntIntHashMap();
+        renamedIds.put(3, 5);
+        renamedIds.put(4, 6);
+        final PlanFactRecorder sourceFacts = new PlanFactRecorder();
+        final PlanFactRecorder copiedFacts = new PlanFactRecorder();
+        sourceFacts.rename(renamedIds);
+        PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
+        copy.setLeadingCrossJoinFixed(true);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "isLeadingCrossJoinFixed", "JoinPlan");
+        copy.setLeadingCrossJoinFixed(false);
+        copy.getInputs().getQuick(1).setInput(sourceRead(original.getInputs().getQuick(0)));
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "recordSchema", "FunctionSourcePlan");
+    }
+
+    @Test
     public void testCopyRequirementFact() throws Exception {
         // A copy of a source or a call that drops or alters a requirement fact fails; one whose fact is equal passes.
         assertMemoryLeak(() -> {
@@ -2368,6 +2388,16 @@ public class PlanVerifierTest extends AbstractCairoTest {
         source.getOutput().add(columnIds.length > 0 ? columnIds[0] : 1, "a", ColumnType.INT, true);
         source.getOutput().add(columnIds.length > 1 ? columnIds[1] : 2, "b", ColumnType.BOOLEAN, true);
         return source;
+    }
+
+    /**
+     * A read of the two columns of the join input under the ids 5 and 6.
+     */
+    private static SourceReadPlan sourceRead(JoinInput source) {
+        final SourceReadPlan read = SourceReadPlan.FACTORY.newInstance().of(source, 0);
+        read.addColumn(5, 0, true);
+        read.addColumn(6, 1, true);
+        return read;
     }
 
     private void assertAccessPathsFail(LogicalPlan plan, String invariant, String nodeName) {
