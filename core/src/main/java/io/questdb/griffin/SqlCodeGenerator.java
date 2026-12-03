@@ -52,6 +52,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
 import io.questdb.cairo.map.RecordValueSink;
 import io.questdb.cairo.map.RecordValueSinkFactory;
@@ -67,6 +68,7 @@ import io.questdb.cairo.sql.SingleSymbolFilter;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
@@ -1709,6 +1711,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
+    // A table that took the name of the one a model was optimised on, even with the same metadata version, has
+    // columns the model does not know of, so the statement compiles again, as it does for a table whose metadata
+    // changed. A model that names no table it enumerated has no table id.
+    private static void checkTableOfModel(IQueryModel model, TableToken tableToken) {
+        final int tableId = model.getTableId();
+        if (tableId > -1 && tableId != tableToken.getTableId()) {
+            throw TableReferenceOutOfDateException.ofReplacedTable(tableToken, tableId, tableToken.getTableId());
+        }
+    }
+
     private static void coerceRuntimeConstantType(Function func, int type, SqlExecutionContext context, CharSequence message, int pos) throws SqlException {
         if (isUndefined(func.getType())) {
             func.assignType(type, context.getBindVariableService());
@@ -2259,6 +2271,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return advice.size() == 1
                 && metadataA.getColumnIndexQuiet(advice.getQuick(0).token) == timestampIndex
                 && directionMatchesScan(getOrderByDirectionOrDefault(model, 0), scanDirection);
+    }
+
+    // whether the statement sets an OVERRIDABLE variable of the view a scan reads through, see SqlParser
+    private static boolean isViewReadOverridden(ExpressionNode viewExpr) {
+        if (viewExpr == null) {
+            return false;
+        }
+        // SqlParser.compileViewQuery() stamps the name of every view it expands, and only it names a view of a model
+        assert viewExpr.tableFunctionView != null;
+        return viewExpr.tableFunctionView.isReadOverridden();
     }
 
     /**
@@ -8984,6 +9006,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     ORDER_DESC,
                     getViewName(viewExpr),
                     getViewPosition(viewExpr),
+                    isViewReadOverridden(viewExpr),
                     model.isUpdate()
             );
         } else {
@@ -8994,6 +9017,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     ORDER_DESC,
                     getViewName(viewExpr),
                     getViewPosition(viewExpr),
+                    isViewReadOverridden(viewExpr),
                     model.isUpdate()
             );
         }
@@ -11916,6 +11940,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         && tableModel.getLatestBy().size() == 0) {
                     TableToken tableToken = executionContext.getTableTokenIfExists(tableModel.getTableName());
                     if (tableToken != null) {
+                        checkTableOfModel(tableModel, tableToken);
                         try (TableReader reader = executionContext.getReader(tableToken, tableModel.getMetadataVersion())) {
                             TableRecordMetadata tableMeta = reader.getMetadata();
                             int colIdx = SqlUtil.getColumnIndexQuiet(tableMeta, colName);
@@ -12002,6 +12027,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 ORDER_ASC,
                                                 getViewName(viewExpr),
                                                 getViewPosition(viewExpr),
+                                                isViewReadOverridden(viewExpr),
                                                 tableModel.isUpdate()
                                         );
                                     } else {
@@ -12012,6 +12038,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 ORDER_ASC,
                                                 getViewName(viewExpr),
                                                 getViewPosition(viewExpr),
+                                                isViewReadOverridden(viewExpr),
                                                 tableModel.isUpdate()
                                         );
                                     }
@@ -13120,6 +13147,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final ObjList<WindowMapSpec> windowMapSpecs = executionContext.isLiveViewCompile() ? null : new ObjList<>();
         ObjList<WindowFunction> naturalOrderFunctions = null;
         ObjList<Function> partitionByFunctions = null;
+        LiveViewCheckpointKeyProjector checkpointKeyProjector = null;
         LiveViewCheckpointRowsPlan checkpointRowsPlan = null;
         // The bound window Map groups own a map each, so they are built into a local the
         // outer catch can free: the factory takes ownership only once its constructor has
@@ -13298,12 +13326,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         // may share one partition map, which is what the shadow plan built
                         // after this loop works out.
                         //
-                        // Not for a live-view compile. A live-view function keeps its
-                        // accumulator in its own private partition map, which
-                        // LiveViewWindow.processRow resets on an anchor cross and the
-                        // checkpoint framework freezes and restores. Binding that function
-                        // into a group leaves the private map closed, so both would then
-                        // drive state nothing maintains.
+                        // Not for a live-view compile: LiveViewWindow already owns a
+                        // compatible live-view function's accumulator, through the plan built
+                        // below this loop, and one accumulator may have only one owner.
                         if (windowMapSpecs != null) {
                             windowMapSpecs.extendAndSet(i, WindowMapSpec.of(
                                     executionContext.getWindowContext(),
@@ -13436,10 +13461,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // into a local the outer catch can free: the factory only takes ownership
                 // once its constructor has returned.
                 if (lvCompile) {
+                    // The key identity every checkpoint-capable function shares, compiled
+                    // once and handed to every plan that names a key.
+                    checkpointKeyProjector = LiveViewCheckpointFunctionCompiler.sharedKeyProjector(
+                            functions,
+                            columns,
+                            baseMetadata,
+                            configuration,
+                            asm,
+                            functionParser,
+                            executionContext
+                    );
                     checkpointRowsPlan = LiveViewCheckpointFunctionCompiler.rowsPlan(
                             functions,
                             columns,
                             baseMetadata,
+                            checkpointKeyProjector,
                             configuration,
                             asm,
                             functionParser,
@@ -13461,11 +13498,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         factoryMetadata,
                         functions,
                         anchorableWindowFunctions,
+                        checkpointKeyProjector,
                         lvCompile ? LiveViewCheckpointFunctionCompiler.rangePlan(functions, columns) : null,
                         checkpointRowsPlan,
+                        // The fused window-state plan only references `functions`, so unlike
+                        // the ROWS plan it needs no local for the outer catch to free.
+                        lvCompile
+                                ? LiveViewCheckpointFunctionCompiler.windowStatePlan(
+                                functions,
+                                anchorableWindowFunctions,
+                                baseMetadata
+                        )
+                                : null,
                         windowAccumulatorPlans,
                         windowMapStates
                 );
+                checkpointKeyProjector = null;
                 checkpointRowsPlan = null;
                 windowMapStates = null;
                 return windowFactory;
@@ -13557,11 +13605,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // compiler does not admit. The pair is what CachedWindowMapGroups reads to find
             // the spec of a function a sort group collected.
             //
-            // Not for a live-view compile. The guard is defensive - validateLiveViewFactory
-            // rejects at CREATE every shape that compiles to a cached factory - and it holds
-            // for the same reason the streaming path skips the capture: binding a live-view
-            // function into a group leaves closed the private partition map that
-            // LiveViewWindow and the checkpoint framework drive.
+            // Not for a live-view compile, for the same reason the streaming path skips it. The
+            // guard is defensive: validateLiveViewFactory rejects at CREATE every shape that
+            // compiles to a cached factory.
             final boolean isGroupingCachedWindows = !executionContext.isLiveViewCompile();
             final ObjList<WindowFunction> cachedWindowSpecFunctions = isGroupingCachedWindows ? new ObjList<>() : null;
             final ObjList<WindowMapSpec> cachedWindowMapSpecs = isGroupingCachedWindows ? new ObjList<>() : null;
@@ -13900,6 +13946,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             Misc.free(base);
             Misc.free(checkpointRowsPlan);
+            Misc.free(checkpointKeyProjector);
             Misc.freeObjList(windowMapStates);
             Misc.free(cachedWindowMapGroups);
             Misc.freeObjList(functions);
@@ -14215,6 +14262,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // The live-view layer wraps it in a LiveViewRecordCursorFactory that
         // pins the in-memory tier at cursor-open and routes by seam_ts.
         final TableToken tableToken = executionContext.getTableToken(tableName);
+        checkTableOfModel(model, tableToken);
         RecordCursorFactory result;
         if (model.isUpdate() && !executionContext.isWalApplication() && executionContext.getCairoEngine().isWalTable(tableToken)) {
             // two phase update execution, this is client-side branch. It has to execute against the sequencer metadata
@@ -14502,6 +14550,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         order,
                         getViewName(viewExpr),
                         getViewPosition(viewExpr),
+                        isViewReadOverridden(viewExpr),
                         model.isUpdate()
                 );
                 intervalHitsOnlyOnePartition = intervalModel.allIntervalsHitOnePartition();
@@ -14513,6 +14562,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         order,
                         getViewName(viewExpr),
                         getViewPosition(viewExpr),
+                        isViewReadOverridden(viewExpr),
                         model.isUpdate()
                 );
                 intervalHitsOnlyOnePartition = reader.getPartitionedBy() == PartitionBy.NONE;
@@ -15010,6 +15060,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     order,
                     getViewName(viewExpr),
                     getViewPosition(viewExpr),
+                    isViewReadOverridden(viewExpr),
                     model.isUpdate()
             );
             RowCursorFactory rowCursorFactory = new PageFrameRowCursorFactory(order);
@@ -15048,6 +15099,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 ORDER_DESC,
                                 getViewName(viewExpr),
                                 getViewPosition(viewExpr),
+                                isViewReadOverridden(viewExpr),
                                 model.isUpdate()
                         ),
                         listColumnFilterA.getColumnIndexFactored(0),
@@ -15069,6 +15121,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 ORDER_DESC,
                                 getViewName(viewExpr),
                                 getViewPosition(viewExpr),
+                                isViewReadOverridden(viewExpr),
                                 model.isUpdate()
                         ),
                         latestByColumnIndex,
@@ -15098,6 +15151,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             ORDER_DESC,
                             getViewName(viewExpr),
                             getViewPosition(viewExpr),
+                            isViewReadOverridden(viewExpr),
                             model.isUpdate()
                     ),
                     partitionByColumnIndexes,
@@ -15118,6 +15172,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         ORDER_DESC,
                         getViewName(viewExpr),
                         getViewPosition(viewExpr),
+                        isViewReadOverridden(viewExpr),
                         model.isUpdate()
                 ),
                 RecordSinkFactory.getInstance(configuration, asm, queryMeta, listColumnFilterA),
@@ -15235,9 +15290,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // thread-safe (Func.isThreadSafe() == false). That is safe only because a union base is
             // serial: it supports neither page frames, filter stealing nor time frames, so no parallel
             // operator (async filter, parallel GROUP BY) ever clones or snapshots this projection.
-            // Enforce the invariant unconditionally rather than with an assert: -ea strips asserts in
-            // production, and a future page-frame-capable union must fail loudly here instead of shipping
-            // a stale, empty dictionary snapshot to a worker.
+            // Enforce the invariant unconditionally rather than with an assert: not every launcher
+            // or embedding enables assertions, and a future page-frame-capable union must fail
+            // loudly instead of shipping a stale, empty dictionary snapshot to a worker.
             if (unionFactory.supportsPageFrameCursor()
                     || unionFactory.supportsFilterStealing()
                     || unionFactory.supportsTimeFrameCursor()) {
