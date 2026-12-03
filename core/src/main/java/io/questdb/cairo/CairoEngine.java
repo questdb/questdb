@@ -127,7 +127,6 @@ import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryCacheBuilder;
-import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.LegacyPlanner;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
@@ -137,19 +136,14 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionLease;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.MultiArgFunction;
-import io.questdb.griffin.engine.functions.TernaryFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
 import io.questdb.griffin.engine.ops.CreateMatViewOperation;
 import io.questdb.griffin.engine.ops.CreateViewOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
+import io.questdb.griffin.engine.window.LiveViewLegacyAnchor;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -1717,8 +1711,8 @@ public class CairoEngine implements Closeable, WriterSource {
                 // NonDeterministicCalls rejects now()/sysdate()/systimestamp()/rnd_*/etc. that
                 // the optimised SELECT keeps - projection, WHERE filter, and window-function arguments -
                 // so the view can never produce non-reproducible results that diverge on a
-                // re-refresh, O3 replay, or checkpoint restore. The ANCHOR EXPRESSION is
-                // covered separately by validateAnchorPurity below.
+                // re-refresh, O3 replay, or checkpoint restore. The binder holds the ANCHOR
+                // clause to its own, stricter checks.
                 final boolean ogAllowNonDeterministic = executionContext.allowNonDeterministicFunctions();
                 final ExpiryReadPolicy previousExpiryReadPolicy = executionContext.getExpiryReadPolicy();
                 final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
@@ -1836,14 +1830,11 @@ public class CairoEngine implements Closeable, WriterSource {
                         securityContext.authorizeSelectOnAnyColumn(baseTableToken);
                     }
 
-                    // Pass 2 of the ANCHOR EXPRESSION validator. Pass 1 (AST-level rejects of subqueries,
-                    // bind variables, rnd_*/now()/etc.) ran in the parser; this is the
-                    // function-property half that needs the compiled tree so it can see
-                    // post-constant-fold flags and runtime-state predicates per-fn.
-                    // Runs at CREATE only, never at restart.
+                    // The new planner binds the anchor into the plan and checks it there; the legacy planner
+                    // compiles no anchor, so its CREATE checks the stored anchor text.
                     final LiveViewDefinition.LvAnchorSpec anchor = op.getAnchorSpec();
-                    if (anchor != null && anchor.anchorExpressionSql != null) {
-                        validateAnchorExpression(compiler, anchor, baseProjMeta, executionContext);
+                    if (anchor != null && anchor.anchorExpressionSql != null && compiler.isCompiledByLegacyPlanner()) {
+                        LiveViewLegacyAnchor.validate(configuration, getFunctionFactoryCache(), compiler, anchor, baseProjMeta, executionContext);
                     }
                 }
             } catch (TableReferenceOutOfDateException e) {
@@ -4613,79 +4604,6 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
-     * Pass 2 of the ANCHOR EXPRESSION validator — the function-property half applied to
-     * the post-constant-fold
-     * Function tree. Rejects fold-to-constant top-level expressions, runtime-state
-     * functions ({@code now()}, {@code current_timestamp}, ...), random functions,
-     * non-deterministic functions, and aggregations. Pass 1 (AST-level rejects of
-     * subqueries, bind variables, and well-known runtime/random function names by
-     * token) lives in {@code SqlParser.walkAnchorExpressionForPurity}.
-     * <p>
-     * Walks the Function tree in pre-order: checks fire on the parent before
-     * recursing into args. {@code BinaryFunction} / {@code UnaryFunction} et al.
-     * propagate {@code isRandom} / {@code isNonDeterministic} from children, so the
-     * recursion descends to surface the offending leaf's name in the error message.
-     * <p>
-     * The {@code isConstant()} check is gated by {@code isTopLevel} since constant
-     * subexpressions are routine (e.g. the {@code '1d'} stride in
-     * {@code timestamp_floor('1d', ts)}). The semantic guarantee is "the top-level
-     * value depends on row data," which equals "the top-level expression is not
-     * constant" post-fold.
-     */
-    private static void validateAnchorPurity(Function fn, int rootPosition, boolean isTopLevel) throws SqlException {
-        if (fn == null) {
-            return;
-        }
-        if (isTopLevel) {
-            if (fn.isConstant()) {
-                throw SqlException.$(rootPosition, "ANCHOR EXPRESSION must not be a constant");
-            }
-            validateAnchorReturnType(fn, rootPosition);
-        }
-        if (fn.isRandom() || fn.isRuntimeConstant() || fn.isNonDeterministic()) {
-            throw SqlException.$(rootPosition, "ANCHOR EXPRESSION must be deterministic; ")
-                    .put(fn.getName()).put("() is not allowed");
-        }
-        if (fn instanceof GroupByFunction) {
-            throw SqlException.$(rootPosition, "ANCHOR EXPRESSION must not contain aggregation; ")
-                    .put(fn.getName()).put("() is not allowed");
-        }
-        if (fn instanceof UnaryFunction u) {
-            validateAnchorPurity(u.getArg(), rootPosition, false);
-        } else if (fn instanceof BinaryFunction b) {
-            validateAnchorPurity(b.getLeft(), rootPosition, false);
-            validateAnchorPurity(b.getRight(), rootPosition, false);
-        } else if (fn instanceof TernaryFunction t) {
-            validateAnchorPurity(t.getLeft(), rootPosition, false);
-            validateAnchorPurity(t.getCenter(), rootPosition, false);
-            validateAnchorPurity(t.getRight(), rootPosition, false);
-        } else if (fn instanceof MultiArgFunction m) {
-            ObjList<Function> args = m.args();
-            if (args != null) {
-                for (int i = 0, n = args.size(); i < n; i++) {
-                    validateAnchorPurity(args.getQuick(i), rootPosition, false);
-                }
-            }
-        }
-    }
-
-    /**
-     * Rejects anchor expressions whose top-level return type is not TIMESTAMP,
-     * LONG, or INT. Other scalar primitives (BOOLEAN, DOUBLE, STRING, SYMBOL)
-     * and composite types (ARRAY, GEOHASH, BINARY, INTERVAL, ...) cannot flow
-     * through the anchor map's LONG slot. Catching the type mismatch at
-     * CREATE keeps the failure visible to the operator instead of waiting for
-     * the first refresh cycle to surface it.
-     */
-    private static void validateAnchorReturnType(Function fn, int position) throws SqlException {
-        final int tag = ColumnType.tagOf(fn.getType());
-        if (tag != ColumnType.TIMESTAMP && tag != ColumnType.LONG && tag != ColumnType.INT) {
-            throw SqlException.$(position, "ANCHOR EXPRESSION must return TIMESTAMP, LONG, or INT; got ")
-                    .put(ColumnType.nameOf(fn.getType()));
-        }
-    }
-
-    /**
      * Rejects an output column whose type no table can store. The view's table takes the
      * SELECT's metadata as is, and its WAL writer refuses such a column
      * (WalWriter.configureNullSetters), so every refresh would fault until the view
@@ -6131,52 +6049,6 @@ public class CairoEngine implements Closeable, WriterSource {
             throw CairoException.nonCritical()
                     .put("invalid table name [table=").putAsPrintable(tableName)
                     .put(']');
-        }
-    }
-
-    // Compiles the anchor of a live view being created against the base columns its SELECT reads, and checks the
-    // compiled function. The anchor's stored text is the parser's SQL rendering of the typed ANCHOR EXPRESSION, or the
-    // call it synthesizes from ANCHOR DAILY, so the compile positions its errors in a text the CREATE statement does
-    // not contain: each error it positions is reported at the anchor's token in the statement instead.
-    private void validateAnchorExpression(
-            SqlCompiler compiler,
-            LiveViewDefinition.LvAnchorSpec anchor,
-            RecordMetadata baseProjMeta,
-            SqlExecutionContext executionContext
-    ) throws SqlException {
-        final Function anchorFn;
-        try {
-            final ExpressionNode anchorNode = compiler.parseExpression(anchor.anchorExpressionSql);
-            // ExpressionNode.toSqlSink() quotes every name that had quotes, so the text holds a token
-            assert anchorNode != null : anchor.anchorExpressionSql;
-            final FunctionParser fp = new FunctionParser(configuration, getFunctionFactoryCache());
-            executionContext.setLiveViewCompile(true);
-            try {
-                anchorFn = fp.parseFunction(anchorNode, baseProjMeta, executionContext);
-            } finally {
-                executionContext.setLiveViewCompile(false);
-            }
-        } catch (SqlException e) {
-            e.setPosition(anchor.anchorExpressionPosition);
-            throw e;
-        } catch (ImplicitCastException e) {
-            throw e.position(anchor.anchorExpressionPosition);
-        } catch (CairoException e) {
-            // As for the SELECT compile in createLiveView: only CairoException itself is created per throw and
-            // positioned in the compiled text. A subclass carries no such position, and PoolClosedException.INSTANCE
-            // and the fiber-local EntryLockedException / LimitOverflowException flyweights never reset theirs, so
-            // writing one would leak into later throws.
-            if (e.getClass() == CairoException.class) {
-                e.position(anchor.anchorExpressionPosition);
-            }
-            throw e;
-        }
-        try {
-            // A purity reject points at the ANCHOR keyword (anchorPosition), a compile error above at the anchor's
-            // own token (anchorExpressionPosition).
-            validateAnchorPurity(anchorFn, anchor.anchorPosition, true);
-        } finally {
-            Misc.free(anchorFn);
         }
     }
 

@@ -4285,14 +4285,9 @@ public class SqlParser {
     }
 
     /**
-     * Recursive AST walk implementing the parser-side half of the anchor-expression
-     * validator. Rejects subqueries, bind variables, and function calls that the planner
-     * would later resolve to runtime-state ({@code now}, {@code current_timestamp},
-     * {@code systimestamp}) or random ({@code rnd_*}) functions. The function-property
-     * checks (constant-fold, isGroupBy, isRandom, isRuntimeConstant, isNonDeterministic)
-     * are Pass 2; they need the compiled {@code io.questdb.cairo.sql.Function} tree
-     * and live in {@code CairoEngine.validateAnchorPurity} (called at CREATE time
-     * after the SELECT factory has been compiled).
+     * Recursive AST walk rejecting the sub-queries and bind variables of an anchor expression,
+     * which only the text of the expression shows. The binder rejects the rest of what an
+     * anchor cannot be, non-deterministic calls included, see {@code WindowBinder.bindAnchor}.
      */
     private static void walkAnchorExpressionForPurity(ExpressionNode node) throws SqlException {
         if (node == null) {
@@ -4303,21 +4298,6 @@ public class SqlParser {
         }
         if (node.type == ExpressionNode.BIND_VARIABLE) {
             throw SqlException.$(node.position, "ANCHOR EXPRESSION must not reference bind variables");
-        }
-        if (node.type == ExpressionNode.FUNCTION) {
-            CharSequence token = node.token;
-            if (token != null) {
-                if (Chars.startsWithLowerCase(token, "rnd_")) {
-                    throw SqlException.$(node.position,
-                            "ANCHOR EXPRESSION must be deterministic; ").put(token).put("() is not allowed");
-                }
-                if (SqlKeywords.isNowKeyword(token)
-                        || isCurrentTimestampToken(token)
-                        || isSystimestampToken(token)) {
-                    throw SqlException.$(node.position,
-                            "ANCHOR EXPRESSION must be deterministic; ").put(token).put("() is not allowed");
-                }
-            }
         }
         if (node.lhs != null) {
             walkAnchorExpressionForPurity(node.lhs);
@@ -4370,43 +4350,6 @@ public class SqlParser {
                 walkInlineWindows(node.args.getQuick(i));
             }
         }
-    }
-
-    private static boolean isCurrentTimestampToken(CharSequence token) {
-        return token.length() == 17
-                && (token.charAt(0) | 32) == 'c'
-                && (token.charAt(1) | 32) == 'u'
-                && (token.charAt(2) | 32) == 'r'
-                && (token.charAt(3) | 32) == 'r'
-                && (token.charAt(4) | 32) == 'e'
-                && (token.charAt(5) | 32) == 'n'
-                && (token.charAt(6) | 32) == 't'
-                && token.charAt(7) == '_'
-                && (token.charAt(8) | 32) == 't'
-                && (token.charAt(9) | 32) == 'i'
-                && (token.charAt(10) | 32) == 'm'
-                && (token.charAt(11) | 32) == 'e'
-                && (token.charAt(12) | 32) == 's'
-                && (token.charAt(13) | 32) == 't'
-                && (token.charAt(14) | 32) == 'a'
-                && (token.charAt(15) | 32) == 'm'
-                && (token.charAt(16) | 32) == 'p';
-    }
-
-    private static boolean isSystimestampToken(CharSequence token) {
-        return token.length() == 12
-                && (token.charAt(0) | 32) == 's'
-                && (token.charAt(1) | 32) == 'y'
-                && (token.charAt(2) | 32) == 's'
-                && (token.charAt(3) | 32) == 't'
-                && (token.charAt(4) | 32) == 'i'
-                && (token.charAt(5) | 32) == 'm'
-                && (token.charAt(6) | 32) == 'e'
-                && (token.charAt(7) | 32) == 's'
-                && (token.charAt(8) | 32) == 't'
-                && (token.charAt(9) | 32) == 'a'
-                && (token.charAt(10) | 32) == 'm'
-                && (token.charAt(11) | 32) == 'p';
     }
 
     private ExecutionModel parseCreateMatView(

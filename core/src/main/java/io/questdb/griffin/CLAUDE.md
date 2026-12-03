@@ -555,19 +555,20 @@ which descends through `lhs` / `rhs` and through an n-ary node's `args`, so func
 `CASE` arms and `IN` lists come with it. Every `SqlParser.expr(...)` overload that returns an
 `ExpressionNode` ends in that rewrite, and the join-`ON` path calls it in both of its branches. A
 window's own sub-expressions hang off `WindowExpression` rather than off `lhs` / `rhs`, so
-`rewriteWindowSubExpression` runs the same traversal battery over `PARTITION BY`, `ORDER BY` and
-the frame bounds - for an inline `OVER (...)` and for a named `WINDOW w AS (...)` alike.
+`rewriteWindowExpression` runs the same traversal battery over `PARTITION BY`, `ORDER BY`, the
+frame bounds and the `ANCHOR EXPRESSION` - for an inline `OVER (...)` and for a named
+`WINDOW w AS (...)` alike.
 `expr(...)` parses a `DECLARE` variable's value itself, so substituting that variable splices in
 an already-rewritten subtree.
 
-**The text round-trip that follows is load-bearing - do not optimise it away.**
-`SqlParser.captureAnchoredWindow` renders the anchor node back to SQL with `toSink` and stores the
-text in `LvAnchorSpec.anchorExpressionSql`. Both consumers - `CairoEngine`'s CREATE-time pass-2
-anchor validator and `LiveViewRefreshJob.ensureAnchorFunction` - re-parse that text through
-`SqlCompilerImpl.parseExpression`, which calls the rewriting
-`parser.expr(lexer, (QueryModel) null, this)` overload, and only then hand the result to
-`FunctionParser.parseFunction`. Nothing hands the anchor node to `FunctionParser`:
-`SqlParser`'s other read of `getAnchorExpression()` drives AST-level validation alone.
+A live view's anchor reaches the new planner as that rewritten node: `WindowBinder.bindAnchor` binds
+it, or the `timestamp_floor` call it builds for `ANCHOR DAILY`, against the window's input, and the
+window codegen instantiates the bound expression. `SqlParser.captureAnchoredWindow` also renders
+the anchor back to SQL with `toSink` and stores the text in `LvAnchorSpec.anchorExpressionSql`,
+which `_lv` persists. Only the legacy planner reads that text: `LiveViewLegacyAnchor` re-parses it
+through `SqlCompilerImpl.parseExpression`, which calls the rewriting
+`parser.expr(lexer, (QueryModel) null, this)` overload, and only then hands the result to
+`FunctionParser.parseFunction`.
 
 Two `parseExpr` callers skip the rewrites. `ExpressionParser.parseWindowExpr` is the production one;
 `rewriteWindowExpression` re-applies them to every window sub-expression. The other is the `@TestOnly`

@@ -43,7 +43,6 @@ import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
 import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
 import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
-import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.lv.LiveViewWindowStatePlan;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -51,9 +50,15 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetUtcFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampFloorFunctionFactory;
-import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
@@ -62,6 +67,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.CommonUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -70,17 +76,14 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class LiveViewCheckpointFunctionCompiler {
     private static final String STATE_PAGE_CODEC_FAMILY = "live-view-state-page";
-    // The UTC offset desugarDailyAnchor emits beside the zone name; any other value is a
-    // hand-written anchor this does not describe.
-    private static final String UTC_ZERO_OFFSET = "+00:00";
 
     private LiveViewCheckpointFunctionCompiler() {
     }
 
     /**
      * Builds the fixed segment boundary an anchored live view resets on, or null when the anchor
-     * has none or does not govern the whole view. It reads the anchor expression rather than any
-     * frame and recognizes a calendar-period floor of the designated timestamp in three forms:
+     * has none or does not govern the whole view. It reads the bound anchor rather than any frame
+     * and recognizes a calendar-period floor of the designated timestamp in three forms:
      * <ul>
      *     <li>{@code timestamp_floor('<stride><unit>', ts)} - a hand-written
      *     {@code ANCHOR EXPRESSION}, or {@code ANCHOR DAILY} at UTC midnight, on epoch-aligned
@@ -88,88 +91,88 @@ public final class LiveViewCheckpointFunctionCompiler {
      *     <li>{@code timestamp_floor('1d', ts, <origin>)} - {@code ANCHOR DAILY} at any other time
      *     of day;</li>
      *     <li>{@code timestamp_floor_utc('1d', ts, <origin>, '+00:00', '<zone>')} -
-     *     {@code ANCHOR DAILY} with an IANA time zone, whose buckets
+     *     {@code ANCHOR DAILY} with a time zone, whose buckets
      *     {@link LiveViewCheckpointAnchorPlan#ofTimeZone} follows across DST transitions.</li>
      * </ul>
-     * The last two carry their origin as a cast expression, so it is read from the definition's
-     * {@code anchorDailyTimeUs} instead, which is why they are accepted only for a DAILY anchor.
-     * Everything else declines, which costs the view only its localized repair path.
+     * The last two are the calls an ANCHOR DAILY binds as, so they are accepted for a DAILY anchor
+     * only, with the origin and the zone the clause names. Everything else declines, which costs
+     * the view only its localized repair path.
      * <p>
      * The plan is withheld unless {@link #isAnchorSegmentLocal} confirms the anchor resets every
      * anchored window function. A bounded ROWS/RANGE window beside the anchored one is
      * {@link #rowsPlan}'s or {@link #rangePlan}'s to bound, and {@link #isDependencyComplete}
      * proves the plans between them cover the factory.
      *
-     * @param anchorNode                the parsed anchor expression, already desugared for a
-     *                                  DAILY anchor
-     * @param projectedMetadata         the metadata the runtime anchor function is compiled
-     *                                  against
+     * @param spec                      the anchored window
+     * @param input                     the input of the window, which the anchor reads
+     * @param timestampType             the type of the designated timestamp of the input
      * @param anchorableWindowFunctions the subset the anchor dispatches {@code resetPartition} to
      */
     public static @Nullable LiveViewCheckpointAnchorPlan anchorPlan(
-            @NotNull LiveViewDefinition.LvAnchorSpec spec,
-            @Nullable ExpressionNode anchorNode,
-            @NotNull RecordMetadata projectedMetadata,
+            @NotNull WindowSpec spec,
+            @NotNull OutputSchema input,
+            int timestampType,
             @NotNull ObjList<WindowFunction> windowFunctions,
             @Nullable ObjList<WindowFunction> anchorableWindowFunctions
     ) {
-        final int timestampIndex = projectedMetadata.getTimestampIndex();
-        if (timestampIndex == -1 || anchorNode == null || anchorNode.type != ExpressionNode.FUNCTION
-                || anchorNode.token == null
+        if (input.getTimestampIndex() < 0 || !(spec.getAnchor() instanceof FunctionExpression call)
                 || !isAnchorSegmentLocal(windowFunctions, anchorableWindowFunctions)) {
             return null;
         }
-        final boolean isZonedFloor =
-                Chars.equalsIgnoreCase(anchorNode.token, TimestampFloorFromOffsetUtcFunctionFactory.NAME);
-        if (!isZonedFloor && !Chars.equalsIgnoreCase(anchorNode.token, TimestampFloorFunctionFactory.NAME)) {
+        final boolean isZonedFloor = Chars.equalsIgnoreCase(call.getName(), TimestampFloorFromOffsetUtcFunctionFactory.NAME);
+        if (!isZonedFloor && !Chars.equalsIgnoreCase(call.getName(), TimestampFloorFunctionFactory.NAME)) {
             return null;
         }
-        final ExpressionNode unitNode;
-        final ExpressionNode timestampNode;
+        final boolean isDaily = spec.getAnchorKind() == WindowExpression.ANCHOR_KIND_DAILY;
+        final int argumentCount = call.getArgumentCount();
         final long segmentOffset;
         final CharSequence timeZone;
-        final int timestampType = projectedMetadata.getTimestampType();
-        if (!isZonedFloor && anchorNode.paramCount == 2) {
-            // Two children live in lhs/rhs, in the order they were written.
-            unitNode = anchorNode.lhs;
-            timestampNode = anchorNode.rhs;
+        if (!isZonedFloor && argumentCount == 2) {
             segmentOffset = 0;
             timeZone = null;
-        } else if (!isZonedFloor && anchorNode.paramCount == 3 && anchorNode.args.size() == 3
-                && spec.anchorKind == WindowExpression.ANCHOR_KIND_DAILY) {
-            // Three or more children live in args, inverted, so the first written
-            // argument is the last entry.
-            unitNode = anchorNode.args.getQuick(2);
-            timestampNode = anchorNode.args.getQuick(1);
-            if (!ColumnType.isTimestamp(timestampType)) {
-                return null;
-            }
-            segmentOffset = dailyAnchorOrigin(spec, timestampType);
-            timeZone = null;
-        } else if (isZonedFloor && anchorNode.paramCount == 5 && anchorNode.args.size() == 5
-                && spec.anchorKind == WindowExpression.ANCHOR_KIND_DAILY
-                && spec.anchorDailyTimeZone != null) {
-            // The same inverted args, two entries deeper: unit, ts, origin, offset, zone.
-            unitNode = anchorNode.args.getQuick(4);
-            timestampNode = anchorNode.args.getQuick(3);
-            // A hand-written ANCHOR EXPRESSION could name another zone or offset, and a plan
-            // ignoring them would describe a grid the runtime does not use.
-            if (!ColumnType.isTimestamp(timestampType)
-                    || !isQuotedConstant(anchorNode.args.getQuick(1), UTC_ZERO_OFFSET)
-                    || !isQuotedConstant(anchorNode.args.getQuick(0), spec.anchorDailyTimeZone)) {
-                return null;
-            }
-            segmentOffset = dailyAnchorOrigin(spec, timestampType);
-            timeZone = spec.anchorDailyTimeZone;
+        } else if (isDaily && ColumnType.isTimestamp(timestampType)
+                && (!isZonedFloor && argumentCount == 3 || isZonedFloor && argumentCount == 5 && spec.getAnchorDailyTimeZone() != null)) {
+            segmentOffset = dailyAnchorOrigin(spec.getAnchorDailyTimeUs(), timestampType);
+            timeZone = spec.getAnchorDailyTimeZone();
         } else {
             return null;
         }
-        if (timestampNode == null || timestampNode.type != ExpressionNode.LITERAL
-                || timestampNode.token == null
-                || SqlUtil.getColumnIndexQuiet(projectedMetadata, timestampNode.token) != timestampIndex) {
+        if (!isTimestampColumn(call.argumentAt(1), input) || !(call.argumentAt(0) instanceof ConstantExpression unit)
+                || !unit.isQuotedLiteral()) {
             return null;
         }
-        return segmentPlan(unitNode, segmentOffset, timestampType, timeZone);
+        final CharSequence text = unit.getChars();
+        return text == null ? null : segmentPlan(text, 0, text.length(), segmentOffset, timestampType, timeZone);
+    }
+
+    /**
+     * Whether the anchor is provably monotone non-decreasing in the ascending designated
+     * timestamp of the window input, which enables frontier-gated anchor-map compaction (see
+     * {@link io.questdb.cairo.lv.LiveViewWindow}). During an incremental refresh an anchor that
+     * never dips below a value it has already produced advances with the stream, and the sweep
+     * may evict partitions two buckets behind the frontier. An anchor that can dip back - into an
+     * already-evicted bucket - resets the accumulator and silently undercounts.
+     * <p>
+     * The check is an allowlist of forms, each composable over another:
+     * <ul>
+     *     <li>the designated timestamp column itself;</li>
+     *     <li>a two-argument {@code timestamp_floor} / {@code date_trunc}, the plain UTC floor,
+     *     whose unit is constant;</li>
+     *     <li>a three-argument {@code dateadd} whose stride is constant and whose period is a
+     *     constant fixed-duration unit. A calendar period ({@code 'M'} / {@code 'y'}) clamps the
+     *     day of the month, which makes it non-monotone by up to one unit.</li>
+     * </ul>
+     * It is deliberately conservative because the failure modes are asymmetric: a false negative
+     * only forgoes compaction, whereas a false positive drops live state a later row revisits. So
+     * it inspects the wrapping calls, not merely the columns: {@code dateadd('d', hour(ts), ts)}
+     * reads only the timestamp yet dips at each midnight. The from-offset and time-zone floors are
+     * monotone but left out, and {@code MonotonicTimestampFunction} is no sound gate either:
+     * {@code to_timezone} implements it despite its DST dip. The runtime latch in
+     * {@link io.questdb.cairo.lv.LiveViewWindow} remains a backstop for an anchor whose values
+     * decrease at runtime.
+     */
+    public static boolean isAnchorMonotone(@NotNull BoundExpression anchor, @NotNull OutputSchema input) {
+        return input.getTimestampIndex() >= 0 && isMonotone(anchor, input);
     }
 
     public static void configure(
@@ -975,6 +978,60 @@ public final class LiveViewCheckpointFunctionCompiler {
     }
 
     /**
+     * Whether the expression reads no column: its leaves are constants and types.
+     */
+    private static boolean isColumnFree(BoundExpression expression) {
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!isColumnFree(call.argumentAt(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return expression instanceof ConstantExpression || expression instanceof TypeExpression;
+    }
+
+    private static boolean isMonotone(BoundExpression expression, OutputSchema input) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return isTimestampColumn(expression, input);
+        }
+        final String name = call.getName();
+        final int argumentCount = call.getArgumentCount();
+        if (argumentCount == 2 && (Chars.equalsIgnoreCase(name, TimestampFloorFunctionFactory.NAME) || Chars.equalsIgnoreCase(name, "date_trunc"))
+                || argumentCount == 3 && Chars.equalsIgnoreCase(name, "dateadd") && isFixedDurationPeriod(call.argumentAt(0))) {
+            int monotoneCount = 0;
+            for (int i = 0; i < argumentCount; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                if (isMonotone(argument, input)) {
+                    monotoneCount++;
+                } else if (!isColumnFree(argument)) {
+                    return false;
+                }
+            }
+            return monotoneCount == 1;
+        }
+        return false;
+    }
+
+    /**
+     * Whether the period of a {@code dateadd} is a constant unit of fixed duration, which adds
+     * the same amount to every row.
+     */
+    private static boolean isFixedDurationPeriod(BoundExpression period) {
+        if (!(period instanceof ConstantExpression constant) || !constant.isQuotedLiteral()) {
+            return false;
+        }
+        final CharSequence unit = constant.getChars();
+        return unit != null && unit.length() == 1 && CommonUtils.isFixedDurationUnit(unit.charAt(0));
+    }
+
+    private static boolean isTimestampColumn(BoundExpression expression, OutputSchema input) {
+        return expression instanceof ColumnExpression column && !column.isCast()
+                && column.getColumnId() == input.getTimestampColumnId();
+    }
+
+    /**
      * Whether the anchor's segment determines the state of every anchored window function, so a
      * repair can rebuild that state by replaying one segment. It is checked both ways: every
      * anchored function must be in the subset the anchor resets, with key-resettable state, and
@@ -982,7 +1039,7 @@ public final class LiveViewCheckpointFunctionCompiler {
      * state it does not own. A bounded ROWS/RANGE window beside the anchored one is its own frame
      * plan's to bound. A factory with no anchored function answers false.
      */
-    private static boolean isAnchorSegmentLocal(
+    static boolean isAnchorSegmentLocal(
             ObjList<WindowFunction> windowFunctions,
             ObjList<WindowFunction> anchorableWindowFunctions
     ) {
@@ -1250,53 +1307,37 @@ public final class LiveViewCheckpointFunctionCompiler {
      * plan, split as {@code TimestampFloorFunctionFactory} splits it, on the zone's civil grid when
      * {@code timeZone} is non-null. An unreadable token declines rather than throws.
      */
-    private static LiveViewCheckpointAnchorPlan segmentPlan(
-            ExpressionNode unitNode,
+    static LiveViewCheckpointAnchorPlan segmentPlan(
+            CharSequence unit,
+            int lo,
+            int hi,
             long segmentOffset,
             int timestampType,
             @Nullable CharSequence timeZone
     ) {
-        if (unitNode == null || unitNode.type != ExpressionNode.CONSTANT || unitNode.token == null) {
+        if (hi <= lo) {
             return null;
         }
-        final CharSequence token = unitNode.token;
-        if (!Chars.isQuoted(token) || token.length() < 3) {
-            return null;
-        }
-        final int lo = 1;
-        final int hi = token.length() - 1;
-        final char unit = token.charAt(hi - 1);
+        final char unitChar = unit.charAt(hi - 1);
         int stride = 1;
         if (hi - lo > 1) {
             try {
-                stride = Numbers.parseInt(token, lo, hi - 1);
+                stride = Numbers.parseInt(unit, lo, hi - 1);
             } catch (NumericException e) {
                 return null;
             }
         }
         return timeZone == null
-                ? LiveViewCheckpointAnchorPlan.of(unit, stride, segmentOffset, timestampType)
-                : LiveViewCheckpointAnchorPlan.ofTimeZone(unit, stride, segmentOffset, timestampType, timeZone);
+                ? LiveViewCheckpointAnchorPlan.of(unitChar, stride, segmentOffset, timestampType)
+                : LiveViewCheckpointAnchorPlan.ofTimeZone(unitChar, stride, segmentOffset, timestampType, timeZone);
     }
 
     /**
      * The origin a DAILY anchor's buckets align to, in the designated timestamp's units, read off
      * the definition's captured wall time because the desugared expression carries it as a cast.
      */
-    private static long dailyAnchorOrigin(LiveViewDefinition.LvAnchorSpec spec, int timestampType) {
-        return ColumnType.getTimestampDriver(timestampType).from(spec.anchorDailyTimeUs, ColumnType.TIMESTAMP_MICRO);
-    }
-
-    /**
-     * Whether {@code node} is the quoted string literal {@code expected}.
-     */
-    private static boolean isQuotedConstant(@Nullable ExpressionNode node, @NotNull CharSequence expected) {
-        if (node == null || node.type != ExpressionNode.CONSTANT || node.token == null) {
-            return false;
-        }
-        final CharSequence token = node.token;
-        return Chars.isQuoted(token)
-                && Chars.equals(token, 1, token.length() - 1, expected, 0, expected.length());
+    static long dailyAnchorOrigin(long anchorDailyTimeUs, int timestampType) {
+        return ColumnType.getTimestampDriver(timestampType).from(anchorDailyTimeUs, ColumnType.TIMESTAMP_MICRO);
     }
 
     /**

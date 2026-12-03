@@ -175,6 +175,17 @@ public final class WindowExpression extends QueryColumn {
     }
 
     /**
+     * Takes the ANCHOR clause of the window, sharing its expression.
+     */
+    public void copyAnchorFrom(WindowExpression source) {
+        anchorKind = source.anchorKind;
+        anchorExpression = source.anchorExpression;
+        anchorPosition = source.anchorPosition;
+        anchorDailyTimeUs = source.anchorDailyTimeUs;
+        anchorDailyTimeZone = source.anchorDailyTimeZone;
+    }
+
+    /**
      * Copies the window specification (partition by, order by, frame) from another WindowExpression.
      * Used when resolving named window references in the optimizer.
      * <p>

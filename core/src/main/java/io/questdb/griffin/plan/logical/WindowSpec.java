@@ -40,6 +40,12 @@ public final class WindowSpec implements PlanFactSource {
     private final ObjList<CharSequence> orderByNames = new ObjList<>(0);
     private final IntList orderByPositions = new IntList(0);
     private final ObjList<BoundExpression> partitionBy = new ObjList<>(0);
+    private BoundExpression anchor;
+    private long anchorDailyTimeUs;
+    private CharSequence anchorDailyTimeZone;
+    private byte anchorKind;
+    private int anchorPosition;
+    private CharSequence anchorWindowName;
     private int exclusionKind;
     private int exclusionKindPos;
     private int framingMode;
@@ -74,6 +80,12 @@ public final class WindowSpec implements PlanFactSource {
         orderByNames.clear();
         orderByPositions.clear();
         partitionBy.clear();
+        anchor = null;
+        anchorDailyTimeUs = 0;
+        anchorDailyTimeZone = null;
+        anchorKind = WindowExpression.ANCHOR_KIND_NONE;
+        anchorPosition = 0;
+        anchorWindowName = null;
         exclusionKind = 0;
         exclusionKindPos = 0;
         framingMode = 0;
@@ -90,6 +102,49 @@ public final class WindowSpec implements PlanFactSource {
         rowsLoExprPos = 0;
         rowsLoExprTimeUnit = 0;
         rowsLoKindPos = 0;
+    }
+
+    /**
+     * The value of the live-view ANCHOR clause of the window, bound against the input of the window; null when the
+     * window has none. An ANCHOR DAILY binds as the {@code timestamp_floor} call it stands for.
+     */
+    public BoundExpression getAnchor() {
+        return anchor;
+    }
+
+    /**
+     * The time of day, in microseconds, an ANCHOR DAILY window resets at.
+     */
+    public long getAnchorDailyTimeUs() {
+        return anchorDailyTimeUs;
+    }
+
+    /**
+     * The time zone an ANCHOR DAILY window follows; null for UTC.
+     */
+    public CharSequence getAnchorDailyTimeZone() {
+        return anchorDailyTimeZone;
+    }
+
+    /**
+     * How the ANCHOR clause of the window is spelled, one of the {@code WindowExpression.ANCHOR_KIND_*} constants.
+     */
+    public byte getAnchorKind() {
+        return anchorKind;
+    }
+
+    /**
+     * The position of the ANCHOR keyword.
+     */
+    public int getAnchorPosition() {
+        return anchorPosition;
+    }
+
+    /**
+     * The name the WINDOW clause gives the anchored window.
+     */
+    public CharSequence getAnchorWindowName() {
+        return anchorWindowName;
     }
 
     public int getExclusionKind() {
@@ -166,6 +221,10 @@ public final class WindowSpec implements PlanFactSource {
 
     public int getRowsLoKindPos() {
         return rowsLoKindPos;
+    }
+
+    public boolean isAnchored() {
+        return anchorKind != WindowExpression.ANCHOR_KIND_NONE;
     }
 
     public boolean isIgnoreNulls() {
@@ -247,10 +306,32 @@ public final class WindowSpec implements PlanFactSource {
         return this;
     }
 
+    public void ofAnchor(
+            BoundExpression anchor,
+            byte anchorKind,
+            int anchorPosition,
+            long anchorDailyTimeUs,
+            CharSequence anchorDailyTimeZone,
+            CharSequence anchorWindowName
+    ) {
+        this.anchor = anchor;
+        this.anchorKind = anchorKind;
+        this.anchorPosition = anchorPosition;
+        this.anchorDailyTimeUs = anchorDailyTimeUs;
+        this.anchorDailyTimeZone = anchorDailyTimeZone;
+        this.anchorWindowName = anchorWindowName;
+    }
+
     /**
-     * Takes the frame, exclusion, null handling and live-view description of the spec; the keys stay empty.
+     * Takes the frame, exclusion, null handling, anchor and live-view description of the spec; the keys stay empty.
      */
     public WindowSpec ofFrame(WindowSpec spec) {
+        anchor = spec.anchor;
+        anchorDailyTimeUs = spec.anchorDailyTimeUs;
+        anchorDailyTimeZone = spec.anchorDailyTimeZone;
+        anchorKind = spec.anchorKind;
+        anchorPosition = spec.anchorPosition;
+        anchorWindowName = spec.anchorWindowName;
         exclusionKind = spec.exclusionKind;
         exclusionKindPos = spec.exclusionKindPos;
         framingMode = spec.framingMode;
@@ -293,6 +374,11 @@ public final class WindowSpec implements PlanFactSource {
         visitor.facts("orderByDirections", orderByDirections);
         visitor.facts("orderByNames", orderByNames);
         visitor.facts("orderByPositions", orderByPositions);
+        visitor.fact("anchorDailyTimeUs", anchorDailyTimeUs);
+        visitor.fact("anchorDailyTimeZone", anchorDailyTimeZone);
+        visitor.fact("anchorKind", anchorKind);
+        visitor.fact("anchorPosition", anchorPosition);
+        visitor.fact("anchorWindowName", anchorWindowName);
         visitor.fact("exclusionKind", exclusionKind);
         visitor.fact("exclusionKindPos", exclusionKindPos);
         visitor.fact("framingMode", framingMode);
@@ -315,6 +401,7 @@ public final class WindowSpec implements PlanFactSource {
     public void visitReads(PlanExpressionVisitor visitor) {
         PlanReads.expressions(partitionBy, visitor);
         PlanReads.columnIds(orderByColumnIds, orderByPositions, visitor);
+        anchor = PlanReads.expression(anchor, visitor);
     }
 
     private boolean isPartitionColumn(int columnId) {

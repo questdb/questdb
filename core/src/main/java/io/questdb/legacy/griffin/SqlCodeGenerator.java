@@ -13623,6 +13623,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 baseMetadata
                         )
                                 : null,
+                        null,
                         windowAccumulatorPlans,
                         windowMapStates
                 );

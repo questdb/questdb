@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.CompilerTemporaries;
+import io.questdb.griffin.NonDeterministicCalls;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
@@ -58,8 +59,11 @@ import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.str.StringSink;
 
 import static io.questdb.griffin.bind.BindContext.*;
 
@@ -83,6 +87,7 @@ final class WindowBinder {
 
     private final VirtualRecord bindPartitionRecord = new VirtualRecord(new ObjList<>());
     private final BindContext ctx;
+    private final NonDeterministicCalls nonDeterministicCalls = new NonDeterministicCalls();
     private final IntList windowGroupMembers;
     private final IntHashSet windowInheritancePositions;
     private int windowLevelCount;
@@ -198,6 +203,59 @@ final class WindowBinder {
             }
         }
         return true;
+    }
+
+    /**
+     * Binds the value of the ANCHOR clause of a live-view window against the input of the window, as its PARTITION BY
+     * keys bind, and rejects a value the anchor cannot reset its window by: one that aggregates, holds a
+     * non-deterministic, random or runtime-constant call, is constant or is not a TIMESTAMP, LONG or INT.
+     */
+    private BoundExpression bindAnchor(WindowExpression syntax, QueryModel source, SqlExecutionContext executionContext) throws SqlException {
+        final int position = syntax.getAnchorPosition();
+        final ExpressionNode node = syntax.getAnchorKind() == WindowExpression.ANCHOR_KIND_DAILY
+                ? dailyAnchor(syntax)
+                : syntax.getAnchorExpression();
+        if (ctx.isAggregate(node)) {
+            throw SqlException.$(position, "ANCHOR EXPRESSION must not contain aggregation; ")
+                    .put(Chars.toLowerCaseAscii(node.token)).put("() is not allowed");
+        }
+        final int aggregatePosition = findAggregatePosition(node);
+        if (aggregatePosition >= 0) {
+            throw SqlException.$(aggregatePosition, "Aggregate function cannot be passed as an argument");
+        }
+        // The anchor refuses a non-deterministic call in words of its own, which the statement's refusal of the
+        // first non-deterministic call it creates would replace, so the anchor binds as a context that allows them.
+        final boolean isNonDeterministicAllowed = executionContext.allowNonDeterministicFunctions();
+        executionContext.setAllowNonDeterministicFunction(true);
+        final BoundExpression anchor;
+        try {
+            anchor = ctx.functionBinder.bind(node, windowInputScope(), sourceAlias(source), executionContext);
+        } finally {
+            executionContext.setAllowNonDeterministicFunction(isNonDeterministicAllowed);
+        }
+        final CharSequence offender = nonDeterministicCalls.findOffender(anchor);
+        if (offender != null) {
+            throw SqlException.$(nonDeterministicCalls.getOffenderPosition(), "ANCHOR EXPRESSION must be deterministic; ")
+                    .put(offender).put("() is not allowed");
+        }
+        final FunctionExpression stateful = findStatefulCall(anchor);
+        if (stateful != null) {
+            throw SqlException.$(stateful.getPosition(), "ANCHOR EXPRESSION must be deterministic; ")
+                    .put(stateful.getName()).put("() is not allowed");
+        }
+        if ((anchor.getFunctionFlags() & BoundExpression.CONSTANT) != 0) {
+            throw SqlException.$(position, "ANCHOR EXPRESSION must not be a constant");
+        }
+        final int tag = ColumnType.tagOf(anchor.getDataType());
+        if (tag != ColumnType.TIMESTAMP && tag != ColumnType.LONG && tag != ColumnType.INT) {
+            throw SqlException.$(position, "ANCHOR EXPRESSION must return TIMESTAMP, LONG, or INT; got ")
+                    .put(ColumnType.nameOf(anchor.getDataType()));
+        }
+        return anchor;
+    }
+
+    private ExpressionNode anchorNode(int type, CharSequence token, int position) {
+        return ctx.bindingExpressions.next().of(type, token, 0, position);
     }
 
     /**
@@ -347,6 +405,10 @@ final class WindowBinder {
             spec.addOrderBy(id, SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)),
                     input.getColumnName(input.getColumnIndexById(id)), order.position);
         }
+        if (syntax.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE) {
+            spec.ofAnchor(bindAnchor(syntax, source, executionContext), syntax.getAnchorKind(), syntax.getAnchorPosition(),
+                    syntax.getAnchorDailyTimeUs(), syntax.getAnchorDailyTimeZone(), syntax.getResolvedWindowName());
+        }
         return orderViolation;
     }
 
@@ -414,6 +476,53 @@ final class WindowBinder {
         return copy;
     }
 
+    /**
+     * The call an ANCHOR DAILY stands for, at the ANCHOR keyword: the floor to a day of the window's ORDER BY column,
+     * at the time of day, on the civil days of the time zone when the clause names one; UTC at midnight floors on epoch
+     * days.
+     */
+    private ExpressionNode dailyAnchor(WindowExpression syntax) {
+        final int position = syntax.getAnchorPosition();
+        assert syntax.getOrderBy().size() > 0 && syntax.getOrderBy().getQuick(0).type == ExpressionNode.LITERAL
+                : "SqlParser.desugarDailyAnchor refuses ANCHOR DAILY without an ORDER BY column";
+        final ExpressionNode order = syntax.getOrderBy().getQuick(0);
+        final long timeUs = syntax.getAnchorDailyTimeUs();
+        final CharSequence timeZone = syntax.getAnchorDailyTimeZone();
+        final ExpressionNode unit = anchorNode(ExpressionNode.CONSTANT, "'1d'", position);
+        final ExpressionNode timestamp = anchorNode(ExpressionNode.LITERAL, order.token, position);
+        if (timeUs == 0 && (timeZone == null || Chars.equalsIgnoreCase("UTC", timeZone))) {
+            final ExpressionNode floor = anchorNode(ExpressionNode.FUNCTION, "timestamp_floor", position);
+            floor.paramCount = 2;
+            floor.lhs = unit;
+            floor.rhs = timestamp;
+            return floor;
+        }
+        final long minutes = timeUs / Micros.MINUTE_MICROS;
+        final StringSink sink = Misc.getThreadLocalSink();
+        sink.put("'1970-01-01T").put(minutes / 600).put(minutes / 60 % 10).put(':').put(minutes % 60 / 10).put(minutes % 10).put(":00.000000Z'");
+        final ExpressionNode origin = anchorNode(ExpressionNode.FUNCTION, "cast", position);
+        origin.paramCount = 2;
+        origin.lhs = anchorNode(ExpressionNode.CONSTANT, sink.toString(), position);
+        origin.rhs = anchorNode(ExpressionNode.CONSTANT, "timestamp", position);
+        final ExpressionNode floor;
+        if (timeZone == null) {
+            floor = anchorNode(ExpressionNode.FUNCTION, "timestamp_floor", position);
+            floor.paramCount = 3;
+        } else {
+            floor = anchorNode(ExpressionNode.FUNCTION, "timestamp_floor_utc", position);
+            floor.paramCount = 5;
+            sink.clear();
+            sink.put('\'').put(timeZone).put('\'');
+            floor.args.add(anchorNode(ExpressionNode.CONSTANT, sink.toString(), position));
+            floor.args.add(anchorNode(ExpressionNode.CONSTANT, "'+00:00'", position));
+        }
+        // the arguments of a call of more than two go last to first
+        floor.args.add(origin);
+        floor.args.add(timestamp);
+        floor.args.add(unit);
+        return floor;
+    }
+
     private int findAggregateOverWindowPosition(ExpressionNode expression) {
         if (expression == null) {
             return -1;
@@ -443,6 +552,22 @@ final class WindowBinder {
             position = findAggregatePosition(expression.operandAt(i));
         }
         return position;
+    }
+
+    /**
+     * The innermost call of the expression that keeps state between calls: a random or runtime-constant one.
+     */
+    private static FunctionExpression findStatefulCall(BoundExpression expression) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return null;
+        }
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final FunctionExpression argument = findStatefulCall(call.argumentAt(i));
+            if (argument != null) {
+                return argument;
+            }
+        }
+        return (call.getFunctionFlags() & (BoundExpression.RANDOM | BoundExpression.RUNTIME_CONSTANT)) != 0 ? call : null;
     }
 
     private int findWindowNode(ExpressionNode expression) {
@@ -506,6 +631,23 @@ final class WindowBinder {
             model = model.getNestedModel();
         }
         return null;
+    }
+
+    /**
+     * The name the WINDOW clause that defines the named window spells it with.
+     */
+    private CharSequence lookupWindowName(QueryModel model, CharSequence name) {
+        while (model != null) {
+            final int index = model.getNamedWindows().keyIndex(name);
+            if (index < 0) {
+                return model.getNamedWindows().getKey(-index - 1);
+            }
+            if (model.isNestedModelIsSubQuery()) {
+                break;
+            }
+            model = model.getNestedModel();
+        }
+        return name;
     }
 
     private boolean nameWindowNode(ExpressionNode node, QueryModel model) {
@@ -675,8 +817,10 @@ final class WindowBinder {
             if (named == null) {
                 throw SqlException.$(syntax.getWindowNamePosition(), "window '").put(syntax.getWindowName()).put("' is not defined");
             }
-            result.copySpecFrom(resolveWindow(named, model), ctx.bindingExpressions);
-            result.setResolvedWindow(syntax.getWindowName(), named.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE);
+            final WindowExpression resolved = resolveWindow(named, model);
+            result.copySpecFrom(resolved, ctx.bindingExpressions);
+            result.copyAnchorFrom(resolved);
+            result.setResolvedWindow(lookupWindowName(model, syntax.getWindowName()), named.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE);
         }
         if (syntax.hasBaseWindow()) {
             final int position = syntax.getBaseWindowNamePosition();

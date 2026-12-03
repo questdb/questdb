@@ -159,6 +159,9 @@ final class ColumnReads implements Mutable {
                             spec.getPartitionBy().getQuick(k).walk(expressionReads);
                         }
                         readColumnIds.addAll(spec.getOrderByColumnIds());
+                        if (spec.getAnchor() != null) {
+                            spec.getAnchor().walk(expressionReads);
+                        }
                     }
                 }
             }

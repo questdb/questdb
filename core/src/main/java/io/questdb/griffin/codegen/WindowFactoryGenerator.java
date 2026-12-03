@@ -34,6 +34,8 @@ import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.lv.LiveViewAnchor;
+import io.questdb.cairo.lv.LiveViewCheckpointAnchorPlan;
 import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
 import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
@@ -64,6 +66,7 @@ import io.questdb.griffin.engine.window.WindowMapSpec;
 import io.questdb.griffin.engine.window.WindowMapState;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -169,6 +172,50 @@ final class WindowFactoryGenerator {
             windowFactory.enableRowSelecting(windowFactory.getAllWindowFunctions().getQuick(0));
         }
         return isFused;
+    }
+
+    /**
+     * Compiles the ANCHOR clause of a live view's window, which every function over the anchored window carries, or
+     * returns null when no function is anchored. The anchor reads the input of the window, as its window functions do.
+     */
+    private LiveViewAnchor compileAnchor(
+            WindowPlan plan,
+            ObjList<Function> functions,
+            ObjList<WindowFunction> anchorable,
+            OutputSchema input,
+            RecordMetadata inputMetadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        WindowSpec spec = null;
+        for (int i = 0, n = plan.getSpecs().size(); i < n && spec == null; i++) {
+            if (plan.getSpecs().getQuick(i).getAnchor() != null) {
+                spec = plan.getSpecs().getQuick(i);
+            }
+        }
+        if (spec == null) {
+            return null;
+        }
+        final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
+        final IntList partitionColumnIndexes = new IntList(partitionBy.size());
+        for (int i = 0, n = partitionBy.size(); i < n; i++) {
+            final BoundExpression key = partitionBy.getQuick(i);
+            final int index = key instanceof ColumnExpression column && !column.isCast() ? input.getColumnIndexById(column.getColumnId()) : -1;
+            if (index < 0) {
+                throw SqlException.$(key.getPosition(), "live view ANCHOR currently requires PARTITION BY to reference base columns directly");
+            }
+            partitionColumnIndexes.add(index);
+        }
+        final ObjList<WindowFunction> windowFunctions = new ObjList<>();
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            if (functions.getQuick(i) instanceof WindowFunction function) {
+                windowFunctions.add(function);
+            }
+        }
+        final LiveViewCheckpointAnchorPlan checkpointPlan = LiveViewCheckpointFunctionCompiler.anchorPlan(spec, input,
+                inputMetadata.getTimestampType(), windowFunctions, anchorable);
+        final boolean isMonotone = LiveViewCheckpointFunctionCompiler.isAnchorMonotone(spec.getAnchor(), input);
+        final Function function = functionInstantiator.instantiate(spec.getAnchor(), input, inputMetadata, executionContext);
+        return new LiveViewAnchor(Chars.toString(spec.getAnchorWindowName()), function, partitionColumnIndexes, isMonotone, checkpointPlan);
     }
 
     /**
@@ -318,7 +365,8 @@ final class WindowFactoryGenerator {
             LiveViewCheckpointKeyProjector keyProjector,
             LiveViewCheckpointRangePlan rangePlan,
             LiveViewCheckpointRowsPlan rowsPlan,
-            LiveViewWindowStatePlan windowStatePlan
+            LiveViewWindowStatePlan windowStatePlan,
+            LiveViewAnchor anchor
     ) {
         ObjList<WindowMapState> states = null;
         final ObjList<WindowAccumulatorPlan> plans;
@@ -331,10 +379,11 @@ final class WindowFactoryGenerator {
             Misc.freeObjList(functions, th);
             Misc.free(rowsPlan, th);
             Misc.free(keyProjector, th);
+            Misc.free(anchor, th);
             throw th;
         }
         return new WindowRecordCursorFactory(base, metadata, functions, anchorableFunctions, keyProjector, rangePlan, rowsPlan,
-                windowStatePlan, plans, states);
+                windowStatePlan, anchor, plans, states);
     }
 
     RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan window, @Nullable ProjectPlan projection,
@@ -361,6 +410,7 @@ final class WindowFactoryGenerator {
         WindowFunction pendingWindow = null;
         LiveViewCheckpointKeyProjector keyProjector = null;
         LiveViewCheckpointRowsPlan rowsPlan = null;
+        LiveViewAnchor anchor = null;
         boolean isTransferred = false;
         try {
             final RecordMetadata inputMetadata = base.getMetadata();
@@ -607,7 +657,7 @@ final class WindowFactoryGenerator {
             if (isStreaming) {
                 if (!isLiveView) {
                     isTransferred = true;
-                    return generateStreamingWindow(base, metadata, functions, specs, null, null, null, null, null);
+                    return generateStreamingWindow(base, metadata, functions, specs, null, null, null, null, null, null);
                 }
                 final ObjList<LiveViewWindowDescription> descriptions = new ObjList<>(outputCount);
                 descriptions.setPos(outputCount);
@@ -646,9 +696,10 @@ final class WindowFactoryGenerator {
                 final LiveViewCheckpointRangePlan rangePlan = LiveViewCheckpointFunctionCompiler.rangePlan(functions, descriptions);
                 final LiveViewWindowStatePlan windowStatePlan = LiveViewCheckpointFunctionCompiler.windowStatePlan(functions,
                         anchorable, inputMetadata);
+                anchor = compileAnchor(plan, functions, anchorable, input, inputMetadata, executionContext);
                 isTransferred = true;
                 return generateStreamingWindow(base, metadata, functions, null, anchorable, keyProjector, rangePlan, rowsPlan,
-                        windowStatePlan);
+                        windowStatePlan, anchor);
             }
             final ListColumnFilter sourceFilter = frame.listColumnFilterB;
             final ListColumnFilter copyFilter = frame.listColumnFilterA;
@@ -684,6 +735,7 @@ final class WindowFactoryGenerator {
                 Misc.freeObjList(naturalFunctions, th);
                 Misc.free(rowsPlan, th);
                 Misc.free(keyProjector, th);
+                Misc.free(anchor, th);
                 Misc.free(base, th);
             }
             throw th;
