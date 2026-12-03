@@ -2057,9 +2057,9 @@ public class SqlParser {
     }
 
     private void expectTok(GenericLexer lexer, CharSequence expected) throws SqlException {
-        CharSequence tok = optTok(lexer);
-        if (tok == null) {
-            throw SqlException.position(lexer.getPosition()).put('\'').put(expected).put("' expected");
+        final CharSequence tok = SqlUtil.fetchNext(lexer);
+        if (tok == null || isSubQueryEnd(tok)) {
+            throw SqlException.position(tok == null ? lexer.getPosition() : lexer.lastTokenPosition()).put('\'').put(expected).put("' expected");
         }
         expectTok(lexer, tok, expected);
     }
@@ -2613,6 +2613,10 @@ public class SqlParser {
         return isKeyword;
     }
 
+    private boolean isSubQueryEnd(CharSequence tok) {
+        return subQueryMode && Chars.equals(tok, ')') && !pivotMode;
+    }
+
     private boolean isUnboundedPreceding(GenericLexer lexer, CharSequence tok) throws SqlException {
         if (isUnboundedKeyword(tok)) {
             tok = tok(lexer, "'preceding'");
@@ -2740,7 +2744,7 @@ public class SqlParser {
 
     private CharSequence optTok(GenericLexer lexer) throws SqlException {
         CharSequence tok = SqlUtil.fetchNext(lexer);
-        if (tok == null || (subQueryMode && Chars.equals(tok, ')') && !pivotMode)) {
+        if (tok == null || isSubQueryEnd(tok)) {
             return null;
         }
         return tok;
@@ -5303,14 +5307,14 @@ public class SqlParser {
         // restores the scope once this returns.
         withScope = model.getWithClauses();
 
-        tok = tok(lexer, "'select', 'with', 'declare' or table name");
+        tok = queryTok(lexer, "'select', 'with', 'declare' or table name");
 
         // [declare]
         // Over the client's variables, the statement's own block reads them as its earlier
         // declarations, and a declaration of the same name replaces one.
         if (isDeclareKeyword(tok)) {
             parseDeclare(lexer, model, sqlParserCallback, isTopLevel, false);
-            tok = tok(lexer, "'select', 'with', or table name");
+            tok = queryTok(lexer, "'select', 'with', or table name");
         }
 
         // Merge external declares with the query's own declares.
@@ -5326,7 +5330,7 @@ public class SqlParser {
         // [with]
         if (isWithKeyword(tok)) {
             parseWithClauses(lexer, model.getWithClauses(), sqlParserCallback, model.getDecls());
-            tok = tok(lexer, "'select' or table name");
+            tok = queryTok(lexer, "'select' or table name");
         } else if (topWithClauses != null) {
             model.getWithClauses().putAll(topWithClauses);
         }
@@ -8154,7 +8158,7 @@ public class SqlParser {
                         ? parseQueryVariables(lexer, executionContext, sqlParserCallback)
                         : null;
         parseWithClauses(lexer, topLevelWithModel, sqlParserCallback, decls);
-        CharSequence tok = tok(lexer, "'select', 'update' or name");
+        CharSequence tok = tok(lexer, "'select', 'update' or 'insert'");
         if (isSelectKeyword(tok)) {
             return parseSelect(lexer, sqlParserCallback, decls);
         }
@@ -8167,7 +8171,7 @@ public class SqlParser {
             return parseInsert(lexer, sqlParserCallback, decls, null);
         }
 
-        throw SqlException.$(lexer.lastTokenPosition(), "'select' | 'update' | 'insert' expected");
+        throw SqlException.$(lexer.lastTokenPosition(), "'select', 'update' or 'insert' expected");
     }
 
     /**
@@ -8343,6 +8347,15 @@ public class SqlParser {
         parent.setSourcePosition(pivot.getSourcePosition());
         parent.setNestedModel(pivot);
         return parent;
+    }
+
+    // the first token of a query, where the ';' that ends the statement leaves it missing
+    private @NotNull CharSequence queryTok(GenericLexer lexer, String expectedList) throws SqlException {
+        final CharSequence tok = tok(lexer, expectedList);
+        if (Chars.equals(tok, ';')) {
+            throw SqlException.position(lexer.lastTokenPosition()).put(expectedList).put(" expected");
+        }
+        return tok;
     }
 
     private ExpressionNode readDeclaredQueries(
@@ -9306,9 +9319,10 @@ public class SqlParser {
 
     private @NotNull CharSequence tok(GenericLexer lexer, String expectedList) throws SqlException {
         final int pos = lexer.getPosition();
-        CharSequence tok = optTok(lexer);
-        if (tok == null) {
-            throw SqlException.position(pos).put(expectedList).put(" expected");
+        final CharSequence tok = SqlUtil.fetchNext(lexer);
+        if (tok == null || isSubQueryEnd(tok)) {
+            // the token is missing at the end of the input, or at the ')' that ends the sub-query
+            throw SqlException.position(tok == null ? pos : lexer.lastTokenPosition()).put(expectedList).put(" expected");
         }
         return tok;
     }

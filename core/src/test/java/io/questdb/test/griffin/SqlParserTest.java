@@ -12410,9 +12410,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     {"SELECT * FROM (", ")", "'select', 'with', 'declare' or table name expected"},
                     {"SELECT * FROM (", "from)", "table and column names that are SQL keywords have to be enclosed in double quotes, such as \"from\""},
                     {"SELECT * FROM (", "\"from\")", "table does not exist [table=from]"},
+                    {"SELECT * FROM (", ";", "'select', 'with', 'declare' or table name expected"},
+                    {"SELECT * FROM (  ", ")", "'select', 'with', 'declare' or table name expected"},
                     {"SELECT * FROM (DECLARE @x := 1", "", "'select', 'with', or table name expected"},
+                    {"SELECT * FROM (DECLARE @x := 1", ")", "'select', 'with', or table name expected"},
+                    {"SELECT * FROM (DECLARE @x := 1 ", ")", "'select', 'with', or table name expected"},
+                    {"SELECT * FROM (DECLARE @x := 1 ", ";", "'select', 'with', or table name expected"},
                     {"SELECT * FROM (WITH w AS (SELECT 1 x)", "", "'select' or table name expected"},
-                    {"WITH w AS (SELECT 1 x)", "", "'select', 'update' or name expected"},
+                    {"SELECT * FROM (WITH w AS (SELECT 1 x) ", ")", "'select' or table name expected"},
+                    {"SELECT * FROM (WITH w AS (SELECT 1 x) ", ";", "'select' or table name expected"},
+                    {"SELECT * FROM (SELECT * FROM x LATEST ", ")", "'on' or 'by' expected"},
+                    {"SELECT * FROM (SELECT * FROM x LATEST ON ts PARTITION ", ")", "'by' expected"},
+                    {"WITH w AS (SELECT 1 x)", "", "'select', 'update' or 'insert' expected"},
+                    {"WITH w AS (SELECT 1 x) ", ")", "'select', 'update' or 'insert' expected"},
+                    {"WITH w AS (SELECT 1 x) ", "w", "'select', 'update' or 'insert' expected"},
                     {"UPDATE x", "", "AS, SET or table alias expected"},
                     {"UPDATE x AS", "", "table alias expected"},
                     {"UPDATE x a", "", "SET expected"},
@@ -12444,7 +12455,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testMissingTableInSubQuery() throws Exception {
         assertSyntaxError(
                 "with x as (select a from) x",
-                25,
+                24,
                 "table name or sub-query expected",
                 modelOf("tab").col("b", ColumnType.INT)
         );
@@ -22381,7 +22392,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
     @Test
     public void testWithFollowedByInvalidToken() throws Exception {
         assertQuery("with x as (select * from long_sequence(1)) create")
-                .fails(43, "'select' | 'update' | 'insert' expected");
+                .fails(43, "'select', 'update' or 'insert' expected");
     }
 
     @Test
