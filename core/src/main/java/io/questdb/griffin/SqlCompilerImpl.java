@@ -128,7 +128,6 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanReadIds;
-import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -267,8 +266,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private final PostOrderTreeTraversalAlgo traversalAlgo = new PostOrderTreeTraversalAlgo();
     private final UpdateTarget updateTarget;
     private final VacuumColumnVersions vacuumColumnVersions;
-    // the names of the columns of a scan of the SELECT of a view definition, see authorizeViewDefinitionReads()
-    private final ObjList<CharSequence> viewDefinitionColumnNames = new ObjList<>();
     // the scans of a query level of the SELECT of a view definition, see authorizeViewDefinitionReads()
     private final ObjList<ScanPlan> viewDefinitionScans = new ObjList<>();
     private final PlanVisitor viewDefinitionScanCollector = plan -> {
@@ -3184,17 +3181,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             root.walkTopDown(viewDefinitionScanCollector);
             for (int i = 0, n = viewDefinitionScans.size(); i < n; i++) {
                 final ScanPlan scan = viewDefinitionScans.getQuick(i);
-                final PlanTable table = planTables.of(scan);
-                final IntList columnIndexes = scan.getAuthorizedColumnIndexes();
-                viewDefinitionColumnNames.clear();
-                for (int j = 0, m = columnIndexes.size(); j < m; j++) {
-                    viewDefinitionColumnNames.add(table.getColumnName(columnIndexes.getQuick(j)));
-                }
-                TableReadAuthorizer.authorizeSelect(executionContext, scan.getTableToken(), scan.getViewRead(), viewDefinitionColumnNames, scan.isUpdate());
+                TableReadAuthorizer.authorizeSelect(
+                        executionContext,
+                        scan.getTableToken(),
+                        scan.getViewRead(),
+                        scan.getAuthorizedColumnIndexes(),
+                        planTables.of(scan).getTableDescriptor(),
+                        scan.isUpdate()
+                );
             }
         } finally {
             viewDefinitionScans.clear();
-            viewDefinitionColumnNames.clear();
         }
     }
 

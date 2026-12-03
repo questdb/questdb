@@ -46,7 +46,6 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     private final IntList authorizedColumnIndexes = new IntList();
     private final IntHashSet authorizedColumns = new IntHashSet();
     private final IntList checkedColumnIndexes = new IntList();
-    private final ObjList<CharSequence> columnNames = new ObjList<>();
     private final long metadataVersion;
     private final TableDescriptor table;
     private final TableToken tableToken;
@@ -157,11 +156,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
                 columnIndexes.add(columnIndex);
             }
         }
-        columnNames.clear();
-        for (int i = 0, n = columnIndexes.size(); i < n; i++) {
-            columnNames.add(table.getColumnName(columnIndexes.getQuick(i)));
-        }
-        TableReadAuthorizer.authorizeSelect(executionContext, tableToken, viewRead, columnNames, updateQuery);
+        TableReadAuthorizer.authorizeSelect(executionContext, tableToken, viewRead, columnIndexes, table, updateQuery);
     }
 
     TableReader getReader(SqlExecutionContext executionContext) {
