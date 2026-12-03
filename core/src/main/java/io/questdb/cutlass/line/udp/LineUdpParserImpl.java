@@ -38,6 +38,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cutlass.line.LineUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.CharSequenceObjHashMap;
@@ -483,7 +484,9 @@ public class LineUdpParserImpl implements LineUdpParser, Closeable {
             boolean valid;
             if (valueType != ColumnType.NULL) {
                 final int valueTypeTag = ColumnType.tagOf(valueType);
-                final int columnTypeTag = ColumnType.tagOf(columnType);
+                // the column's ILP kind (LineUtils.columnKind()): GEOHASH for every geohash width and
+                // DECIMAL for every decimal width
+                final int columnTypeTag = LineUtils.columnKind(columnType);
                 valid = switch (valueTypeTag) {
                     case ColumnType.LONG -> columnTypeTag == ColumnType.LONG
                             || columnTypeTag == ColumnType.INT
@@ -499,7 +502,7 @@ public class LineUdpParserImpl implements LineUdpParser, Closeable {
                     case ColumnType.BYTE -> columnTypeTag == ColumnType.BYTE;
                     case ColumnType.BOOLEAN -> columnTypeTag == ColumnType.BOOLEAN;
                     // the same conversions as ILP over TCP gives a quoted string; a geohash column is
-                    // recognised by its type tag, since other types keep their own data in the bits a
+                    // recognised by its kind, since other types keep their own data in the bits a
                     // geohash type uses
                     case ColumnType.STRING, ColumnType.VARCHAR -> columnTypeTag == ColumnType.STRING ||
                             columnTypeTag == ColumnType.VARCHAR ||
@@ -507,16 +510,18 @@ public class LineUdpParserImpl implements LineUdpParser, Closeable {
                             columnTypeTag == ColumnType.IPv4 ||
                             columnTypeTag == ColumnType.SYMBOL ||
                             columnTypeTag == ColumnType.UUID ||
-                            ColumnType.isDecimalType(columnTypeTag) ||
-                            isForField && ColumnType.isGeoType(columnTypeTag);
-                    // a number goes into a SYMBOL column as its text, as over TCP
+                            columnTypeTag == ColumnType.DECIMAL ||
+                            columnTypeTag == ColumnType.LONG256 && LineUdpParserSupport.isLong256String(value) ||
+                            isForField && columnTypeTag == ColumnType.GEOHASH;
+                    // a number goes into a SYMBOL column as its text, as over TCP; so does an Infinity
+                    // spelling, which earlier versions typed as SYMBOL
                     case ColumnType.DOUBLE -> columnTypeTag == ColumnType.DOUBLE
                             || columnTypeTag == ColumnType.FLOAT
                             || columnTypeTag == ColumnType.SYMBOL
-                            || ColumnType.isDecimalType(columnTypeTag);
+                            || columnTypeTag == ColumnType.DECIMAL;
                     case ColumnType.FLOAT -> columnTypeTag == ColumnType.FLOAT
                             || columnTypeTag == ColumnType.SYMBOL
-                            || ColumnType.isDecimalType(columnTypeTag);
+                            || columnTypeTag == ColumnType.DECIMAL;
                     case ColumnType.SYMBOL -> columnTypeTag == ColumnType.SYMBOL;
                     case ColumnType.LONG256 -> columnTypeTag == ColumnType.LONG256;
                     case ColumnType.TIMESTAMP -> columnTypeTag == ColumnType.TIMESTAMP;

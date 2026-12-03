@@ -27,6 +27,7 @@ package io.questdb.cutlass.parquet;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.PhysicalDescriptor;
 import io.questdb.cairo.StringTypeDriver;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.SymbolMapReaderImpl;
@@ -117,10 +118,10 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         columnData.add(dataBuf.getAppendOffset());
         if (auxBuf != null) {
             columnData.add(auxBuf.addressOf(0));
-            // For STRING columns, the aux buffer has N+1 entries. Discard the
-            // last entry, which refers to the offset of the yet-unwritten string.
+            // For STRING-family columns (the writer exportOpcode() picks), the aux buffer has N+1
+            // entries. Discard the last entry, which refers to the offset of the yet-unwritten string.
             long auxSize = auxBuf.getAppendOffset();
-            if (ColumnType.tagOf(columnType) == ColumnType.STRING) {
+            if (PhysicalDescriptor.accessorOpcodeOf(columnType) == ColumnType.STRING) {
                 auxSize -= Long.BYTES;
             }
             columnData.add(auxSize);
@@ -143,6 +144,32 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         columnData.add(symbolValuesMem.size());
         columnData.add(symbolOffsetsMem.addressOf(HEADER_SIZE));
         columnData.add(symbolMap.getSymbolCount());
+    }
+
+    /**
+     * The {@link #writeColumnValue} / {@link #writeComputedValue} arm of a column, by its accessor
+     * family, picked once at setup: an arm copies a value into the buffer the Parquet encoder reads
+     * for the family's layout. VARCHAR_SLICE and NULL yield their own tags: writeColumnValue() writes
+     * the first through the VARCHAR arm and the second as a STRING NULL. The other pseudo tags yield
+     * UNDEFINED, which the per-cell switches reject.
+     * Only writeColumnValue() has a BINARY arm, for a zero-copy export over custom (Delta) frames.
+     */
+    private static int exportOpcode(int columnType) {
+        final PhysicalDescriptor.Accessor accessor = PhysicalDescriptor.accessorOf(columnType);
+        if (accessor == null) {
+            // VARCHAR_SLICE exports as VARCHAR and NULL as STRING (toExportColumnType()); the other
+            // pseudo tags never name a column
+            return switch (ColumnType.tagOf(columnType)) {
+                case ColumnType.VARCHAR_SLICE -> ColumnType.VARCHAR_SLICE;
+                case ColumnType.NULL -> ColumnType.NULL;
+                default -> ColumnType.UNDEFINED;
+            };
+        }
+        return switch (accessor) {
+            case BOOLEAN, BYTE, SHORT, CHAR, INT, LONG, DATE, TIMESTAMP, FLOAT, DOUBLE, STRING, VARCHAR, SYMBOL,
+                 LONG256, UUID, LONG128, IPv4, GEOBYTE, GEOSHORT, GEOINT, GEOLONG, DECIMAL8, DECIMAL16, DECIMAL32,
+                 DECIMAL64, DECIMAL128, DECIMAL256, INTERVAL, ARRAY, BINARY -> accessor.opcode();
+        };
     }
 
     /**
@@ -225,7 +252,11 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     // Pre-computed per-column: isSymbol(srcType) && outputType == STRING (page-frame path only)
     private final BoolList computedIsSymbolToString = new BoolList();
     // Pre-computed per-column: adjustedMetadata.getColumnType(computedColumnIndices[k])
+    // writeComputedValue() arm per computed column, from exportOpcode(computedOutputTypes)
+    private final IntList computedOutputOpcodes = new IntList();
     private final IntList computedOutputTypes = new IntList();
+    // writeColumnValue() arm per computed column, from exportOpcode(computedSourceTypes)
+    private final IntList computedSourceOpcodes = new IntList();
     // Pre-computed per-column: the type writeColumnValue() reads the column as (cursor path)
     private final IntList computedSourceTypes = new IntList();
     // Per output col, cursor path only: the table symbol map of a SYMBOL column that the export keeps as SYMBOL, or
@@ -281,7 +312,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
                 int bufIdx = computedBufferIdx.getQuick(computedColumnIndices.getQuick(k));
                 MemoryCARWImpl dataBuf = dataBuffers.getQuick(bufIdx);
                 MemoryCARWImpl auxBuf = auxBuffers.getQuick(bufIdx);
-                writeColumnValue(record, computedColumnIndices.getQuick(k), computedSourceTypes.getQuick(k), dataBuf, auxBuf);
+                writeColumnValue(record, computedColumnIndices.getQuick(k), computedSourceTypes.getQuick(k), computedSourceOpcodes.getQuick(k), dataBuf, auxBuf);
             }
             rowCount++;
         } while (rowCount < batchSize && cursor.hasNext());
@@ -406,7 +437,9 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         computedColumnIndices.clear();
         computedFunctions.clear();
         computedIsSymbolToString.clear();
+        computedOutputOpcodes.clear();
         computedOutputTypes.clear();
+        computedSourceOpcodes.clear();
         computedSourceTypes.clear();
         cursorSymbolMaps.clear();
         functions = null;
@@ -692,6 +725,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         computedBufferIdx.setQuick(i, computedCount);
         allocateBuffer(adjustedType);
         computedSourceTypes.add(columnType);
+        computedSourceOpcodes.add(exportOpcode(columnType));
         computedCount++;
         TableColumnMetadata adjustedColumn = new TableColumnMetadata(metadata.getColumnName(i), adjustedType);
         adjustedColumn.setParquetEncodingConfig(parquetEncodingConfig);
@@ -705,6 +739,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         allocateBuffer(ColumnType.SYMBOL);
         // writeColumnValue() reads the keys with getInt()
         computedSourceTypes.add(ColumnType.INT);
+        computedSourceOpcodes.add(exportOpcode(ColumnType.INT));
         computedCount++;
         final TableColumnMetadata column = new TableColumnMetadata(
                 metadata.getColumnName(i),
@@ -727,11 +762,14 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     private void buildComputedColumnIndices() {
         computedColumnIndices.setPos(computedCount);
         computedOutputTypes.setPos(computedCount);
+        computedOutputOpcodes.setPos(computedCount);
         int k = 0;
         for (int i = 0; i < outputColumnCount; i++) {
             if (baseColumnMap.getQuick(i) < 0) {
                 computedColumnIndices.setQuick(k, i);
-                computedOutputTypes.setQuick(k, adjustedMetadata.getColumnType(i));
+                final int outputType = adjustedMetadata.getColumnType(i);
+                computedOutputTypes.setQuick(k, outputType);
+                computedOutputOpcodes.setQuick(k, exportOpcode(outputType));
                 k++;
             }
         }
@@ -790,7 +828,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
                     CharSequence sym = computedFunctions.getQuick(k).getSymbol(functionRecord.getInternalJoinRecord());
                     StringTypeDriver.appendValue(auxBuf, dataBuf, sym);
                 } else {
-                    writeComputedValue(computedFunctions.getQuick(k), functionRecord.getInternalJoinRecord(), computedOutputTypes.getQuick(k), dataBuf, auxBuf);
+                    writeComputedValue(computedFunctions.getQuick(k), functionRecord.getInternalJoinRecord(), computedOutputTypes.getQuick(k), computedOutputOpcodes.getQuick(k), dataBuf, auxBuf);
                 }
             }
         }
@@ -860,7 +898,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         // StringTypeDriver will then append the offset of the first available byte
         // after each written string (start offset of the next, yet unwritten string).
         for (int k = 0; k < computedCount; k++) {
-            if (ColumnType.tagOf(computedOutputTypes.getQuick(k)) == ColumnType.STRING) {
+            if (computedOutputOpcodes.getQuick(k) == ColumnType.STRING) {
                 auxBuffers.getQuick(computedBufferIdx.getQuick(computedColumnIndices.getQuick(k))).putLong(0);
             }
         }
@@ -876,8 +914,8 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         }
     }
 
-    private void writeColumnValue(Record record, int col, int columnType, MemoryCARWImpl dataBuf, MemoryCARWImpl auxBuf) {
-        switch (ColumnType.tagOf(columnType)) {
+    private void writeColumnValue(Record record, int col, int columnType, int opcode, MemoryCARWImpl dataBuf, MemoryCARWImpl auxBuf) {
+        switch (opcode) {
             case ColumnType.BOOLEAN -> dataBuf.putBool(record.getBool(col));
             case ColumnType.BYTE -> dataBuf.putByte(record.getByte(col));
             case ColumnType.SHORT -> dataBuf.putShort(record.getShort(col));
@@ -939,8 +977,8 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         }
     }
 
-    private void writeComputedValue(Function func, Record record, int outputType, MemoryCARWImpl dataBuf, MemoryCARWImpl auxBuf) {
-        switch (ColumnType.tagOf(outputType)) {
+    private void writeComputedValue(Function func, Record record, int outputType, int opcode, MemoryCARWImpl dataBuf, MemoryCARWImpl auxBuf) {
+        switch (opcode) {
             case ColumnType.BOOLEAN -> dataBuf.putBool(func.getBool(record));
             case ColumnType.BYTE -> dataBuf.putByte(func.getByte(record));
             case ColumnType.SHORT -> dataBuf.putShort(func.getShort(record));

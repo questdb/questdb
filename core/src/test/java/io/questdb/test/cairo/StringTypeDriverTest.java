@@ -27,6 +27,7 @@ package io.questdb.test.cairo;
 import io.questdb.cairo.BinaryTypeDriver;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.StringTypeDriver;
 import io.questdb.cairo.vm.MemoryPMARImpl;
 import io.questdb.cairo.vm.Vm;
@@ -80,7 +81,7 @@ public class StringTypeDriverTest extends AbstractTest {
         }
     }
 
-    private static void assertRewind(StringTypeDriver driver, boolean isBinary, CancelledRow cancelled) throws Exception {
+    private static void assertRewind(ColumnTypeDriver driver, boolean isBinary, CancelledRow cancelled) throws Exception {
         final String context = (isBinary ? "BINARY, " : "STRING, ") + cancelled;
         final AllocationCountingFacade ff = new AllocationCountingFacade();
         final long pageSize = Files.PAGE_SIZE;
@@ -207,7 +208,7 @@ public class StringTypeDriverTest extends AbstractTest {
         }
     }
 
-    private static void assertRewindUnmapped(StringTypeDriver driver, boolean isBinary) throws Exception {
+    private static void assertRewindUnmapped(ColumnTypeDriver driver, boolean isBinary) throws Exception {
         final String context = isBinary ? "BINARY unmapped" : "STRING unmapped";
         final long pageSize = 4 * Files.PAGE_SIZE;
         final AllocationCountingFacade ff = new AllocationCountingFacade();
