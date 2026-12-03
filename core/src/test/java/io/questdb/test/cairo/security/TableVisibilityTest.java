@@ -731,8 +731,8 @@ public class TableVisibilityTest extends AbstractCairoTest {
             execute("CREATE TABLE visible_names (ts TIMESTAMP, name SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO visible_names VALUES ('2024-01-01', 'secret_col'), ('2024-01-01', 'other')");
             drainWalQueue();
-            // a table-name function in a sub-query of a view reads its argument through the view,
-            // like one in its FROM clause, but the tables such a sub-query reads are read as the caller
+            // a sub-query of a view reads through the view, like its FROM clause: a table-name function
+            // there reads its argument through the view, and so does a scan of a table
             execute("CREATE VIEW visible_in AS (SELECT name FROM visible_names WHERE name IN (SELECT \"column\" FROM table_columns('secret_t')))");
             execute("CREATE VIEW visible_table_in AS (SELECT name FROM visible_names WHERE name IN (SELECT 'secret_col' FROM secret_t))");
             drainWalAndViewQueues();
@@ -741,8 +741,13 @@ public class TableVisibilityTest extends AbstractCairoTest {
                         .withContext(hidingContext)
                         .noLeakCheck()
                         .returns("name\nsecret_col\n");
+                assertQuery("SELECT * FROM visible_table_in")
+                        .withContext(hidingContext)
+                        .noLeakCheck()
+                        .returns("name\nsecret_col\n");
+                // the principal's own sub-queries still hide the objects
                 assertMaskedLikeMissing("SELECT name FROM visible_names WHERE name IN (SELECT \"column\" FROM table_columns('%s'))", "secret_t", hidingContext);
-                assertFailure("SELECT * FROM visible_table_in", hidingContext, "table does not exist [table=secret_t]");
+                assertMaskedLikeMissing("SELECT name FROM visible_table_in WHERE name IN (SELECT 'secret_col' FROM %s)", "secret_t", hidingContext);
             }
         });
     }

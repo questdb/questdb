@@ -1008,6 +1008,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean isWrittenInView() {
+        return delegate.isWrittenInView();
+    }
+
+    @Override
     public void makeCorrelatedAtDepth(int depth, int flags) {
         throw new UnsupportedOperationException();
     }
@@ -1489,6 +1494,11 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setWhereClause(ExpressionNode whereClause) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setWrittenInView(boolean isWrittenInView) {
         throw new UnsupportedOperationException();
     }
 

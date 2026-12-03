@@ -9122,8 +9122,7 @@ public class SqlOptimiser implements Mutable {
         final int n = expressionModels.size();
         if (n > 0) {
             // A table-name function in a sub-query of a view reads its argument through that view, like
-            // one in the view's FROM clause, see SqlExecutionContext.isTableFunctionVisible(). The tables
-            // such a sub-query reads are not affected: they are still accessed as the caller. The view is
+            // one in the view's FROM clause, see SqlExecutionContext.isTableFunctionVisible(). The view is
             // decided here, where the sub-query is written, and kept on its node for later compiles.
             final ExpressionNode viewNameExpr = model.getViewNameExpr();
             final SqlExecutionContext.TableFunctionView previousView = executionContext.getTableFunctionView();
@@ -9140,6 +9139,16 @@ public class SqlOptimiser implements Mutable {
                     // the joins, the query model will be set to null.
                     if (node.queryModel != null) {
                         node.tableFunctionView = executionContext.getTableFunctionView();
+                        if (viewNameExpr != null && node.queryModel.isWrittenInView()) {
+                            // A sub-query the text of the view writes reads its tables through the view, like the
+                            // FROM clause of the view, which lends the sub-query the columns of them it lends every
+                            // read, see SqlUtil.collectTableColumnReads(). So do the views the sub-query reads, as
+                            // in the FROM clause, see SqlParser.compileViewQuery(). A sub-query the statement writes,
+                            // and one a value the statement declares holds, sit in the statement's text, not the
+                            // view's, so they read their tables as the principal that runs the statement, also when
+                            // the view reads the value.
+                            node.queryModel.setViewNameExpr(viewNameExpr);
+                        }
                         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
                         final boolean wasViewMetadataCheckDeferred = isViewMetadataCheckDeferred;
                         if (executionContext.isViewCompile() && isPivotInSubquery(model, node)) {
@@ -9154,10 +9163,9 @@ public class SqlOptimiser implements Mutable {
                         }
                         final boolean outerViewText = optimisingViewText;
                         optimisingViewText = viewText;
-                        // An ORDER BY the sub-query drops changes no read of a view, which reads the tables of the
-                        // sub-query as the reader, see isOrderByCleared(). A read compiles the sub-query as a query of
-                        // its own, wherever it places the view, so the sub-query keeps only the ORDER BY it needs,
-                        // see setOrderByKept().
+                        // An ORDER BY the sub-query drops changes no read of a view, see isOrderByCleared(). A read
+                        // compiles the sub-query as a query of its own, wherever it places the view, so the
+                        // sub-query keeps only the ORDER BY it needs, see setOrderByKept().
                         final boolean wasOrderByCleared = isOrderByCleared;
                         final boolean wasOrderByKept = isOrderByKept;
                         isOrderByKept = false;
@@ -17995,9 +18003,9 @@ public class SqlOptimiser implements Mutable {
      * Returns whether an optimise() since the last {@link #setOrderByKept} dropped the ORDER BY of a model whose
      * parent does not need its rows ordered, such as the ORDER BY of a sub-query the parent orders again. The plan
      * of a read that places the query on a side of a join other than the first keeps such an ORDER BY, see
-     * {@code SqlCompilerImpl.optimiseViewQuery()}. The ORDER BY of a sub-query of an expression does not count: a
-     * read of a view reads the tables of such a sub-query as the reader, see
-     * {@code SqlUtil.collectTableColumnReads()}.
+     * {@code SqlCompilerImpl.optimiseViewQuery()}. The ORDER BY of a sub-query of an expression does not count:
+     * every read of a view compiles such a sub-query as a query of its own, wherever it places the view, and plans
+     * it as the view's own SELECT does, see {@code SqlUtil.collectTableColumnReads()}.
      */
     boolean isOrderByCleared() {
         return isOrderByCleared;

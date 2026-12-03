@@ -278,17 +278,20 @@ public class ViewFuzzTest extends AbstractFuzzTest {
                 for (int round = 0, rounds = Integer.getInteger("questdb.fuzz.queries", 50); round < rounds; round++) {
                     String viewSql = "SELECT 1 one, a FROM (SELECT * FROM t)";
                     int rowCount = 2;
+                    // a wrapper that filters the rows, which it keeps all of, leaves their count unknown to the cursor
+                    boolean isFiltered = false;
                     for (int depth = 0, maxDepth = 1 + rnd.nextInt(5); depth < maxDepth; depth++) {
-                        final int shape = rnd.nextInt(6);
+                        final int shape = rnd.nextInt(8);
                         viewSql = wrapWithCte(viewSql, shape);
                         if (shape == 5) {
                             rowCount *= 2;
                         }
+                        isFiltered |= shape > 5;
                     }
                     LOG.info().$("CTE override fuzz [sql=").$(viewSql).I$();
                     execute("CREATE OR REPLACE VIEW v_outer AS (" + viewSql + ")");
                     drainWalAndViewQueues();
-                    assertQuery("SELECT one FROM v_outer").withContext(context).noLeakCheck().expectSize().inferRandomAccess()
+                    assertQuery("SELECT one FROM v_outer").withContext(context).noLeakCheck().expectSize(!isFiltered).inferRandomAccess()
                             .returns("one\n" + "1\n".repeat(rowCount));
                     assertQuery("SELECT count() FROM v_outer").withContext(context).noLeakCheck().expectSize().noRandomAccess()
                             .returns("count\n" + rowCount + '\n');
@@ -446,7 +449,8 @@ public class ViewFuzzTest extends AbstractFuzzTest {
         return sink.toString();
     }
 
-    // The deterministic CTE tests in ViewColumnDependencyTest pin each wrapper; this combines nested wrappers.
+    // The deterministic CTE tests in ViewColumnDependencyTest pin each wrapper, and testSubQueryInExpression() there
+    // the sub-queries of the filters, which read through the view; this combines nested wrappers.
     private static String wrapWithCte(String query, int shape) {
         final String unused = "DECLARE @c := a SELECT a FROM v_in";
         return switch (shape) {
@@ -456,7 +460,9 @@ public class ViewFuzzTest extends AbstractFuzzTest {
             case 3 ->
                     "WITH unused AS (" + unused + ") SELECT * FROM (WITH unused AS (" + query + ") SELECT * FROM unused)";
             case 4 -> "WITH c AS (" + unused + "), unused AS (SELECT * FROM c) SELECT * FROM (" + query + ")";
-            default -> "WITH used AS (" + query + ") SELECT * FROM used UNION ALL SELECT * FROM used";
+            case 5 -> "WITH used AS (" + query + ") SELECT * FROM used UNION ALL SELECT * FROM used";
+            case 6 -> "SELECT * FROM (" + query + ") WHERE 0 < (SELECT count() FROM t WHERE b > 0)";
+            default -> "SELECT * FROM (" + query + ") WHERE 0 < (SELECT count() FROM (WITH unused AS (" + unused + ") SELECT * FROM v_in))";
         };
     }
 

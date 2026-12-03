@@ -58,6 +58,7 @@ import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.JoinContext;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModelWrapper;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.AbstractLowerCaseCharSequenceHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.FiberLocal;
@@ -502,11 +503,13 @@ public class SqlUtil {
      * generator requires it, see {@code SqlCodeGenerator.buildQueryMetadata()}.
      * <p>
      * A sub-query in an expression, such as the one in {@code WHERE k IN (SELECT k FROM y)}, reads its
-     * tables as the reader rather than through the view, so this lists none of the columns it reads.
-     * Listed, they would let a reader read them through a scan of the same table that does go through
-     * the view whenever the sub-query itself does not run, as when an OR whose other operand is true
-     * skips it. The parsed SELECT records the tables of the sub-query as dependencies, see
-     * {@link #collectTableAndColumnReferences(CairoEngine, IQueryModel, LowerCaseCharSequenceObjHashMap)}.
+     * tables through the view too, see {@code SqlOptimiser.optimiseExpressionModels()}, so this lists the
+     * columns its plan reads, those it reads through the views it reads included, as for the FROM clause.
+     * Every read of the view compiles such a sub-query as a query of its own, which requires no timestamp
+     * of its source, and plans it as the view's own SELECT does, so the sub-query makes no read plan the
+     * SELECT otherwise. A wildcard of such a sub-query lends the columns the scans of its plan read, and
+     * no column its table gains later. The sub-query of a PIVOT IN list runs while the SELECT compiles,
+     * and leaves the plan, so this lists none of the columns it reads.
      * <p>
      * This also adds {@code *} for the tables in {@code wildcardSources} whose wildcard the optimised
      * model keeps whole: the optimiser keeps every column of the sub-query the wildcard sits in, so the
@@ -2618,6 +2621,76 @@ public class SqlUtil {
         collectTableColumnReads(engine, model.getNestedModel(), depMap, wildcardSources, isNestedTimestampRequired);
     }
 
+    // Collects the columns the sub-queries in the expressions of an optimised model read, see
+    // collectTableColumnReads(): those in the SELECT list the plan computes and in the clauses of the model.
+    private static void collectSubQueryColumnReads(
+            @NotNull CairoEngine engine,
+            @NotNull IQueryModel model,
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap,
+            @NotNull ViewWildcardSources wildcardSources
+    ) {
+        final ObjList<QueryColumn> columns = model.getColumns();
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            collectSubQueryColumnReads(engine, columns.getQuick(i).getAst(), depMap, wildcardSources);
+        }
+        collectSubQueryColumnReads(engine, model.getWhereClause(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getPostJoinWhereClause(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getConstWhereClause(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getOuterJoinExpressionClause(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getJoinCriteria(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getLimitLo(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getLimitHi(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getJoinColumns(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getGroupBy(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getOrderBy(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getSampleByFill(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getLatestBy(), depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, model.getUnnestExpressions(), depMap, wildcardSources);
+    }
+
+    // Collects the columns the sub-queries of an expression read, those in the window of a window function included.
+    // A read of the view compiles each of them as a query of its own, which requires no timestamp of its source, see
+    // FunctionParser.createCursorFunction(), and plans it alike wherever it places the view, so no shape of the
+    // sub-query makes a read plan the SELECT otherwise.
+    private static void collectSubQueryColumnReads(
+            @NotNull CairoEngine engine,
+            @Nullable ExpressionNode node,
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap,
+            @NotNull ViewWildcardSources wildcardSources
+    ) {
+        if (node == null) {
+            return;
+        }
+        if (node.queryModel != null) {
+            final boolean hasReadPlannedOtherwise = wildcardSources.hasReadPlannedOtherwise;
+            collectTableColumnReads(engine, node.queryModel, depMap, wildcardSources, false);
+            wildcardSources.hasReadPlannedOtherwise = hasReadPlannedOtherwise;
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            collectSubQueryColumnReads(engine, node.args.getQuick(i), depMap, wildcardSources);
+        }
+        collectSubQueryColumnReads(engine, node.lhs, depMap, wildcardSources);
+        collectSubQueryColumnReads(engine, node.rhs, depMap, wildcardSources);
+        final WindowExpression window = node.windowExpression;
+        if (window != null) {
+            collectSubQueryColumnReads(engine, window.getPartitionBy(), depMap, wildcardSources);
+            collectSubQueryColumnReads(engine, window.getOrderBy(), depMap, wildcardSources);
+            collectSubQueryColumnReads(engine, window.getRowsLoExpr(), depMap, wildcardSources);
+            collectSubQueryColumnReads(engine, window.getRowsHiExpr(), depMap, wildcardSources);
+        }
+    }
+
+    private static void collectSubQueryColumnReads(
+            @NotNull CairoEngine engine,
+            @NotNull ObjList<ExpressionNode> nodes,
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap,
+            @NotNull ViewWildcardSources wildcardSources
+    ) {
+        for (int i = 0, n = nodes.size(); i < n; i++) {
+            collectSubQueryColumnReads(engine, nodes.getQuick(i), depMap, wildcardSources);
+        }
+    }
+
     /**
      * Descends one expression, adding every sub-query it carries to {@code pending}.
      * {@link ExpressionNode#queryModel} is the sub-query the node named -
@@ -2683,8 +2756,6 @@ public class SqlUtil {
         if (model == null || !wildcardSources.isFirstVisit(model, isTimestampRequired)) {
             return;
         }
-        // The walk skips the sub-queries of expressions: they read their tables as the reader, and the
-        // columns they read must not cover a scan that goes through the view.
         final ObjList<IQueryModel> joinModels = model.getJoinModels();
         final int joinCount = joinModels.size();
         if (joinCount > 1) {
@@ -2727,6 +2798,7 @@ public class SqlUtil {
         }
         // every branch of a set operation compiles under the requirement of the first one
         collectTableColumnReads(engine, model.getUnionModel(), depMap, wildcardSources, isTimestampRequired);
+        collectSubQueryColumnReads(engine, model, depMap, wildcardSources);
     }
 
     // A table-name function, such as table_columns('t'), reads the metadata of the object its constant
@@ -2832,9 +2904,10 @@ public class SqlUtil {
     // it names.
     // The parser keeps the SELECT list in a model of its own, whose nested model holds the FROM clause:
     // the table or sub-query read first, and the models joined to it. The walk visits every source of a
-    // FROM clause once, and records nothing in a sub-query of an expression, whose scans the reader
-    // authorizes. The source of a PIVOT is a FROM clause with no SELECT list, so no wildcard selects
-    // from it, and the PIVOT reads only the columns it groups and aggregates.
+    // FROM clause once, and records nothing in a sub-query of an expression, which lends the columns the
+    // scans of its plan read, see collectTableColumnReads(). The source of a PIVOT is a FROM clause with
+    // no SELECT list, so no wildcard selects from it, and the PIVOT reads only the columns it groups and
+    // aggregates.
     // A wildcard under a SELECT list that names its columns may still read every column it selects, as
     // the optimiser keeps every column of a sub-query whose columns the query above it names none of. Such
     // a wildcard adds its tables to wildcardSources instead, see collectKeptWildcardReferences(), with the
