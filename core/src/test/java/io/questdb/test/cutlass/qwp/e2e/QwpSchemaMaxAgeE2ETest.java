@@ -71,14 +71,13 @@ public class QwpSchemaMaxAgeE2ETest extends AbstractQwpWebSocketTest {
                 drainWalQueue();
 
                 // The reply to the second batch confirmed the INT schema less than the
-                // age limit ago, so the sender still converts against it.
+                // age limit ago, so table() keeps it and the rejection signals SCHEMA_CHANGED.
                 clock.set(MAX_AGE_NANOS * 3 / 2);
                 LineSenderSchemaException e = Assert.assertThrows(
                         LineSenderSchemaException.class,
                         () -> sender.table("extended").longColumn("v", 3_000_000_000L)
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
-                // The rejection evicted the snapshot, so the retry looks the table up.
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 sender.table("extended").longColumn("v", 3_000_000_000L).at(3, ChronoUnit.MICROS);
                 Assert.assertTrue(sender.drain(10_000));
             }
@@ -263,13 +262,14 @@ public class QwpSchemaMaxAgeE2ETest extends AbstractQwpWebSocketTest {
                 execute("ALTER TABLE age_limit ALTER COLUMN v TYPE LONG");
                 drainWalQueue();
 
-                // Confirmed exactly the age limit ago: the sender keeps the INT snapshot.
+                // Confirmed exactly the age limit ago: table() keeps the INT snapshot,
+                // and the rejection verifies the change and throws SCHEMA_CHANGED.
                 clock.set(MAX_AGE_NANOS);
                 LineSenderSchemaException e = Assert.assertThrows(
                         LineSenderSchemaException.class,
                         () -> sender.table("age_limit").longColumn("v", 3_000_000_000L)
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
             }
             drainWalQueue();
             assertQuery("SELECT v FROM age_limit")

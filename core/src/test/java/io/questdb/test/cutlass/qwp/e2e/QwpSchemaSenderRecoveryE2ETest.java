@@ -30,6 +30,8 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -108,21 +110,21 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
 
             runInContext(port -> {
                 long fsn;
-                byte[] publishedFrame;
-                try (DataGate gate = new DataGate(port, true);
+                List<byte[]> publishedFrames;
+                try (DataGate gate = new DataGate(port, true, 2);
                      ChildProcess child = new ChildProcess(startProducer(gate.getPort(), sfRoot, table, "evolution"))) {
                     child.awaitLine("A_READY", 15_000);
-                    // The pending batch stays pinned to its UUID snapshot across the
-                    // retype, so the frame still encodes id as UUID after the server
-                    // changes it to VARCHAR.
+                    // Retype id from UUID to VARCHAR while row A is buffered; row B's rejection
+                    // triggers SCHEMA_CHANGED, so row C flushes row A as a UUID-typed frame and
+                    // publishes row C in a second VARCHAR-typed frame.
                     execute("alter table " + table + " drop column id");
                     execute("alter table " + table + " add column id varchar");
                     child.send("CONTINUE");
                     String published = child.awaitLine("PUBLISHED ", 15_000);
                     fsn = Long.parseLong(published.substring("PUBLISHED ".length()));
                     Assert.assertTrue(gate.awaitData(15, TimeUnit.SECONDS));
-                    publishedFrame = gate.getDataFrame();
-                    assertUuidTypedBlock(publishedFrame);
+                    publishedFrames = gate.getDataFrames();
+                    assertUuidTypedBlock(publishedFrames.get(0), 1);
                     assertQuery("select count() from " + table).noLeakCheck().expectSize().noRandomAccess().returns("count\n0\n");
                     gate.beginClose();
                     child.process.destroyForcibly();
@@ -130,11 +132,15 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
                     Assert.assertNotEquals(0, child.process.exitValue());
                 }
 
-                try (DataGate recoveryGate = new DataGate(port, false);
+                try (DataGate recoveryGate = new DataGate(port, false, 2);
                      Sender recovery = recoverySender(recoveryGate.getPort(), sfRoot)) {
                     Assert.assertTrue(recovery.awaitAckedFsn(fsn, 30_000));
                     Assert.assertTrue(recoveryGate.awaitData(15, TimeUnit.SECONDS));
-                    Assert.assertArrayEquals(publishedFrame, recoveryGate.getDataFrame());
+                    List<byte[]> recoveredFrames = recoveryGate.getDataFrames();
+                    Assert.assertEquals(publishedFrames.size(), recoveredFrames.size());
+                    for (int i = 0; i < publishedFrames.size(); i++) {
+                        Assert.assertArrayEquals(publishedFrames.get(i), recoveredFrames.get(i));
+                    }
                 }
                 drainWalQueue();
                 // The server converts the recovered UUID wire values into the retyped column.
@@ -154,7 +160,7 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
                 + "close_flush_timeout_millis=30000;");
     }
 
-    private static void assertUuidTypedBlock(byte[] frame) throws Exception {
+    private static void assertUuidTypedBlock(byte[] frame, int expectedRows) throws Exception {
         long address = Unsafe.malloc(frame.length, MemoryTag.NATIVE_DEFAULT);
         try {
             for (int i = 0; i < frame.length; i++) {
@@ -164,7 +170,7 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
             cursor.of(address, frame.length, new ObjList<>());
             Assert.assertTrue(cursor.hasNextTable());
             QwpTableBlockCursor block = cursor.nextTable();
-            Assert.assertEquals(2, block.getRowCount());
+            Assert.assertEquals(expectedRows, block.getRowCount());
             Assert.assertEquals(QwpConstants.TYPE_UUID, block.getColumnDef(0).getTypeCode());
             Assert.assertFalse(cursor.hasNextTable());
         } finally {
@@ -217,8 +223,10 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
                         .stringColumn("id", "not-a-uuid");
                 throw new AssertionError("expected schema rejection");
             } catch (LineSenderSchemaException expected) {
-                // The batch validates against its pinned UUID snapshot either way.
-                if (expected.getReason() != LineSenderSchemaException.Reason.INVALID_VALUE) {
+                LineSenderSchemaException.Reason want = evolution
+                        ? LineSenderSchemaException.Reason.SCHEMA_CHANGED
+                        : LineSenderSchemaException.Reason.INVALID_VALUE;
+                if (expected.getReason() != want) {
                     throw expected;
                 }
             }
@@ -313,21 +321,28 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static final class DataGate implements Closeable {
-        private final CountDownLatch data = new CountDownLatch(1);
         private final boolean blockData;
+        private final CountDownLatch data;
+        private final List<byte[]> dataFrames = new ArrayList<>();
+        private final int expectedFrames;
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
         private final Thread relay;
         private final ServerSocket server;
         private final int upstreamPort;
-        private volatile byte[] dataFrame;
         private volatile boolean closed;
         private volatile Socket downstream;
         private volatile Thread replies;
         private volatile Socket upstream;
 
         private DataGate(int upstreamPort, boolean blockData) throws IOException {
+            this(upstreamPort, blockData, 1);
+        }
+
+        private DataGate(int upstreamPort, boolean blockData, int expectedFrames) throws IOException {
             this.upstreamPort = upstreamPort;
             this.blockData = blockData;
+            this.expectedFrames = expectedFrames;
+            this.data = new CountDownLatch(expectedFrames);
             server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
             relay = new Thread(this::run, "qwp-schema-recovery-gate");
             relay.setDaemon(true);
@@ -367,9 +382,14 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
             closed = true;
         }
 
-        private byte[] getDataFrame() {
+        private synchronized byte[] getDataFrame() {
             assertHealthy();
-            return dataFrame;
+            return dataFrames.isEmpty() ? null : dataFrames.get(0);
+        }
+
+        private synchronized List<byte[]> getDataFrames() {
+            assertHealthy();
+            return new ArrayList<>(dataFrames);
         }
 
         private void assertHealthy() {
@@ -466,10 +486,12 @@ public class QwpSchemaSenderRecoveryE2ETest extends AbstractQwpWebSocketTest {
                 boolean tableBearing = decoded.length >= 8
                         && ((decoded[6] & 0xff) | ((decoded[7] & 0xff) << 8)) != 0;
                 if ((b0 & 0x0f) == 2 && !qwpControl && tableBearing) {
-                    if (dataFrame != null) {
-                        throw new IOException("fixture expected exactly one table-bearing frame");
+                    synchronized (this) {
+                        if (dataFrames.size() >= expectedFrames) {
+                            throw new IOException("fixture expected exactly " + expectedFrames + " table-bearing frame(s)");
+                        }
+                        dataFrames.add(decoded);
                     }
-                    dataFrame = decoded;
                     data.countDown();
                     if (blockData) {
                         continue;

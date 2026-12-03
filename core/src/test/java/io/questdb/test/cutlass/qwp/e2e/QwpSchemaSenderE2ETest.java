@@ -234,24 +234,19 @@ public class QwpSchemaSenderE2ETest extends AbstractQwpWebSocketTest {
                 execute("alter table schema_sender_stale drop column id");
                 execute("alter table schema_sender_stale add column id varchar");
 
-                // The pending batch keeps validating against the UUID snapshot it
-                // pinned; the rejection is local and rolls the whole row back.
+                // The pending batch validates against the UUID snapshot it pinned, rolls
+                // the failed row back, verifies the column changed, and signals SCHEMA_CHANGED
+                // while leaving row A buffered until flush.
                 LineSenderSchemaException invalid = Assert.assertThrows(
                         LineSenderSchemaException.class,
                         () -> sender.stringColumn("marker", "B")
                                 .stringColumn("failed_b", "must-be-rolled-back")
                                 .stringColumn("id", "not-a-uuid")
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, invalid.getReason());
-                LineSenderSchemaException stillInvalid = Assert.assertThrows(
-                        LineSenderSchemaException.class,
-                        () -> sender.stringColumn("id", "not-a-uuid")
-                );
-                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, stillInvalid.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, invalid.getReason());
 
-                // The frame keeps UUID wire values; its ACK reports the current
-                // VARCHAR schema. The send loop applies that feedback before it advances
-                // the ack watermark, so the next batch adopts it with no lookup of its own.
+                // The frame keeps UUID wire values; the refreshed cache lets the next
+                // batch adopt VARCHAR without another lookup.
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(fsn >= 0);
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 10_000));

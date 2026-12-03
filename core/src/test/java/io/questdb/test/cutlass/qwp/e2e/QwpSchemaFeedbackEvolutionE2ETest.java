@@ -134,7 +134,7 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
     }
 
     @Test
-    public void testRejectedConversionEvictsStaleSnapshot() throws Exception {
+    public void testRejectedConversionRefreshesStaleSnapshot() throws Exception {
         execute("CREATE TABLE stale_conversion (v BOOLEAN, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
         runInContext(port -> {
             try (Sender sender = Sender.fromConfig(autoSenderConfig(port))) {
@@ -149,15 +149,14 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
                 execute("ALTER TABLE stale_conversion ADD COLUMN v LONG");
                 drainWalQueue();
 
-                // The cached snapshot still types v as BOOLEAN, and no frame for the
-                // table reached the server since, so no feedback reported the change.
+                // The cached snapshot still types v as BOOLEAN; on rejection the sender
+                // verifies against the server and signals SCHEMA_CHANGED so the retry succeeds.
                 try {
                     sender.table("stale_conversion").longColumn("v", 42);
                     Assert.fail("expected the stale BOOLEAN snapshot to reject a LONG");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                // The rejection evicted the snapshot, so the retry looks the table up.
                 sender.table("stale_conversion").longColumn("v", 42).atNow();
                 Assert.assertTrue(sender.drain(10_000));
                 Assert.assertEquals(0, ws.getTotalReconnectAttempts());
@@ -171,7 +170,7 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
     }
 
     @Test
-    public void testRejectedRangeEvictsStaleSnapshot() throws Exception {
+    public void testRejectedRangeRefreshesStaleSnapshot() throws Exception {
         execute("CREATE TABLE stale_range (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
         runInContext(port -> {
             try (Sender sender = Sender.fromConfig(autoSenderConfig(port))) {
@@ -185,12 +184,13 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
                 execute("ALTER TABLE stale_range ALTER COLUMN v TYPE LONG");
                 drainWalQueue();
 
-                // The cached snapshot still types v as INT.
+                // The cached snapshot still types v as INT; on rejection the sender
+                // verifies against the server and signals SCHEMA_CHANGED so the retry succeeds.
                 try {
                     sender.table("stale_range").longColumn("v", 3_000_000_000L);
                     Assert.fail("expected the stale INT snapshot to reject the value");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
                 sender.table("stale_range").longColumn("v", 3_000_000_000L).atNow();
                 Assert.assertTrue(sender.drain(10_000));
@@ -201,6 +201,36 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
                     .noLeakCheck()
                     .expectSize()
                     .returns("v\n1\n3000000000\n");
+        });
+    }
+
+    @Test
+    public void testOpenBatchAlterColumnTypeThrowsSchemaChangedAndRetryPreservesAllRows() throws Exception {
+        execute("CREATE TABLE open_batch_alter (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            try (Sender sender = Sender.fromConfig("ws::addr=localhost:" + port
+                    + ";schema_mode=auto;auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                    + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                ws.setNanoClockForTesting(() -> 0L);
+                sender.table("open_batch_alter").longColumn("v", 7).atNow();
+
+                execute("ALTER TABLE open_batch_alter ALTER COLUMN v TYPE DOUBLE");
+                drainWalQueue();
+
+                LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
+                        () -> sender.table("open_batch_alter").doubleColumn("v", 2.5));
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+
+                sender.table("open_batch_alter").doubleColumn("v", 2.5).atNow();
+                Assert.assertTrue(sender.drain(10_000));
+                Assert.assertEquals(0, ws.getTotalReconnectAttempts());
+            }
+            drainWalQueue();
+            assertQuery("SELECT v FROM open_batch_alter")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n7.0\n2.5\n");
         });
     }
 

@@ -135,12 +135,13 @@ public class QwpSchemaFloatingTextConversionE2ETest extends AbstractQwpWebSocket
                         .stringColumn("marker", "A").at(1_000_000, ChronoUnit.MICROS);
                 execute("alter table schema_floating_text_rebind drop column value");
                 execute("alter table schema_floating_text_rebind add column value varchar");
-                // The pending batch still validates against the pinned FLOAT target.
+                // The pending batch validates against the pinned FLOAT target, verifies
+                // the column change on rejection, rolls back the row, and signals SCHEMA_CHANGED.
                 LineSenderSchemaException invalid = Assert.assertThrows(
                         LineSenderSchemaException.class,
                         () -> sender.stringColumn("marker", "B").stringColumn("value", "not-a-number")
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, invalid.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, invalid.getReason());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(fsn >= 0);
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 10_000));
