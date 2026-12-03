@@ -204,6 +204,26 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testDropPartitionAfterAFaultedFirstDrainFollowsTheBaseCount() throws Exception {
+        assertDropPartitionAfterAFaultedFirstDrainFollowsTheBase(COUNT_VIEW, """
+                ts\tx\trn
+                2026-01-02T00:00:01.000000Z\t11\t1
+                2026-01-02T00:00:02.000000Z\t12\t2
+                2026-01-02T00:00:03.000000Z\t13\t3
+                """);
+    }
+
+    @Test
+    public void testDropPartitionAfterAFaultedFirstDrainFollowsTheBaseRange() throws Exception {
+        assertDropPartitionAfterAFaultedFirstDrainFollowsTheBase(RANGE_VIEW, """
+                ts\tx\trn
+                2026-01-02T00:00:01.000000Z\t11\t11.0
+                2026-01-02T00:00:02.000000Z\t12\t23.0
+                2026-01-02T00:00:03.000000Z\t13\t25.0
+                """);
+    }
+
+    @Test
     public void testDropPartitionRefreshedThenFilteredLateInsertKeepsEmittedRows() throws Exception {
         // The refresh walks past the drop before the trigger, so the apply-ahead range holds
         // only the late row, which re-creates day 1 and fails the view's filter. A view whose
@@ -1416,6 +1436,43 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
                 .timestamp("ts")
                 .expectSize()
                 .returns(expected);
+    }
+
+    // The view's first drain faults, so the view emits nothing and waits out its retry backoff
+    // while the base takes the trigger and drops day 1. The retry drains both commits in one pass,
+    // meets the trigger below the day-2 rows, discards what the pass drained and repairs over the
+    // base, which no longer holds day 1. A removal freezes only the rows a view emitted, and this
+    // view emitted none, so it equals its query over the base.
+    private void assertDropPartitionAfterAFaultedFirstDrainFollowsTheBase(String viewSql, String expectedLv) throws Exception {
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "NOW", viewSql);
+            fault.of(engine.verifyTableName("base").getDirName());
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute(EMITTED_ROWS);
+                drainWalQueue();
+                fault.arm(0);
+                setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                drainJob(job);
+                fault.disarm();
+                Assert.assertEquals(1, instance.getRefreshFaultCount());
+                assertLv("ts\tx\trn\n");
+
+                execute(TRIGGER);
+                execute(DROP_DAY1);
+                refreshAll(job);
+            }
+            assertBase(BASE_DAY2);
+            assertLv(expectedLv);
+            assertSqlCursors(viewSql, "lv");
+            Assert.assertEquals(1, instance.getRefreshFaultCount());
+            assertQuery("SELECT view_status FROM live_views() WHERE view_name = 'lv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("view_status\nactive\n");
+            execute("DROP LIVE VIEW lv");
+        });
     }
 
     // The lagging pass over HOUR_TTL_BASE_DDL's rows, with the late row lateRow: the rows the
