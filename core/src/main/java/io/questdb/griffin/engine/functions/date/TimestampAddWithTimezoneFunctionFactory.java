@@ -259,15 +259,21 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             final long minTimestamp = shiftInputFloor();
             final long maxTimestamp = shiftInputCeiling(getType());
             final boolean isLowerNearMin = minTimestamp < Long.MIN_VALUE + margin;
-            final long maxPosForwardShift = isLowerNearMin
+            final long tzPosShift = isLowerNearMin
                     ? margin
                     : Math.max(timeZoneRules.getMaxTailOffset(), timeZoneRules.getMaxTailOffset() - timeZoneRules.getMinTailOffset());
+            // Positive stride adds to the zone's forward shift, so include it when checking whether
+            // high inputs wrap out of an untruncated open-upper interval.
+            final long maxPosForwardShift = shift > 0
+                    ? (tzPosShift > Long.MAX_VALUE - shift ? Long.MAX_VALUE : tzPosShift + shift)
+                    : tzPosShift;
             final long maxNegForwardShift = isLowerNearMin ? -margin : 0;
             final int size = intervals.size();
             if (size > startIndex && (MonotonicTimestampFunction.shiftWrapsIntoIntervals(maxPosForwardShift, maxNegForwardShift, intervals, startIndex, minTimestamp, maxTimestamp)
                     || MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, 2 * margin)
                     || (shift > 0 && intervals.getQuick(startIndex) < Long.MIN_VALUE + shift + 2 * margin)
-                    || (shift < 0 && intervals.getQuick(size - 1) > Long.MAX_VALUE + shift - 2 * margin))) {
+                    || (shift < 0 && (intervals.getQuick(size - 1) > Long.MAX_VALUE + shift - 2 * margin
+                    || (intervals.getQuick(startIndex) == Long.MIN_VALUE && shift <= Long.MIN_VALUE - minTimestamp + 2 * margin))))) {
                 return NONE;
             }
             if (!IntervalUtils.utcIntervalsToLocal(timeZoneRules, intervals, startIndex, margin)) {

@@ -1727,8 +1727,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (durEnd == Numbers.LONG_NULL) {
                 return false;
             }
-            lo = Math.min(lo, durEnd);
-            hi = Math.max(hi, durEnd);
+            if (hasDurationWithExchange) {
+                lo = Math.min(lo, durEnd);
+                hi = Math.max(hi, durEnd);
+            } else {
+                // Match emitDayInterval()/emitSingleVar(), whose duration upper end is inclusive
+                // (durEnd - 1) rather than exclusive durEnd.
+                lo = Math.min(lo, IntervalUtils.resolveDurationLo(durBase, durEnd));
+                hi = Math.max(hi, IntervalUtils.resolveDurationHi(durBase, durEnd));
+            }
         }
         out.of(lo, hi);
         return true;

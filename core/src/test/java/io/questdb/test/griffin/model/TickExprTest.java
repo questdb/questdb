@@ -15081,7 +15081,7 @@ public class TickExprTest {
             Assert.assertTrue(compiled.hasFixedDurationDeltaForTesting());
             Assert.assertTrue(compiled.computeProbeBounds(Long.MAX_VALUE - 2L * hourTicks, bounds));
             Assert.assertEquals(Long.MAX_VALUE - 2L * hourTicks, bounds.getLo());
-            Assert.assertEquals(Long.MAX_VALUE - hourTicks, bounds.getHi());
+            Assert.assertEquals(Long.MAX_VALUE - hourTicks - 1L, bounds.getHi());
             Assert.assertFalse(compiled.computeProbeBounds(Long.MAX_VALUE - 2L * hourTicks + 1L, bounds));
         }
     }

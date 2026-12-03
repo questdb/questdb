@@ -52,6 +52,7 @@ import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
+import io.questdb.griffin.engine.functions.date.TimestampAddFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampAddWithTimezoneFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.date.ToTimezoneTimestampFunctionFactory;
@@ -307,9 +308,154 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                     out,
                     false
             );
+
+            // Duration probe upper bound matches inclusive emitDayInterval() (durEnd - 1), avoiding
+            // the open-upper Long.MAX_VALUE sentinel when dayStart + duration == Long.MAX_VALUE.
+            final long jan1_2025Micros = parseMicros("2025-01-01T12:00:00.000000Z");
+            assertComputeProbeBounds(
+                    MicrosTimestampDriver.INSTANCE,
+                    "$today;106731902d4h0m54s775T807u",
+                    jan1_2025Micros,
+                    out,
+                    true
+            );
+            Assert.assertEquals(parseMicros("2025-01-01T00:00:00.000000Z"), out.getLo());
+            Assert.assertEquals(Long.MAX_VALUE - 1L, out.getHi());
+
+            assertComputeProbeBounds(
+                    NanosTimestampDriver.INSTANCE,
+                    "$today;86662d23h47m16s854T775u807n",
+                    jan1_2025Micros * 1000L,
+                    out,
+                    true
+            );
+            Assert.assertEquals(parseMicros("2025-01-01T00:00:00.000000Z") * 1000L, out.getLo());
+            Assert.assertEquals(Long.MAX_VALUE - 1L, out.getHi());
+
+            // Exchange-calendar duration extends spanHi directly (inclusive durEnd + 6d lookahead).
+            final long april10End = NanosTimestampDriver.INSTANCE.endOfDay(
+                    NanosTimestampDriver.INSTANCE.startOfDay(baseNow, 0)
+            );
+            assertComputeProbeBounds("$today#XNYS;1h", baseNow, out, true);
+            Assert.assertEquals(
+                    april10End + NanosTimestampDriver.INSTANCE.fromHours(1) + 6 * dayNanos,
+                    out.getHi()
+            );
         } finally {
             factoryProvider = DefaultFactoryProvider.INSTANCE;
         }
+    }
+
+    @Test
+    public void testDateAddTzOpenEndPositiveAndNegativeShiftGuards() throws Exception {
+        // Direct unit coverage for TimestampAddWithTimezoneFunctionFactory.invertTimestampIntervals()
+        // when open-ended intervals meet positive shifts (including tzPosShift + shift saturation)
+        // or extreme negative shifts.
+        assertMemoryLeak(() -> {
+            final Interval scratch = new Interval();
+            final long loMicros = parseMicros("2025-01-01T00:00:00.000000Z");
+            final long loNanos = loMicros * 1000L;
+
+            // Direct TIMESTAMP_NS: any positive shift wraps inputs near Long.MAX_VALUE, even in
+            // UTC or negative fixed zones whose zone-only tail shift is 0.
+            for (String tz : new String[]{"UTC", "-05:00", "Etc/GMT+5", "+02:00"}) {
+                for (Object[] spec : new Object[][]{{'h', 1}, {'d', 90_000}}) {
+                    final ObjList<Function> args = new ObjList<>();
+                    args.add(new CharConstant((Character) spec[0]));
+                    args.add(new IntConstant((Integer) spec[1]));
+                    args.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP_NANO));
+                    args.add(new StrConstant(tz));
+                    try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, args, positions(4), configuration, sqlExecutionContext)) {
+                        assertInverted((MonotonicTimestampFunction) fn, scratch, MonotonicTimestampFunction.NONE, loNanos, Long.MAX_VALUE);
+                    }
+                }
+            }
+
+            // Direct TIMESTAMP (micros): a shift exceeding Long.MAX_VALUE - maxDesignatedTimestamp
+            // declines [lo, MAX], including when tzPosShift + shift saturates past Long.MAX_VALUE.
+            for (Object[] spec : new Object[][]{
+                    {'d', 106_750_000, "UTC"},
+                    {'d', 106_750_000, "+02:00"},
+                    {'d', 106_750_000, "America/New_York"},
+                    // 106_751_991d leaves 4h0m54s775T807u below Long.MAX_VALUE, so +05:00 saturates tzPosShift + shift.
+                    {'d', 106_751_991, "+05:00"}
+            }) {
+                final ObjList<Function> args = new ObjList<>();
+                args.add(new CharConstant((Character) spec[0]));
+                args.add(new IntConstant((Integer) spec[1]));
+                args.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+                args.add(new StrConstant((String) spec[2]));
+                try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, args, positions(4), configuration, sqlExecutionContext)) {
+                    assertInverted((MonotonicTimestampFunction) fn, scratch, MonotonicTimestampFunction.NONE, loMicros, Long.MAX_VALUE);
+                }
+            }
+
+            // Nested TIMESTAMP (micros): inner monotonic argument sets maxTimestamp = Long.MAX_VALUE,
+            // so even a +1h shift declines [lo, MAX].
+            final ObjList<Function> innerAddArgs = new ObjList<>();
+            innerAddArgs.add(new CharConstant('h'));
+            innerAddArgs.add(new IntConstant(1));
+            innerAddArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            final Function innerAdd = new TimestampAddFunctionFactory().newInstance(0, innerAddArgs, positions(3), configuration, sqlExecutionContext);
+            final ObjList<Function> nestedArgs = new ObjList<>();
+            nestedArgs.add(new CharConstant('h'));
+            nestedArgs.add(new IntConstant(1));
+            nestedArgs.add(innerAdd);
+            nestedArgs.add(new StrConstant("Europe/London"));
+            try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, nestedArgs, positions(4), configuration, sqlExecutionContext)) {
+                assertInverted((MonotonicTimestampFunction) fn, scratch, MonotonicTimestampFunction.NONE, loMicros, Long.MAX_VALUE);
+            }
+
+            // Negative shift with open lower bound: extreme negative shift within 2*margin of
+            // Long.MIN_VALUE declines, while an ordinary -1d shift on a direct column stays EXACT.
+            final ObjList<Function> extremeNegArgs = new ObjList<>();
+            extremeNegArgs.add(new CharConstant('h'));
+            extremeNegArgs.add(new IntConstant(-2_562_047));
+            extremeNegArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP_NANO));
+            extremeNegArgs.add(new StrConstant("-05:00"));
+            try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, extremeNegArgs, positions(4), configuration, sqlExecutionContext)) {
+                assertInverted(
+                        (MonotonicTimestampFunction) fn,
+                        scratch,
+                        MonotonicTimestampFunction.NONE,
+                        Long.MIN_VALUE,
+                        Long.MIN_VALUE + NanosTimestampDriver.INSTANCE.fromDays(100)
+                );
+            }
+
+            final ObjList<Function> normalNegArgs = new ObjList<>();
+            normalNegArgs.add(new CharConstant('d'));
+            normalNegArgs.add(new IntConstant(-1));
+            normalNegArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            normalNegArgs.add(new StrConstant("UTC"));
+            try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, normalNegArgs, positions(4), configuration, sqlExecutionContext)) {
+                assertInverted(
+                        (MonotonicTimestampFunction) fn,
+                        scratch,
+                        MonotonicTimestampFunction.EXACT,
+                        Long.MIN_VALUE,
+                        0L,
+                        Long.MIN_VALUE,
+                        MicrosTimestampDriver.INSTANCE.fromDays(1)
+                );
+            }
+
+            // Nested negative shift where inner floor reaches Long.MIN_VALUE + 1 declines [MIN, 0].
+            final ObjList<Function> innerTzArgs = new ObjList<>();
+            innerTzArgs.add(new CharConstant('d'));
+            innerTzArgs.add(new IntConstant(-1));
+            innerTzArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            innerTzArgs.add(new StrConstant("UTC"));
+            final Function innerTz = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, innerTzArgs, positions(4), configuration, sqlExecutionContext);
+            final ObjList<Function> nestedNegArgs = new ObjList<>();
+            nestedNegArgs.add(new CharConstant('h'));
+            nestedNegArgs.add(new IntConstant(-1));
+            nestedNegArgs.add(innerTz);
+            nestedNegArgs.add(new StrConstant("UTC"));
+            try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, nestedNegArgs, positions(4), configuration, sqlExecutionContext)) {
+                assertInverted((MonotonicTimestampFunction) fn, scratch, MonotonicTimestampFunction.NONE, Long.MIN_VALUE, 0L);
+            }
+        });
     }
 
     @Test
@@ -2492,6 +2638,120 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTickUpperLimitMaxValueKeepsFilterAndAvoidsError() throws Exception {
+        // When a TICK expression's upper bound reaches Long.MAX_VALUE (directly, via a negative
+        // numeric offset clamp, or via a duration ending at Long.MAX_VALUE - 1), compile-time
+        // exactness probing must neither drop the residual filter over wrapping positive dateadd()
+        // shifts nor misclassify Long.MAX_VALUE as an open bound and fail with CairoException at
+        // runtime.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_ns (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_ns VALUES ('2025-01-01T00:00:00.000000000Z', '2025-01-01T00:00:00.000000000Z')");
+            execute("CREATE TABLE t_ns_2261 (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_ns_2261 VALUES ('2261-12-31T00:00:00.000000000Z', '2261-12-31T00:00:00.000000000Z')");
+            execute("CREATE TABLE t_us (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_us VALUES ('2025-01-01T00:00:00.000000Z', '2025-01-01T00:00:00.000000Z')");
+
+            try (SqlExecutionContextImpl fixedCtx = new SqlExecutionContextImpl(engine, 1)) {
+                fixedCtx.with(securityContext, bindVariableService, null);
+
+                // 1. Exact-clock $now..$now+86662d reaches Long.MAX_VALUE on TIMESTAMP_NS: wrapped
+                //    rows must not leak as false positives.
+                final long exactNsClock = NanosTimestampDriver.INSTANCE.parseFloorLiteral("2025-01-01T23:47:16.854775807Z");
+                fixedCtx.setNowAndFixClock(exactNsClock, ColumnType.TIMESTAMP_NANO);
+                for (String tz : new String[]{"UTC", "-05:00", "Etc/GMT+5", "America/New_York"}) {
+                    final String predicate = "dateadd('d', 90_000, {ts}, '" + tz + "') IN '$now..$now+86662d'";
+                    assertRowFilterAndRowsWithContext("t_ns", predicate, fixedCtx, 0L);
+                }
+                assertRowFilterAndRowsWithContext(
+                        "t_ns_2261",
+                        "dateadd('d', 102, {ts}, 'UTC') IN '$now..$now+86662d'",
+                        fixedCtx,
+                        0L
+                );
+
+                // 2. Exact-clock $now..$now+106731902d reaches Long.MAX_VALUE on TIMESTAMP (micros).
+                final long exactUsClock = parseMicros("2025-01-01T04:00:54.775807Z");
+                fixedCtx.setNowAndFixClock(exactUsClock, ColumnType.TIMESTAMP_MICRO);
+                for (String tz : new String[]{"UTC", "+02:00", "America/New_York"}) {
+                    final String predicate = "dateadd('d', 106_750_000, {ts}, '" + tz + "') IN '$now..$now+106731902d'";
+                    assertRowFilterAndRowsWithContext("t_us", predicate, fixedCtx, 0L);
+                }
+
+                // 3. Normal 2026 clock with a static element clamped to Long.MAX_VALUE via @-05:00:
+                //    neither wrapped rows nor spurious runtime CairoException may occur.
+                fixedCtx.setNowAndFixClock(parseMicros("2026-12-03T12:00:00.000000Z"), ColumnType.TIMESTAMP_MICRO);
+                assertRowFilterAndRowsWithContext(
+                        "t_ns",
+                        "dateadd('d', 90_000, {ts}, 'UTC') IN '[$today,2262-04-01T00:00:00]@-05:00;10d20h'",
+                        fixedCtx,
+                        0L
+                );
+                assertRowFilterAndRowsWithContext(
+                        "t_ns_2261",
+                        "dateadd('d', 102, {ts}, 'UTC') IN '[$today,2262-04-01T00:00:00]@-05:00;10d20h'",
+                        fixedCtx,
+                        0L
+                );
+                for (String expr : new String[]{
+                        "dateadd('h', 1, {ts}, 'UTC')",
+                        "dateadd('h', 0, {ts}, 'UTC')",
+                        "to_timezone({ts}, 'UTC')",
+                        "to_timezone({ts}, 'America/New_York')",
+                        "to_utc({ts}, 'UTC')",
+                        "timestamp_floor('h', {ts}, null, '00:00', 'America/New_York')"
+                }) {
+                    assertRowFilterAndRowsWithContext(
+                            "t_ns",
+                            expr + " IN '[$today,2262-04-11T18]@-05:00'",
+                            fixedCtx,
+                            0L
+                    );
+                }
+
+                // 4. Duration whose exclusive end equals Long.MAX_VALUE (inclusive hi = Long.MAX_VALUE - 1):
+                //    timezone functions keep the residual filter and return the exact rows without
+                //    throwing CairoException, while plain dateadd() stays filter-free.
+                fixedCtx.setNowAndFixClock(parseMicros("2025-01-01T12:00:00.000000Z"), ColumnType.TIMESTAMP_MICRO);
+                assertRowFilterAndRowsWithContext(
+                        "t_ns",
+                        "dateadd('h', 1, {ts}, 'UTC') IN '$today;86662d23h47m16s854T775u807n'",
+                        fixedCtx,
+                        1L
+                );
+                final Object[][] microMaxDurationCases = {
+                        {"dateadd('h', 1, {ts}, 'America/New_York')", 1L},
+                        {"dateadd('h', 1, {ts}, 'UTC')", 1L},
+                        {"dateadd('h', 1, {ts}, '+02:00')", 1L},
+                        {"dateadd('h', 1, {ts}, 'Asia/Tokyo')", 1L},
+                        {"dateadd('h', 0, {ts}, 'America/New_York')", 1L},
+                        {"to_timezone({ts}, 'America/New_York')", 0L},
+                        {"to_timezone({ts}, 'UTC')", 1L},
+                        {"to_utc({ts}, 'America/New_York')", 1L},
+                        {"to_utc({ts}, 'UTC')", 1L},
+                        {"timestamp_floor('h', {ts}, null, '00:00', 'America/New_York')", 0L}
+                };
+                for (Object[] c : microMaxDurationCases) {
+                    assertRowFilterAndRowsWithContext(
+                            "t_us",
+                            c[0] + " IN '$today;106731902d4h0m54s775T807u'",
+                            fixedCtx,
+                            (Long) c[1]
+                    );
+                }
+
+                // Plain dateadd() without timezone keeps its filter-free fast path at Long.MAX_VALUE - 1.
+                final String plainSql = "SELECT count() FROM t_us WHERE dateadd('h', 1, ts) IN '$today;106731902d4h0m54s775T807u'";
+                try (RecordCursorFactory factory = select(plainSql, fixedCtx)) {
+                    planSink.of(factory, fixedCtx);
+                    Assert.assertFalse("expected no row filter\n" + planSink.getSink(), Chars.contains(planSink.getSink(), "ilter"));
+                    assertFactory(factory).withContext(fixedCtx).noRandomAccess().expectSize().returns("count\n1\n");
+                }
+            }
+        });
+    }
+
     /**
      * Creates table t with a row every stepMicros from the given time, the timestamp ts, its copy ts2,
      * which is not designated, and v, which counts the rows from one.
@@ -3013,6 +3273,25 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         final CharSequence plan = getPlanSink(sql).getSink();
         if (Chars.contains(plan, "ilter")) {
             Assert.fail("expected no row filter [sql=" + sql + "]\n" + plan);
+        }
+    }
+
+    private void assertRowFilterAndRowsWithContext(
+            String table,
+            String predicate,
+            SqlExecutionContextImpl ctx,
+            long expectedRows
+    ) throws Exception {
+        final String expected = "count\n" + expectedRows + "\n";
+        final String sql = "SELECT count() FROM " + table + " WHERE " + predicate.replace("{ts}", "ts");
+        try (RecordCursorFactory factory = select(sql, ctx)) {
+            planSink.of(factory, ctx);
+            Assert.assertTrue("expected a row filter [sql=" + sql + "]\n" + planSink.getSink(), Chars.contains(planSink.getSink(), "ilter"));
+            assertFactory(factory).withContext(ctx).noRandomAccess().expectSize().returns(expected);
+        }
+        final String controlSql = "SELECT count() FROM " + table + " WHERE " + predicate.replace("{ts}", "ts2");
+        try (RecordCursorFactory controlFactory = select(controlSql, ctx)) {
+            assertFactory(controlFactory).withContext(ctx).noRandomAccess().expectSize().returns(expected);
         }
     }
 
