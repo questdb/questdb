@@ -1719,6 +1719,62 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterOnSubQueryAfterEquality() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE k (s SYMBOL)");
+            execute("INSERT INTO k VALUES ('A'), ('B')");
+            for (String index : new String[]{"", " INDEX"}) {
+                execute("CREATE TABLE t (s SYMBOL" + index + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                        ('A', '2026-01-01T00:00:00.000000Z'),
+                        ('B', '2026-01-01T00:00:01.000000Z'),
+                        ('C', '2026-01-01T00:00:02.000000Z'),
+                        ('A', '2026-01-01T00:00:03.000000Z'),
+                        ('B', '2026-01-01T00:00:04.000000Z'),
+                        ('C', '2026-01-01T00:00:05.000000Z')""");
+                final String rowsA = """
+                        s\tts
+                        A\t2026-01-01T00:00:00.000000Z
+                        A\t2026-01-01T00:00:03.000000Z
+                        """;
+                assertQuery("SELECT * FROM t WHERE s = 'A' AND s IN (SELECT s FROM k)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(rowsA);
+                assertQuery("SELECT * FROM t WHERE s IN (SELECT s FROM k) AND s = 'A'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(rowsA);
+                assertQuery("SELECT * FROM t WHERE s = 'C' AND s IN (SELECT s FROM k)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("s\tts\n");
+                assertQuery("SELECT * FROM t WHERE s = 'A' AND s IN (SELECT s FROM k WHERE s = 'B')")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("s\tts\n");
+                assertQuery("SELECT * FROM t WHERE s = 'A' AND s IN (SELECT s FROM k) AND ts > '2026-01-01T00:00:01'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                s\tts
+                                A\t2026-01-01T00:00:03.000000Z
+                                """);
+                assertQuery("SELECT * FROM t WHERE s = 'A' AND s IN (SELECT s FROM k) LATEST ON ts PARTITION BY s")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                s\tts
+                                A\t2026-01-01T00:00:03.000000Z
+                                """);
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
     public void testFilterOnSubQueryIndexed() throws Exception {
         TestMatchFunctionFactory.clear();
         final String expected = """
