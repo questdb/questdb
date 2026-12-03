@@ -925,6 +925,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getNullProbeColumnIndexCapacityForTesting() {
+        return optimiser.getNullProbeColumnIndexCapacityForTesting();
+    }
+
+    @TestOnly
     public long getNullProbeFunctionParsesForTesting() {
         return optimiser.getNullProbeFunctionParsesForTesting();
     }

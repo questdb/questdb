@@ -679,6 +679,258 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullProbeColumnIndexWideDistinctColumnsAndScratchShrink() throws Exception {
+        assertMemoryLeak(() -> {
+            final int maxCols = 128;
+            final StringBuilder waDdl = new StringBuilder("CREATE TABLE wa (id INT");
+            for (int i = 0; i < maxCols; i++) {
+                waDdl.append(", c").append(i).append(" INT");
+            }
+            waDdl.append(", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute(waDdl.toString());
+
+            final StringBuilder wbwDdl = new StringBuilder("CREATE TABLE wbw (id INT, k INT");
+            for (int i = 0; i < 64; i++) {
+                wbwDdl.append(", b").append(i).append(" INT");
+            }
+            wbwDdl.append(", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute(wbwDdl.toString());
+
+            execute("CREATE TABLE wb (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE wc (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+
+            final StringBuilder waIns = new StringBuilder("INSERT INTO wa VALUES ");
+            appendWideRow(waIns, 1, maxCols, 1, false, "2024-01-01T00:00:00.000000Z");
+            waIns.append(", ");
+            appendWideRow(waIns, 2, maxCols, 1, true, "2024-01-01T01:00:00.000000Z");
+            waIns.append(", ");
+            appendWideRow(waIns, 3, maxCols, 0, false, "2024-01-01T02:00:00.000000Z");
+            waIns.append(", ");
+            appendWideRow(waIns, 5, maxCols, 1, false, "2024-01-01T04:00:00.000000Z");
+            execute(waIns.toString());
+
+            final StringBuilder wbwIns = new StringBuilder("INSERT INTO wbw VALUES ");
+            appendWideBRow(wbwIns, 1, 10, 64, 1, false, "2024-01-01T00:00:00.000000Z");
+            wbwIns.append(", ");
+            appendWideBRow(wbwIns, 2, 20, 64, 1, true, "2024-01-01T01:00:00.000000Z");
+            wbwIns.append(", ");
+            appendWideBRow(wbwIns, 3, 30, 64, 0, false, "2024-01-01T02:00:00.000000Z");
+            execute(wbwIns.toString());
+
+            execute("""
+                    INSERT INTO wb VALUES
+                    (1, 10, '2024-01-01T00:00:00.000000Z'),
+                    (2, 20, '2024-01-01T01:00:00.000000Z'),
+                    (3, 30, '2024-01-01T02:00:00.000000Z'),
+                    (4, 40, '2024-01-01T03:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO wc VALUES
+                    (1, 100, '2024-01-01T00:00:00.000000Z'),
+                    (2, 200, '2024-01-01T01:00:00.000000Z'),
+                    (3, 300, '2024-01-01T02:00:00.000000Z')
+                    """);
+
+            final String oneColSql = "SELECT wa.id, wb.k FROM wa RIGHT JOIN wb ON wa.id = wb.id WHERE (wa.c0 + 1) > 1";
+            final String boundary16Sql = buildWideBalancedArithQuery("RIGHT", "wa.c", 16, "> 0");
+            final String wide64RightSql = buildWideBalancedArithQuery("RIGHT", "wa.c", 64, "> 0");
+            final String wide128RightSql = buildWideBalancedArithQuery("RIGHT", "wa.c", 128, "> 0");
+            final String wide64FullSql = buildWideBalancedArithQuery("FULL", "wa.c", 64, "> 0") + " ORDER BY wa.id";
+            final String wide64BalancedOrSql = buildWideBalancedOrQuery(64) + " ORDER BY wa.id";
+            final String wide64FlatOrSql = buildWideFlatOrQuery(64) + " ORDER BY wa.id";
+            final String wide64BindSql = buildWideBalancedArithQuery("RIGHT", "wa.c", 64, "> $1");
+            final String wide64AsofSql = "SELECT wa.id, wbw.k FROM wa ASOF JOIN wbw ON wa.id = wbw.id WHERE "
+                    + buildBalancedSum("wbw.b", 0, 64) + " > 0";
+            final String wide64LeftInnerSql = "SELECT wa.id, wbw.k, wc.k FROM wa LEFT JOIN wbw ON wa.id = wbw.id"
+                    + " INNER JOIN wc ON wa.id = wc.id WHERE wbw.id = wc.id AND "
+                    + buildBalancedSum("wbw.b", 0, 64) + " > 0";
+            final String wide32OtherIneqSql = "SELECT wa.id, wb.k FROM wa ASOF JOIN wb ON wa.id = wb.id WHERE wb.k > (wa.c0 + WA.C0 + "
+                    + buildBalancedSum("wa.c", 1, 32) + ")";
+            final String caseDupSql = "SELECT wa.id, wb.k FROM wa RIGHT JOIN wb ON wa.id = wb.id WHERE (wa.c0 + WA.C0 + wa.C1 + WA.c1) > 2";
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final int initialCap = compiler.getNullProbeColumnIndexCapacityForTesting();
+                // Empty clear (size == 0 branch) keeps initial capacity and zero scratch references.
+                compiler.clear();
+                Assert.assertEquals(initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // 1-column predicate stays at initial capacity and clears cleanly (0 < size < 16 branch).
+                Misc.free(compiler.compile(oneColSql, sqlExecutionContext).getRecordCursorFactory());
+                Assert.assertEquals(initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                compiler.clear();
+                Assert.assertEquals(initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // Case-insensitive duplicates map to 2 distinct probe columns, staying at initial capacity.
+                Misc.free(compiler.compile(caseDupSql, sqlExecutionContext).getRecordCursorFactory());
+                Assert.assertEquals(initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // Exact 16-distinct-column boundary: hash map rehashes past initial slots (32 -> 64)
+                // while IntList capacity stays 16; clear() replaces the map back to initial capacity.
+                Misc.free(compiler.compile(boundary16Sql, sqlExecutionContext).getRecordCursorFactory());
+                Assert.assertTrue(
+                        "Expected hash map to grow at 16 distinct columns, cap=" + compiler.getNullProbeColumnIndexCapacityForTesting(),
+                        compiler.getNullProbeColumnIndexCapacityForTesting() > initialCap
+                );
+                compiler.clear();
+                Assert.assertEquals(initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // 64 distinct columns grow both the hash map (>= 128 slots at load factor 0.5) and IntList (>= 64);
+                // compiling a small follow-up query without explicit clear() shrinks them back to initialCap.
+                final long visits64 = measureAstVisits(compiler, wide64RightSql);
+                Assert.assertTrue(
+                        "Expected hash map + type buffer capacity >= 192 for 64 distinct columns, got "
+                                + compiler.getNullProbeColumnIndexCapacityForTesting(),
+                        compiler.getNullProbeColumnIndexCapacityForTesting() >= 192
+                );
+                Misc.free(compiler.compile(oneColSql, sqlExecutionContext).getRecordCursorFactory());
+                Assert.assertEquals(initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                compiler.clear();
+                Assert.assertEquals(initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // Doubling distinct columns from 64 to 128 keeps AST visits linear and parses at 1.
+                final long parsesBefore128 = compiler.getNullProbeFunctionParsesForTesting();
+                final long visits128 = measureAstVisits(compiler, wide128RightSql);
+                Assert.assertEquals(1, compiler.getNullProbeFunctionParsesForTesting() - parsesBefore128);
+                Assert.assertTrue("visits64=" + visits64 + ", visits128=" + visits128, visits128 * 10 < visits64 * 22);
+                compiler.clear();
+                Assert.assertEquals(initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // ASOF, LEFT+INNER, cross-table inequality (collectOtherProbeColumns), and bind variable
+                // (nullOnNullRowType) all populate and reset the hash index cleanly.
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 0);
+                for (String sql : new String[]{wide64FullSql, wide64BalancedOrSql, wide64FlatOrSql, wide64BindSql, wide64AsofSql, wide64LeftInnerSql, wide32OtherIneqSql}) {
+                    Misc.free(compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.assertTrue(
+                            "Expected wide index growth for " + sql,
+                            compiler.getNullProbeColumnIndexCapacityForTesting() > initialCap
+                    );
+                    compiler.clear();
+                    Assert.assertEquals(sql, initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                    Assert.assertEquals(sql, 0, compiler.getScratchReferenceCountForTesting());
+                }
+
+                // Erroring wide predicate cleans up and shrinks scratch state on clear(), and the compiler remains usable.
+                final String badWideSql = "SELECT wa.id, wb.k FROM wa RIGHT JOIN wb ON wa.id = wb.id WHERE ("
+                        + buildBalancedSum("wa.c", 0, 64) + " + no_such_wide_func(wa.c0)) > 0";
+                final int expectedErrPos = badWideSql.indexOf("no_such_wide_func");
+                try {
+                    Misc.free(compiler.compile(badWideSql, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.fail("Expected SqlException for unknown function");
+                } catch (SqlException expected) {
+                    Assert.assertEquals(expectedErrPos, expected.getPosition());
+                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("unknown function name: no_such_wide_func"));
+                }
+                compiler.clear();
+                Assert.assertEquals(initialCap, compiler.getNullProbeColumnIndexCapacityForTesting());
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+                Misc.free(compiler.compile(oneColSql, sqlExecutionContext).getRecordCursorFactory());
+                compiler.clear();
+                Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+            }
+
+            // Verify exact plans and results across join types, OR shapes, case-insensitive duplicates, and bind values.
+            assertQuery(wide64RightSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery(wide64FullSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            5\tnull
+                            """);
+            assertQuery(wide64BalancedOrSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            2\t20
+                            """);
+            assertQuery(wide64FlatOrSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            2\t20
+                            """);
+            assertQuery(wide64AsofSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery(wide64LeftInnerSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk\tk1
+                            1\t10\t100
+                            """);
+            assertQuery(wide32OtherIneqSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            3\t30
+                            """);
+            assertQuery(caseDupSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertBindQuery(
+                    wide64BindSql,
+                    true,
+                    false,
+                    BindVarTuple.ok("int 0", "id\tk\n1\t10\n", s -> s.setInt(0, 0)),
+                    BindVarTuple.ok("int 100", "id\tk\n", s -> s.setInt(0, 100)),
+                    BindVarTuple.ok("int null", "id\tk\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                    BindVarTuple.ok("int -1", "id\tk\n1\t10\n3\t30\n", s -> s.setInt(0, -1))
+            );
+
+            // Mixed column types in one predicate preserve per-type NULL semantics (nullable vs non-nullable).
+            execute("CREATE TABLE mt (id INT, i INT, l LONG, d DOUBLE, s VARCHAR, flag BOOLEAN, sh SHORT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO mt VALUES (1, 1, 2, 3.5, 'ok', true, 5, '2024-01-01T00:00:00.000000Z')");
+            assertQuery("SELECT mt.id, wb.k FROM mt RIGHT JOIN wb ON mt.id = wb.id WHERE (mt.i + mt.l + mt.d > 0) AND length(mt.s) > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery("SELECT mt.id, wb.k FROM mt RIGHT JOIN wb ON mt.id = wb.id WHERE (mt.i + mt.l > 0) OR (mt.flag = false AND mt.sh = 0) ORDER BY wb.k")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            null\t20
+                            null\t30
+                            null\t40
+                            """);
+        });
+    }
+
+    @Test
     public void testRightDeepConstantOrScalesLinearlyAndParsesEachConstOnce() throws Exception {
         assertMemoryLeak(() -> {
             createBaseTables();
@@ -927,6 +1179,64 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
         });
     }
 
+    private static void appendBalancedOr(StringBuilder sb, int lo, int hi) {
+        if (hi - lo == 1) {
+            sb.append("wa.c").append(lo).append(" = 1");
+            return;
+        }
+        final int mid = (lo + hi) >>> 1;
+        sb.append('(');
+        appendBalancedOr(sb, lo, mid);
+        sb.append(" OR ");
+        appendBalancedOr(sb, mid, hi);
+        sb.append(')');
+    }
+
+    private static void appendBalancedSum(StringBuilder sb, String prefix, int lo, int hi) {
+        if (hi - lo == 1) {
+            sb.append(prefix).append(lo);
+            return;
+        }
+        final int mid = (lo + hi) >>> 1;
+        sb.append('(');
+        appendBalancedSum(sb, prefix, lo, mid);
+        sb.append(" + ");
+        appendBalancedSum(sb, prefix, mid, hi);
+        sb.append(')');
+    }
+
+    private static void appendWideBRow(StringBuilder sb, int id, int k, int cols, int val, boolean nullFirst, String ts) {
+        sb.append('(').append(id).append(", ").append(k);
+        for (int i = 0; i < cols; i++) {
+            sb.append(", ");
+            if (i == 0 && nullFirst) {
+                sb.append("null");
+            } else {
+                sb.append(val);
+            }
+        }
+        sb.append(", '").append(ts).append("')");
+    }
+
+    private static void appendWideRow(StringBuilder sb, int id, int cols, int val, boolean nullFirst, String ts) {
+        sb.append('(').append(id);
+        for (int i = 0; i < cols; i++) {
+            sb.append(", ");
+            if (i == 0 && nullFirst) {
+                sb.append("null");
+            } else {
+                sb.append(val);
+            }
+        }
+        sb.append(", '").append(ts).append("')");
+    }
+
+    private static String buildBalancedSum(String prefix, int lo, int hi) {
+        final StringBuilder sb = new StringBuilder();
+        appendBalancedSum(sb, prefix, lo, hi);
+        return sb.toString();
+    }
+
     private static String buildLeftOrQuery(int depth, boolean nonRejecting) {
         final StringBuilder sb = new StringBuilder(
                 "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE "
@@ -953,6 +1263,28 @@ public class RightJoinNullRejectionCompileTest extends AbstractCairoTest {
         sb.append(nonRejecting ? "a.x IS NULL" : "a.x = 10");
         for (int i = 0; i < depth; i++) {
             sb.append(")");
+        }
+        return sb.toString();
+    }
+
+    private static String buildWideBalancedArithQuery(String joinType, String prefix, int cols, String cmpSuffix) {
+        return "SELECT wa.id, wb.k FROM wa " + joinType + " JOIN wb ON wa.id = wb.id WHERE "
+                + buildBalancedSum(prefix, 0, cols) + " " + cmpSuffix;
+    }
+
+    private static String buildWideBalancedOrQuery(int cols) {
+        final StringBuilder sb = new StringBuilder("SELECT wa.id, wb.k FROM wa RIGHT JOIN wb ON wa.id = wb.id WHERE ");
+        appendBalancedOr(sb, 0, cols);
+        return sb.toString();
+    }
+
+    private static String buildWideFlatOrQuery(int cols) {
+        final StringBuilder sb = new StringBuilder("SELECT wa.id, wb.k FROM wa RIGHT JOIN wb ON wa.id = wb.id WHERE ");
+        for (int i = 0; i < cols; i++) {
+            if (i > 0) {
+                sb.append(" OR ");
+            }
+            sb.append("wa.c").append(i).append(" = 1");
         }
         return sb.toString();
     }

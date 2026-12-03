@@ -228,7 +228,8 @@ public class SqlOptimiser implements Mutable {
             return null;
         }
     };
-    // Column count threshold above which clearNullProbeMetadata() replaces nullProbeMetadata instead of clearing it
+    // Column count threshold above which clearNullProbeMetadata() and clearNullProbeColumns() replace their
+    // scratch maps instead of clearing them
     private static final int NULL_PROBE_METADATA_CAPACITY = 16;
     // States of the conjuncts in nullRejectionConjunctNodes and nullRejectionStateByNode, see isNullRejectedAfter()
     private static final int NULL_REJECTION_NOT_REJECTING = 1;
@@ -428,11 +429,8 @@ public class SqlOptimiser implements Mutable {
     private final AtomicInteger nonAggSelectCount = new AtomicInteger(0);
     // Model indexes of the master-nulling joins of a level that addNullExtensionFilters() considered.
     private final IntHashSet nullExtensionCheckedJoins = new IntHashSet();
-    // The names of the probe columns of isFalseOnNullRow(), by index, kept for the next call. The scratch
-    // of a call: the token of each distinct literal of the conjunct and the type of the column it names,
-    // by the index of its probe column.
+    // Probe column names by index (cached across calls) and per-probe column types.
     private final ObjList<String> nullProbeColumnNames = new ObjList<>();
-    private final ObjList<CharSequence> nullProbeColumnTokens = new ObjList<>();
     private final IntList nullProbeColumnTypes = new IntList();
     // Model indexes of the ASOF and LT joins whose unmatched master rows a WHERE conjunct drops, see
     // collectNullRejectedJoins().
@@ -706,6 +704,9 @@ public class SqlOptimiser implements Mutable {
     // True while the fused stability/probe walk in walkPredicateAst() has resolved every literal
     // and folded every maximal literal-free subtree to a compile-time constant.
     private boolean nullProbeCollectable;
+    // Maps each distinct literal token in the current null-row probe to its index in nullProbeColumnTypes;
+    // clearNullProbeColumns() resets and shrinks it.
+    private LowerCaseCharSequenceIntHashMap nullProbeColumnIndexes = new LowerCaseCharSequenceIntHashMap(NULL_PROBE_METADATA_CAPACITY);
     // True when isStableColumnPredicate() saw a bind variable or stable non-constant expression
     // (e.g. now()), so null-rejection may hold at runtime even when compile-time probing cannot prove it.
     private boolean nullProbeHasRuntimeValue;
@@ -944,8 +945,7 @@ public class SqlOptimiser implements Mutable {
         nullingAnchorByModelPos.clear();
         nullingExecPosByModel.clear();
         nullingPrefixBoundaries.clear();
-        nullProbeColumnTokens.clear();
-        nullProbeColumnTypes.clear();
+        clearNullProbeColumns();
         clearNullProbeMetadata();
         clearProbeWalkScratch();
         nullRejectedKeyedOuterJoins.clear();
@@ -1113,6 +1113,11 @@ public class SqlOptimiser implements Mutable {
     }
 
     @TestOnly
+    public int getNullProbeColumnIndexCapacityForTesting() {
+        return nullProbeColumnIndexes.getKeyCount() + nullProbeColumnTypes.capacity();
+    }
+
+    @TestOnly
     public long getNullProbeFunctionParsesForTesting() {
         return nullProbeFunctionParses;
     }
@@ -1173,6 +1178,7 @@ public class SqlOptimiser implements Mutable {
                 + literalCollector.getReferenceCount() + outerJoinOnNameQualifier.getReferenceCount()
                 + parentJoinModelsColumnTypes.getReferenceCount() + tableNullRowColumnTypes.getReferenceCount()
                 + countNonNull(probeConstNodes) + probeWalkNodes.size()
+                + nullProbeColumnIndexes.size()
                 + (lastStableConstNode != null ? 1 : 0);
     }
 
@@ -3416,14 +3422,15 @@ public class SqlOptimiser implements Mutable {
     }
 
     private boolean addNullProbeColumn(ExpressionNode node, NullRowColumnTypes columnTypes) {
-        if (nullProbeColumnIndex(node.token) > -1) {
+        final int keyIndex = nullProbeColumnIndexes.keyIndex(node.token);
+        if (keyIndex < 0) {
             return true;
         }
         final int columnType = columnTypes.getColumnType(node);
         if (columnType < 0) {
             return false;
         }
-        nullProbeColumnTokens.add(node.token);
+        nullProbeColumnIndexes.putAt(keyIndex, node.token, nullProbeColumnTypes.size());
         nullProbeColumnTypes.add(columnType);
         return true;
     }
@@ -5301,6 +5308,21 @@ public class SqlOptimiser implements Mutable {
         } else if (unionSize > 0) {
             computedUnionColumnTypeModels.clear();
             computedUnionColumnTypes.clear();
+        }
+    }
+
+    // Empties nullProbeColumnIndexes and nullProbeColumnTypes, replacing oversized backing buffers
+    // so pooled compilers do not retain wide-predicate arrays across queries.
+    private void clearNullProbeColumns() {
+        if (nullProbeColumnIndexes.getKeyCount() > NULL_PROBE_METADATA_CAPACITY * 2) {
+            nullProbeColumnIndexes = new LowerCaseCharSequenceIntHashMap(NULL_PROBE_METADATA_CAPACITY);
+        } else if (nullProbeColumnIndexes.size() > 0) {
+            nullProbeColumnIndexes.clear();
+        }
+        if (nullProbeColumnTypes.capacity() > NULL_PROBE_METADATA_CAPACITY) {
+            nullProbeColumnTypes.restoreInitialCapacity();
+        } else {
+            nullProbeColumnTypes.clear();
         }
     }
 
@@ -10331,7 +10353,7 @@ public class SqlOptimiser implements Mutable {
     }
 
     // Collects every column literal referenced by other (from either the NULL-extended side or another
-    // table in scope) into nullProbeColumnTokens/Types. Returns false on subqueries, unresolved columns,
+    // table in scope) into nullProbeColumnIndexes/Types. Returns false on subqueries, unresolved columns,
     // or shadowed tokens with conflicting types across scopes.
     private boolean collectOtherProbeColumns(
             ExpressionNode root,
@@ -10361,7 +10383,7 @@ public class SqlOptimiser implements Mutable {
                         return false;
                     }
                 } else {
-                    nullProbeColumnTokens.add(node.token);
+                    nullProbeColumnIndexes.put(node.token, nullProbeColumnTypes.size());
                     nullProbeColumnTypes.add(colType);
                 }
             } else {
@@ -10422,8 +10444,7 @@ public class SqlOptimiser implements Mutable {
         if (other == lastStableConstNode) {
             return !lastStableConstThrowing && !isThrowingInequalityOtherType(lhsType, lastStableConstType);
         }
-        nullProbeColumnTokens.clear();
-        nullProbeColumnTypes.clear();
+        clearNullProbeColumns();
         if (!collectOtherProbeColumns(other, nullRowColumnTypes, otherColumnTypes)) {
             return false;
         }
@@ -10906,7 +10927,7 @@ public class SqlOptimiser implements Mutable {
     }
 
     // Evaluates conjunct against the NULL row using the probe columns already collected into
-    // nullProbeColumnTokens and nullProbeColumnTypes, see evaluateOnNullRecord(). Returns NULL_ROW_FALSE
+    // nullProbeColumnIndexes and nullProbeColumnTypes, see evaluateOnNullRecord(). Returns NULL_ROW_FALSE
     // when the conjunct rejects the NULL row, NULL_ROW_TRUE when it keeps it, or NULL_ROW_UNKNOWN when
     // parsing or evaluation fails.
     private int evaluateCollectedNullRow(
@@ -10931,8 +10952,7 @@ public class SqlOptimiser implements Mutable {
             NullRowColumnTypes columnTypes,
             SqlExecutionContext sqlExecutionContext
     ) {
-        nullProbeColumnTokens.clear();
-        nullProbeColumnTypes.clear();
+        clearNullProbeColumns();
         if (!collectNullProbeColumns(conjunct, columnTypes, sqlExecutionContext)) {
             return NULL_ROW_UNKNOWN;
         }
@@ -11431,8 +11451,7 @@ public class SqlOptimiser implements Mutable {
             final int colType = columnTypes.getColumnType(node);
             return colType >= 0 && !isTypeWithoutNull(colType) ? colType : -1;
         }
-        nullProbeColumnTokens.clear();
-        nullProbeColumnTypes.clear();
+        clearNullProbeColumns();
         if (!collectNullProbeColumns(node, columnTypes, sqlExecutionContext)) {
             return -1;
         }
@@ -11770,7 +11789,7 @@ public class SqlOptimiser implements Mutable {
     // no column has a value that stays the same within an execution, see Function.isStableWithinExecution():
     // a constant, a bind variable or now(), but not rnd_int() or systimestamp(). The scan of a table and
     // the post-join filter then evaluate a copy of the conjunct to the same value. When probeColumnTypes is
-    // non-null, simultaneously collects probe columns into nullProbeColumnTokens/Types and tracks in
+    // non-null, simultaneously collects probe columns into nullProbeColumnIndexes/Types and tracks in
     // nullProbeCollectable whether every literal resolved and every maximal literal-free subtree folded.
     private boolean isStableColumnPredicate(
             ExpressionNode node,
@@ -11781,8 +11800,7 @@ public class SqlOptimiser implements Mutable {
         nullProbeHasRuntimeValue = false;
         lastStableConstNode = null;
         if (probeColumnTypes != null) {
-            nullProbeColumnTokens.clear();
-            nullProbeColumnTypes.clear();
+            clearNullProbeColumns();
             nullProbeCollectable = true;
         }
         final int res = walkPredicateAst(node, probeColumnTypes, true, sqlExecutionContext);
@@ -11793,7 +11811,7 @@ public class SqlOptimiser implements Mutable {
     // Walks a predicate AST once bottom-up iteratively in O(AST) time and O(1) JVM stack, classifying
     // each subtree as failing, constant, bind-variable, or column-bearing. When requireStable is true,
     // rejects any unstable maximal literal-free subtree; when probeColumnTypes is non-null, collects
-    // distinct column tokens/types into nullProbeColumnTokens/Types and checks that every maximal
+    // distinct column tokens/types into nullProbeColumnIndexes/Types and checks that every maximal
     // literal-free subtree folds to a compile-time constant (aborting immediately when !requireStable,
     // or clearing nullProbeCollectable when requireStable so stability analysis finishes for the rest
     // of the predicate).
@@ -13501,12 +13519,7 @@ public class SqlOptimiser implements Mutable {
     // Returns the index of the probe column of isFalseOnNullRow() that the literal reads, or -1 while the
     // literal has none
     private int nullProbeColumnIndex(CharSequence token) {
-        for (int i = 0, n = nullProbeColumnTokens.size(); i < n; i++) {
-            if (Chars.equalsIgnoreCase(nullProbeColumnTokens.getQuick(i), token)) {
-                return i;
-            }
-        }
-        return -1;
+        return nullProbeColumnIndexes.get(token);
     }
 
     private String nullProbeColumnName(int index) {
