@@ -887,9 +887,10 @@ public class QueryModelWrapper implements IQueryModel {
         return delegate.isCacheable();
     }
 
+    // A shared wrapper is read-only; LateralJoinRewriter decorrelates its delegate at the owning site.
     @Override
     public boolean isCorrelatedAtDepth(int depth) {
-        return delegate.isCorrelatedAtDepth(depth);
+        return false;
     }
 
     @Override

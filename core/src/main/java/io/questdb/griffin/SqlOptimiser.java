@@ -20609,6 +20609,13 @@ public class SqlOptimiser implements Mutable {
                             );
                             if (sameAlias && i == matchingColIdx) {
                                 tempBoolList.set(matchingColIdx, true);
+                                final QueryColumn groupByColumn = groupByModel.getAliasToColumnMap().get(groupByAliases.get(matchingColIdx));
+                                if (qc.isGenerated()) {
+                                    groupByColumn.setGenerated(true);
+                                }
+                                if (!qc.isIncludeIntoWildcard()) {
+                                    groupByColumn.setIncludeIntoWildcard(false);
+                                }
                             } else {
                                 rewriteStatus |= REWRITE_STATUS_USE_OUTER_MODEL;
                             }

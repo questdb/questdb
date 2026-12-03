@@ -1988,3 +1988,130 @@ ORDER BY 1
 1 4
 2 5
 3 3
+
+# ============================================================
+# LATERAL set operations with scalar-aggregate branches
+# ============================================================
+
+statement ok
+CREATE TABLE lset_o (id INT, k INT)
+
+statement ok
+INSERT INTO lset_o VALUES (1, 1), (2, 2), (3, 3), (4, 99)
+
+statement ok
+CREATE TABLE lset_t (id INT, k INT, x INT)
+
+statement ok
+INSERT INTO lset_t VALUES (10, 1, 100), (11, 1, 200), (12, 2, 300)
+
+statement ok
+CREATE TABLE lset_r (k INT)
+
+statement ok
+INSERT INTO lset_r VALUES (1), (2)
+
+# UNION ALL: correlated count(*) branch preserves 0 for unmatched outer rows 3 and 4
+query II nosort
+SELECT oo.id, l.c
+FROM lset_o oo
+JOIN LATERAL (
+    SELECT count(*) c FROM lset_t t WHERE t.k = oo.k
+    UNION ALL
+    SELECT t.id::LONG c FROM lset_t t JOIN lset_r r ON t.k = r.k WHERE r.k = oo.k
+) l
+ORDER BY 1, 2
+----
+1 2
+1 10
+1 11
+2 1
+2 12
+3 0
+4 0
+
+# UNION (distinct) with scalar count(*) in branch 2
+query II nosort
+SELECT oo.id, l.c
+FROM lset_o oo
+JOIN LATERAL (
+    SELECT r.k::LONG c FROM lset_r r WHERE r.k = oo.k
+    UNION
+    SELECT count(*) c FROM lset_t t WHERE t.k = oo.k
+) l
+ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+2 2
+3 0
+4 0
+
+# EXCEPT and INTERSECT with a scalar count(*) branch
+query II nosort
+SELECT oo.id, l.c
+FROM lset_o oo
+JOIN LATERAL (
+    SELECT count(*) c FROM lset_t t WHERE t.k = oo.k
+    EXCEPT
+    SELECT r.k::LONG c FROM lset_r r WHERE r.k = oo.k
+) l
+ORDER BY 1, 2
+----
+1 2
+2 1
+3 0
+4 0
+
+query II nosort
+SELECT oo.id, l.c
+FROM lset_o oo
+JOIN LATERAL (
+    SELECT count(*) c FROM lset_t t WHERE t.k = oo.k
+    INTERSECT
+    SELECT count(t.x) c FROM lset_t t WHERE t.k = oo.k
+) l
+ORDER BY 1, 2
+----
+1 2
+2 1
+3 0
+4 0
+
+# Plain scalar sum() and coalesce(sum(), 0) with RIGHT JOIN inside a set operation
+query II nosort
+SELECT oo.id, l.v
+FROM lset_o oo
+JOIN LATERAL (
+    SELECT sum(t.x) v FROM lset_t t RIGHT JOIN lset_r r ON t.k = r.k AND r.k = oo.k WHERE r.k = oo.k
+    UNION ALL
+    SELECT coalesce(sum(t.x), 0L) v FROM lset_t t WHERE t.k = oo.k
+) l
+ORDER BY 1, 2
+----
+1 300
+1 300
+2 300
+2 300
+3 NULL
+3 0
+4 NULL
+4 0
+
+# LEFT JOIN LATERAL with scalar count(*) branch and empty second branch returns 0, not NULL
+query II nosort
+SELECT oo.id, l.c
+FROM lset_o oo
+LEFT JOIN LATERAL (
+    SELECT count(*) c FROM lset_t t WHERE t.k = oo.k
+    UNION ALL
+    SELECT 99L c FROM lset_t t WHERE t.k = oo.k AND 1 = 0
+) l
+ORDER BY 1, 2
+----
+1 2
+2 1
+3 0
+4 0
+

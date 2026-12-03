@@ -5820,6 +5820,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             1\t2
                             2\t1
                             2\t2
+                            3\t0
                             """);
 
             // Uncorrelated scalar aggregate in FROM joined to RIGHT JOIN is not grouped per outer row
@@ -5868,12 +5869,13 @@ public class LateralJoinTest extends AbstractCairoTest {
                             1\t2
                             2\t1
                             2\t2
+                            3\t0
                             """);
         });
     }
 
     @Test
-    public void testLateralScalarAggregateSetOpWithOuterJoinRejected() throws Exception {
+    public void testLateralScalarAggregateSetOpWithOuterJoinCompensated() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, k INT)");
             execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 99)");
@@ -5881,122 +5883,330 @@ public class LateralJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE e (k INT, ts TIMESTAMP) TIMESTAMP(ts)");
             execute("CREATE TABLE e2 (k INT)");
 
-            final String expectedErr = "scalar aggregate in a set operation with RIGHT, FULL or SPLICE JOIN is not supported in a correlated LATERAL sub-query";
+            final String zeroTwoCols = """
+                    id\tc1\tc2
+                    1\t0\t0
+                    2\t0\t0
+                    3\t0\t0
+                    """;
+            final String zeroOneCol = """
+                    id\tc1
+                    1\t0
+                    2\t0
+                    3\t0
+                    """;
 
-            // Exact trigger across UNION ALL, UNION, EXCEPT, INTERSECT, and LEFT JOIN LATERAL
+            // Per-branch compensation returns exact zero-count rows across UNION ALL, UNION, EXCEPT, and INTERSECT
             for (String op : new String[]{"UNION ALL", "UNION", "EXCEPT", "INTERSECT"}) {
                 String sql = "SELECT o.id, l.c1, l.c2 FROM o JOIN LATERAL ("
                         + "SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
-                        + op + " SELECT 7L, 7L FROM t WHERE t.x = o.k) l";
-                assertException(sql, sql.indexOf("RIGHT"), expectedErr);
+                        + op + " SELECT 7L, 7L FROM t WHERE t.x = o.k) l ORDER BY 1";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("INTERSECT".equals(op) ? "id\tc1\tc2\n" : zeroTwoCols);
             }
 
-            String leftLateralSql = "SELECT o.id, l.c1, l.c2 FROM o LEFT JOIN LATERAL ("
-                    + "SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
-                    + "UNION ALL SELECT 7L, 7L FROM t WHERE t.x = o.k) l";
-            assertException(leftLateralSql, leftLateralSql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT 7L, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .returns(zeroTwoCols);
 
             // RIGHT JOIN in one branch and plain correlated count(*) in the other (both orders)
-            String rightFirstSql = "SELECT o.id, l.c1, l.c2 FROM o JOIN LATERAL ("
-                    + "SELECT t.x::LONG c1, r.k::LONG c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
-                    + "UNION ALL SELECT count(*), count(t.x) FROM t WHERE t.x = o.k) l";
-            assertException(rightFirstSql, rightFirstSql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.x::LONG c1, r.k::LONG c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT count(*), count(t.x) FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroTwoCols);
 
-            String countFirstSql = "SELECT o.id, l.c1, l.c2 FROM o JOIN LATERAL ("
-                    + "SELECT count(*) c1, count(t.x) c2 FROM t WHERE t.x = o.k "
-                    + "UNION ALL SELECT t.x::LONG, r.k::LONG FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k) l";
-            assertException(countFirstSql, countFirstSql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1, count(t.x) c2 FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT t.x::LONG, r.k::LONG FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroTwoCols);
 
             // RIGHT JOIN + count(*) in branch 2
-            String rightCountBranch2Sql = "SELECT o.id, l.c1, l.c2 FROM o JOIN LATERAL ("
-                    + "SELECT 7L c1, 7L c2 FROM t WHERE t.x = o.k "
-                    + "UNION ALL SELECT count(*), count(t.x) FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k) l";
-            assertException(rightCountBranch2Sql, rightCountBranch2Sql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT 7L c1, 7L c2 FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT count(*), count(t.x) FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroTwoCols);
 
             // 3-way set operation: plain branch 1, scalar count branch 2, RIGHT JOIN branch 3
-            String threeWaySql = "SELECT o.id, l.c1 FROM o JOIN LATERAL ("
-                    + "SELECT 7L c1 FROM t WHERE t.x = o.k "
-                    + "UNION ALL SELECT count(*) FROM t WHERE t.x = o.k "
-                    + "UNION ALL SELECT r.k::LONG FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k) l";
-            assertException(threeWaySql, threeWaySql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT 7L c1 FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT count(*) FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT r.k::LONG FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
 
             // FULL JOIN and SPLICE JOIN
-            String fullJoinSql = "SELECT o.id, l.c1 FROM o JOIN LATERAL ("
-                    + "SELECT count(*) c1 FROM e FULL JOIN e2 r ON e.k = r.k AND r.k = o.k "
-                    + "UNION ALL SELECT 7L FROM t WHERE t.x = o.k) l";
-            assertException(fullJoinSql, fullJoinSql.indexOf("FULL"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM e FULL JOIN e2 r ON e.k = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
 
-            String spliceJoinSql = "SELECT o.id, l.c1 FROM o JOIN LATERAL ("
-                    + "SELECT count(*) c1 FROM t SPLICE JOIN e r WHERE t.x = o.k "
-                    + "UNION ALL SELECT 7L FROM t WHERE t.x = o.k) l";
-            assertException(spliceJoinSql, spliceJoinSql.indexOf("SPLICE"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM t SPLICE JOIN e r WHERE t.x = o.k
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
 
             // Plain (non-count) scalar aggregate and scalar aggregate projecting outer column
-            String sumSql = "SELECT o.id, l.s1 FROM o JOIN LATERAL ("
-                    + "SELECT sum(t.x) s1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
-                    + "UNION ALL SELECT 7L FROM t WHERE t.x = o.k) l";
-            assertException(sumSql, sumSql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.s1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT sum(t.x) s1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ts1
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            """);
 
-            String outerColCountSql = "SELECT o.id, l.k, l.c1 FROM o JOIN LATERAL ("
-                    + "SELECT o.k k, count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
-                    + "UNION ALL SELECT o.k, 7L FROM t WHERE t.x = o.k) l";
-            assertException(outerColCountSql, outerColCountSql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.k, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k k, count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT o.k, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tc1
+                            1\t1\t0
+                            2\t2\t0
+                            3\t99\t0
+                            """);
 
-            // Pass 1b null-rejected RIGHT JOIN (would be reduced to INNER if checked after Pass 1b)
-            String pass1bSql = "SELECT o.id, l.c1, l.c2 FROM o JOIN LATERAL ("
-                    + "SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k WHERE t.x IS NOT NULL "
-                    + "UNION ALL SELECT 7L, 7L FROM t WHERE t.x = o.k) l";
-            assertException(pass1bSql, pass1bSql.indexOf("RIGHT"), expectedErr);
+            // Pass 1b null-rejected RIGHT JOIN
+            assertQuery("""
+                    SELECT o.id, l.c1, l.c2
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1, count(t.x) c2 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k WHERE t.x IS NOT NULL
+                        UNION ALL
+                        SELECT 7L, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroTwoCols);
 
             // Subquery-wrapped RIGHT JOIN under scalar aggregate
-            String subRightSql = "SELECT o.id, l.c1 FROM o JOIN LATERAL ("
-                    + "SELECT count(*) c1 FROM (SELECT t.x FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k) s "
-                    + "UNION ALL SELECT 7L FROM t WHERE t.x = o.k) l";
-            assertException(subRightSql, subRightSql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM (SELECT t.x FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k) s
+                        UNION ALL
+                        SELECT 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
 
             // Wrapped set-op inside outer SELECT
-            String wrappedSetOpSql = "SELECT o.id, l.c1 FROM o JOIN LATERAL ("
-                    + "SELECT * FROM (SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
-                    + "UNION ALL SELECT 7L FROM t WHERE t.x = o.k)) l";
-            assertException(wrappedSetOpSql, wrappedSetOpSql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT * FROM (
+                            SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                            UNION ALL
+                            SELECT 7L FROM t WHERE t.x = o.k
+                        )
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
 
-            // Branch 2 rejecting zero count (unionBranchesRejectZeroRow == true) still drops branch 1 zero rows
-            String zeroRejectedBranch2Sql = "SELECT o.id, l.c1 FROM o JOIN LATERAL ("
-                    + "SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
-                    + "UNION ALL SELECT c1 FROM (SELECT count(*) c1 FROM t WHERE t.x = o.k) WHERE c1 > 0) l";
-            assertException(zeroRejectedBranch2Sql, zeroRejectedBranch2Sql.indexOf("RIGHT"), expectedErr);
+            // Branch 2 rejecting zero count via WHERE c1 > 0 leaves branch 1 zero-count rows intact
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                        UNION ALL
+                        SELECT c1 FROM (SELECT count(*) c1 FROM t WHERE t.x = o.k) WHERE c1 > 0
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
 
-            // Correlated projection over uncorrelated RIGHT JOIN (TERMINATE_AT_NESTED -> outerRefInsertPos)
-            String corrProjSql = "SELECT o.id, l.k, l.c1 FROM o JOIN LATERAL ("
-                    + "SELECT o.k k, count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k "
-                    + "UNION ALL SELECT o.k, 7L FROM t WHERE t.x = o.k) l";
-            assertException(corrProjSql, corrProjSql.indexOf("RIGHT"), expectedErr);
+            // Correlated projection over uncorrelated RIGHT JOIN
+            assertQuery("""
+                    SELECT o.id, l.k, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT o.k k, count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k
+                        UNION ALL
+                        SELECT o.k, 7L FROM t WHERE t.x = o.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tc1
+                            1\t1\t0
+                            2\t2\t0
+                            3\t99\t0
+                            """);
 
-            // Uncorrelated RIGHT JOIN directly in branch 2 (compensateSetOp -> TERMINATE_SKIP -> outerRefInsertPos)
-            String uncorrRightBranch2Sql = "SELECT o.id, l.c1 FROM o JOIN LATERAL ("
-                    + "SELECT count(*) c1 FROM t WHERE t.x = o.k "
-                    + "UNION ALL SELECT r.k::LONG FROM t RIGHT JOIN e r ON t.x = r.k) l";
-            assertException(uncorrRightBranch2Sql, uncorrRightBranch2Sql.indexOf("RIGHT"), expectedErr);
+            // Uncorrelated RIGHT JOIN directly in branch 2
+            assertQuery("""
+                    SELECT o.id, l.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT count(*) c1 FROM t WHERE t.x = o.k
+                        UNION ALL
+                        SELECT r.k::LONG FROM t RIGHT JOIN e r ON t.x = r.k
+                    ) l
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
 
             // Correlated scalar-aggregate FROM subquery joined to another table inside a set-op branch
+            // cannot be self-compensated at the branch level, so the rewriter rejects it explicitly
             String fromAggJoinSql = "SELECT o.id, l.c1 FROM o JOIN LATERAL ("
                     + "SELECT s.c1 FROM (SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k) s CROSS JOIN e2 "
                     + "UNION ALL SELECT 7L FROM t WHERE t.x = o.k) l";
-            assertException(fromAggJoinSql, fromAggJoinSql.indexOf("RIGHT"), expectedErr);
+            assertException(
+                    fromAggJoinSql,
+                    fromAggJoinSql.indexOf("count"),
+                    "uncompensatable scalar aggregate in a set operation is not supported in a correlated LATERAL sub-query"
+            );
 
             // Nested LATERAL whose set-op references the outer depth (depth 1), both pure-outer and mixed-depth
             execute("CREATE TABLE o2 (k INT)");
-            String nestedOuterOnlySql = "SELECT o.id, l1.c1 FROM o JOIN LATERAL ("
-                    + "SELECT l2.c1 FROM o2 JOIN LATERAL ("
-                    + "SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
-                    + "UNION ALL SELECT 7L FROM t WHERE t.x = o.k) l2) l1";
-            assertException(nestedOuterOnlySql, nestedOuterOnlySql.indexOf("RIGHT"), expectedErr);
+            assertQuery("""
+                    SELECT o.id, l1.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT l2.c1 FROM o2 JOIN LATERAL (
+                            SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                            UNION ALL
+                            SELECT 7L FROM t WHERE t.x = o.k
+                        ) l2
+                    ) l1
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("id\tc1\n");
 
-            String nestedMixedDepthSql = "SELECT o.id, l1.c1 FROM o JOIN LATERAL ("
-                    + "SELECT l2.c1 FROM o2 JOIN LATERAL ("
-                    + "SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k "
-                    + "UNION ALL SELECT 7L FROM t WHERE t.x = o2.k) l2) l1";
-            assertException(nestedMixedDepthSql, nestedMixedDepthSql.indexOf("RIGHT"), expectedErr);
+            execute("INSERT INTO o2 VALUES (1)");
+            assertQuery("""
+                    SELECT o.id, l1.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT l2.c1 FROM o2 JOIN LATERAL (
+                            SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                            UNION ALL
+                            SELECT 7L FROM t WHERE t.x = o.k
+                        ) l2
+                    ) l1
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
+
+            assertQuery("""
+                    SELECT o.id, l1.c1
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT l2.c1 FROM o2 JOIN LATERAL (
+                            SELECT count(*) c1 FROM t RIGHT JOIN e r ON t.x = r.k AND r.k = o.k
+                            UNION ALL
+                            SELECT 7L FROM t WHERE t.x = o2.k
+                        ) l2
+                    ) l1
+                    ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroOneCol);
         });
     }
 
@@ -12896,7 +13106,7 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLeftLateralUnionCountBodyNotCompensated() throws Exception {
+    public void testLeftLateralUnionCountBodyCompensated() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE orders (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE trades (order_id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -12913,8 +13123,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (2, '2024-01-01T01:10:00.000000Z')
                     """);
 
-            // a correlated empty UNION-ALL branch defeats the zero-rejection proof, so the
-            // count body is not admitted for compensation and the unmatched row keeps NULL
+            // Per-branch compensation emits the zero-count row for unmatched outer row 3
             assertQuery("""
                     SELECT o.id, sub.c
                     FROM orders o
@@ -12930,7 +13139,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             id\tc
                             1\t2
                             2\t1
-                            3\tnull
+                            3\t0
                             """);
         });
     }
