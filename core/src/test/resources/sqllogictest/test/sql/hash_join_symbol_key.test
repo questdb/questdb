@@ -9,7 +9,11 @@
 # dictionary, and two of its three rows. A probe of events reads fewer rows than one per 256 texts,
 # the bound of the fused GROUP BY and below the parallel hash join's, so each worker translates the
 # SYMBOL key through a cache of its own rather than through one that the dictionary sizes. Filters on
-# dims keep some of its rows, whose texts alone the parallel hash join looks up. The padding of the dictionary is QuestDB-specific. The queries above the
+# dims keep some of its rows, whose texts alone the parallel hash join looks up. The reps table's
+# SYMBOL column holds 1,003 texts too, the 1,000 of a dropped day and 'aa', 'bb' and 'cc', but its 400
+# rows repeat four values, NULL among them; many, whose 1,000 rows outnumber them, joins it, so the
+# parallel hash join sizes reps' hash table for 400 values, and looks up the texts of the four that
+# its rows hold. The padding of the dictionaries is QuestDB-specific. The queries above the
 # "QuestDB-specific" line follow DuckDB and PostgreSQL semantics, which join equal texts, and return
 # their expected rows; the SYMBOL columns are VARCHAR columns there. Below that line, QuestDB
 # deliberately differs:
@@ -38,6 +42,25 @@ CREATE TABLE dims (sym SYMBOL, w INT)
 
 statement ok
 INSERT INTO dims VALUES ('c', 30), ('b', 20), (NULL, 40)
+
+statement ok
+CREATE TABLE reps (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+
+# QuestDB-specific: 1,000 texts of a day that the table then drops, which leaves them in its dictionary.
+statement ok
+INSERT INTO reps SELECT 'pad' || x, x::INT, '2023-12-31'::TIMESTAMP + x FROM long_sequence(1000)
+
+statement ok
+ALTER TABLE reps DROP PARTITION LIST '2023-12-31'
+
+# QuestDB-specific: rows v = 1 to 400 hold 'aa' where v % 100 = 1, 'bb' where it is 2, NULL where it is 3,
+# and 'cc' elsewhere.
+statement ok
+INSERT INTO reps SELECT CASE WHEN x % 100 = 1 THEN 'aa' WHEN x % 100 = 2 THEN 'bb' WHEN x % 100 = 3 THEN NULL ELSE 'cc' END, x::INT, '2024-01-01'::TIMESTAMP + x FROM long_sequence(400)
+
+# QuestDB-specific: rows v = 1 to 1,000 hold 'aa', 'bb' and NULL in their first three rows, and 'm' || v elsewhere.
+statement ok
+CREATE TABLE many AS (SELECT (CASE WHEN x = 1 THEN 'aa' WHEN x = 2 THEN 'bb' WHEN x = 3 THEN NULL ELSE 'm' || x END)::SYMBOL sym, x::INT v FROM long_sequence(1000))
 
 # The dropped day's rows are gone, and its texts match nothing.
 query I nosort
@@ -101,6 +124,51 @@ SELECT e.v, e.sym, d.w FROM events e LEFT JOIN (SELECT * FROM dims WHERE w < 0) 
 1 a NULL
 2 b NULL
 
+# INNER over reps: many's 'aa' and 'bb' rows meet four rows each.
+query ITI nosort
+SELECT m.v, m.sym, r.v FROM many m JOIN reps r ON m.sym = r.sym WHERE m.sym IS NOT NULL ORDER BY m.v, r.v
+----
+1 aa 1
+1 aa 101
+1 aa 201
+1 aa 301
+2 bb 2
+2 bb 102
+2 bb 202
+2 bb 302
+
+# LEFT: many's texts that reps lacks find no row.
+query ITI nosort
+SELECT m.v, m.sym, r.v FROM many m LEFT JOIN reps r ON m.sym = r.sym WHERE m.sym IS NOT NULL AND m.v <= 5 ORDER BY m.v, r.v
+----
+1 aa 1
+1 aa 101
+1 aa 201
+1 aa 301
+2 bb 2
+2 bb 102
+2 bb 202
+2 bb 302
+4 m4 NULL
+5 m5 NULL
+
+# The 999 rows of many with a text: 2 * 4 matches, and 997 rows without one.
+query I nosort
+SELECT count(*) FROM many m JOIN reps r ON m.sym = r.sym WHERE m.sym IS NOT NULL
+----
+8
+
+query I nosort
+SELECT count(*) FROM many m LEFT JOIN reps r ON m.sym = r.sym WHERE m.sym IS NOT NULL
+----
+1005
+
+query TI nosort
+SELECT r.sym, count(*) FROM many m JOIN reps r ON m.sym = r.sym WHERE m.sym IS NOT NULL GROUP BY r.sym ORDER BY r.sym
+----
+aa 4
+bb 4
+
 # QuestDB-specific
 # ---------------------------------------------------------------------------------------------
 
@@ -143,3 +211,25 @@ SELECT e.v, e.sym, d.w FROM events e LEFT JOIN (SELECT * FROM dims WHERE w > 35)
 1 a NULL
 2 b NULL
 3 NULL 40
+
+# many's NULL row meets reps' four NULL rows.
+query ITI nosort
+SELECT m.v, m.sym, r.v FROM many m JOIN reps r ON m.sym = r.sym ORDER BY m.v, r.v
+----
+1 aa 1
+1 aa 101
+1 aa 201
+1 aa 301
+2 bb 2
+2 bb 102
+2 bb 202
+2 bb 302
+3 NULL 3
+3 NULL 103
+3 NULL 203
+3 NULL 303
+
+query I nosort
+SELECT count(*) FROM many m LEFT JOIN reps r ON m.sym = r.sym
+----
+1009

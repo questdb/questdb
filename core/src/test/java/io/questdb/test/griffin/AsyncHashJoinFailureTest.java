@@ -86,6 +86,7 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
 public class AsyncHashJoinFailureTest extends AbstractCairoTest {
     private static final String STAGE = HashJoinBuildStage.class.getName();
     private static final String ATOM = AsyncHashJoinAtom.class.getName();
+    private static final String KEY_TABLE = "io.questdb.griffin.engine.join.IntHashJoinKeyTable";
     // A single stage, a stack, a stack whose first join runs an ON residual on the workers, and a
     // stack whose first join swaps its inputs: build_tab, the smaller one, is its left input, so the
     // execution hashes it and streams probe_tab, and the later stage's key reads build_tab's column
@@ -689,6 +690,40 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMemoryLimitSweepOverAPresizedBuildOfFewKeys() throws Exception {
+        // The LEFT join of f's March rows with b, whose 299,999 rows hold 11 keys, see
+        // AsyncHashJoinSymbolKeyTranslationTest#createFewKeyTable(). On the owner, the build presizes its one
+        // table for the rows, 2^20 slots, 8 MiB, while it holds the 512 bytes of its 64 initial slots, frees
+        // them, then allocates the list of 65,536 keys, 256 KiB: limits 128 KiB apart, from 1 MiB until the
+        // join fits, fail the presize at the table's growth and at the list. In rounds of 16 partitions, each
+        // partition's table and list are allocated on the slot that builds it, and limits 256 KiB apart fail
+        // the rounds. Each failure ends the execution with "query memory limit exceeded" and releases
+        // everything it held, and the join then reads the ordinary plan's rows.
+        assertMemoryLeak(() -> {
+            AsyncHashJoinSymbolKeyTranslationTest.createTables(engine, sqlExecutionContext);
+            AsyncHashJoinSymbolKeyTranslationTest.createFewKeyTable(engine, sqlExecutionContext);
+            final String sql = "SELECT f.ts, f.sym, b.v FROM f LEFT JOIN b ON f.sym = b.sym WHERE f.ts IN '2024-03-01'";
+            final String expected = ordinary(sql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final int[] breaches = sweepMemoryLimitOverAFewKeyBuild(factory, join, expected, 128 * 1024, false);
+                Assert.assertTrue("table growth breaches " + breaches[0], breaches[0] > 0);
+                Assert.assertTrue("key list breaches " + breaches[1], breaches[1] > 0);
+                Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+            }
+            // The stage reads the rows from which it builds in rounds as the query compiles.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 0);
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                sweepMemoryLimitOverAFewKeyBuild(factory, join, expected, 256 * 1024, true);
+                Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+            }
+        });
+    }
+
+    @Test
     public void testMemoryLimitInParquetOutputReader() throws Exception {
         // Row groups of 20 rows, whose VARCHAR payload, of 250 characters a row, the consumer's output
         // reader decodes, with the whole Parquet decode budget, as it returns the rows; the payload
@@ -1086,6 +1121,53 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
             // The table still works on its own: createSparseLimitTable() added 1,000 rows to the 2,000.
             assertQuery("SELECT count() FROM d").noLeakCheck().noRandomAccess().expectSize().returns(isSparseProbe ? "count\n3000\n" : "count\n2000\n");
         });
+    }
+
+    // Sweeps the per-query memory limit over the join of b's build of few keys, from 1 MiB in steps of the
+    // given bytes, until the join fits: each failure is a breach of the limit that released everything the
+    // execution held, and the fitting execution built on the owner or in rounds, listed b's 11 keys, and
+    // reads the ordinary plan's rows. Returns the breaches that the owner's stack attributes to the growth of
+    // a key table and to the allocation of its list of keys; a round's breach, which the owner raises anew,
+    // to neither.
+    private int[] sweepMemoryLimitOverAFewKeyBuild(
+            RecordCursorFactory factory,
+            AsyncHashJoinRecordCursorFactory join,
+            String expected,
+            long step,
+            boolean isInRounds
+    ) throws SqlException {
+        final HashJoinBuildStage stage = join.getAtom().getStage(0);
+        final int[] breaches = new int[2];
+        for (long limit = 1 << 20; ; limit += step) {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+            // Stays null when the breach fails the cursor's opening.
+            MemoryTracker tracker = null;
+            try {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    tracker = sqlExecutionContext.getMemoryTracker();
+                    Assert.assertNotNull(tracker);
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                    }
+                    Assert.assertEquals(isInRounds, stage.isBuiltInRounds());
+                    Assert.assertEquals(11, stage.getListedKeyCount());
+                }
+                Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+                return breaches;
+            } catch (CairoException e) {
+                Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
+                TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                if (isThrownIn(e, KEY_TABLE, "reserve")) {
+                    breaches[isThrownIn(e, KEY_TABLE, "grow") ? 0 : 1]++;
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+            if (tracker != null) {
+                Assert.assertEquals("tracked at limit " + limit, 0, tracker.getUsed());
+            }
+            assertReleased(join);
+        }
     }
 
     private void assertTableFileFailure(String sql, TableFilesFacade ff, String table, boolean isMmap) throws Exception {

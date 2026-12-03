@@ -196,6 +196,12 @@ import java.util.concurrent.locks.LockSupport;
  *       of a day that the table dropped, whose 50,000 rows fill the map in the dictionary's order.
  *       {@code SYMBOL_10M_PREFIX_D1250K_WHERE_100} joins fsym's first {@code probeRows} rows with a
  *       dimension of 1,250,000 of its texts under a filter that keeps 100 of its rows.
+ *       {@code FEW_KEYS_PADDED_LIMIT_25} and {@code PAGE_FEW_KEYS_PADDED} join {@code fewkeys_probe},
+ *       5,000,000 rows over 1,050 texts, 50 of them one row in 100,000 each, with {@code fewkeys}, whose
+ *       5,000,000 rows repeat 100 texts under a dictionary that also holds the 5,000,000 texts of a day
+ *       that the table dropped, and read 25 rows, and a page: the join presizes the build's key tables
+ *       for its rows, which leaves the 100 keys in millions of slots, and from 25 probe rows on fills the
+ *       map of their texts.
  *       {@code PAGE_1K} and {@code PAGE_LARGE} read the first 1,001 rows of {@code SINGLE_1K} and
  *       {@code SINGLE_LARGE}, as an HTTP page of 1,000 rows without a row count does, and
  *       {@code FETCH_1K} and {@code FETCH_LARGE} read every row of them, as a JDBC client of fetch
@@ -292,6 +298,8 @@ public class ParallelHashJoinBenchmark {
     private static final long FAN_OUT_PROBE_ROWS = 3_000_000;
     // The rows that a JDBC client of fetch size 1,000 reads first, those of each Execute.
     private static final long FETCH_ROWS = 1_000;
+    // The FEW_KEYS_PADDED shapes' join of fewkeys_probe's rows with fewkeys' 100 texts.
+    private static final String FEW_KEYS_PADDED_JOIN = "SELECT p.ts, p.sym, b.v FROM fewkeys_probe p JOIN fewkeys b ON p.sym = b.sym";
     private static final String DATA_VERSION = "v5";
     private static final int LIMIT_PROBE_EXECUTIONS = 20;
     private static final String OPERATOR_NODE = "Hash Join workers:";
@@ -311,7 +319,7 @@ public class ParallelHashJoinBenchmark {
     private static final String SYMBOL_10M_JOIN = "SELECT f.ts, f.sym, d.v FROM fsym f JOIN d1k d ON f.sym = d.sym";
     // fsym's first timestamp, 2024-01-01T00:00:00Z.
     private static final long SYMBOL_10M_START_MICROS = 1_704_067_200_000_000L;
-    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn", "dneg10", "dup200s", "d10", "dsym2m", "fsym_shuffled", "d1250k", "d50k_dead"};
+    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn", "dneg10", "dup200s", "d10", "dsym2m", "fsym_shuffled", "d1250k", "d50k_dead", "fewkeys", "fewkeys_probe"};
 
     @Param({"HOUR"})
     public String factPartitionBy;
@@ -404,6 +412,7 @@ public class ParallelHashJoinBenchmark {
             "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_100", "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_SIXTEENTH",
             "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_HALF", "SYMBOL_10M_SHUFFLED_PREFIX_D50K_DEAD_10",
             "SYMBOL_10M_PREFIX_D1250K_WHERE_100",
+            "FEW_KEYS_PADDED_LIMIT_25", "PAGE_FEW_KEYS_PADDED",
             "SHORT_WINDOW_SYM", "SHORT_CROSS_SYM", "SHORT_SNOWFLAKE_SYM", "SHORT_WHERE_SYM",
             "SHORT_UNION_SYM", "SHORT_EXCEPT_SYM", "SHORT_INTERSECT_SYM", "SHORT_ASOF_SLAVE_SYM",
             "SHORT_WINDOW_VARCHAR", "SHORT_CROSS_VARCHAR", "SHORT_SNOWFLAKE_VARCHAR", "SHORT_WHERE_VARCHAR",
@@ -612,7 +621,8 @@ public class ParallelHashJoinBenchmark {
     // and dn, its thousand VARCHAR texts, which the SHORT_* and FULL_* shapes join; dneg10 and
     // dup200s, which the FANOUT_MISESTIMATE_LEFT* and FANOUT_200_SMALL_* shapes join; d10, dsym2m,
     // fsym_shuffled, d1250k and d50k_dead, which the SYMBOL_10M_PREFIX_D10, SYMBOL_10M_SHUFFLED_PREFIX_*
-    // and SYMBOL_10M_PREFIX_D1250K_* shapes join.
+    // and SYMBOL_10M_PREFIX_D1250K_* shapes join; fewkeys and fewkeys_probe, which the FEW_KEYS_PADDED
+    // shapes join.
     // createTables() creates them with a new data set, and in a data directory of an earlier revision
     // of the benchmark, which lacks them, so that the large tables need not regenerate.
     private void createLateTables() throws SqlException {
@@ -661,6 +671,21 @@ public class ParallelHashJoinBenchmark {
             engine.execute("INSERT INTO d50k_dead (sym, ts) SELECT 'dead' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(10)", ctx);
             engine.execute("INSERT INTO d50k_dead SELECT 'k' || x, x, timestamp_sequence('2024-01-01', 1) FROM long_sequence(50_000)", ctx);
             engine.execute("ALTER TABLE d50k_dead DROP PARTITION LIST '2023-12-01'", ctx);
+        }
+        if (engine.getTableTokenIfExists("fewkeys") == null) {
+            // 5,000,000 texts of a day that the table then drops, then 5,000,000 rows, one every 100 ms,
+            // over the 100 texts k1 to k100.
+            engine.execute("CREATE TABLE fewkeys (sym SYMBOL CAPACITY 8388608 NOCACHE, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
+            engine.execute("INSERT INTO fewkeys (sym, ts) SELECT 'pad' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(5_000_000)", ctx);
+            engine.execute("INSERT INTO fewkeys SELECT 'k' || (x % 100 + 1), x, '2024-01-01'::TIMESTAMP + x * 100_000 FROM long_sequence(5_000_000)", ctx);
+            engine.execute("ALTER TABLE fewkeys DROP PARTITION LIST '2023-12-01'", ctx);
+        }
+        if (engine.getTableTokenIfExists("fewkeys_probe") == null) {
+            // 5,000,000 rows, one a second, over the 1,000 texts x0 to x999 that fewkeys lacks, but for one
+            // row per 100,000, the 1,001st, which holds one of its texts.
+            engine.execute("CREATE TABLE fewkeys_probe (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
+            engine.execute("INSERT INTO fewkeys_probe SELECT CASE WHEN x % 100_000 = 1_001 THEN 'k' || ((x / 100_000) % 100 + 1) ELSE 'x' || (x % 1_000) END, "
+                    + "'2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000 FROM long_sequence(5_000_000)", ctx);
         }
     }
 
@@ -1136,6 +1161,7 @@ public class ParallelHashJoinBenchmark {
             case "PAGE_1K", "FETCH_1K" -> "SELECT f.id, f.v, d1.w FROM fact f JOIN d1 ON f.k1 = d1.k";
             case "PAGE_LARGE", "FETCH_LARGE" -> "SELECT f.id, f.v, d3.w FROM fact f JOIN d3 ON f.k3 = d3.k";
             case "PAGE_SYMBOL_10M", "FETCH_SYMBOL_10M" -> SYMBOL_10M_JOIN;
+            case "PAGE_FEW_KEYS_PADDED" -> FEW_KEYS_PADDED_JOIN;
             // A quarter of the fact rows meet a hot key with eight matches.
             case "FANOUT_DEFERRED" -> "SELECT f.id, f.v, x.w FROM fact f JOIN dup x ON f.k1 = x.k";
             case "FANOUT_RESIDUAL" ->
@@ -1281,6 +1307,7 @@ public class ParallelHashJoinBenchmark {
             // fsym's first probeRows rows joined with d1250k's first 100 rows.
             case "SYMBOL_10M_PREFIX_D1250K_WHERE_100" -> "SELECT f.ts, f.sym, d.v FROM fsym f JOIN d1250k d ON f.sym = d.sym WHERE f.ts < "
                     + symbol10mPrefixBound(probeRows) + " AND d.v <= 100";
+            case "FEW_KEYS_PADDED_LIMIT_25" -> FEW_KEYS_PADDED_JOIN + " LIMIT 25";
             default -> throw new IllegalArgumentException("unknown shape: " + shape);
         };
     }

@@ -442,7 +442,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
                 }
             }
         } else {
-            intBuild = new IntHashJoinBuild(hasPayload, 64, 64, true);
+            // Only a parallel hash join's lone SYMBOL key walks its build's keys, to fill the build map, so
+            // only its presized tables list their keys; see IntHashJoinBuild.
+            intBuild = new IntHashJoinBuild(hasPayload, 64, 64, true, isSymbolKey && isKeyCapacityPresizedPerExecution);
             if (isSymbolKey) {
                 symbolKeyBuildKeyCursors.add(intBuild.newKeyCursor());
             }
@@ -736,6 +738,15 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     @TestOnly
     public int getKeyTableGrowCount() {
         return isKeyStaged ? 0 : intBuild.getKeyTableGrowCount();
+    }
+
+    /**
+     * Keys of the open cursor's INT key tables whose list of keys holds them all, see
+     * {@link IntHashJoinBuild#getListedKeyCount()}. Zero for a staged key, whose map lists none.
+     */
+    @TestOnly
+    public long getListedKeyCount() {
+        return isKeyStaged ? 0 : intBuild.getListedKeyCount();
     }
 
     /**

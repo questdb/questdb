@@ -72,7 +72,10 @@ import static io.questdb.griffin.engine.join.IntHashJoinKeyTable.SLOT_SIZE;
  * caller bounds the distinct keys up front; a key count hint buys the whole table before
  * the first row. Only the caller can bound them: a row count bounds them too, but a table
  * sized by the rows of a key that repeats holds mostly empty slots, costs memory and scatters
- * every lookup over them.
+ * every lookup over them. A build with key lists also lists the keys of each table that a hint
+ * grows before its first row, up to one per 16 slots, at 1/32 of the table's bytes, so that a walk
+ * of the keys, see {@link #newKeyCursor()}, reads the keys of a table that the hint left mostly
+ * empty rather than its slots.
  * <p>
  * A parallel build splits the rows by the top bits of their key's hash into up to
  * {@link #MAX_PARTITIONS} partitions, each with a key table of its own, so that each worker
@@ -118,6 +121,8 @@ public final class IntHashJoinBuild implements Closeable {
     // A partition task checks the breaker once per this many rows; a power of two.
     private static final int ROWS_PER_CHECK = 64 * 1024;
     private final HashJoinBuffer directory = new HashJoinBuffer(MAX_BUFFER_SIZE);
+    // True when a presized table lists its keys, for a key cursor that walks them.
+    private final boolean hasKeyLists;
     private final HashJoinRowHeap heap;
     private final int initialSlots;
     // The serial build's table, and a parallel build's first partition.
@@ -142,14 +147,27 @@ public final class IntHashJoinBuild implements Closeable {
     }
 
     /**
+     * A build whose presized tables list no keys.
+     */
+    @TestOnly
+    public IntHashJoinBuild(boolean hasPayload, int initialSlots, long initialRowCapacity, boolean isReusable) {
+        this(hasPayload, initialSlots, initialRowCapacity, isReusable, false);
+    }
+
+    /**
      * Reusable mode is for a factory that drains all consumers before reopening.
      * Its snapshot is a flyweight; retained probes must explicitly reopen for each
      * execution. The ordinary constructor keeps execution-specific snapshots.
+     *
+     * @param hasKeyLists true when each table that a key count hint grows before its first key lists
+     *                    its keys, so that {@link #newKeyCursor()} reads the list of a table that holds
+     *                    few keys in many slots rather than its slots; see the class docs
      */
-    public IntHashJoinBuild(boolean hasPayload, int initialSlots, long initialRowCapacity, boolean isReusable) {
+    public IntHashJoinBuild(boolean hasPayload, int initialSlots, long initialRowCapacity, boolean isReusable, boolean hasKeyLists) {
         if (initialSlots < 2 || initialSlots > IntHashJoinKeyTable.MAX_SLOTS || Integer.bitCount(initialSlots) != 1) {
             throw new IllegalArgumentException("invalid hash join build capacity");
         }
+        this.hasKeyLists = hasKeyLists;
         this.initialSlots = initialSlots;
         heap = new HashJoinRowHeap(hasPayload, initialRowCapacity);
         reusableFrozen = isReusable ? new Frozen() : null;
@@ -296,7 +314,7 @@ public final class IntHashJoinBuild implements Closeable {
         table.open(memoryTracker, circuitBreaker, initialSlots);
         final long keyCountHint = partitions.getPartitionKeyHint(partition);
         if (keyCountHint > 0) {
-            table.reserve(keyCountHint);
+            table.reserve(keyCountHint, hasKeyLists);
         }
         final long bucketLo = partitions.getPartitionBucketLo(partition);
         final long bucketHi = partitions.getPartitionBucketLo(partition + 1);
@@ -329,7 +347,7 @@ public final class IntHashJoinBuild implements Closeable {
                     Unsafe.putInt(slot, key);
                     Unsafe.putInt(slot + 4, CompressedOffsets.compressBiased8(offset));
                     if (previous == 0) {
-                        table.keyCount++;
+                        table.addKey(key);
                     }
                 }
                 continue;
@@ -348,7 +366,7 @@ public final class IntHashJoinBuild implements Closeable {
                 Unsafe.putInt(slot, key);
                 Unsafe.putInt(slot + 4, CompressedOffsets.compressBiased8(offset));
                 if (previous == 0) {
-                    table.keyCount++;
+                    table.addKey(key);
                 }
             }
         }
@@ -536,6 +554,22 @@ public final class IntHashJoinBuild implements Closeable {
         return growCount;
     }
 
+    /**
+     * Keys of the open build's tables whose list holds every key of the table, which a walk of the
+     * build's keys reads from the list rather than from the slots; see {@link #newKeyCursor()}.
+     */
+    @TestOnly
+    public long getListedKeyCount() {
+        long listedKeyCount = 0;
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            final IntHashJoinKeyTable table = tables.getQuick(i);
+            if (table.isEveryKeyListed()) {
+                listedKeyCount += table.keyCount;
+            }
+        }
+        return listedKeyCount;
+    }
+
     public long getSizeInBytes() {
         long size = heap.getSizeInBytes() + partitions.getSizeInBytes() + directory.capacity;
         for (int i = 0, n = tables.size(); i < n; i++) {
@@ -555,9 +589,10 @@ public final class IntHashJoinBuild implements Closeable {
 
     /**
      * A cursor over the distinct keys of the frozen build, each once, for a SYMBOL key's translation;
-     * see {@link SymbolKeyTranslator.BuildKeyCursor}. It reads the frozen build of whichever execution
-     * is open when it rewinds, so the caller keeps one for the build's life. It allocates no native
-     * memory.
+     * see {@link SymbolKeyTranslator.BuildKeyCursor}. It reads each table's list of keys when the list
+     * holds them all, in the order the keys took their slots, and the table's slots otherwise. It reads
+     * the frozen build of whichever execution is open when it rewinds, so the caller keeps one for the
+     * build's life. It allocates no native memory.
      */
     public SymbolKeyTranslator.BuildKeyCursor newKeyCursor() {
         return new KeyCursor();
@@ -666,7 +701,7 @@ public final class IntHashJoinBuild implements Closeable {
                 heap.reserve(rowCountHint);
             }
             if (keyCountHint > 0) {
-                keys.reserve(keyCountHint);
+                keys.reserve(keyCountHint, hasKeyLists);
             }
         } catch (Throwable th) {
             close();
@@ -697,7 +732,7 @@ public final class IntHashJoinBuild implements Closeable {
         Unsafe.putInt(slot, key);
         Unsafe.putInt(slot + 4, CompressedOffsets.compressBiased8(offset));
         if (previous == 0) {
-            keys.keyCount++;
+            keys.addKey(key);
         }
     }
 
@@ -981,14 +1016,20 @@ public final class IntHashJoinBuild implements Closeable {
         }
     }
 
-    // Walks the used slots of each partition's key table, a parallel build's, or the serial build's
-    // one table: a slot holds its key once, and its chain head, which counting the key rows leaves in
-    // place, is non-zero. A table presized by the build's rows may hold few keys in many slots, so
-    // the walk checks the breaker once per MiB of slots, as a rehash does.
+    // Walks the keys of each partition's key table, a parallel build's, or the serial build's one
+    // table: the table's list, when it holds every key of the table, see IntHashJoinKeyTable, and its
+    // used slots otherwise. A slot holds its key once, and its chain head, which counting the key rows
+    // leaves in place, is non-zero. A build with key lists walks the slots of a table that outgrew its
+    // list, more than one key per 16 slots, or that no presize grew before its first key, which only
+    // its keys grew, but a build without them may walk few keys in the many slots of a presized
+    // table, so either walk checks the breaker once per MiB it reads, as a rehash does.
     private final class KeyCursor implements SymbolKeyTranslator.BuildKeyCursor {
         private SqlExecutionCircuitBreaker circuitBreaker;
         private int key;
+        private long keyListAddress;
+        private int listedKeyCount;
         private int partition;
+        private int position;
         private int slot;
         private int slotCount;
         private long slotsAddress;
@@ -1002,6 +1043,13 @@ public final class IntHashJoinBuild implements Closeable {
         @Override
         public boolean hasNext() {
             while (true) {
+                if (position < listedKeyCount) {
+                    if ((position & (IntHashJoinKeyTable.LISTED_KEYS_PER_CHECK - 1)) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    key = Unsafe.getInt(keyListAddress + (long) position++ * Integer.BYTES);
+                    return true;
+                }
                 while (slot < slotCount) {
                     if ((slot & (IntHashJoinKeyTable.KEY_SLOTS_PER_CHECK - 1)) == 0) {
                         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
@@ -1016,9 +1064,16 @@ public final class IntHashJoinBuild implements Closeable {
                     return false;
                 }
                 final IntHashJoinKeyTable table = tables.getQuick(++partition);
-                slotsAddress = table.slots.address;
-                slotCount = table.slotCount;
-                slot = 0;
+                position = slot = 0;
+                if (table.isEveryKeyListed()) {
+                    keyListAddress = table.keyList.address;
+                    listedKeyCount = table.keyCount;
+                    slotCount = 0;
+                } else {
+                    listedKeyCount = 0;
+                    slotsAddress = table.slots.address;
+                    slotCount = table.slotCount;
+                }
             }
         }
 
@@ -1032,8 +1087,8 @@ public final class IntHashJoinBuild implements Closeable {
             assert frozen != null;
             this.circuitBreaker = circuitBreaker;
             partition = -1;
-            slot = 0;
-            slotCount = 0;
+            position = slot = 0;
+            listedKeyCount = slotCount = 0;
         }
     }
 

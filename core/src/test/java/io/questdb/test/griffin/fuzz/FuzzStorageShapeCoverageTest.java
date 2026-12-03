@@ -46,7 +46,8 @@ import org.junit.Test;
  * partitions and in Parquet partitions, tables that dropped a column, and tables whose sym dictionary
  * holds far more texts than their rows, whose SYMBOL key a join that probes them translates through the
  * map of the texts that a build's rows hold, few next to a padded build's dictionary too, filtered or not,
- * and through the workers' own caches against a build of many texts, and the fused GROUP BY over such a
+ * which a padded build that its rows presize reads from the list of its key table's keys rather than from
+ * the table's slots, and through the workers' own caches against a build of many texts, and the fused GROUP BY over such a
  * join through the workers' own caches. Every such table holds the rows of its
  * shadow, a plain partitioned WAL table with every column from its first row, and the parallel hash join
  * over them, as probe and as build, with the build's payload read at its rows and from a copy, returns
@@ -69,13 +70,14 @@ public class FuzzStorageShapeCoverageTest extends AbstractCairoTest {
             int nativeVarSizeColumnTopPayloads = 0;
             int paddedSymbolKeyProbes = 0;
             int paddedSymbolKeyProbesOfPaddedBuilds = 0;
+            int paddedBuildsListingEveryKey = 0;
             // A build of 20,000 texts, more than an eighth of a padded probe's 60,000 and more, whose join
             // translates through the workers' own caches.
             execute("CREATE TABLE wide AS (SELECT ('w' || x)::SYMBOL sym FROM long_sequence(20_000))");
             int seed = 0;
             while (seed < MAX_SEEDS && (columnTopKeys == 0 || parquetColumnTopPayloads == 0 || nonPartitionedBuilds == 0
                     || nonWalProbes == 0 || droppedColumns == 0 || nativeVarSizeColumnTopPayloads == 0 || paddedSymbolKeyProbes == 0
-                    || paddedSymbolKeyProbesOfPaddedBuilds == 0)) {
+                    || paddedSymbolKeyProbesOfPaddedBuilds == 0 || paddedBuildsListingEveryKey == 0)) {
                 seed++;
                 final Rnd rnd = new Rnd(0x5707, seed);
                 final FuzzConfig config = new FuzzConfig(rnd);
@@ -123,7 +125,9 @@ public class FuzzStorageShapeCoverageTest extends AbstractCairoTest {
                         }
                         if (probe.getStorage().isJoinKeyDictionaryPadded()) {
                             final boolean isBuildPadded = build.getStorage().isJoinKeyDictionaryPadded();
-                            assertPaddedProbe(probe, build.getName());
+                            if (assertPaddedProbe(probe, build.getName()) && isBuildPadded) {
+                                paddedBuildsListingEveryKey++;
+                            }
                             // A filter on the build's INT key, which no index serves, keeps few of its rows.
                             assertPaddedProbe(probe, "(SELECT * FROM " + build.getName() + " WHERE k IN (1, 2))");
                             assertSlotCachedJoin(probe);
@@ -140,7 +144,8 @@ public class FuzzStorageShapeCoverageTest extends AbstractCairoTest {
             final String counts = "seeds " + seed + ", column top keys " + columnTopKeys + ", Parquet column top payloads " + parquetColumnTopPayloads
                     + ", non-partitioned builds " + nonPartitionedBuilds + ", non-WAL probes " + nonWalProbes + ", dropped columns " + droppedColumns
                     + ", native var-size column top payloads " + nativeVarSizeColumnTopPayloads + ", padded SYMBOL key probes " + paddedSymbolKeyProbes
-                    + ", padded SYMBOL key probes of padded builds " + paddedSymbolKeyProbesOfPaddedBuilds;
+                    + ", padded SYMBOL key probes of padded builds " + paddedSymbolKeyProbesOfPaddedBuilds
+                    + ", padded builds listing every key " + paddedBuildsListingEveryKey;
             LOG.info().$("fuzz storage coverage: ").$(counts).$();
             Assert.assertTrue(counts, columnTopKeys > 0);
             Assert.assertTrue(counts, parquetColumnTopPayloads > 0);
@@ -150,6 +155,7 @@ public class FuzzStorageShapeCoverageTest extends AbstractCairoTest {
             Assert.assertTrue(counts, nativeVarSizeColumnTopPayloads > 0);
             Assert.assertTrue(counts, paddedSymbolKeyProbes > 0);
             Assert.assertTrue(counts, paddedSymbolKeyProbesOfPaddedBuilds > 0);
+            Assert.assertTrue(counts, paddedBuildsListingEveryKey > 0);
         });
     }
 
@@ -237,12 +243,16 @@ public class FuzzStorageShapeCoverageTest extends AbstractCairoTest {
     // The build's rows hold the fuzz tables' few texts, at most eight and NULL, far fewer than an eighth of
     // the probe's texts and than a quarter of the probe's rows, even when its own dictionary is padded:
     // the join fills the map of those texts, at most eight entries in its first 32 slots, which the slots
-    // share, however many texts the build's dictionary holds.
-    private static void assertPaddedProbe(FuzzTable probe, String build) throws Exception {
+    // share, however many texts the build's dictionary holds. A build on the owner keeps its keys in one
+    // table, whose list holds them all, or none: a padded build of no more rows than the probe's is
+    // presized by its rows, and its list holds a key per 16 slots, enough for nine keys from 65 rows. Returns
+    // true when the list holds every key of a build that holds one.
+    private static boolean assertPaddedProbe(FuzzTable probe, String build) throws Exception {
         final String sql = "SELECT * FROM " + probe.getName() + " p LEFT JOIN " + build + " b ON p.sym = b.sym";
         final String expected = ParallelHashJoinTestUtils.ordinary(sql, sqlExecutionContext);
         final boolean isEnabledBefore = sqlExecutionContext.isParallelHashJoinEnabled();
         sqlExecutionContext.setParallelHashJoinEnabled(true);
+        final boolean isEveryKeyListed;
         try (RecordCursorFactory factory = select(sql)) {
             final AsyncHashJoinRecordCursorFactory join = ParallelHashJoinTestUtils.find(factory);
             Assert.assertNotNull(sql, join);
@@ -253,11 +263,18 @@ public class FuzzStorageShapeCoverageTest extends AbstractCairoTest {
                 final HashJoinBuildStage stage = join.getAtom().getStage(0);
                 Assert.assertTrue(sql, stage.isSymbolKeyBuildMapped(0));
                 Assert.assertEquals(sql, 8 * 32, stage.getSymbolKeyCacheSizeInBytes(0));
+                final long keyCount = stage.getFrozenBuild().getKeyCount();
+                final long listedKeyCount = stage.getListedKeyCount();
+                if (!stage.isBuiltInRounds()) {
+                    Assert.assertTrue(sql + ", listed keys " + listedKeyCount, listedKeyCount == 0 || listedKeyCount == keyCount);
+                }
+                isEveryKeyListed = keyCount > 0 && listedKeyCount == keyCount;
             }
             TestUtils.assertEquals(sql, expected, ParallelHashJoinTestUtils.result(factory, sqlExecutionContext));
         } finally {
             sqlExecutionContext.setParallelHashJoinEnabled(isEnabledBefore);
         }
+        return isEveryKeyListed;
     }
 
     // A LEFT join on sym that probes a table of a padded dictionary and builds wide's 20,000 texts, more

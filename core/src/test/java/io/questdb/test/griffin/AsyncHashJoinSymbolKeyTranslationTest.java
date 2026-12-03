@@ -41,6 +41,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.join.SymbolKeyTranslator;
+import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.mp.WorkerPoolMode;
@@ -1133,6 +1134,219 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPresizedBuildOfFewKeysWalksItsKeyList() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            createFewKeyTable(engine, sqlExecutionContext);
+            // b's 299,999 rows build on the owner, presized for min(299,999, 300,010 + 1) keys: one table of 2^20
+            // slots, 8 MiB, whose list holds 65,536 keys, beside the heap of 299,999 rows of a link and a row id.
+            // The list holds b's 11 keys, so the opening of the translation, from ceil(11 / 4) = 3 probe rows,
+            // reads them after one check, where a walk of the slots checks 8 times, and checks once more before
+            // the fill's first lookup. The build map holds k1's text, the one of b's texts that f.sym holds.
+            final String[] queries = {
+                    "SELECT f.ts, f.sym, b.v FROM f JOIN b ON f.sym = b.sym LIMIT 3",
+                    "SELECT f.ts, f.sym, b.v FROM f JOIN b ON f.sym = b.sym LIMIT 25",
+                    "SELECT f.ts, f.sym, b.v FROM f JOIN b ON f.sym = b.sym" + SELECTIVE,
+                    "SELECT f.ts, f.sym, b.v FROM f LEFT JOIN b ON f.sym = b.sym" + SELECTIVE,
+            };
+            final long serialBuildBytes = (1L << 20) * 8 + 299_999L * 16 + 65_536L * 4;
+            for (String sql : queries) {
+                assertFewKeyBuild(sql, false, 11, 1, 2, serialBuildBytes);
+            }
+            // A filter on b leaves its build on the owner without a presize: its table keeps its 64 slots, which
+            // hold the 10 keys that the filter keeps, NULL's and z1 to z9's, and lists none.
+            final String filtered = "SELECT f.ts, f.sym, b.v FROM f LEFT JOIN (SELECT * FROM b WHERE v % 2 = 0) b ON f.sym = b.sym" + SELECTIVE;
+            assertFewKeyBuild(filtered, false, 0, 1, 2, -1);
+            // In rounds of 16 partitions of 32,768 rows, each table presized by its rows, at most 37,500, and its
+            // list holds its keys, each of at least 33 rows: a check before each table's walk, the list's or the
+            // empty table's slots, 16, as for a walk of slots of a MiB at most, and one before the fill's lookups.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 0);
+            for (String sql : queries) {
+                assertFewKeyBuild(sql, true, 11, 16, 17, -1);
+            }
+            // The filter keeps the 149,999 rows of even v, those of NULL and z1 to z9, but none of k1's: 8
+            // partitions, presized by the rows they keep, which list the 10 keys.
+            assertFewKeyBuild(filtered, true, 10, 8, 9, -1);
+        });
+    }
+
+    @Test
+    public void testBuildsOfFewKeysThatListNothing() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            createFewKeyTable(engine, sqlExecutionContext);
+            // b2 holds 400,000 rows of k1 and z1 to z9, more than f's 300,947: its build is not presized, so no
+            // table of it lists its keys.
+            execute("CREATE TABLE b2 AS (SELECT (CASE WHEN x % 10_000 = 1 THEN 'k1' ELSE 'z' || (1 + x % 9) END)::SYMBOL sym, x v FROM long_sequence(400_000))");
+            assertTranslation("SELECT f.ts, f.sym, b2.v FROM f LEFT JOIN b2 ON f.sym = b2.sym" + SELECTIVE, join -> {
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                Assert.assertFalse(stage.isKeyCapacityPresized());
+                Assert.assertEquals(0, stage.getListedKeyCount());
+                assertBuildMap(stage, 0, 8L * 32);
+            });
+            // An INT key of b, which no translation reads: the build is presized for its 299,999 rows, 2^20 slots,
+            // and lists nothing. b.k holds 1 on k1's 40 rows, which meet f's 10 March rows of k 1, and 1,000 to
+            // 1,009 elsewhere, which f.k lacks.
+            Assert.assertEquals(400, rowCount(assertTranslation("SELECT f.ts, f.k, b.v FROM f JOIN b ON f.k = b.k" + SELECTIVE, join -> {
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                Assert.assertFalse(stage.isSymbolKey());
+                Assert.assertTrue(stage.isKeyCapacityPresized());
+                Assert.assertEquals(0, stage.getListedKeyCount());
+                Assert.assertEquals((1L << 20) * 8 + 299_999L * 16, stage.getFrozenBuild().getSizeInBytes());
+            })));
+            // A staged key of b's SYMBOL and INT columns, whose map lists nothing: f's March row of k1 and k 1
+            // meets k1's 40 rows, and f's other March row of k1, of k 55, and its NULL row meet none.
+            Assert.assertEquals(40, rowCount(assertTranslation("SELECT f.ts, f.sym, b.v FROM f JOIN b ON f.sym = b.sym AND f.k = b.k" + SELECTIVE, join -> {
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                Assert.assertTrue(stage.isKeyStaged());
+                Assert.assertEquals(0, stage.getListedKeyCount());
+            })));
+            // The fused GROUP BY presizes b's build for the same keys, and lists none of them. f's two March rows of
+            // k1 meet its 40 rows, whose v % 10 is 1, and f's March NULL row its 40 NULL rows, whose v % 10 is 2.
+            final String groupBy = "SELECT b.v % 10 g, count() c FROM f JOIN b ON f.sym = b.sym" + SELECTIVE + " ORDER BY g";
+            sqlExecutionContext.setParallelGroupByEnabled(true);
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
+            try (RecordCursorFactory factory = select(groupBy)) {
+                final AsyncHashJoinGroupByRecordCursorFactory fused = findFused(factory);
+                Assert.assertNotNull(groupBy, fused);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final StringSink rows = new StringSink();
+                    final Record record = cursor.getRecord();
+                    while (cursor.hasNext()) {
+                        rows.put(record.getLong(0)).put('\t').put(record.getLong(1)).put('\n');
+                    }
+                    TestUtils.assertEquals("1\t80\n2\t40\n", rows);
+                    final HashJoinBuildStage stage = fused.getAtom().getBuildingStage();
+                    Assert.assertTrue(stage.isSymbolKey());
+                    Assert.assertTrue(stage.isKeyCapacityPresized());
+                    Assert.assertEquals(0, stage.getListedKeyCount());
+                    Assert.assertEquals((1L << 20) * 8 + 299_999L * 16, stage.getFrozenBuild().getSizeInBytes());
+                }
+            } finally {
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
+                sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+            }
+        });
+    }
+
+    @Test
+    public void testWideningIntoAPresizedBuildOfFewKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            createFewKeyTable(engine, sqlExecutionContext);
+            // A client that reads one row first narrows the translation to that row, fewer than the ceil(11 / 4) = 3
+            // from which b's keys fill the build map, so the slots translate it through caches of their own. Reading
+            // on widens the translation to the March day's 1,000 rows, which fill the map from b's 11 keys, which the
+            // list of its presized table holds: a check before the list's first key, and one before the fill's first
+            // lookup, where a walk of the table's 2^20 slots checks 8 times. A cancellation at each check fails the
+            // execution, which leaves nothing behind, and the factory runs on.
+            final String sql = "SELECT f.ts, f.sym, b.v FROM f LEFT JOIN b ON f.sym = b.sym" + SELECTIVE;
+            final TranslationCheck isFewKeyMap = join -> {
+                Assert.assertEquals(11, join.getAtom().getStage(0).getListedKeyCount());
+                assertBuildMap(join.getAtom().getStage(0), 0, 8L * 32);
+            };
+            assertTranslationAcrossRead(sql, 1, 1, AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached, isFewKeyMap, sqlExecutionContext);
+            final String expected = ordinaryRows(sql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+                final TrippingCircuitBreaker counting = new TrippingCircuitBreaker(previous, Long.MAX_VALUE, TrippingCircuitBreaker::isWidening);
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
+                try (RecordCursor cursor = openCursor(factory, 1, sqlExecutionContext)) {
+                    TestUtils.assertEquals(expected, printRows(cursor, factory));
+                } finally {
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                }
+                Assert.assertEquals(2, counting.checks.get());
+                for (long tripAt = 1; tripAt <= 2; tripAt++) {
+                    final TrippingCircuitBreaker breaker = new TrippingCircuitBreaker(previous, tripAt, TrippingCircuitBreaker::isWidening);
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    MemoryTracker tracker = null;
+                    try (RecordCursor cursor = openCursor(factory, 1, sqlExecutionContext)) {
+                        tracker = sqlExecutionContext.getMemoryTracker();
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected a cancellation at check " + tripAt);
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getMessage(), e.isCancellation());
+                        Assert.assertTrue(isThrownInWidening(e));
+                    } finally {
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                    }
+                    Assert.assertNotNull(tracker);
+                    Assert.assertEquals("tracked after check " + tripAt, 0, tracker.getUsed());
+                    Assert.assertNull(join.getAtom().getStage(0).getFrozenBuild());
+                    Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+                try (RecordCursor cursor = openCursor(factory, 1, sqlExecutionContext)) {
+                    TestUtils.assertEquals(expected, printRows(cursor, factory));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCachedFactoryOverAPresizedBuildOfFewKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            createFewKeyTable(engine, sqlExecutionContext);
+            final String sql = "SELECT f.ts, f.sym, b.v FROM f LEFT JOIN b ON f.sym = b.sym" + SELECTIVE;
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                assertExecution(factory, join, ordinary(sql, sqlExecutionContext), j -> assertListedKeys(j, false, 11));
+                // 40 rows of k2 and 40 of k3, on the next day: 300,079 rows, past the 300,000 from which the build
+                // runs in rounds, still fewer than f's. Each of the 13 keys holds at least 33 rows, so each partition
+                // table that holds one lists its keys. f's March rows of k2 and k3 meet them.
+                execute("INSERT INTO b SELECT CASE WHEN x % 2 = 0 THEN 'k2' ELSE 'k3' END, 2, x, timestamp_sequence('2024-01-02', 1_000) FROM long_sequence(80)");
+                assertExecution(factory, join, ordinary(sql, sqlExecutionContext), j -> assertListedKeys(j, true, 13));
+                // TRUNCATE drops the rows and the texts: the build holds no key, and lists none, and the LEFT join
+                // returns f's March rows with NULL.
+                execute("TRUNCATE TABLE b");
+                final String empty = ordinary(sql, sqlExecutionContext);
+                Assert.assertEquals(1_000, rowCount(empty));
+                assertExecution(factory, join, empty, j -> assertListedKeys(j, false, 0));
+                // Rows of a day that the table then drops: no row again, under a dictionary of their texts.
+                execute("INSERT INTO b SELECT 'k' || x, 1, x, timestamp_sequence('2024-02-01', 1_000) FROM long_sequence(100)");
+                execute("ALTER TABLE b DROP PARTITION LIST '2024-02-01'");
+                assertProbeKeyCount("b", 100);
+                final String dropped = ordinary(sql, sqlExecutionContext);
+                Assert.assertEquals(1_000, rowCount(dropped));
+                assertExecution(factory, join, dropped, j -> assertListedKeys(j, false, 0));
+            }
+        });
+    }
+
+    @Test
+    public void testSwappedExecutionListsTheLeftInputsKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // l holds 50,000 rows under a dictionary that also holds the 300,000 texts of a day that l dropped: k1 on
+            // 10 of them, and a1 to a9, which r lacks, on the rest. r holds 100,000 rows, k1 on one of them. The
+            // INNER join of l and r swaps: the first stage builds l, of fewer rows than r, presized for
+            // min(50,000, 300,010 + 1) keys, 131,072 slots, whose list of 8,192 keys holds l's 10. The build map
+            // holds k1's text, and the join returns k1's 10 rows.
+            execute("CREATE TABLE l (sym SYMBOL CAPACITY 524288, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO l (sym, ts) SELECT 'pad' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(300_000)");
+            execute("INSERT INTO l SELECT CASE WHEN x % 5_000 = 1 THEN 'k1' ELSE 'a' || (1 + x % 9) END, x, timestamp_sequence('2024-01-01', 1_000) FROM long_sequence(50_000)");
+            execute("ALTER TABLE l DROP PARTITION LIST '2023-12-01'");
+            assertProbeKeyCount("l", 300_010);
+            execute("CREATE TABLE r AS (SELECT (CASE WHEN x = 50_000 THEN 'k1' ELSE 'r' || x END)::SYMBOL sym, x w FROM long_sequence(100_000))");
+            Assert.assertEquals(10, rowCount(assertTranslation("SELECT l.v, r.w, r.sym FROM l JOIN r ON l.sym = r.sym", join -> {
+                Assert.assertTrue(join.getAtom().isSwapped());
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                Assert.assertTrue(stage.isKeyCapacityPresized());
+                Assert.assertEquals(10, stage.getFrozenBuild().getKeyCount());
+                Assert.assertEquals(10, stage.getListedKeyCount());
+                assertBuildMap(stage, 0, 8L * 32);
+            })));
+        });
+    }
+
+    @Test
     public void testProbeDictionaryShapes() throws Exception {
         // Without auto-scaling, a column keeps its declared capacity, and f_small's 300,000 texts at a
         // capacity of 65,536, more than two per unit, make its dictionary ineligible for a fill from the
@@ -1550,6 +1764,26 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConcurrentStageBuildsListTheirKeysOnFiberWorkers() throws Exception {
+        assertConcurrentStageBuildsListTheirKeys(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testConcurrentStageBuildsListTheirKeysOnThreadWorkers() throws Exception {
+        assertConcurrentStageBuildsListTheirKeys(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
+    public void testPresizedBuildOfFewKeysOnFiberWorkers() throws Exception {
+        assertPresizedBuildOfFewKeysOnWorkers(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testPresizedBuildOfFewKeysOnThreadWorkers() throws Exception {
+        assertPresizedBuildOfFewKeysOnWorkers(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
     public void testWideningIntoAFilteredBuildOnFiberWorkers() throws Exception {
         assertWideningIntoAFilteredBuildOnWorkers(WorkerPoolMode.FIBER_HOST);
     }
@@ -1623,6 +1857,26 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         }
     }
 
+    // b holds 299,999 rows, fewer than f's 300,947 and than the 300,000 from which a build runs in rounds, under a
+    // dictionary that also holds the 300,000 texts of a day that b dropped: k1 on the 40 rows whose x % 7,500 is
+    // 1, NULL on the 40 whose x % 7,500 is 2, and z1 to z9, which f.sym lacks, on the rest. Each of its 11 keys
+    // holds at least 33 rows, so a build in rounds presizes each partition's table that holds one past its 64
+    // initial slots. b.k holds 1 on k1's rows and 1,000 to 1,009 elsewhere; v numbers the rows.
+    static void createFewKeyTable(CairoEngine db, SqlExecutionContext context) throws SqlException {
+        db.execute("CREATE TABLE b (sym SYMBOL CAPACITY 1_048_576, k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+        db.execute("INSERT INTO b (sym, ts) SELECT 'pad' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(300_000)", context);
+        db.execute("""
+                INSERT INTO b SELECT CASE WHEN x % 7_500 = 1 THEN 'k1' WHEN x % 7_500 = 2 THEN NULL ELSE 'z' || (1 + x % 9) END,
+                    CASE WHEN x % 7_500 = 1 THEN 1 ELSE 1_000 + (x % 10)::INT END, x, timestamp_sequence('2024-01-01', 1_000)
+                FROM long_sequence(299_999)
+                """, context);
+        db.execute("ALTER TABLE b DROP PARTITION LIST '2023-12-01'", context);
+        try (TableReader reader = db.getReader("b")) {
+            Assert.assertEquals(299_999, reader.size());
+            Assert.assertEquals(300_010, reader.getSymbolMapReader(0).getSymbolCount());
+        }
+    }
+
     // 1,000 rows of the day: row i = (x - 1) % 954 holds k(i + 1) for i < 900, then NULL, '', the 4-byte
     // UTF-8 text, the 1,000-character text and absent1 to absent50.
     static String marchRows(String table, String day) {
@@ -1691,6 +1945,52 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         Assert.assertEquals(size, stage.getSymbolKeyCacheSizeInBytes(key));
     }
 
+    // Executes the join over b's build of few keys: its rows equal the ordinary plan's, and while the cursor is
+    // open, its first stage built on the owner or in rounds, presized, lists the given keys, and translates through
+    // the build map of k1's text, in its first 32 slots, and the opening of the translation made the given checks,
+    // the given ones in the walk of the build's keys. A positive size is the frozen build's bytes.
+    private static void assertFewKeyBuild(String sql, boolean isInRounds, long listedKeyCount, long walkChecks, long openChecks, long buildBytes) throws SqlException {
+        final String expected = ordinary(sql, sqlExecutionContext);
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            final TrippingCircuitBreaker walk = new TrippingCircuitBreaker(previous, Long.MAX_VALUE, AsyncHashJoinSymbolKeyTranslationTest::isBuildKeyWalk);
+            final TrippingCircuitBreaker open = new TrippingCircuitBreaker(walk, Long.MAX_VALUE, AsyncHashJoinSymbolKeyTranslationTest::isTranslationOpening);
+            final MemoryTracker tracker;
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(open);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                }
+                tracker = sqlExecutionContext.getMemoryTracker();
+                Assert.assertNotNull(tracker);
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                Assert.assertEquals(sql, isInRounds, stage.isBuiltInRounds());
+                Assert.assertTrue(sql, stage.isKeyCapacityPresized());
+                Assert.assertEquals(sql, listedKeyCount, stage.getListedKeyCount());
+                if (buildBytes > 0) {
+                    Assert.assertEquals(sql, buildBytes, stage.getFrozenBuild().getSizeInBytes());
+                }
+                assertBuildMap(stage, 0, 8L * 32);
+            } finally {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+            }
+            Assert.assertEquals(sql, 0, tracker.getUsed());
+            Assert.assertEquals(sql, walkChecks, walk.checks.get());
+            Assert.assertEquals(sql, openChecks, open.checks.get());
+            Assert.assertEquals(sql, expected, result(factory, sqlExecutionContext));
+        }
+    }
+
+    // The first stage built b's rows on the owner or in rounds, presized, and lists the given keys.
+    private static void assertListedKeys(AsyncHashJoinRecordCursorFactory join, boolean isInRounds, long listedKeyCount) {
+        final HashJoinBuildStage stage = join.getAtom().getStage(0);
+        Assert.assertEquals(isInRounds, stage.isBuiltInRounds());
+        Assert.assertEquals(listedKeyCount, stage.getListedKeyCount());
+        Assert.assertEquals(listedKeyCount, stage.getFrozenBuild().getKeyCount());
+    }
+
     // The shared cache is open, at four bytes per text of the probe dictionary.
     private static void assertSharedCache(HashJoinBuildStage stage, int key, long size) {
         Assert.assertFalse(stage.isSymbolKeySlotCached(key));
@@ -1734,6 +2034,77 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             assertExecution(factory, join, expected, check);
         }
         return expected;
+    }
+
+    // Two small stages, which a round of one task per stage builds at once, on a pool of four workers of the
+    // mode: b3's 1,000 rows of k1 to k10 under a dictionary that also holds the 10,000 texts of a day that b3
+    // dropped, presized for min(1,000, 10,010 + 1) keys, 2,048 slots, whose list of 128 keys holds the 10, and
+    // e's 100 rows of an INT key. f's 20 March rows of k1 to k10 each meet 100 rows of b3, and one of e.
+    private static void assertConcurrentStageBuildsListTheirKeys(WorkerPoolMode mode) throws Exception {
+        assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
+            createTables(db, context);
+            db.execute("CREATE TABLE b3 (sym SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+            db.execute("INSERT INTO b3 (sym, ts) SELECT 'pad' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(10_000)", context);
+            db.execute("INSERT INTO b3 SELECT 'k' || (1 + x % 10), x, timestamp_sequence('2024-01-01', 1_000) FROM long_sequence(1_000)", context);
+            db.execute("ALTER TABLE b3 DROP PARTITION LIST '2023-12-01'", context);
+            db.execute("CREATE TABLE e AS (SELECT x::INT k, x w FROM long_sequence(100))", context);
+            final String sql = "SELECT f.ts, f.sym, b3.v, e.w FROM f JOIN b3 ON f.sym = b3.sym LEFT JOIN e ON f.k = e.k WHERE f.ts IN '2024-03-01'";
+            final String expected = ordinary(sql, context);
+            Assert.assertEquals(2_000, rowCount(expected));
+            context.setParallelHashJoinEnabled(true);
+            try (RecordCursorFactory factory = db.select(sql, context)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                TestUtils.assertContains(plan(factory, context), "stages: 2");
+                for (int run = 0; run < 5; run++) {
+                    final long rounds = join.getBuildRoundAtom().getConcurrentBuildRoundCount();
+                    assertExecution(factory, join, expected, join1 -> {
+                        int symbolStages = 0;
+                        for (int k = 0; k < 2; k++) {
+                            final HashJoinBuildStage stage = join1.getAtom().getStage(k);
+                            Assert.assertFalse(stage.isBuiltInRounds());
+                            if (stage.isSymbolKey()) {
+                                symbolStages++;
+                                Assert.assertEquals(10, stage.getFrozenBuild().getKeyCount());
+                                Assert.assertEquals(10, stage.getListedKeyCount());
+                            } else {
+                                Assert.assertEquals(0, stage.getListedKeyCount());
+                            }
+                        }
+                        Assert.assertEquals(1, symbolStages);
+                    }, context);
+                    // The execution of the check, and the two that compare its rows, built both stages in one round each.
+                    Assert.assertEquals(rounds + 3, join.getBuildRoundAtom().getConcurrentBuildRoundCount());
+                }
+            }
+        }));
+    }
+
+    // Five executions of the LEFT join of f's March rows with b, built in rounds, on a pool of four workers of
+    // the mode: the partition tasks fill the tables' lists of keys, which the owner reads as the translation
+    // opens. Each of b's 11 keys holds at least 33 rows, so every table that holds one lists its keys.
+    private static void assertPresizedBuildOfFewKeysOnWorkers(WorkerPoolMode mode) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 0);
+        assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
+            createTables(db, context);
+            createFewKeyTable(db, context);
+            final String sql = "SELECT f.ts, f.sym, b.v FROM f LEFT JOIN b ON f.sym = b.sym" + SELECTIVE;
+            final String expected = ordinary(sql, context);
+            context.setParallelHashJoinEnabled(true);
+            try (RecordCursorFactory factory = db.select(sql, context)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                for (int run = 0; run < 5; run++) {
+                    assertExecution(factory, join, expected, join1 -> {
+                        final HashJoinBuildStage stage = join1.getAtom().getStage(0);
+                        Assert.assertTrue(stage.isBuiltInRounds());
+                        Assert.assertEquals(16, stage.getPartitionCount());
+                        Assert.assertEquals(11, stage.getListedKeyCount());
+                        assertBuildMap(stage, 0, 8L * 32);
+                    }, context);
+                }
+            }
+        }));
     }
 
     // Twenty executions of a LEFT join of f's March rows in frames of 64 rows, on a pool of four workers
@@ -2036,6 +2407,28 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         }));
     }
 
+    // The fused GROUP BY inside a compiled query, or null when the query does not run it.
+    @Nullable
+    private static AsyncHashJoinGroupByRecordCursorFactory findFused(RecordCursorFactory factory) {
+        for (RecordCursorFactory current = factory; current != null; current = current.getBaseFactory()) {
+            if (current instanceof AsyncHashJoinGroupByRecordCursorFactory fused) {
+                return fused;
+            }
+        }
+        return null;
+    }
+
+    // True for a check that the walk of a frozen build's keys makes, on the checking thread.
+    private static boolean isBuildKeyWalk() {
+        return isOnStack("io.questdb.griffin.engine.join.IntHashJoinBuild$KeyCursor", "hasNext");
+    }
+
+    private static boolean isOnStack(String className, String methodName) {
+        return StackWalker.getInstance().walk(frames -> frames.anyMatch(
+                frame -> frame.getClassName().equals(className) && frame.getMethodName().equals(methodName)
+        ));
+    }
+
     // True when the failure came from the widening of a SYMBOL key translation.
     private static boolean isThrownInWidening(Throwable e) {
         for (StackTraceElement element : e.getStackTrace()) {
@@ -2044,6 +2437,12 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             }
         }
         return false;
+    }
+
+    // True for a check that the opening of a SYMBOL key translation makes, its widening's included, on the
+    // checking thread.
+    private static boolean isTranslationOpening() {
+        return isOnStack(SymbolKeyTranslator.class.getName(), "of");
     }
 
     // Opens the factory's cursor under the rows that the client reads first, as the HTTP and

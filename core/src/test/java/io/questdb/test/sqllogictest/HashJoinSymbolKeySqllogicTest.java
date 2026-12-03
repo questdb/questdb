@@ -66,6 +66,11 @@ public class HashJoinSymbolKeySqllogicTest extends AbstractSqllogicTestRunner {
             statement.execute("INSERT INTO ev VALUES ('a', 1, '2024-01-01T00:00:00.000000Z'), ('b', 2, '2024-01-01T01:00:00.000000Z'), (NULL, 3, '2024-01-01T02:00:00.000000Z')");
             statement.execute("CREATE TABLE dm (sym SYMBOL, w INT)");
             statement.execute("INSERT INTO dm VALUES ('c', 30), ('b', 20), (NULL, 40)");
+            statement.execute("CREATE TABLE rp (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            statement.execute("INSERT INTO rp SELECT 'pad' || x, x::INT, '2023-12-31'::TIMESTAMP + x FROM long_sequence(1000)");
+            statement.execute("ALTER TABLE rp DROP PARTITION LIST '2023-12-31'");
+            statement.execute("INSERT INTO rp SELECT CASE WHEN x % 100 = 1 THEN 'aa' WHEN x % 100 = 2 THEN 'bb' WHEN x % 100 = 3 THEN NULL ELSE 'cc' END, x::INT, '2024-01-01'::TIMESTAMP + x FROM long_sequence(400)");
+            statement.execute("CREATE TABLE mn AS (SELECT (CASE WHEN x = 1 THEN 'aa' WHEN x = 2 THEN 'bb' WHEN x = 3 THEN NULL ELSE 'm' || x END)::SYMBOL sym, x::INT v FROM long_sequence(1000))");
             for (String sql : new String[]{
                     "SELECT e.v, e.sym, d.w FROM ev e JOIN dm d ON e.sym = d.sym ORDER BY e.v",
                     "SELECT e.v, e.sym, d.w FROM ev e LEFT JOIN dm d ON e.sym = d.sym ORDER BY e.v",
@@ -75,6 +80,16 @@ public class HashJoinSymbolKeySqllogicTest extends AbstractSqllogicTestRunner {
             }) {
                 final String plan = explain(statement, sql);
                 TestUtils.assertContains(plan, "Async Hash Join workers: ");
+                TestUtils.assertContains(plan, "symbolKeyJoin: true");
+                Assert.assertFalse(plan, plan.contains("Hash Join Light") || plan.contains("Hash Left Outer Join"));
+            }
+            // The joins of mn and rp, whose probe filter the JIT may compile.
+            for (String sql : new String[]{
+                    "SELECT m.v, m.sym, r.v FROM mn m JOIN rp r ON m.sym = r.sym ORDER BY m.v, r.v",
+                    "SELECT m.v, m.sym, r.v FROM mn m LEFT JOIN rp r ON m.sym = r.sym WHERE m.sym IS NOT NULL AND m.v <= 5 ORDER BY m.v, r.v",
+            }) {
+                final String plan = explain(statement, sql);
+                TestUtils.assertContains(plan, "Hash Join workers: ");
                 TestUtils.assertContains(plan, "symbolKeyJoin: true");
                 Assert.assertFalse(plan, plan.contains("Hash Join Light") || plan.contains("Hash Left Outer Join"));
             }
