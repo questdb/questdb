@@ -215,6 +215,15 @@ wait. Before stealing or waiting, the owner releases its publication permit.
 An ordered owner keeps the claimed ring cursor on its frozen stack; an
 unordered owner releases the ring slot before invoking the reducer.
 
+An owner whose dispatch is under a CPU limit (`Fiber.isDispatchLimited()`)
+takes nothing from a reduce queue. The queue holds every query's frames in
+turn, so a steal would run other queries' frames on the limited grant. Such an
+owner reduces the frames it could not publish itself, every frame when its
+dispatch context keeps parallel work local, and parks until workers reduce the
+frames it published. A frame of another query that an owner steals still runs
+in blocking mode under a limit (`isReducerSuspendable()`), which covers a limit
+that appears while the owner steals.
+
 Foreign work temporarily replaces the owner's cancellation scope with the
 claimed frame sequence's cancellation signal plus the claimed query's signal,
 when available. The Fiber captures both bindings at unmount and installs them

@@ -2053,6 +2053,16 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLimitedOwnerLeavesForeignFramesToWorkers() throws Exception {
+        assertLimitedOwnerLeavesForeignFrames(false);
+    }
+
+    @Test
+    public void testLocalLimitedOwnerReducesItsFramesWithoutStealing() throws Exception {
+        assertLimitedOwnerLeavesForeignFrames(true);
+    }
+
+    @Test
     public void testNormalEarlyExitDoesNotCancelParkedReducer() throws Exception {
         assertMemoryLeak(() -> {
             final FiberRuntime runtime = new FiberRuntime(1);
@@ -4912,6 +4922,16 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnorderedLimitedOwnerLeavesForeignFramesToWorkers() throws Exception {
+        assertUnorderedLimitedOwnerLeavesForeignFrames(false);
+    }
+
+    @Test
+    public void testUnorderedLimitedOwnerReducesLocallyOnFullQueue() throws Exception {
+        assertUnorderedLimitedOwnerLeavesForeignFrames(true);
+    }
+
+    @Test
     public void testUnorderedManagedTailCompletionPollFailureCleansWait() throws Exception {
         assertUnorderedTailCompletion(TailCompletionScenario.MANAGED_POLL_FAILURE);
     }
@@ -6769,6 +6789,116 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         ));
     }
 
+    // An owner under a CPU limit takes no frame of another query from its shard, which it would reduce on its group's
+    // grant. It waits for workers to reduce the tasks it published or, when its group keeps parallel work local, reduces
+    // every frame itself.
+    private void assertLimitedOwnerLeavesForeignFrames(boolean isLocal) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 4);
+        assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, sqlExecutionContext) -> {
+            execute(compiler, "CREATE TABLE limited_owner AS (SELECT x FROM long_sequence(3))", sqlExecutionContext);
+            final MessageBus messageBus = engine.getMessageBus();
+            final RecordingFiberDispatchController controller = new RecordingFiberDispatchController();
+            final FiberRuntime ownerRuntime = controller.createRuntime(1);
+            final FiberRuntime reduceRuntime = new FiberRuntime(1);
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(engine, messageBus, reduceRuntime);
+            final PageFrameReduceDispatcher previousDispatcher = messageBus.getPageFrameReduceDispatcher();
+            final AtomicInteger foreignReduceCount = new AtomicInteger();
+            final AtomicInteger limitedForeignReduceCount = new AtomicInteger();
+            final PageFrameSequence<StatefulAtom> foreignSequence = new SyntheticPageFrameSequence<>(
+                    engine,
+                    configuration,
+                    messageBus,
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _) -> {
+                        foreignReduceCount.incrementAndGet();
+                        if (Fiber.isDispatchLimited()) {
+                            limitedForeignReduceCount.incrementAndGet();
+                        }
+                    },
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    1,
+                    PageFrameReduceTask.TYPE_FILTER
+            ) {
+                @Override
+                public SqlExecutionCircuitBreaker getCircuitBreaker() {
+                    return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                }
+            };
+            final AtomicInteger ownerReduceCount = new AtomicInteger();
+            final PageFrameSequence<StatefulAtom> ownerSequence = new PageFrameSequence<>(
+                    engine,
+                    configuration,
+                    messageBus,
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _) -> ownerReduceCount.incrementAndGet(),
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    1,
+                    PageFrameReduceTask.TYPE_FILTER
+            );
+            final AtomicInteger collectedCount = new AtomicInteger();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            messageBus.setPageFrameReduceDispatcher(dispatcher);
+            try (
+                    NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
+                    RecordCursorFactory factory = compiler.compile("limited_owner", sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                ownerSequence.of(factory, context, null, PartitionFrameCursorFactory.ORDER_ASC);
+                ownerSequence.prepareForDispatch();
+                Assert.assertEquals(3, ownerSequence.getTaskCount());
+                final int shard = ownerSequence.getShard();
+                final RingQueue<PageFrameReduceTask> queue = messageBus.getPageFrameReduceQueue(shard);
+                final MPSequence pubSeq = messageBus.getPageFrameReducePubSeq(shard);
+                final MCSequence subSeq = messageBus.getPageFrameReduceSubSeq(shard);
+                final long foreignCursor = pubSeq.next();
+                Assert.assertTrue(foreignCursor > -1);
+                queue.get(foreignCursor).of(foreignSequence, 0, false);
+                pubSeq.done(foreignCursor);
+                final FiberTask ownerTask = newCollectingTask(ownerSequence, collectedCount, failure);
+                Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, new FiberDispatchContext() {
+                    @Override
+                    public boolean isParallelWorkLimited() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isParallelWorkLocal() {
+                        return isLocal;
+                    }
+                }));
+                // The owner runs before any worker, with the foreign frame at the head of its shard.
+                ownerRuntime.drain(1);
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                while (!ownerTask.isDone() || foreignReduceCount.get() == 0) {
+                    Assert.assertTrue(System.nanoTime() < deadline);
+                    dispatcher.consumeOrdered(0, queue, subSeq, null);
+                    reduceRuntime.drain(8);
+                    ownerRuntime.drain(1);
+                }
+                Assert.assertNull(failure.get());
+                Assert.assertEquals("the limited owner reduced another query's frame", 0, limitedForeignReduceCount.get());
+                Assert.assertEquals(1, foreignReduceCount.get());
+                Assert.assertEquals(3, collectedCount.get());
+                Assert.assertEquals(3, ownerReduceCount.get());
+                if (isLocal) {
+                    Assert.assertEquals("the owner published a task", foreignCursor, pubSeq.current());
+                }
+            } finally {
+                messageBus.setPageFrameReduceDispatcher(previousDispatcher);
+                close(ownerRuntime);
+                close(reduceRuntime);
+                Misc.free(dispatcher);
+                Misc.free(ownerSequence);
+                Misc.free(foreignSequence);
+            }
+        }, configuration, LOG));
+    }
+
     private void assertOrderedOwnerReleasesCarrier(boolean hasDispatcher) throws Exception {
         setProperty(PropertyKey.GRIFFIN_QUERY_CONTINUATION_WAKE_INTERVAL, TimeUnit.HOURS.toMillis(1));
         assertMemoryLeak(() -> {
@@ -7351,6 +7481,113 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             Assert.assertEquals(0, runtime.getParkedFiberCount());
             Assert.assertEquals(0, dispatcher.getCreatedTaskCount());
         }
+    }
+
+    // As assertLimitedOwnerLeavesForeignFrames(), for an unordered query: the owner waits for the frames it published,
+    // and reduces a frame itself when the queue has no room for it.
+    private void assertUnorderedLimitedOwnerLeavesForeignFrames(boolean isQueueFull) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE unordered_limited AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final MessageBusImpl messageBus = new MessageBusImpl(new CairoConfigurationWrapper(configuration) {
+                @Override
+                public int getUnorderedPageFrameReduceQueueCapacity() {
+                    return 4;
+                }
+            });
+            final RecordingFiberDispatchController controller = new RecordingFiberDispatchController();
+            final FiberRuntime ownerRuntime = controller.createRuntime(1);
+            final FiberRuntime reduceRuntime = new FiberRuntime(4);
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(engine, messageBus, reduceRuntime);
+            messageBus.setPageFrameReduceDispatcher(dispatcher);
+            final RingQueue<UnorderedPageFrameReduceTask> queue = messageBus.getUnorderedPageFrameReduceQueue();
+            final MPSequence pubSeq = messageBus.getUnorderedPageFrameReducePubSeq();
+            final MCSequence subSeq = messageBus.getUnorderedPageFrameReduceSubSeq();
+            final AtomicInteger ownerReduceCount = new AtomicInteger();
+            final UnorderedPageFrameSequence<StatefulAtom> ownerSequence = new UnorderedPageFrameSequence<>(
+                    engine,
+                    configuration,
+                    messageBus,
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _, _) -> ownerReduceCount.incrementAndGet(),
+                    1
+            );
+            final AtomicInteger foreignReduceCount = new AtomicInteger();
+            final AtomicInteger limitedForeignReduceCount = new AtomicInteger();
+            final UnorderedPageFrameSequence<StatefulAtom> foreignSequence = new UnorderedPageFrameSequence<>(
+                    engine,
+                    configuration,
+                    messageBus,
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _, _) -> {
+                        foreignReduceCount.incrementAndGet();
+                        if (Fiber.isDispatchLimited()) {
+                            limitedForeignReduceCount.incrementAndGet();
+                        }
+                    },
+                    1
+            );
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final FiberTask ownerTask = new FiberTask() {
+                @Override
+                protected void onError(Throwable th) {
+                    failure.set(th);
+                }
+
+                @Override
+                protected boolean runStep() {
+                    ownerSequence.dispatchAndAwait();
+                    return true;
+                }
+            };
+            try (
+                    RecordCursorFactory ownerFactory = select("SELECT * FROM unordered_limited");
+                    RecordCursorFactory foreignFactory = select("SELECT * FROM unordered_limited")
+            ) {
+                ownerSequence.of(ownerFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                ownerSequence.prepareForDispatch();
+                Assert.assertEquals(2, ownerSequence.getFrameCount());
+                foreignSequence.of(foreignFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                foreignSequence.prepareForDispatch();
+                final int foreignTaskCount = isQueueFull ? queue.getCycle() : 1;
+                for (int i = 0; i < foreignTaskCount; i++) {
+                    final long cursor = pubSeq.next();
+                    Assert.assertTrue(cursor > -1);
+                    queue.get(cursor).of(foreignSequence, 0);
+                    pubSeq.done(cursor);
+                }
+                Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, limitedContext(true)));
+                // The owner runs before any worker, with foreign frames at the head of the queue.
+                ownerRuntime.drain(1);
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                while (!ownerTask.isDone() || foreignReduceCount.get() < foreignTaskCount) {
+                    Assert.assertTrue(System.nanoTime() < deadline);
+                    dispatcher.consumeUnordered(-1, queue, subSeq, null);
+                    reduceRuntime.drain(8);
+                    ownerRuntime.drain(1);
+                }
+                Assert.assertNull(failure.get());
+                Assert.assertEquals("the limited owner reduced another query's frame", 0, limitedForeignReduceCount.get());
+                Assert.assertEquals(foreignTaskCount, foreignReduceCount.get());
+                Assert.assertEquals(2, ownerReduceCount.get());
+                if (isQueueFull) {
+                    Assert.assertEquals("the owner published a frame", foreignTaskCount - 1, pubSeq.current());
+                }
+            } finally {
+                close(ownerRuntime);
+                close(reduceRuntime);
+                Misc.free(dispatcher);
+                Misc.free(foreignSequence);
+                Misc.free(ownerSequence);
+                Misc.free(messageBus);
+            }
+        });
     }
 
     private void assertUnorderedOwnerReleasesCarrier(boolean hasDispatcher) throws Exception {
