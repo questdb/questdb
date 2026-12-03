@@ -4646,8 +4646,8 @@ public class CairoEngine implements Closeable, WriterSource {
 
         final PageFrameRecordCursorFactory pfrcf = plan.getPageFrameFactory();
         TableToken scannedToken = pfrcf.getTableToken();
-        // unreachable in practice: the SELECT is compiled against the declared base
-        // table, so the scanned token always matches it. Kept as a defensive backstop.
+        // The SELECT resolves the base table by name, after the caller resolved it: a
+        // concurrent RENAME can put another table under that name in between.
         if (scannedToken == null || !scannedToken.equals(baseTableToken)) {
             throw SqlException.$(position, "live view select must read from the declared base table");
         }

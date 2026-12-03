@@ -37,6 +37,7 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
     private static final String ANCHOR = "ANCHOR EXPRESSION timestamp_floor('1d', ts)";
     private static final String BARE = "live view unbounded window must have an ANCHOR clause; bare unbounded windows are not supported. "
             + "Add an ANCHOR to bound per-partition state, e.g. ANCHOR EXPRESSION timestamp_floor('1d', ts)";
+    private static final String FALSE_FILTER = "live view select cannot have a WHERE clause that is always false";
     private static final String CACHED = "live view select may only use window functions that support incremental refresh; "
             + "this query requires caching or multi-pass evaluation";
     private static final String NAMED_ORDER = "live view named WINDOW must ORDER BY ts";
@@ -47,6 +48,7 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
     private static final String SCAN = "live view select must be a simple scan of a single WAL base table; "
             + "joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet";
     private static final String SHAPE = "live view select must be a plain windowed scan of the base table; ";
+    private static final String TS_FILTER = "live view select cannot filter on the designated timestamp yet";
     private static final String W = "avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS 2 PRECEDING)";
     // the SELECT, the token the reject points at, which occurs in the SELECT first where the reject points, and the
     // message
@@ -87,11 +89,21 @@ public class LiveViewExplainCreateTest extends AbstractLiveViewTest {
             {"SELECT b.ts, b.sym, avg(b.px) OVER (PARTITION BY b.sym ORDER BY b.ts ROWS 2 PRECEDING) a FROM base b JOIN base c ON (sym)",
                     "SELECT", SCAN},
             {"SELECT ts, sym, " + W + " a FROM base LATEST ON ts PARTITION BY sym", "SELECT", SCAN},
-            {"SELECT ts, sym, " + W + " a FROM base WHERE ts > '2024-01-01'", "> '2024", "live view select cannot filter on the designated timestamp yet"},
+            {"SELECT ts, sym, " + W + " a FROM base WHERE ts > '2024-01-01'", "> '2024", TS_FILTER},
+            // timestamp intervals that contradict each other leave no scan, where the WHERE root is
+            {"SELECT ts, sym, " + W + " a FROM base WHERE ts = '2024-01-01' AND ts = '2025-01-01'", "AND", TS_FILTER},
+            {"SELECT ts, sym, " + W + " a FROM base WHERE ts IN '2024' AND px > 0 AND ts IN '2025'", "AND ts IN '2025'", TS_FILTER},
+            {"SELECT ts, sym, " + W + " a FROM base WHERE px > 0 AND false", "false", FALSE_FILTER},
+            {"SELECT ts, sym, " + W + " a FROM base WHERE px <> px", "<>", FALSE_FILTER},
+            {"SELECT ts, sym, sum(px) OVER (PARTITION BY sym order by ts desc ROWS 2 PRECEDING) s FROM base ORDER BY ts DESC", "ORDER BY ts DESC",
+                    "live view select cannot ORDER BY the designated timestamp in descending order"},
             {"SELECT ts, sym, " + W + " a, first_value(px) OVER (PARTITION BY sym ORDER BY px ROWS 2 PRECEDING) b FROM base", "first_value", CACHED},
             {"SELECT ts, sym, " + W + " a FROM base ORDER BY ts DESC", "avg", CACHED},
             {"SELECT sym, " + W + " a FROM base", "SELECT", "live view select must project the base table's designated timestamp 'ts' as a plain column"},
             {"SELECT ts AS t, sym, " + W + " a FROM base", "ts AS t", "live view select cannot override the designated timestamp; expected 'ts', got 't'"},
+            // the ORDER BY it keeps designates a cast of the timestamp
+            {"SELECT ts::timestamp ts, sym, " + W + " a FROM base ORDER BY ts", "::timestamp",
+                    "live view select must project the base table's designated timestamp 'ts' as a plain column"},
             {"SELECT ts2, sym, avg(px) OVER (PARTITION BY sym ROWS 2 PRECEDING) a FROM base TIMESTAMP(ts2)", "ts2,",
                     "live view select cannot override the designated timestamp; expected 'ts', got 'ts2'"}
     };

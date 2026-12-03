@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
@@ -101,23 +102,26 @@ public final class LiveViewPlanShape {
             throw SqlException.$(node.getPosition(), "live view select must be a simple scan of a single WAL base table; " +
                     "joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet");
         }
-        if (scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES) {
-            // unreachable in practice: the binder hints a live view's scan away from every index, so the refresh, which
-            // applies the residual filter row by row, never meets a predicate an index access path holds instead
-            throw SqlException.$(scan.getPosition(), "live view select produced an indexed row cursor factory unexpectedly");
-        }
-        if (scan.getIntervalScan() != ScanPlan.IntervalScan.NONE) {
+        if (scan.getIntervalScan() != ScanPlan.IntervalScan.NONE || scan.getAccessPath() == ScanPlan.AccessPath.EMPTY) {
             // The intervals hold the predicate on the designated timestamp in the scan rather than in a residual filter,
-            // which the refresh never sees, so every base row would slip through.
-            throw SqlException.$(filter != null ? filter.getPosition() : scan.getPosition(),
-                    "live view select cannot filter on the designated timestamp yet");
+            // which the refresh never sees, so every base row would slip through. Intervals that contradict each other
+            // leave no scan at all.
+            assert filter != null : "only a WHERE gives a live view's scan intervals";
+            throw SqlException.$(filter.getPosition(), "live view select cannot filter on the designated timestamp yet");
         }
+        if (filter != null && filterAlgorithm(filter, scan) == FilterPlan.Algorithm.FOLDED_FALSE) {
+            // the generator builds an empty table in place of the scan, which reads no WAL segment
+            throw SqlException.$(filter.getPosition(), "live view select cannot have a WHERE clause that is always false");
+        }
+        // The binder hints a live view's scan away from every index, so the refresh, which applies the residual filter
+        // row by row, never meets a predicate an index access path holds instead.
+        assert scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES : scan.getAccessPath();
         if (scan.getScanDirection() != SortDirection.ASCENDING) {
-            // unreachable in practice: only a sort the scan delivers reads it backwards, and a window between them that
-            // reads the order needs the cache, see rejectCachedWindow, while one that does not keeps the sort. The
-            // refresh drives rows in ascending WAL order, so an order-sensitive window would compute backwards.
-            throw SqlException.$(orderPosition > -1 ? orderPosition : scan.getPosition(),
-                    "live view select cannot ORDER BY the designated timestamp in descending order");
+            // A window that orders by the designated timestamp descending streams over the backward scan an ORDER BY
+            // of it reads, while the refresh drives rows in ascending WAL order. Only such a sort reads the scan
+            // backwards: a window alone that orders so needs the cache, see rejectCachedWindow.
+            assert orderPosition > -1 : "a backward scan without the ORDER BY that reads it";
+            throw SqlException.$(orderPosition, "live view select cannot ORDER BY the designated timestamp in descending order");
         }
         rejectTimestamp(root, outputProjection, scan, tables.of(scan), selectPosition);
     }
@@ -130,6 +134,14 @@ public final class LiveViewPlanShape {
             case AggregatePlan _ -> "GROUP BY over a window function";
             default -> "this query shape";
         };
+    }
+
+    /**
+     * How the generator applies the WHERE: the filter's own algorithm, or the scan's residual one when the filter fuses
+     * into the scan.
+     */
+    private static FilterPlan.Algorithm filterAlgorithm(FilterPlan filter, ScanPlan scan) {
+        return PlanToFactoryRules.isFusedFilter(filter) ? scan.getResidualAlgorithm() : filter.getAlgorithm();
     }
 
     /**
@@ -146,31 +158,25 @@ public final class LiveViewPlanShape {
     }
 
     /**
-     * Whether the column of {@code plan} is the designated timestamp of {@code scan}, which every operator on the way
-     * passes through unchanged.
+     * The column of {@code scan} the designated timestamp {@code columnId} of {@code plan} passes through from, or -1
+     * when a projection on the way casts it, as {@code ts::timestamp ts ... ORDER BY ts} does. A projection designates
+     * a column, which the ORDER BY it keeps may name through a cast, and a window designates its input's.
      */
-    private static boolean isBaseTimestamp(LogicalPlan plan, int columnId, ScanPlan scan) {
+    private static int baseColumnId(LogicalPlan plan, int columnId, ScanPlan scan) {
         while (plan != scan) {
-            switch (plan) {
-                case ProjectPlan project -> {
-                    final BoundExpression expression = project.getExpressions().getQuick(project.getOutput().getColumnIndexById(columnId));
-                    if (!(expression instanceof ColumnExpression column) || column.isCast()) {
-                        return false;
-                    }
-                    columnId = column.getColumnId();
+            if (plan instanceof ProjectPlan project) {
+                final BoundExpression expression = project.getExpressions().getQuick(project.getOutput().getColumnIndexById(columnId));
+                assert expression instanceof ColumnExpression : "a projection designates a computed column";
+                final ColumnExpression column = (ColumnExpression) expression;
+                if (column.isCast()) {
+                    return -1;
                 }
-                case WindowPlan window -> {
-                    if (window.getFunctionColumnIds().contains(columnId)) {
-                        return false;
-                    }
-                }
-                default -> {
-                    // the sorts and the filter the shape admits pass their input's columns through
-                }
+                columnId = column.getColumnId();
             }
+            assert !(plan instanceof WindowPlan window) || !window.getFunctionColumnIds().contains(columnId) : "a window designates its result";
             plan = plan.inputAt(0);
         }
-        return columnId == scan.getNativeTimestampColumnId();
+        return columnId;
     }
 
     /**
@@ -179,18 +185,13 @@ public final class LiveViewPlanShape {
      * first such function.
      */
     private static void rejectCachedWindow(WindowPlan window) throws SqlException {
-        if (window.getAlgorithm() == WindowPlan.Algorithm.STREAMING) {
-            return;
-        }
-        int position = window.getPosition();
         for (int i = 0, n = window.getFunctions().size(); i < n; i++) {
             if (!OperatorPlanning.isStreamedWindow(window.getSpecs().getQuick(i), window.getFunctions().getQuick(i))) {
-                position = window.getFunctions().getQuick(i).getPosition();
-                break;
+                throw SqlException.$(window.getFunctions().getQuick(i).getPosition(), "live view select may only use window functions that support "
+                        + "incremental refresh; this query requires caching or multi-pass evaluation");
             }
         }
-        throw SqlException.$(position, "live view select may only use window functions that support incremental refresh; " +
-                "this query requires caching or multi-pass evaluation");
+        assert window.getAlgorithm() == WindowPlan.Algorithm.STREAMING : "a cached window over streamed functions";
     }
 
     /**
@@ -215,14 +216,21 @@ public final class LiveViewPlanShape {
             throw SqlException.$(selectPosition, "live view select must project the base table's designated timestamp '")
                     .put(baseName).put("' as a plain column");
         }
+        final int timestampId = output.getColumnId(timestampIndex);
+        final int baseColumnId = baseColumnId(root, timestampId, scan);
         final CharSequence name = output.getColumnName(timestampIndex);
-        if (!isBaseTimestamp(root, output.getColumnId(timestampIndex), scan) || !Chars.equalsIgnoreCase(name, baseName)) {
-            final int position = outputProjection != null
-                    ? outputProjection.getExpressions().getQuick(outputProjection.getOutput().getColumnIndexById(output.getColumnId(timestampIndex))).getPosition()
-                    : selectPosition;
-            throw SqlException.$(position, "live view select cannot override the designated timestamp; expected '")
-                    .put(baseName).put("', got '").put(name).put('\'');
+        if (baseColumnId == scan.getNativeTimestampColumnId() && Chars.equalsIgnoreCase(name, baseName)) {
+            return;
         }
+        // the binder projects the SELECT list, and no rewrite takes a projection over a window away
+        assert outputProjection != null : "no output projection";
+        final int position = outputProjection.getExpressions().getQuick(outputProjection.getOutput().getColumnIndexById(timestampId)).getPosition();
+        if (baseColumnId < 0) {
+            throw SqlException.$(position, "live view select must project the base table's designated timestamp '")
+                    .put(baseName).put("' as a plain column");
+        }
+        throw SqlException.$(position, "live view select cannot override the designated timestamp; expected '")
+                .put(baseName).put("', got '").put(name).put('\'');
     }
 
 }
