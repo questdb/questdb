@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.*;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.*;
 import org.jetbrains.annotations.NotNull;
@@ -179,7 +180,9 @@ public class CastGeoHashToGeoHashFunctionFactory implements FunctionFactory {
         final Function value = args.getQuick(0);
         int srcType = value.getType();
         int targetType = args.getQuick(1).getType();
-        return newInstance(position, value, targetType, srcType);
+        final Function result = newInstance(position, value, targetType, srcType);
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static Function getCastGeoHashToGeoHashFunction(Function value, int toType, int fromType, int shift) {

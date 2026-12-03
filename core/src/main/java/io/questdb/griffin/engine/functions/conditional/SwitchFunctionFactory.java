@@ -151,6 +151,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
             );
         }
 
+        final Function caseFunction;
         if (isNullOperand && n > 1) {
             // A NULL operand matches only a NULL key, as 'null = null' does, so the branch is
             // known now. Reading the operand as the key type would match a key that shares the
@@ -163,48 +164,48 @@ public class SwitchFunctionFactory implements FunctionFactory {
             }
             argsToPoke.add(elseB);
             argsToPoke.add(keyFunction);
-            final Function caseFunction = CaseCommon.getCaseFunction(position, returnType, record -> branch, argsToPoke);
-            // The keys only picked the branch, and the CASE does not hold them. Free them once it
-            // exists: on an earlier error the caller frees them with the rest of args.
-            for (int i = 1; i < n; i += 2) {
-                args.setQuick(i, Misc.free(args.getQuick(i)));
-            }
-            return caseFunction;
-        }
-
-        return switch (ColumnType.tagOf(keyType)) {
-            case ColumnType.CHAR ->
-                    getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_CHAR);
-            case ColumnType.INT, ColumnType.IPv4 ->
-                    getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_INT);
-            case ColumnType.BYTE ->
-                    getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_BYTE);
-            case ColumnType.SHORT ->
-                    getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_SHORT);
-            case ColumnType.LONG ->
-                    getLongKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_LONG);
-            case ColumnType.FLOAT, ColumnType.DOUBLE ->
-                    getDoubleKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
-            case ColumnType.DATE ->
-                    getLongKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_DATE);
-            case ColumnType.TIMESTAMP ->
-                    getTimestampKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, keyType);
-            case ColumnType.BOOLEAN ->
-                    getIfElseFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
-            case ColumnType.STRING,
-                 ColumnType.VARCHAR -> // varchar is treated as char sequence, this works, but it's suboptimal
-                    getCharSequenceKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
-            case ColumnType.SYMBOL -> {
-                if (keyFunction instanceof SymbolFunction symFunc && symFunc.isSymbolTableStatic()) {
-                    yield getSymbolKeyedFunction(args, argPositions, position, n, symFunc, returnType, elseBranch);
+            caseFunction = CaseCommon.getCaseFunction(position, returnType, record -> branch, argsToPoke);
+        } else {
+            caseFunction = switch (ColumnType.tagOf(keyType)) {
+                case ColumnType.CHAR ->
+                        getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_CHAR);
+                case ColumnType.INT, ColumnType.IPv4 ->
+                        getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_INT);
+                case ColumnType.BYTE ->
+                        getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_BYTE);
+                case ColumnType.SHORT ->
+                        getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_SHORT);
+                case ColumnType.LONG ->
+                        getLongKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_LONG);
+                case ColumnType.FLOAT, ColumnType.DOUBLE ->
+                        getDoubleKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
+                case ColumnType.DATE ->
+                        getLongKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_DATE);
+                case ColumnType.TIMESTAMP ->
+                        getTimestampKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, keyType);
+                case ColumnType.BOOLEAN ->
+                        getIfElseFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
+                case ColumnType.STRING,
+                     ColumnType.VARCHAR -> // varchar is treated as char sequence, this works, but it's suboptimal
+                        getCharSequenceKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
+                case ColumnType.SYMBOL -> {
+                    if (keyFunction instanceof SymbolFunction symFunc && symFunc.isSymbolTableStatic()) {
+                        yield getSymbolKeyedFunction(args, argPositions, position, n, symFunc, returnType, elseBranch);
+                    }
+                    yield getCharSequenceKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
                 }
-                yield getCharSequenceKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
-            }
-            default -> throw SqlException.
-                    $(argPositions.getQuick(0), "type ")
-                    .put(ColumnType.nameOf(keyType))
-                    .put(" is not supported in 'switch' type of 'case' statement");
-        };
+                default -> throw SqlException.
+                        $(argPositions.getQuick(0), "type ")
+                        .put(ColumnType.nameOf(keyType))
+                        .put(" is not supported in 'switch' type of 'case' statement");
+            };
+        }
+        // The keys only picked the branch, and the CASE does not hold them. Free them once it
+        // exists: on an earlier error the caller frees them with the rest of args.
+        for (int i = 1; i < n; i += 2) {
+            args.setQuick(i, Misc.free(args.getQuick(i)));
+        }
+        return caseFunction;
     }
 
     @Override
@@ -551,12 +552,16 @@ public class SwitchFunctionFactory implements FunctionFactory {
                 && keyBranches.getQuick(0).isConstant()
                 && elseB.isConstant()
         ) {
-            return new SymbolSwitchConstIntFunction(
+            final Function constIntFunction = new SymbolSwitchConstIntFunction(
                     keyFunction,
                     strKeys.getQuick(0),
                     keyBranches.getQuick(0).getInt(null),
                     elseB.getInt(null)
             );
+            // the function keeps only the values of the THEN and ELSE constants
+            Misc.free(keyBranches.getQuick(0));
+            Misc.free(elseBranch);
+            return constIntFunction;
         }
 
         final SymbolPicker picker;
@@ -721,6 +726,11 @@ public class SwitchFunctionFactory implements FunctionFactory {
             this.doubleElseValue = Numbers.intToDouble(elseValue);
             this.floatThenValue = Numbers.intToFloat(thenValue);
             this.floatElseValue = Numbers.intToFloat(elseValue);
+        }
+
+        @Override
+        public void close() {
+            Misc.free(keyFunction);
         }
 
         @Override

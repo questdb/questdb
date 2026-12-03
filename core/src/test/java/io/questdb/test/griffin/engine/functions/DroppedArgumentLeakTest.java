@@ -1,0 +1,159 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.engine.functions;
+
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
+import org.junit.Test;
+
+/**
+ * Each test passes json_extract() as an argument that either the factory or the function it
+ * returns must close. json_extract() owns native memory, so the memory leak check catches an
+ * argument that nobody closes.
+ */
+public class DroppedArgumentLeakTest extends AbstractCairoTest {
+
+    @Test
+    public void testBetweenTimestampNullBound() throws Exception {
+        assertNoLeak("json_extract(v, '$.t')::timestamp BETWEEN null AND '2030-01-01'", "false");
+    }
+
+    @Test
+    public void testControlKeptArgument() throws Exception {
+        // the factory keeps json_extract() inside the function it returns
+        assertNoLeak("left(json_extract(v, '$.a'), 2)", "ab");
+    }
+
+    @Test
+    public void testGeoDistanceNullPoint() throws Exception {
+        assertNoLeak("geo_distance_meters(null, 1.0, json_extract(v, '$.n')::double, 1.0)", "null");
+    }
+
+    @Test
+    public void testLeftNullCount() throws Exception {
+        assertNoLeak("left(json_extract(v, '$.a'), null)", "");
+    }
+
+    @Test
+    public void testLikeNullPattern() throws Exception {
+        assertNoLeak("json_extract(v, '$.a') LIKE null", "false");
+    }
+
+    @Test
+    public void testMatchNullPattern() throws Exception {
+        assertNoLeak("json_extract(v, '$.a') ~ null", "false");
+    }
+
+    @Test
+    public void testReplaceEmptySearch() throws Exception {
+        assertNoLeak("replace(json_extract(v, '$.a'), '', json_extract(v, '$.a'))", "abc,def");
+    }
+
+    @Test
+    public void testReplaceNullReplacement() throws Exception {
+        assertNoLeak("replace(json_extract(v, '$.a'), 'x', null)", "");
+    }
+
+    @Test
+    public void testReplaceNullSearch() throws Exception {
+        assertNoLeak("replace(json_extract(v, '$.a'), null, 'y')", "");
+    }
+
+    @Test
+    public void testRightNullCount() throws Exception {
+        assertNoLeak("right(json_extract(v, '$.a'), null)", "");
+    }
+
+    @Test
+    public void testRoundNullScale() throws Exception {
+        assertNoLeak("round(json_extract(v, '$.n')::double, null)", "null");
+    }
+
+    @Test
+    public void testSplitPartNullIndex() throws Exception {
+        assertNoLeak("split_part(json_extract(v, '$.a'), ',', null)", "");
+    }
+
+    @Test
+    public void testStrPosNullSubstring() throws Exception {
+        assertNoLeak("strpos(json_extract(v, '$.a'), null)", "null");
+    }
+
+    @Test
+    public void testStringAggArgument() throws Exception {
+        assertAggregateNoLeak("string_agg(json_extract(v, '$.a'), ';')", "abc,def");
+    }
+
+    @Test
+    public void testStringDistinctAggArgument() throws Exception {
+        assertAggregateNoLeak("string_distinct_agg(json_extract(v, '$.a'), ';')", "abc,def");
+    }
+
+    @Test
+    public void testSubstringNullStart() throws Exception {
+        assertNoLeak("substring(json_extract(v, '$.a')::string, null, 2)", "");
+    }
+
+    @Test
+    public void testTimestampSequenceStep() throws Exception {
+        assertNoLeak("timestamp_sequence(0, json_extract(v, '$.i')::long)", "1970-01-01T00:00:00.000000Z", false);
+    }
+
+    // The GROUP BY factory keeps the json_extract() parser state of its per-worker functions
+    // until the factory closes, which is more than the cursor may keep after it closes.
+    private void assertAggregateNoLeak(String expression, String expectedValue) throws Exception {
+        assertNoLeak(expression, expectedValue, false, false);
+    }
+
+    private void assertNoLeak(String expression, String expectedValue) throws Exception {
+        assertNoLeak(expression, expectedValue, true, true);
+    }
+
+    private void assertNoLeak(String expression, String expectedValue, boolean supportsRandomAccess) throws Exception {
+        assertNoLeak(expression, expectedValue, supportsRandomAccess, true);
+    }
+
+    private void assertNoLeak(
+            String expression,
+            String expectedValue,
+            boolean supportsRandomAccess,
+            boolean checkCursorMemory
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (v VARCHAR)");
+            execute("""
+                    INSERT INTO x VALUES ('{"a":"abc,def","i":1,"n":1.5,"t":"2020-01-01T00:00:00.000000Z"}')
+                    """);
+            final QueryAssertion assertion = assertQuery("SELECT " + expression + " r FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .supportsRandomAccess(supportsRandomAccess);
+            if (!checkCursorMemory) {
+                assertion.noMemoryUsageCheck();
+            }
+            assertion.returns("r\n" + expectedValue + "\n");
+        });
+    }
+}

@@ -137,6 +137,12 @@ public interface FunctionFactory {
 
     /**
      * Creates a new instance of the function.
+     * <p>
+     * If this method throws, it does not close its arguments. The caller is in charge of
+     * closing all of them.
+     * <p>
+     * If this method returns normally, it closes every argument that the function it
+     * returned will not close later in its {@link Function#close()}.
      *
      * @param position            the position in the SQL statement
      * @param args                the list of function arguments

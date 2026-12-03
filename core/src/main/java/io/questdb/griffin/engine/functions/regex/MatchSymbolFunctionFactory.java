@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.TestOnly;
 
@@ -79,8 +80,10 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
             if (pattern.isConstant()) {
                 final Matcher matcher = RegexUtils.createMatcher(pattern, patternPosition);
                 if (matcher == null) {
+                    Misc.freeObjList(args);
                     return BooleanConstant.FALSE;
                 }
+                Misc.free(pattern);
                 return new MatchStaticSymbolTableConstPatternFunction(func, matcher);
             } else if (pattern.isRuntimeConstant()) {
                 return new MatchStaticSymbolTableRuntimeConstPatternFunction(func, pattern, patternPosition);
@@ -89,8 +92,10 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
             if (pattern.isConstant()) {
                 final Matcher matcher = RegexUtils.createMatcher(pattern, patternPosition);
                 if (matcher == null) {
+                    Misc.freeObjList(args);
                     return BooleanConstant.FALSE;
                 }
+                Misc.free(pattern);
                 return new MatchStrFunctionFactory.MatchStrConstPatternFunction(func, matcher);
             } else if (pattern.isRuntimeConstant()) {
                 return new MatchStrFunctionFactory.MatchStrRuntimeConstPatternFunction(func, pattern, patternPosition);
@@ -223,6 +228,12 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
             this.symbolFun = symbolFun;
             this.pattern = pattern;
             this.patternPosition = patternPosition;
+        }
+
+        @Override
+        public void close() {
+            UnaryFunction.super.close();
+            Misc.free(pattern);
         }
 
         @Override

@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -61,6 +62,7 @@ public class InStrFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         final int n = args.size();
         if (n == 1) {
+            Misc.freeObjList(args);
             return BooleanConstant.FALSE;
         }
 
@@ -107,7 +109,12 @@ public class InStrFunctionFactory implements FunctionFactory {
 
             final Function arg = args.getQuick(0);
             if (arg.isConstant()) {
-                return BooleanConstant.of(set.contains(arg.getStrA(null)));
+                final boolean isContained = set.contains(arg.getStrA(null));
+                Misc.freeObjList(args);
+                return BooleanConstant.of(isContained);
+            }
+            for (int i = 1; i < n; i++) {
+                Misc.free(args.getQuick(i));
             }
             return new ConstFunc(arg, set);
         }

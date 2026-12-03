@@ -63,6 +63,7 @@ public class CastDoubleToDoubleArray implements FunctionFactory {
         if (ColumnType.decodeWeakArrayDimensionality(type) == -1) {
             throw SqlException.$(argPositions.getQuick(1), "cannot cast double to array with unknown number of dimensions");
         }
+        Misc.free(typeFunc);
         return new Func(args.getQuick(0), type);
     }
 
