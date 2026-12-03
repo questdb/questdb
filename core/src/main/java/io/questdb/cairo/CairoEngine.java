@@ -6135,7 +6135,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     // Compiles the anchor of a live view being created against the base columns its SELECT reads, and checks the
-    // compiled function. The anchor's stored text is the parser's rendering of the typed ANCHOR EXPRESSION, or the
+    // compiled function. The anchor's stored text is the parser's SQL rendering of the typed ANCHOR EXPRESSION, or the
     // call it synthesizes from ANCHOR DAILY, so the compile positions its errors in a text the CREATE statement does
     // not contain: each error it positions is reported at the anchor's token in the statement instead.
     private void validateAnchorExpression(
@@ -6147,12 +6147,8 @@ public class CairoEngine implements Closeable, WriterSource {
         final Function anchorFn;
         try {
             final ExpressionNode anchorNode = compiler.parseExpression(anchor.anchorExpressionSql);
-            if (anchorNode == null) {
-                // The text holds no token: the rendering drops a quoted name's quotes, and a name of blanks, or one
-                // that opens a comment, lexes to nothing. There is nothing to compile; the refresh refuses such an
-                // anchor (LiveViewRefreshJob.buildAnchorWindow).
-                return;
-            }
+            // ExpressionNode.toSqlSink() quotes every name that had quotes, so the text holds a token
+            assert anchorNode != null : anchor.anchorExpressionSql;
             final FunctionParser fp = new FunctionParser(configuration, getFunctionFactoryCache());
             executionContext.setLiveViewCompile(true);
             try {

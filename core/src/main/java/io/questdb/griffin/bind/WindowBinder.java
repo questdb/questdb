@@ -653,6 +653,8 @@ final class WindowBinder {
 
     private ExpressionNode replaceWindowReferencesInCopy(ExpressionNode expression) {
         final ExpressionNode copy = ctx.bindingExpressions.next().of(expression.type, expression.token, expression.precedence, expression.position);
+        // of() reads a literal named like a bind variable, such as "$1", as one
+        copy.type = expression.type;
         copy.paramCount = expression.paramCount;
         copy.queryModel = expression.queryModel;
         copy.isQuoted = expression.isQuoted;
@@ -914,7 +916,7 @@ final class WindowBinder {
         if (index < 0) {
             throw new IllegalStateException("window dependency is outside its input");
         }
-        return ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, output.getColumnName(index), 0, position);
+        return ctx.bindingExpressions.next().ofColumn(output.getColumnName(index), position);
     }
 
     /**

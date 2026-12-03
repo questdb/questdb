@@ -28,6 +28,7 @@ import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.OperatorRegistry;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -337,6 +338,16 @@ public class ExpressionNode implements Mutable, Sinkable {
      * the right one for 1 below three parameters, otherwise the argument {@code index} places from the last, as the
      * parser stores them; null where the node has no left or right operand.
      */
+    /**
+     * Makes this node a reference to the column {@code name}. Unlike {@link #of}, which reads a dollar sign followed
+     * by digits as a bind variable, it keeps the node a LITERAL whatever the name, as a column named "$1" needs.
+     */
+    public ExpressionNode ofColumn(CharSequence name, int position) {
+        of(LITERAL, name, 0, position);
+        type = LITERAL;
+        return this;
+    }
+
     public ExpressionNode operandAt(int index) {
         return paramCount < 3 ? (index == 0 ? lhs : rhs) : args.getQuick(index);
     }
@@ -536,147 +547,15 @@ public class ExpressionNode implements Mutable, Sinkable {
 
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
-        // note: it's safe to take any registry (new or old) because we don't use precedence here
-        OperatorRegistry registry = OperatorExpression.getRegistry();
-        char openBracket = '(';
-        char closeBracket = ')';
-        if (token != null && SqlKeywords.isArrayKeyword(token)) {
-            openBracket = '[';
-            closeBracket = ']';
-        }
+        toSink(sink, false);
+    }
 
-        switch (paramCount) {
-            case 0:
-                if (queryModel != null) {
-                    sink.putAscii('(').put(queryModel).putAscii(')');
-                } else {
-                    sink.put(token);
-                    if (type == FUNCTION) {
-                        sink.putAscii("()");
-                    }
-                }
-                break;
-            case 1:
-                sink.put(token);
-                sink.putAscii(openBracket);
-                toSink(sink, rhs);
-                sink.putAscii(closeBracket);
-                break;
-            case 2:
-                if (registry.isOperator(token)) {
-                    // an operator child might have an higher precedence than the parent
-                    // if it was wrapped in parentheses.
-                    final boolean lhsParent = lhs.type == OPERATION && lhs.precedence > precedence;
-                    if (lhsParent) {
-                        sink.putAscii('(');
-                    }
-                    toSink(sink, lhs);
-                    if (lhsParent) {
-                        sink.putAscii(')');
-                    }
-                    sink.putAscii(' ');
-                    sink.put(token);
-                    sink.putAscii(' ');
-                    final boolean rhsParent = rhs.type == OPERATION && rhs.precedence >= precedence;
-                    if (rhsParent) {
-                        sink.putAscii('(');
-                    }
-                    toSink(sink, rhs);
-                    if (rhsParent) {
-                        sink.putAscii(')');
-                    }
-                } else if (token.length() == 2 && token.charAt(0) == '[' && token.charAt(1) == ']') {
-                    // for array dereference we want to display them as lhs[rhs] instead of [](lhs, rhs)
-                    sink.put(lhs);
-                    sink.put('[');
-                    sink.put(rhs);
-                    sink.put(']');
-                } else if (SqlKeywords.isCaseKeyword(token)) {
-                    // for case we want to display them as 'case when lhs then rhs end' instead of case(lhs, rhs)
-                    sink.put("case when ");
-                    sink.put(lhs);
-                    sink.put(" then ");
-                    sink.put(rhs);
-                    sink.put(" end");
-                } else if (SqlKeywords.isCastKeyword(token)) {
-                    // for cast we want to display them as lhs::rhs instead of cast(lhs, rhs)
-                    // in some cases the casted parameter may contains space which makes it hard to understand when the
-                    // cast is applied, in such case we wrap lhs in parentheses.
-                    // A sub-query lhs has no token and prints its own parentheses.
-                    final boolean parent = lhs.type == OPERATION
-                            || (lhs.token != null && (SqlKeywords.isCaseKeyword(lhs.token) || SqlKeywords.isBetweenKeyword(lhs.token)));
-                    if (parent) {
-                        sink.put('(');
-                        sink.put(lhs);
-                        sink.put(')');
-                    } else {
-                        sink.put(lhs);
-                    }
-                    sink.put(':');
-                    sink.put(':');
-                    if (rhs.paramCount == 0 && rhs.token != null && rhs.token.length() > SqlKeywords.GEOHASH_KEYWORD_LENGTH
-                            && Chars.startsWithLowerCase(rhs.token, "geohash")) {
-                        // the parser folds the type geohash(5c) into the one token geohash5c, which no parse accepts
-                        sink.put(rhs.token, 0, SqlKeywords.GEOHASH_KEYWORD_LENGTH).put('(')
-                                .put(rhs.token, SqlKeywords.GEOHASH_KEYWORD_LENGTH, rhs.token.length()).put(')');
-                    } else {
-                        sink.put(rhs);
-                    }
-                } else {
-                    sink.put(token);
-                    sink.putAscii(openBracket);
-                    toSink(sink, lhs);
-                    sink.putAscii(',');
-                    sink.putAscii(' ');
-                    toSink(sink, rhs);
-                    sink.putAscii(closeBracket);
-                }
-                break;
-            default:
-                int n = args.size();
-                if (registry.isOperator(token) && n > 0) {
-                    // special case for "in"
-                    toSink(sink, args.getQuick(n - 1));
-                    sink.putAscii(' ');
-                    sink.put(token);
-                    sink.putAscii(' ');
-                    sink.putAscii('(');
-                    for (int i = n - 2; i > -1; i--) {
-                        if (i < n - 2) {
-                            sink.putAscii(',');
-                            sink.putAscii(' ');
-                        }
-                        toSink(sink, args.getQuick(i));
-                    }
-                    sink.putAscii(')');
-                } else if (SqlKeywords.isCaseKeyword(token)) {
-                    // For the case keyword we want to display it as 'case [when x then x-1] [else x] end'.
-                    sink.put("case");
-                    for (int i = n - 1; i > 0; i -= 2) {
-                        sink.put(" when ");
-                        sink.put(args.getQuick(i));
-                        sink.put(" then ");
-                        toSink(sink, args.getQuick(i - 1));
-                    }
-                    if (n % 2 == 1) {
-                        sink.put(" else ");
-                        toSink(sink, args.getQuick(0));
-                    }
-                    sink.put(" end");
-                } else {
-                    sink.put(token);
-                    sink.putAscii(openBracket);
-                    for (int i = n - 1; i > -1; i--) {
-                        if (i < n - 1) {
-                            sink.putAscii(',');
-                            sink.putAscii(' ');
-                        }
-                        toSink(sink, args.getQuick(i));
-                    }
-                    sink.putAscii(closeBracket);
-                }
-                break;
-        }
+    /**
+     * Renders the expression as SQL that parses back to the same expression. Unlike {@link #toSink(CharSink)}, which
+     * renders names as the parser stores them, unquoted, it puts back the double quotes of a name that had them.
+     */
+    public void toSqlSink(@NotNull CharSink<?> sink) {
+        toSink(sink, true);
     }
 
     @Override
@@ -855,11 +734,17 @@ public class ExpressionNode implements Mutable, Sinkable {
         return !(a.isConstFoldLongValid && b.isConstFoldLongValid);
     }
 
-    private static void toSink(CharSink<?> sink, ExpressionNode e) {
+    private static void put(CharSink<?> sink, ExpressionNode e, boolean isSql) {
+        if (e != null) {
+            e.toSink(sink, isSql);
+        }
+    }
+
+    private static void toSink(CharSink<?> sink, ExpressionNode e, boolean isSql) {
         if (e == null) {
             sink.putAscii("null");
         } else {
-            e.toSink(sink);
+            e.toSink(sink, isSql);
         }
     }
 
@@ -960,6 +845,175 @@ public class ExpressionNode implements Mutable, Sinkable {
             }
         } else {
             isConstFoldLongValid = false;
+        }
+    }
+
+    // The parser unquotes a name and records on isQuoted that it had quotes. A qualified name loses the quotes of the
+    // name after the last dot, and those of a qualifier that holds no dot, so this quotes both. A qualifier with a dot
+    // keeps its quotes, and so does a last part with a dot, which ends the token.
+    private void putSqlName(CharSink<?> sink) {
+        final int n = token.length();
+        if (isQuoted) {
+            SqlUtil.putQuotedName(sink, token, 0, n);
+            return;
+        }
+        final int dot = Chars.lastIndexOf(token, 0, n, '.');
+        if (dot < 0 || token.charAt(n - 1) == '"') {
+            sink.put(token);
+            return;
+        }
+        if (Chars.indexOf(token, 0, dot, '.') < 0) {
+            SqlUtil.putQuotedName(sink, token, 0, dot);
+        } else {
+            sink.put(token, 0, dot);
+        }
+        sink.putAscii('.');
+        SqlUtil.putQuotedName(sink, token, dot + 1, n);
+    }
+
+    private void toSink(@NotNull CharSink<?> sink, boolean isSql) {
+        // note: it's safe to take any registry (new or old) because we don't use precedence here
+        OperatorRegistry registry = OperatorExpression.getRegistry();
+        char openBracket = '(';
+        char closeBracket = ')';
+        if (token != null && SqlKeywords.isArrayKeyword(token)) {
+            openBracket = '[';
+            closeBracket = ']';
+        }
+
+        switch (paramCount) {
+            case 0:
+                if (queryModel != null) {
+                    sink.putAscii('(').put(queryModel).putAscii(')');
+                } else if (isSql && type == LITERAL) {
+                    putSqlName(sink);
+                } else {
+                    sink.put(token);
+                    if (type == FUNCTION) {
+                        sink.putAscii("()");
+                    }
+                }
+                break;
+            case 1:
+                sink.put(token);
+                sink.putAscii(openBracket);
+                toSink(sink, rhs, isSql);
+                sink.putAscii(closeBracket);
+                break;
+            case 2:
+                if (registry.isOperator(token)) {
+                    // an operator child might have an higher precedence than the parent
+                    // if it was wrapped in parentheses.
+                    final boolean lhsParent = lhs.type == OPERATION && lhs.precedence > precedence;
+                    if (lhsParent) {
+                        sink.putAscii('(');
+                    }
+                    toSink(sink, lhs, isSql);
+                    if (lhsParent) {
+                        sink.putAscii(')');
+                    }
+                    sink.putAscii(' ');
+                    sink.put(token);
+                    sink.putAscii(' ');
+                    final boolean rhsParent = rhs.type == OPERATION && rhs.precedence >= precedence;
+                    if (rhsParent) {
+                        sink.putAscii('(');
+                    }
+                    toSink(sink, rhs, isSql);
+                    if (rhsParent) {
+                        sink.putAscii(')');
+                    }
+                } else if (token.length() == 2 && token.charAt(0) == '[' && token.charAt(1) == ']') {
+                    // for array dereference we want to display them as lhs[rhs] instead of [](lhs, rhs)
+                    put(sink, lhs, isSql);
+                    sink.put('[');
+                    put(sink, rhs, isSql);
+                    sink.put(']');
+                } else if (SqlKeywords.isCaseKeyword(token)) {
+                    // for case we want to display them as 'case when lhs then rhs end' instead of case(lhs, rhs)
+                    sink.put("case when ");
+                    put(sink, lhs, isSql);
+                    sink.put(" then ");
+                    put(sink, rhs, isSql);
+                    sink.put(" end");
+                } else if (SqlKeywords.isCastKeyword(token)) {
+                    // for cast we want to display them as lhs::rhs instead of cast(lhs, rhs)
+                    // in some cases the casted parameter may contains space which makes it hard to understand when the
+                    // cast is applied, in such case we wrap lhs in parentheses.
+                    // A sub-query lhs has no token and prints its own parentheses.
+                    final boolean parent = lhs.type == OPERATION
+                            || (lhs.token != null && (SqlKeywords.isCaseKeyword(lhs.token) || SqlKeywords.isBetweenKeyword(lhs.token)));
+                    if (parent) {
+                        sink.put('(');
+                        put(sink, lhs, isSql);
+                        sink.put(')');
+                    } else {
+                        put(sink, lhs, isSql);
+                    }
+                    sink.put(':');
+                    sink.put(':');
+                    if (rhs.paramCount == 0 && rhs.token != null && rhs.token.length() > SqlKeywords.GEOHASH_KEYWORD_LENGTH
+                            && Chars.startsWithLowerCase(rhs.token, "geohash")) {
+                        // the parser folds the type geohash(5c) into the one token geohash5c, which no parse accepts
+                        sink.put(rhs.token, 0, SqlKeywords.GEOHASH_KEYWORD_LENGTH).put('(')
+                                .put(rhs.token, SqlKeywords.GEOHASH_KEYWORD_LENGTH, rhs.token.length()).put(')');
+                    } else {
+                        put(sink, rhs, isSql);
+                    }
+                } else {
+                    sink.put(token);
+                    sink.putAscii(openBracket);
+                    toSink(sink, lhs, isSql);
+                    sink.putAscii(',');
+                    sink.putAscii(' ');
+                    toSink(sink, rhs, isSql);
+                    sink.putAscii(closeBracket);
+                }
+                break;
+            default:
+                int n = args.size();
+                if (registry.isOperator(token) && n > 0) {
+                    // special case for "in"
+                    toSink(sink, args.getQuick(n - 1), isSql);
+                    sink.putAscii(' ');
+                    sink.put(token);
+                    sink.putAscii(' ');
+                    sink.putAscii('(');
+                    for (int i = n - 2; i > -1; i--) {
+                        if (i < n - 2) {
+                            sink.putAscii(',');
+                            sink.putAscii(' ');
+                        }
+                        toSink(sink, args.getQuick(i), isSql);
+                    }
+                    sink.putAscii(')');
+                } else if (SqlKeywords.isCaseKeyword(token)) {
+                    // For the case keyword we want to display it as 'case [when x then x-1] [else x] end'.
+                    sink.put("case");
+                    for (int i = n - 1; i > 0; i -= 2) {
+                        sink.put(" when ");
+                        put(sink, args.getQuick(i), isSql);
+                        sink.put(" then ");
+                        toSink(sink, args.getQuick(i - 1), isSql);
+                    }
+                    if (n % 2 == 1) {
+                        sink.put(" else ");
+                        toSink(sink, args.getQuick(0), isSql);
+                    }
+                    sink.put(" end");
+                } else {
+                    sink.put(token);
+                    sink.putAscii(openBracket);
+                    for (int i = n - 1; i > -1; i--) {
+                        if (i < n - 1) {
+                            sink.putAscii(',');
+                            sink.putAscii(' ');
+                        }
+                        toSink(sink, args.getQuick(i), isSql);
+                    }
+                    sink.putAscii(closeBracket);
+                }
+                break;
         }
     }
 

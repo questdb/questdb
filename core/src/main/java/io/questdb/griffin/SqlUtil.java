@@ -2350,6 +2350,22 @@ public class SqlUtil {
     }
 
     /**
+     * Puts the name {@code name[lo, hi)} in double quotes, doubling each double quote it contains, so it parses back
+     * as the same name whatever its characters.
+     */
+    public static void putQuotedName(CharSink<?> sink, CharSequence name, int lo, int hi) {
+        sink.putAscii('"');
+        for (int i = lo; i < hi; i++) {
+            final char c = name.charAt(i);
+            if (c == '"') {
+                sink.putAscii('"');
+            }
+            sink.put(c);
+        }
+        sink.putAscii('"');
+    }
+
+    /**
      * Classifies the {@code [lo, hi)} slice as a compiler-protected alias and, when it is, locates
      * the unquoted dot in its interior. This is the shared primitive behind
      * {@link #isQuoteProtectedAlias(CharSequence, int, int)}; callers that also need to know whether

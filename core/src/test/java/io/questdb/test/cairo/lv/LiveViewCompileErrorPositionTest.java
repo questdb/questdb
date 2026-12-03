@@ -413,12 +413,25 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAnchorOnANameTheLexerSplitsCompiles() throws Exception {
+        // createLiveView parses the rendered anchor text again before it compiles it. The rendering keeps the
+        // quotes of a name that does not lex without them, so that parse reads the name back.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, \"l[\" LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute(PREFIX + "SELECT ts, sym, \"l[\", sum(x) OVER w a FROM base "
+                    + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION ts::long + \"l[\")");
+            Assert.assertEquals(
+                    "ts::long + \"l[\"",
+                    engine.getLiveViewRegistry().getViewInstance("lv").getDefinition().getAnchorSpec().anchorExpressionSql
+            );
+            assertLiveViewCompileFlagReset();
+        });
+    }
+
+    @Test
     public void testAnchorOnBlankNamedColumnIsAccepted() throws Exception {
-        // A LONG column the SELECT reads is a valid anchor, whatever its name. The parser renders a quoted
-        // name without its quotes, so the anchor text of a column named " " holds no token and
-        // createLiveView has nothing to compile: the CREATE goes on. The refresh cannot compile that text
-        // (a PRE-EXISTING bug of the rendering), so only the CREATE outcome is pinned, which stays right
-        // once the rendering keeps the quotes.
+        // A LONG column the SELECT reads is a valid anchor, whatever its name. LiveViewAnchorQuotedNameTest
+        // checks what the view computes over such a name.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, \" \" LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final String select = "SELECT ts, sym, \" \", sum(x) OVER w a FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION \" \")";
@@ -467,20 +480,6 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                     "ANCHOR EXPRESSION must return TIMESTAMP, LONG, or INT; got DOUBLE"
             );
             assertLiveViewCompileFlagReset();
-        });
-    }
-
-    @Test
-    public void testAnchorReparseErrorReportsItsRootToken() throws Exception {
-        // createLiveView parses the rendered anchor text again before it compiles it, and that parse fails
-        // on its own when the rendering drops the quotes of a name that does not lex without them. Its
-        // error points at the root token too.
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, \"l[\" LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final String sql = PREFIX + "SELECT ts, sym, \"l[\", sum(x) OVER w a FROM base "
-                    + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION ts::long + \"l[\")";
-            assertCreateRejected(sql, SqlException.class, positionOf(sql, "+"), "unbalanced [");
-            assertNoLiveViewDirectory();
         });
     }
 

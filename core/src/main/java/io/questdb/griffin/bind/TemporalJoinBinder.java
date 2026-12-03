@@ -464,6 +464,39 @@ final class TemporalJoinBinder {
     }
 
     /**
+     * Binds the ON clause of the WINDOW JOIN step against its scope. A column of the ON (column, ...) shorthand
+     * resolves in the master and in the slave apart, each under its alias, and its equality binds on the two column
+     * ids: the columns of a master without an alias have no qualifier that tells them from the slave's.
+     */
+    private BoundExpression bindWindowJoinCriteria(QueryModel occurrence, WindowJoinStep step, OutputSchema scope, CharSequence masterAlias,
+                                                   SqlExecutionContext executionContext) throws SqlException {
+        final ExpressionNode criteria = occurrence.getJoinCriteria();
+        BoundExpression filter = null;
+        if (criteria != null) {
+            filter = ctx.functionBinder.bind(criteria, scope, null, executionContext);
+            if (filter.getDataType() != ColumnType.BOOLEAN) {
+                throw SqlException.$(criteria.position, "boolean expression expected");
+            }
+        }
+        final OutputSchema master = step.getMasterScope();
+        final OutputSchema slave = step.getSlave().getOutput();
+        final ObjList<ExpressionNode> shorthand = occurrence.getJoinColumns();
+        for (int i = 0, n = shorthand.size(); i < n; i++) {
+            final ExpressionNode column = shorthand.getQuick(i);
+            final ExpressionNode masterColumn = ctx.bindingExpressions.next().ofColumn(ctx.qualifiedJoinName(masterAlias, column.token), column.position);
+            final ExpressionNode slaveColumn = ctx.bindingExpressions.next().ofColumn(ctx.qualifiedJoinName(step.getSlaveAlias(), column.token), column.position);
+            final int masterId = master.getColumnId(ctx.bindColumnIndex(masterColumn, master, masterAlias));
+            final int slaveId = slave.getColumnId(ctx.bindColumnIndex(slaveColumn, slave, step.getSlaveAlias()));
+            final BoundExpression equality = ctx.functionBinder.bindCall("=", column.position,
+                    ctx.planNodes.columns.next().of(masterId, scope.getColumnType(scope.getColumnIndexById(masterId)), column.position),
+                    ctx.planNodes.columns.next().of(slaveId, scope.getColumnType(scope.getColumnIndexById(slaveId)), column.position),
+                    scope, executionContext);
+            filter = filter == null ? equality : ctx.expressionRewriter.combineConjunction(filter, equality, column.position);
+        }
+        return filter;
+    }
+
+    /**
      * Binds the sources of the WINDOW JOIN from {@code first} on, its slaves, as the steps of {@code plan}.
      */
     private void bindWindowJoinSlaves(WindowJoinPlan plan, ObjList<QueryModel> sources, int first, CharSequence masterAlias,
@@ -471,7 +504,7 @@ final class TemporalJoinBinder {
         for (int i = first, n = sources.size(); i < n; i++) {
             final QueryModel occurrence = sources.getQuick(i);
             final LogicalPlan slave = binder.bindSource(occurrence, executionContext);
-            final WindowJoinStep step = ctx.planNodes.windowJoinSteps.next().of(slave, masterAlias, sourceAlias(occurrence),
+            final WindowJoinStep step = ctx.planNodes.windowJoinSteps.next().of(slave, masterAlias, joinBinder.inputAlias(occurrence),
                     occurrence.getWindowJoinContext().isIncludePrevailing(), occurrence.getJoinKeywordPosition());
             step.setTableSource(occurrence.getNestedModel() == null && occurrence.getTableNameExpr() != null
                     && occurrence.getTableNameExpr().type == ExpressionNode.LITERAL);
@@ -592,8 +625,8 @@ final class TemporalJoinBinder {
      * key's position.
      */
     private ExpressionNode slaveKeyColumn(JoinKey key, OutputSchema slave, CharSequence slaveAlias) {
-        return ctx.bindingExpressions.next().of(ExpressionNode.LITERAL,
-                ctx.qualifiedJoinName(slaveAlias, slave.getColumnName(slave.getColumnIndexById(key.getSlaveColumnId()))), 0, key.getPosition());
+        return ctx.bindingExpressions.next().ofColumn(
+                ctx.qualifiedJoinName(slaveAlias, slave.getColumnName(slave.getColumnIndexById(key.getSlaveColumnId()))), key.getPosition());
     }
 
     private void validateHorizonGroupBy(ObjList<QueryColumn> selected, ObjList<ExpressionNode> groupBy) throws SqlException {
@@ -652,20 +685,6 @@ final class TemporalJoinBinder {
         }
         final BoundExpression bound = ctx.functionBinder.bind(expression, ctx.emptySchema, null, executionContext);
         return bound instanceof ConstantExpression ? windowBinder.constantBoundValue(bound, expression.position) : -1;
-    }
-
-    private ExpressionNode windowJoinCriteria(QueryModel occurrence, CharSequence masterAlias, CharSequence slaveAlias) {
-        ExpressionNode criteria = occurrence.getJoinCriteria();
-        final ObjList<ExpressionNode> shorthand = occurrence.getJoinColumns();
-        for (int i = 0, n = shorthand.size(); i < n; i++) {
-            final ExpressionNode column = shorthand.getQuick(i);
-            final ExpressionNode equality = ctx.binaryNode(ExpressionNode.OPERATION, "=", 0,
-                    ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, ctx.qualifiedJoinName(masterAlias, column.token), 0, column.position),
-                    ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, ctx.qualifiedJoinName(slaveAlias, column.token), 0, column.position),
-                    column.position);
-            criteria = ctx.combinePredicates(criteria, equality);
-        }
-        return criteria;
     }
 
     private int windowJoinReferencedStep(ExpressionNode node, WindowJoinPlan plan, int step, int position) throws SqlException {
@@ -1091,12 +1110,8 @@ final class TemporalJoinBinder {
             final QueryModel occurrence = sources.getQuick(first + s);
             final OutputSchema scope = windowJoinStepScope(plan, s);
             bindWindowJoinBounds(step, occurrence.getWindowJoinContext(), step.getMasterScope(), executionContext);
-            final ExpressionNode criteria = windowJoinCriteria(occurrence, sourceAlias(masterModel), step.getSlaveAlias());
-            if (criteria != null) {
-                final BoundExpression filter = ctx.functionBinder.bind(criteria, scope, null, executionContext);
-                if (filter.getDataType() != ColumnType.BOOLEAN) {
-                    throw SqlException.$(criteria.position, "boolean expression expected");
-                }
+            final BoundExpression filter = bindWindowJoinCriteria(occurrence, step, scope, sourceAlias(masterModel), executionContext);
+            if (filter != null) {
                 step.setFilter(filter);
             }
             for (int i = 0, n = bindScope.aggregateNodes.size(); i < n; i++) {

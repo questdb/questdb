@@ -1138,9 +1138,9 @@ final class SampleByBinder {
                 call.args.add(ExpressionNode.deepClone(ctx.bindingExpressions, subsample.args.getQuick(2)));
             }
             call.args.add(ExpressionNode.deepClone(ctx.bindingExpressions, target));
-            call.args.add(ctx.bindingExpressions.next().of(ExpressionNode.LITERAL,
-                    SqlUtil.protectColumnAlias(ctx.characterStore, output.getColumnName(valueIndex)), 0, subsample.args.getQuick(0).position));
-            call.args.add(ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, timestampName, 0, subsample.position));
+            call.args.add(ctx.bindingExpressions.next().ofColumn(
+                    SqlUtil.protectColumnAlias(ctx.characterStore, output.getColumnName(valueIndex)), subsample.args.getQuick(0).position));
+            call.args.add(ctx.bindingExpressions.next().ofColumn(timestampName, subsample.position));
         } else if (call.paramCount == 1) {
             call.rhs = ExpressionNode.deepClone(ctx.bindingExpressions, target);
         } else {
@@ -1150,7 +1150,7 @@ final class SampleByBinder {
         final WindowExpression syntax = ctx.windowSyntax.next();
         syntax.setSubsampleKeepFlag(true);
         syntax.setPendingSubsample(subsample, source.getSubsamplePosition(), subsampleTimestamp(sourcePlan) >= 0);
-        syntax.addOrderBy(ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, timestampName, 0, subsample.position),
+        syntax.addOrderBy(ctx.bindingExpressions.next().ofColumn(timestampName, subsample.position),
                 QueryModel.ORDER_DIRECTION_ASCENDING);
         call.windowExpression = syntax;
         windowBinder.normalizeWindowFrame(syntax, executionContext);
@@ -1225,7 +1225,7 @@ final class SampleByBinder {
             token.put('"').put(qualifier).put("\".").put(name);
             name = token.toImmutable();
         }
-        return ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, name, 0, position);
+        return ctx.bindingExpressions.next().ofColumn(name, position);
     }
 
     int sampleByTimestampIndex(OutputSchema input) {

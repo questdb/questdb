@@ -700,6 +700,60 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSqlRenderingKeepsTheQuotesOfNames() throws SqlException {
+        // the expression, its SQL rendering, and its display rendering, which stays unquoted
+        final String[][] cases = {
+                {"x", "x", "x"},
+                {"\"x\"", "\"x\"", "x"},
+                {"\"l l\" + 1", "\"l l\" + 1", "l l + 1"},
+                {"ts::long + \"l[\"", "ts::long + \"l[\"", "ts::long + l["},
+                {"\"select\" = \"null\"", "\"select\" = \"null\"", "select = null"},
+                {"\"#u33d\" + \"@c\" + \"$1\" + \"1x\"", "\"#u33d\" + \"@c\" + \"$1\" + \"1x\"", "#u33d + @c + $1 + 1x"},
+                {"\"a.b\"", "\"a.b\"", "a.b"},
+                {"t.\"l l\"", "\"t\".\"l l\"", "t.l l"},
+                {"t.x", "\"t\".\"x\"", "t.x"},
+                {"\"my t\".x", "\"my t\".\"x\"", "my t.x"},
+                {"\"select\".\"null\"", "\"select\".\"null\"", "select.null"},
+                {"\"a.b\".x", "\"a.b\".\"x\"", "\"a.b\".x"},
+                {"a.b.x", "a.b.\"x\"", "a.b.x"},
+                {"f(\"a b\", x)", "f(\"a b\", x)", "f(a b, x)"},
+                {"\"a b\" in ('x', 'y')", "\"a b\" in ('x', 'y')", "a b in ('x', 'y')"},
+                {"\"a b\"::geohash(5c)", "\"a b\"::geohash(5c)", "a b::geohash(5c)"},
+                {"t.\"x.y\"", "t.\"x.y\"", "t.\"x.y\""},
+                {"(\"a b\" + 1) * 2", "(\"a b\" + 1) * 2", "(a b + 1) * 2"},
+                {"2 * (\"a b\" + 1)", "2 * (\"a b\" + 1)", "2 * (a b + 1)"},
+                {"(\"a b\" + 1)::long", "(\"a b\" + 1)::long", "(a b + 1)::long"},
+                {"\"a b\"[1]", "\"a b\"[1]", "a b[1]"},
+                {"ARRAY[\"a b\", 1]", "ARRAY[\"a b\", 1]", "ARRAY[a b, 1]"},
+                {"case when \"a b\" > 0 then \"c d\" end", "case when \"a b\" > 0 then \"c d\" end", "case when a b > 0 then c d end"},
+                {"case when \"a b\" > 0 then \"c d\" else \"e f\" end", "case when \"a b\" > 0 then \"c d\" else \"e f\" end", "case when a b > 0 then c d else e f end"},
+                {"case when \"a\" > 0 then 1 when \"b c\" > 0 then 2 end", "case when \"a\" > 0 then 1 when \"b c\" > 0 then 2 end", "case when a > 0 then 1 when b c > 0 then 2 end"},
+                {"(case when \"a b\" > 0 then 1 end)::long", "(case when \"a b\" > 0 then 1 end)::long", "(case when a b > 0 then 1 end)::long"},
+                {"(\"a b\" between 1 and 2)::string", "(\"a b\" between (1, 2))::string", "(a b between (1, 2))::string"},
+                {"ab(\"a b\", 1)", "ab(\"a b\", 1)", "ab(a b, 1)"}
+        };
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            for (String[] c : cases) {
+                final ExpressionNode node = compiler.parseExpression(c[0]);
+                sink.clear();
+                node.toSink(sink);
+                TestUtils.assertEquals(c[0], c[2], sink);
+                sink.clear();
+                node.toSqlSink(sink);
+                TestUtils.assertEquals(c[0], c[1], sink);
+                // the parse reuses the compiler's nodes and tokens, so the reparsed tree is compared by its renderings
+                final ExpressionNode reparsed = compiler.parseExpression(c[1]);
+                sink.clear();
+                reparsed.toSqlSink(sink);
+                TestUtils.assertEquals(c[0], c[1], sink);
+                sink.clear();
+                reparsed.toSink(sink);
+                TestUtils.assertEquals(c[0], c[2], sink);
+            }
+        }
+    }
+
+    @Test
     public void testCaseUnbalanced() {
         assertFail(
                 "case when x then y",

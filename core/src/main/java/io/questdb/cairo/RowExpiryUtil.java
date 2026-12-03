@@ -24,6 +24,7 @@
 
 package io.questdb.cairo;
 
+import io.questdb.griffin.SqlUtil;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.str.CharSink;
@@ -370,15 +371,7 @@ public final class RowExpiryUtil {
     }
 
     public static void appendQuotedIdentifier(CharSink<?> sink, CharSequence identifier) {
-        sink.putAscii('"');
-        for (int i = 0, n = identifier.length(); i < n; i++) {
-            final char c = identifier.charAt(i);
-            if (c == '"') {
-                sink.putAscii('"');
-            }
-            sink.put(c);
-        }
-        sink.putAscii('"');
+        SqlUtil.putQuotedName(sink, identifier, 0, identifier.length());
     }
 
     /**
@@ -454,19 +447,11 @@ public final class RowExpiryUtil {
      * still round-trip through the grammar.
      */
     private static void appendMaybeQuotedName(CharSink<?> sink, CharSequence name) {
-        if (!identifierNeedsQuoting(name)) {
+        if (identifierNeedsQuoting(name)) {
+            SqlUtil.putQuotedName(sink, name, 0, name.length());
+        } else {
             sink.put(name);
-            return;
         }
-        sink.putAscii('"');
-        for (int i = 0, n = name.length(); i < n; i++) {
-            final char c = name.charAt(i);
-            if (c == '"') {
-                sink.putAscii('"'); // escape an embedded quote by doubling it
-            }
-            sink.put(c);
-        }
-        sink.putAscii('"');
     }
 
     private static boolean identifierNeedsQuoting(CharSequence name) {

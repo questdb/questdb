@@ -1212,8 +1212,8 @@ final class JoinBinder implements Mutable {
 
     private ExpressionNode comparison(CharSequence leftName, int leftPosition, CharSequence rightName, int rightPosition) {
         return ctx.binaryNode(ExpressionNode.OPERATION, "=", 0,
-                ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, leftName, 0, leftPosition),
-                ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, rightName, 0, rightPosition),
+                ctx.bindingExpressions.next().ofColumn(leftName, leftPosition),
+                ctx.bindingExpressions.next().ofColumn(rightName, rightPosition),
                 leftPosition);
     }
 
@@ -1391,7 +1391,7 @@ final class JoinBinder implements Mutable {
         return name != null ? name : scope.hintAliases.getQuick(scope.hintAliasModels.indexOf(model));
     }
 
-    private CharSequence inputAlias(QueryModel occurrence) {
+    CharSequence inputAlias(QueryModel occurrence) {
         return occurrence.getName() == null ? hintAlias(occurrence) : sourceAlias(occurrence);
     }
 

@@ -3490,7 +3490,7 @@ public class SqlParser {
                 ExpressionNode expr = w.getAnchorExpression();
                 if (expr != null) {
                     StringSink anchorSink = Misc.getThreadLocalSink();
-                    expr.toSink(anchorSink);
+                    expr.toSqlSink(anchorSink);
                     anchorExpressionSql = anchorSink.toString();
                     anchorExpressionPosition = expr.position;
                 }
@@ -3561,14 +3561,17 @@ public class SqlParser {
         // skips the unnecessary timestamp_floor_utc call on the hot path.
         final boolean tzIsUtc = tz != null && Chars.equalsIgnoreCase("UTC", tz);
         StringSink sink = Misc.getThreadLocalSink();
-        if ((tz == null || tzIsUtc) && timeUs == 0) {
-            sink.put("timestamp_floor('1d', ").put(tsNode.token).put(')');
+        final boolean isFloorAtUtcMidnight = (tz == null || tzIsUtc) && timeUs == 0;
+        sink.put(isFloorAtUtcMidnight || tz == null ? "timestamp_floor('1d', " : "timestamp_floor_utc('1d', ");
+        tsNode.toSqlSink(sink);
+        if (isFloorAtUtcMidnight) {
+            sink.put(')');
         } else if (tz == null) {
-            sink.put("timestamp_floor('1d', ").put(tsNode.token).put(", '1970-01-01T");
+            sink.put(", '1970-01-01T");
             putHHMM(sink, timeUs);
             sink.put(":00.000000Z'::timestamp)");
         } else {
-            sink.put("timestamp_floor_utc('1d', ").put(tsNode.token).put(", '1970-01-01T");
+            sink.put(", '1970-01-01T");
             putHHMM(sink, timeUs);
             sink.put(":00.000000Z'::timestamp, '+00:00', '").put(tz).put("')");
         }
