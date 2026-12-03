@@ -42,6 +42,7 @@ import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.view.ViewCompilerJob;
@@ -3322,6 +3323,89 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTimestampCeilInversionAgreesWithEvaluation() throws Exception {
+        // timestamp_ceil rounds its top partial bucket [topBucket, Long.MAX_VALUE] past Long.MAX_VALUE,
+        // which wraps to topBucket + size near Long.MIN_VALUE. For every unit of both precisions, this
+        // inverts each pair of bounds placed around the open ends, the first bucket boundary above
+        // Long.MIN_VALUE, the wrapped value, zero and the top bucket, then evaluates timestamp_ceil
+        // itself at the designated timestamps next to every bound and bucket edge: an EXACT inversion
+        // must select exactly the timestamps whose ceil falls in [lo, hi], a SUPERSET at least those.
+        // Below topBucket timestamp_ceil never decreases, so the timestamps it maps into [lo, hi] are
+        // one run of buckets and, at most, the top bucket, and the timestamps checked pin the ends of
+        // both. Designated timestamps are never negative, nanosecond ones reach Long.MAX_VALUE in
+        // tables written before the nano ceiling, and the check covers that whole range for both types.
+        assertMemoryLeak(() -> {
+            final TimestampRecord record = new TimestampRecord();
+            final Interval io = new Interval();
+            final LongList inputs = new LongList();
+            for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+                for (char unit : new char[]{'n', 'U', 'T', 's', 'm', 'h', 'd'}) {
+                    final ObjList<Function> args = new ObjList<>();
+                    args.add(CharConstant.newInstance(unit));
+                    args.add(TimestampColumn.newInstance(0, timestampType));
+                    try (Function fn = new TimestampCeilFunctionFactory().newInstance(0, args, positions(2), configuration, sqlExecutionContext)) {
+                        final MonotonicTimestampFunction ceil = (MonotonicTimestampFunction) fn;
+                        final long size = fn.getTimestamp(record.of(0));
+                        if (size == 0) {
+                            // a ceil to the precision of the type rounds nothing, and declines to invert
+                            io.of(Numbers.LONG_NULL, Long.MAX_VALUE);
+                            Assert.assertEquals(MonotonicTimestampFunction.NONE, ceil.invertTimestampInterval(io));
+                            continue;
+                        }
+                        final long topBucket = (Long.MAX_VALUE / size) * size;
+                        final long wrapped = topBucket + size;
+                        // no size is a power of two, so Long.MIN_VALUE is never a bucket boundary
+                        final long firstBoundary = Long.MIN_VALUE + size - Math.floorMod(Long.MIN_VALUE, size);
+                        final long[] bounds = {
+                                Numbers.LONG_NULL,
+                                Long.MIN_VALUE + 1, firstBoundary - 1, firstBoundary, firstBoundary + 1,
+                                wrapped - 1, wrapped, wrapped + 1,
+                                -size - 1, -size, -1, 0, 1, size - 1, size, size + 1,
+                                topBucket - size - 1, topBucket - size, topBucket - 1, topBucket, topBucket + 1,
+                                Long.MAX_VALUE - 1, Long.MAX_VALUE
+                        };
+                        for (long lo : bounds) {
+                            for (long hi : bounds) {
+                                if (hi < lo || hi == Numbers.LONG_NULL) {
+                                    continue;
+                                }
+                                io.of(lo, hi);
+                                final int grade = ceil.invertTimestampInterval(io);
+                                if (grade == MonotonicTimestampFunction.NONE) {
+                                    continue;
+                                }
+                                final long selectedLo = io.getLo();
+                                final long selectedHi = io.getHi();
+                                inputs.clear();
+                                for (long v : new long[]{Long.MIN_VALUE + 1, firstBoundary, topBucket, Long.MAX_VALUE, lo, hi, selectedLo, selectedHi}) {
+                                    addInputsAround(inputs, v, size);
+                                }
+                                for (int i = 0, n = inputs.size(); i < n; i++) {
+                                    final long x = inputs.getQuick(i);
+                                    final long c = fn.getTimestamp(record.of(x));
+                                    final boolean isMatch = c != Numbers.LONG_NULL && (lo == Numbers.LONG_NULL || c >= lo) && c <= hi;
+                                    final boolean isSelected = (selectedLo == Numbers.LONG_NULL || x >= selectedLo) && x <= selectedHi;
+                                    if (grade == MonotonicTimestampFunction.EXACT ? isMatch != isSelected : isMatch && !isSelected) {
+                                        Assert.fail("timestamp_ceil('" + unit + "') on " + ColumnType.nameOf(timestampType)
+                                                + " inverted [" + lo + ", " + hi + "] to [" + selectedLo + ", " + selectedHi
+                                                + "] with grade " + grade + ", but input " + x + " rounds to " + c
+                                                + (isMatch ? ", inside [lo, hi]" : ", outside [lo, hi]"));
+                                    }
+                                }
+                            }
+                        }
+                        // The checks above accept any decline, so pin the answers interval pruning relies on:
+                        // the runtime-bound probe keeps both ends open, and ordinary bounds invert exactly.
+                        assertInverted(ceil, io, MonotonicTimestampFunction.EXACT, Numbers.LONG_NULL, Long.MAX_VALUE, Numbers.LONG_NULL, Long.MAX_VALUE);
+                        assertInverted(ceil, io, MonotonicTimestampFunction.EXACT, 1, Long.MAX_VALUE, 0, topBucket - 1);
+                        assertInverted(ceil, io, MonotonicTimestampFunction.EXACT, 1, size, 0, size - 1);
+                    }
+                }
+            }
+        });
+    }
+
     /**
      * Creates table t with a row every stepMicros from the given time, the timestamp ts, its copy ts2,
      * which is not designated, and v, which counts the rows from one.
@@ -3582,6 +3666,24 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 }
                 execute("DROP TABLE t");
             });
+        }
+    }
+
+    // Adds v, its neighbours and the edges of the buckets around v, short of the values a designated
+    // timestamp cannot hold: negative ones, and those past the long range.
+    private static void addInputsAround(LongList inputs, long v, long size) {
+        final long toBucketStart = -Math.floorMod(v, size);
+        for (long delta : new long[]{
+                -1, 0, 1,
+                toBucketStart - size - 1, toBucketStart - size,
+                toBucketStart - 1, toBucketStart,
+                toBucketStart + size - 1, toBucketStart + size,
+                toBucketStart + 2 * size - 1, toBucketStart + 2 * size
+        }) {
+            final long x = v + delta;
+            if (((v ^ x) & (delta ^ x)) >= 0 && x >= 0) {
+                inputs.add(x);
+            }
         }
     }
 
@@ -4024,6 +4126,21 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
 
         private void reset() {
             nextDstCalls = 0;
+        }
+    }
+
+    // A record whose every timestamp column reads the value it was last given.
+    private static class TimestampRecord implements Record {
+        private long value;
+
+        @Override
+        public long getTimestamp(int col) {
+            return value;
+        }
+
+        private TimestampRecord of(long value) {
+            this.value = value;
+            return this;
         }
     }
 }
