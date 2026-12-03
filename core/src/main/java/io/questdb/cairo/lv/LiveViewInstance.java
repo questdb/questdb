@@ -678,6 +678,13 @@ public class LiveViewInstance implements QuietCloseable {
     // refresh-worker thread; volatile for live_views(). In-memory only - resets
     // to 0 on restart.
     private volatile long o3OpenSegmentColdKeyedReplayCount;
+    // Cumulative count of out-of-order repairs that rebuilt the view from its START FROM
+    // boundary over a base that had lost rows the view keeps (TTL, DROP or DETACH PARTITION,
+    // TRUNCATE): each recomputed the values those rows fed from the rows the base still holds,
+    // and may have changed values the view had already published. Bumped only on the
+    // refresh-worker thread; volatile for live_views().
+    // In-memory only - resets to 0 on restart.
+    private volatile long o3LostRowsRebuildCount;
     // Cumulative count of live-view rows re-emitted by bounded resume-from-anchor O3
     // replays (replayFromAnchor - the tail re-evaluation above the newest logical
     // boundary strictly below the change). Surfaced via
@@ -1083,6 +1090,14 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public void recordO3OpenSegmentColdKeyedReplay() {
         o3OpenSegmentColdKeyedReplayCount++;
+    }
+
+    /**
+     * Records one out-of-order repair that rebuilt the view from its boundary over a base that had
+     * lost rows the view keeps. Exposed via {@code live_views().o3_lost_rows_rebuild_count}.
+     */
+    public void recordO3LostRowsRebuild() {
+        o3LostRowsRebuildCount++;
     }
 
     /**
@@ -1893,6 +1908,10 @@ public class LiveViewInstance implements QuietCloseable {
 
     public long getO3OpenSegmentColdKeyedReplayCount() {
         return o3OpenSegmentColdKeyedReplayCount;
+    }
+
+    public long getO3LostRowsRebuildCount() {
+        return o3LostRowsRebuildCount;
     }
 
     public long getO3ResumeReplayRows() {

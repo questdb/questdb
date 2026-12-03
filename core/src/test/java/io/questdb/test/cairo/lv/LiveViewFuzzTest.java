@@ -567,8 +567,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // a base DROP PARTITION while the view seeds, a seeding view restarted after it, and its resume on a base
             // that lost rows below its checkpoint root
             {-4461009135643863168L, -8626514351387641566L, 0},
-            // a removal declined over commits the view had not consumed
-            {-7609174030497354351L, -7952649705976386187L, 0},
+            // a removal declined over commits the view had not consumed, behind a repair parked across the episode
+            {6913273294494934558L, 6143482759852498065L, 0},
             // a seeding view's restart declined after a removal of rows it had not read, and one declined after a
             // removal and a commit that ties the newest row before CREATE
             {4246603056868086564L, 7060182986594725391L, 0}

@@ -5194,12 +5194,18 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * Both are {@link Numbers#LONG_NULL} when the range is <b>not safely
      * resumable</b> and the caller must rebuild from the boundary instead:
      * <ul>
-     *     <li>a structural / compacted sequencer entry ({@code walId <= 0}), or a
+     *     <li>a structural / compacted sequencer entry ({@code walId <= 0}) other than a
+     *     schema change that touches no row ({@link #isRowNeutralSchemaChange}), or a
      *     non-DATA commit (TRUNCATE / DROP PARTITION / UPDATE) is present - a
      *     bounded resume cannot reproduce whatever it changed below the anchor, and
      *     no arithmetic over the inserted timestamps bounds it above either; or</li>
      *     <li>the range holds no DATA commit at all.</li>
      * </ul>
+     * A schema change that touches no row is skipped: the rows the walk bounds are the same
+     * on either side of it. Refusing it would send the repair to the rebuild from the view's
+     * boundary, which over a base that lost rows the view keeps computes other values than
+     * a resume from a checkpoint root does, so a column added to the base would decide which
+     * values the view holds.
      * The min source mirrors {@link #drainAppliedBase}'s overlap walk exactly (the
      * WAL-E event file, corrected by {@link #effectiveReplaceRangeDeleteLo} so a
      * REPLACE_RANGE delete contributes its clamped range low rather than its
@@ -5233,6 +5239,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 }
                 final int walId = txnCursor.getWalId();
                 if (walId <= 0) {
+                    if (walId == WalUtils.METADATA_WALID
+                            && isRowNeutralSchemaChange(baseToken, txnCursor.getStructureVersion())) {
+                        continue;
+                    }
                     // Compacted / structural entry (STRUCTURAL_CHANGE / DROP_TABLE):
                     // a bounded resume cannot see whatever it changed, so refuse it.
                     return applyAheadBounds;
@@ -11267,6 +11277,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                     // prefix survives, which takes the marker with it.
                                     prefixMarkerLive = truncateOrRetireTimelineOnO3(instance, emitLowTs, false, truncatedHead);
                                 }
+                                // A rebuild from the view's boundary that a DATA trigger asked for
+                                // recomputes every value from the rows the base still holds. Asked
+                                // here, while the view's table still holds the rows the replacement
+                                // moves, and reported once the replacement commits.
+                                final long lostRowTs = !localized && !fullRebuild
+                                        ? findDurableRowTheBaseLost(instance, reader, effectiveSeqTxn)
+                                        : Numbers.LONG_NULL;
                                 if (isSparse) {
                                     stats.inc(SPARSE_PUBLICATION_COUNT);
                                     final long supersededRows = route.isColdOpenSegment()
@@ -11300,6 +11317,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                     }
                                 }
                                 repairPublication.replacementCommitted(walWriter.getLastSeqTxn());
+                                if (lostRowTs != Numbers.LONG_NULL) {
+                                    recordO3RebuildOverLostRows(instance, driver, reader, lostRowTs, replaceLowTs);
+                                }
                             }
                         }
                     } finally {
@@ -16816,6 +16836,38 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
+     * Whether the structural entry that moved the base to {@code structureVersion} is a schema
+     * change that adds, removes and rewrites no row: ADD, DROP or RENAME COLUMN. A view that reads
+     * a column such a change dropped or renamed is invalidated as the change applies, and one that
+     * reads none reads the same rows on either side of it. Every other structural change answers
+     * false: a DEDUP change decides what the commits after it replace, a column type change
+     * rewrites the values of every row, and a table rename invalidates the view. So does a record
+     * that cannot be read, which logs why.
+     * <p>
+     * Reads the entry's record off the sequencer's metadata change log the way
+     * {@link #isDedupChange} does. The change log is a per-thread cursor, like the transaction
+     * log cursor the caller holds open, and this closes it before it returns.
+     */
+    private boolean isRowNeutralSchemaChange(TableToken baseToken, long structureVersion) {
+        try (TableMetadataChangeLog changeLog = engine.getTableSequencerAPI().getMetadataChangeLogSlow(baseToken, structureVersion - 1)) {
+            // The change log opens at a structure version below the sequencer's newest one, which a
+            // structural entry's is, onto the records above it or throws: it never opens empty there.
+            // It reads every record into an AlterOperation.
+            assert changeLog.hasNext() : "the base's change log holds no record of a logged structure version";
+            return switch (((AlterOperation) changeLog.next()).getCommand()) {
+                case AlterOperation.ADD_COLUMN, AlterOperation.DROP_COLUMN, AlterOperation.RENAME_COLUMN -> true;
+                default -> false;
+            };
+        } catch (CairoException e) {
+            LOG.info().$("live view could not read a base schema change, an out-of-order repair rebuilds from the view's boundary [table=")
+                    .$(baseToken)
+                    .$(", structureVersion=").$(structureVersion)
+                    .$(", error=").$safe(e.getFlyweightMessage()).I$();
+            return false;
+        }
+    }
+
+    /**
      * Records in {@link #restatementGuard} the earliest row the view's table holds in a range of
      * timestamps no partition of the pinned base snapshot covers, if it holds one: the lost
      * partition check, which every rebuild the guard is armed for runs once the history floor
@@ -16845,57 +16897,131 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             long durableMinTimestamp,
             long durableMaxTimestamp
     ) {
-        if (!PartitionBy.isPartitioned(reader.getPartitionedBy())) {
-            // A live view's base is a WAL table, which is always partitioned. An unpartitioned
-            // table covers every timestamp while it holds a row, and the history floor refuses
-            // one that holds none.
-            return;
-        }
-        final TxReader baseTxFile = reader.getTxFile();
-        final int partitionCount = reader.getPartitionCount();
         try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
-            // Where the view's rows stop being covered by the base partitions walked so far.
-            long uncoveredLo = durableMinTimestamp;
-            for (
-                    int p = firstPartitionReaching(baseTxFile, durableMinTimestamp);
-                    p < partitionCount && uncoveredLo <= durableMaxTimestamp;
-                    p++
-            ) {
-                if (reader.getPartitionRowCountFromMetadata(p) <= 0) {
-                    continue;
-                }
-                final long partitionTimestamp = reader.getPartitionTimestampByIndex(p);
-                final long coveredLo = baseTxFile.getPartitionFloor(partitionTimestamp);
-                if (coveredLo > uncoveredLo && observeLostBasePartitionRow(lvReader, baseTxFile, uncoveredLo, coveredLo)) {
-                    return;
-                }
-                uncoveredLo = Math.max(uncoveredLo, baseTxFile.getNextLogicalPartitionTimestamp(partitionTimestamp));
-            }
-            if (uncoveredLo <= durableMaxTimestamp) {
-                observeLostBasePartitionRow(lvReader, baseTxFile, uncoveredLo, Long.MAX_VALUE);
+            final long rowTimestamp = findDurableRowOutsideBasePartitions(lvReader, reader, durableMinTimestamp, durableMaxTimestamp);
+            if (rowTimestamp != Numbers.LONG_NULL) {
+                final TxReader baseTxFile = reader.getTxFile();
+                final long partitionLo = baseTxFile.getPartitionFloor(rowTimestamp);
+                restatementGuard.observeLostPartition(
+                        rowTimestamp,
+                        partitionLo,
+                        baseTxFile.getNextLogicalPartitionTimestamp(partitionLo)
+                );
             }
         }
     }
 
     /**
-     * Looks up the view table's earliest row in {@code [lo, hi)}, a range no base partition
-     * covers, and records it in {@link #restatementGuard} with the base partition range it
-     * belongs to.
-     *
-     * @return true when the view's table holds a row in the range
+     * The view table's earliest row in a range of timestamps no partition of the pinned base
+     * snapshot {@code reader} covers, or {@link Numbers#LONG_NULL} when every row between
+     * {@code durableMinTimestamp} and {@code durableMaxTimestamp} has a base partition. See
+     * {@link #observeLostBasePartition} for the walk.
      */
-    private boolean observeLostBasePartitionRow(TableReader lvReader, TxReader baseTxFile, long lo, long hi) {
-        final long rowTimestamp = findFirstDurableRow(lvReader, lo, hi);
-        if (rowTimestamp == Numbers.LONG_NULL) {
-            return false;
+    private static long findDurableRowOutsideBasePartitions(
+            TableReader lvReader,
+            TableReader reader,
+            long durableMinTimestamp,
+            long durableMaxTimestamp
+    ) {
+        if (!PartitionBy.isPartitioned(reader.getPartitionedBy())) {
+            // A live view's base is a WAL table, which is always partitioned. An unpartitioned
+            // table covers every timestamp while it holds a row, and the history floor refuses
+            // one that holds none.
+            return Numbers.LONG_NULL;
         }
-        final long partitionLo = baseTxFile.getPartitionFloor(rowTimestamp);
-        restatementGuard.observeLostPartition(
-                rowTimestamp,
-                partitionLo,
-                baseTxFile.getNextLogicalPartitionTimestamp(partitionLo)
-        );
-        return true;
+        final TxReader baseTxFile = reader.getTxFile();
+        final int partitionCount = reader.getPartitionCount();
+        // Where the view's rows stop being covered by the base partitions walked so far.
+        long uncoveredLo = durableMinTimestamp;
+        for (
+                int p = firstPartitionReaching(baseTxFile, durableMinTimestamp);
+                p < partitionCount && uncoveredLo <= durableMaxTimestamp;
+                p++
+        ) {
+            if (reader.getPartitionRowCountFromMetadata(p) <= 0) {
+                continue;
+            }
+            final long partitionTimestamp = reader.getPartitionTimestampByIndex(p);
+            final long coveredLo = baseTxFile.getPartitionFloor(partitionTimestamp);
+            if (coveredLo > uncoveredLo) {
+                final long rowTimestamp = findFirstDurableRow(lvReader, uncoveredLo, coveredLo);
+                if (rowTimestamp != Numbers.LONG_NULL) {
+                    return rowTimestamp;
+                }
+            }
+            uncoveredLo = Math.max(uncoveredLo, baseTxFile.getNextLogicalPartitionTimestamp(partitionTimestamp));
+        }
+        return uncoveredLo <= durableMaxTimestamp
+                ? findFirstDurableRow(lvReader, uncoveredLo, Long.MAX_VALUE)
+                : Numbers.LONG_NULL;
+    }
+
+    /**
+     * Records an out-of-order repair that rebuilt the view from its boundary over a base that had
+     * lost a row the view keeps ({@link #findDurableRowTheBaseLost}), and says so. The rebuild
+     * recomputed the values of the rows above that row from the rows the base still holds, so the
+     * values that row fed may have changed, while incremental refresh carries them forward. The
+     * restatement guard would refuse such a rebuild; this one runs, as out-of-order repairs always
+     * did, and {@code live_views().o3_lost_rows_rebuild_count} counts it.
+     */
+    private static void recordO3RebuildOverLostRows(
+            LiveViewInstance instance,
+            TimestampDriver driver,
+            TableReader reader,
+            long lostRowTs,
+            long replaceLowTs
+    ) {
+        instance.recordO3LostRowsRebuild();
+        LOG.advisory().$("live view out-of-order repair recomputed the view over a base that lost rows the view keeps, values those rows fed may have changed [view=")
+                .$(instance.getDefinition().getViewName())
+                .$(", lostRowTs=").$ts(driver, lostRowTs)
+                .$(", baseMinTs=").$ts(driver, reader.getMinTimestamp())
+                .$(", replaceLowTs=").$ts(driver, replaceLowTs).I$();
+    }
+
+    /**
+     * The earliest row of the view's table the pinned base snapshot can no longer have produced,
+     * or {@link Numbers#LONG_NULL} when it can have produced every one: the evidence the history
+     * floor and the lost partition check of {@link LiveViewRebuildRestatementGuard} compare, read
+     * without arming the guard. An out-of-order repair that rebuilds the view from its boundary
+     * asks it before it commits, while the view's table still holds the rows it replaces: a row
+     * the base lost fed the values of the rows the view keeps above it, and the rebuild recomputes
+     * those without it.
+     * <p>
+     * Answers {@link Numbers#LONG_NULL} wherever the guard stands down for want of evidence: over
+     * a materialized view, whose refreshes remove rows legitimately, and over a backlog holding a
+     * REPLACE_RANGE whose delete band reaches the view's newest row, which may have removed the
+     * rows the view holds there legitimately.
+     */
+    private long findDurableRowTheBaseLost(LiveViewInstance instance, TableReader reader, long effectiveSeqTxn) {
+        if (instance.getDefinition().getBaseTableToken().isMatView()) {
+            return Numbers.LONG_NULL;
+        }
+        try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
+            if (lvReader.size() == 0) {
+                return Numbers.LONG_NULL;
+            }
+            final long durableMinTimestamp = lvReader.getMinTimestamp();
+            final long durableMaxTimestamp = lvReader.getMaxTimestamp();
+            final int backlog = classifyRebuildBacklog(
+                    instance,
+                    reader,
+                    instance.getAppliedWatermark(),
+                    effectiveSeqTxn,
+                    durableMaxTimestamp
+            );
+            if (backlog == LiveViewRebuildRestatementGuard.BACKLOG_MAY_REMOVE) {
+                return Numbers.LONG_NULL;
+            }
+            // The rebuild emitted rows, which it read off this snapshot. The comparison is strict,
+            // as the history floor's is: a base row AT the view's earliest timestamp may be the one
+            // that produced it.
+            assert reader.size() > 0 : "a rebuild that emitted rows read them off the base";
+            if (durableMinTimestamp < reader.getMinTimestamp()) {
+                return durableMinTimestamp;
+            }
+            return findDurableRowOutsideBasePartitions(lvReader, reader, durableMinTimestamp, durableMaxTimestamp);
+        }
     }
 
     /**
