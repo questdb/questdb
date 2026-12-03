@@ -164,6 +164,11 @@ public interface IndexReader extends Closeable {
         throw new UnsupportedOperationException();
     }
 
+    /**
+     * Opens a cursor over the row IDs of the key from {@code minValue} on, as frames of raw addresses.
+     * A frame is not cut at {@code maxValue}: it may end with row IDs past it, or hold only such row
+     * IDs, so the caller must stop at {@code maxValue} itself.
+     */
     default IndexFrameCursor getFrameCursor(int key, long minValue, long maxValue) {
         throw new UnsupportedOperationException();
     }

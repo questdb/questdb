@@ -8266,6 +8266,39 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFirstLastParquetKeyInLaterRowGroups() throws Exception {
+        // A parquet partition decodes one row group per page frame, and the index frame of a page frame does not stop
+        // at its last row: over the row groups before the key's first row, it holds hits of later row groups only.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+        assertMemoryLeak(() -> {
+            // 'b' on the even x past 60, rows 61, 63, ..., 99, and 'a' on the rest. With 4 hits in each index value
+            // block, the row group of rows 60 to 69 also meets an index frame whose hits, 77 to 83, are all past it.
+            execute("CREATE TABLE t (x LONG, s SYMBOL INDEX CAPACITY 4, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t
+                    SELECT x, CASE WHEN x > 60 AND x % 2 = 0 THEN 'b' ELSE 'a' END, dateadd('m', ((x - 1) * 10)::int, '2024-01-01'::timestamp)
+                    FROM long_sequence(100)
+                    """);
+            execute("INSERT INTO t VALUES (1000, 'a', '2024-01-02')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            assertQuery("SELECT ts, first(x), last(x) FROM t WHERE s = 'b' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .withPlanContaining("SampleByFirstLast")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tfirst\tlast
+                            2024-01-01T10:10:00.000000Z\t62\t66
+                            2024-01-01T11:10:00.000000Z\t68\t72
+                            2024-01-01T12:10:00.000000Z\t74\t78
+                            2024-01-01T13:10:00.000000Z\t80\t84
+                            2024-01-01T14:10:00.000000Z\t86\t90
+                            2024-01-01T15:10:00.000000Z\t92\t96
+                            2024-01-01T16:10:00.000000Z\t98\t100
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByFirstLastRecordCursorFactoryInvalidColumns() {
         try {
             GenericRecordMetadata groupByMeta = new GenericRecordMetadata();

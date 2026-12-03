@@ -626,6 +626,12 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                         // Special case - searching with `where symbol = null` on the partition where this column has not been added
                         // Effectively all rows in page frame are the match to the symbol filter
                         // Fall through, search code will figure that this is special case
+                    } else if (Unsafe.getLong(indexFrameAddress) >= frameHi) {
+                        // The index frame does not stop at the page frame's last row: its hits are sorted, and the
+                        // first one already belongs to a later page frame. A page frame decoded from a parquet row
+                        // group holds its own rows only, so the timestamp of that hit must not be read from it.
+                        frameNextRowId = frameHi;
+                        return STATE_FETCH_NEXT_DATA_FRAME;
                     }
 
                     if (samplePeriodStart == Numbers.LONG_NULL) {
