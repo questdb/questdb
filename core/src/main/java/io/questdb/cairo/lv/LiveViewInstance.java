@@ -717,6 +717,14 @@ public class LiveViewInstance implements QuietCloseable {
     // only - a restart clamps the watermark over the applied block instead (see
     // pendingReplacementLvSeqTxn). Mutated and read under the refresh latch.
     private long deferredRepairPinnedSeqTxn = Numbers.LONG_NULL;
+    // BASE space: the highest seqTxn of a commit drainBaseWal walked past that can remove base
+    // rows - a structural sequencer entry or a non-DATA commit such as DROP PARTITION, DETACH
+    // PARTITION, TRUNCATE or SET TTL - LONG_NULL before it walked one. A lead holds the output of
+    // the commits above lastProcessedSeqTxn, so one such commit above that watermark may have
+    // taken the base rows of a lead row away. Only ever raised: once the watermark passes it, it
+    // decides nothing. In-RAM only - a restart starts with no lead, and the drains that rebuild
+    // one walk every commit above the watermark again. Mutated and read under the refresh latch.
+    private long removingCommitWalkedSeqTxn = Numbers.LONG_NULL;
     // Lifetime count of refresh cycles that threw, incremented once per entry into
     // LiveViewRefreshJob.handleRefreshFailure. Unlike flushRetryCount this is never reset, because
     // most refresh faults are invisible after the fact: the job self-heals a mid-drain fault by
@@ -1901,6 +1909,15 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
+     * @return the highest base seqTxn of a commit the drain walked past that can remove base
+     * rows, or {@link Numbers#LONG_NULL} when it walked none. See
+     * {@link #removingCommitWalkedSeqTxn}.
+     */
+    public long getRemovingCommitWalkedSeqTxn() {
+        return removingCommitWalkedSeqTxn;
+    }
+
+    /**
      * @return the in-RAM refresh cursor (highest base seqTxn drained into the tier
      * as lead). Falls back to {@link #getLastProcessedSeqTxn()} (the applied point)
      * when not yet initialised, so a fresh / restarted instance resumes refresh
@@ -2499,6 +2516,15 @@ public class LiveViewInstance implements QuietCloseable {
             cancelRefresh();
             waitForUnfrozen();
         }
+    }
+
+    /**
+     * Raises {@link #removingCommitWalkedSeqTxn} to the seqTxn of a commit the drain walked past
+     * that can remove base rows.
+     */
+    public void noteRemovingCommitWalked(long seqTxn) {
+        // LONG_NULL is Long.MIN_VALUE, so the first commit takes the max as well.
+        removingCommitWalkedSeqTxn = Math.max(removingCommitWalkedSeqTxn, seqTxn);
     }
 
     /**

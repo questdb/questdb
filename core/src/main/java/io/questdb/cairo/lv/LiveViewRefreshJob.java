@@ -38,6 +38,7 @@ import io.questdb.cairo.PartitionGeometry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
@@ -560,6 +561,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     // reaped, even though the view has long consumed past it. Mirrors how
     // ApplyWal2TableJob and WalTxnDetails scope the same reader.
     private final WalEventReader walEventReader;
+    // The walk isLeadBaseRowRemovalPossible takes over the commits above an out-of-order one,
+    // in the middle of a drain whose own reader still maps that commit's event file. Bound in a
+    // try-with-resources for the reason walEventReader gives.
+    private final WalEventReader leadRemovalEventReader;
+    private final Path leadRemovalWalPath = new Path();
     // Reusable WAL-segment cursors hoisted out of incrementalRefresh — each
     // refresh cycle rebinds them via of() instead of allocating fresh
     // instances. WalSegmentPageFrameCursor owns the WalReader + extracted-
@@ -599,6 +605,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         this.engine = engine;
         this.executionContext = new LiveViewRefreshSqlExecutionContext(engine, sharedQueryWorkerCount);
         this.walEventReader = new WalEventReader(engine.getConfiguration());
+        this.leadRemovalEventReader = new WalEventReader(engine.getConfiguration());
         this.stateStore = engine.getLiveViewStateStore();
         this.blockFileWriter = new BlockFileWriter(engine.getConfiguration().getFilesFacade(), engine.getConfiguration().getCommitMode());
         // Each refresh worker owns a dedicated ApplyWal2TableJob so the inline LV
@@ -618,6 +625,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         executionContext.close();
         Misc.free(walEventReader);
         Misc.free(walPath);
+        Misc.free(leadRemovalEventReader);
+        Misc.free(leadRemovalWalPath);
         Misc.free(path);
         Misc.free(retireFilePath);
         Misc.free(blockFileWriter);
@@ -2301,8 +2310,24 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * tier) and the in-memory tier (read cache). Commits the WAL writer once at the end
      * of the cycle; advances {@code lastProcessedSeqTxn} / {@code lvConsumedSeqTxn} /
      * {@code appliedWatermark} on the instance and rewrites {@code _lv.s}.
+     * <p>
+     * A lead drain that meets an out-of-order commit while the base may no longer hold rows of
+     * the un-flushed lead stops before that commit (see {@link #drainBaseWal}). This method then
+     * flushes the lead and drains again, and that pass hands the commit to the repair.
      */
     private void incrementalRefresh(LiveViewInstance instance, long fromSeqTxn, long toSeqTxn, boolean leadMode) throws SqlException {
+        incrementalRefreshPass(instance, fromSeqTxn, toSeqTxn, leadMode);
+        if (drainResult.isStoppedBehindLead) {
+            // The drain stops only behind a lead it published on an earlier pass, so the lead's
+            // commits sit above the flushed point.
+            final long refreshedUpTo = instance.getRefreshedUpToSeqTxn();
+            assert refreshedUpTo > instance.getLastProcessedSeqTxn();
+            flushLead(instance, getWindowFactory(instance), refreshedUpTo, 0);
+            incrementalRefreshPass(instance, refreshedUpTo, toSeqTxn, true);
+        }
+    }
+
+    private void incrementalRefreshPass(LiveViewInstance instance, long fromSeqTxn, long toSeqTxn, boolean leadMode) throws SqlException {
         final LiveViewCompiledPlan compiledPlan = getPlan(instance);
         WindowRecordCursorFactory windowFactory = compiledPlan.getWindowFactory();
         final Function filter = compiledPlan.getFilter();
@@ -2357,12 +2382,16 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // via the seam cut. The lead is in RAM only and recovered by replaying
             // base WAL forward on restart. The drain lands its result in drainResult,
             // which finishLeadRefresh then publishes as the un-flushed lead.
-            drainBaseWal(
-                    instance, windowFactory, baseToken, baseMetadata, baseTimestampIndex,
-                    cursorTimestampIndex, viewLowerBoundTimestamp, Long.MAX_VALUE, filter, fromSeqTxn, toSeqTxn,
-                    null, null, populateTier, latestSeenTsSnapshot
-            );
-            finishLeadRefresh(instance, windowFactory, baseToken, populateTier);
+            try {
+                drainBaseWal(
+                        instance, windowFactory, baseToken, baseMetadata, baseTimestampIndex,
+                        cursorTimestampIndex, viewLowerBoundTimestamp, Long.MAX_VALUE, filter, fromSeqTxn, toSeqTxn,
+                        null, null, populateTier, latestSeenTsSnapshot, true
+                );
+                finishLeadRefresh(instance, windowFactory, baseToken, populateTier);
+            } finally {
+                drainResult.leadRepairReader = Misc.free(drainResult.leadRepairReader);
+            }
             return;
         }
 
@@ -2377,7 +2406,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             drainBaseWal(
                     instance, windowFactory, baseToken, baseMetadata, baseTimestampIndex,
                     cursorTimestampIndex, viewLowerBoundTimestamp, Long.MAX_VALUE, filter, fromSeqTxn, toSeqTxn,
-                    walWriter, copier, populateTier, latestSeenTsSnapshot
+                    walWriter, copier, populateTier, latestSeenTsSnapshot, false
             );
             if (drainResult.appendedRows > 0) {
                 // The LV WAL block carries advanceTo as maxBaseSeqTxnInBlock. The
@@ -2414,7 +2443,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // The drain rolled back exactly the commits it walked, so its change
             // ceiling is this repair's: advanceTo is the offending seqTxn, the top of
             // the range the walk covered.
-            o3Replay(instance, windowFactory, o3LateRowTs, drainResult.o3ChangeMaxTs, drainResult.o3ChangeInsertOnly, baseToken, o3SeqTxn, drainResult.o3FromSeqTxn, false);
+            o3Replay(instance, windowFactory, o3LateRowTs, drainResult.o3ChangeMaxTs, drainResult.o3ChangeInsertOnly, baseToken, o3SeqTxn, drainResult.o3FromSeqTxn, false, null);
             return;
         }
 
@@ -2621,7 +2650,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             long batchMinTs = Numbers.LONG_NULL;
             try (
                     TransactionLogCursor txnCursor = engine.getTableSequencerAPI().getCursor(baseToken, fromSeqTxn);
-                    WalEventReader eventReader = walEventReader
+                    WalEventReader eventReader = walEventReader;
+                    QuietCloseable segmentRelease = walSegmentRelease
             ) {
                 while (txnCursor.hasNext()) {
                     final long txn = txnCursor.getTxn();
@@ -2657,6 +2687,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     final long deleteLo = effectiveReplaceRangeDeleteLo(dataInfo, viewLowerBoundTimestamp);
                     if (deleteLo != Numbers.LONG_NULL) {
                         txnMinTs = deleteLo;
+                    } else if (txnMinTs < viewLowerBoundTimestamp) {
+                        // Rows below START FROM reach no view row; see drainBaseWal.
+                        if (dataInfo.getMaxTimestamp() < viewLowerBoundTimestamp) {
+                            continue;
+                        }
+                        txnMinTs = lowestRowTsAtOrAbove(instance, baseToken, walId, segmentId, dataInfo, viewLowerBoundTimestamp);
                     }
                     if (batchMinTs == Numbers.LONG_NULL || txnMinTs < batchMinTs) {
                         batchMinTs = txnMinTs;
@@ -2710,7 +2746,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // the maximum it could report would not be an upper bound on what the
                 // range changed. The rebuild reads to the end of the base table, as it
                 // did before the bound existed.
-                o3Replay(instance, windowFactory, batchMinTs, Numbers.LONG_NULL, false, baseToken, effectiveSeqTxn, Numbers.LONG_NULL, false);
+                o3Replay(instance, windowFactory, batchMinTs, Numbers.LONG_NULL, false, baseToken, effectiveSeqTxn, Numbers.LONG_NULL, false, null);
                 // Coupled invariant: keep refreshedUpTo == lastProcessed so a later
                 // ALTER DEDUP DISABLE flip back to the lead path resumes cleanly with
                 // no stale un-flushed lead.
@@ -2937,7 +2973,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             WalWriter walWriter,
             RecordToRowCopier copier,
             boolean populateTier,
-            long latestSeenTsSnapshot
+            long latestSeenTsSnapshot,
+            boolean isLeadDrain
     ) throws SqlException {
         long advanceTo = -1;
         long appendedRows = 0;
@@ -2977,6 +3014,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // Whether this drain's rows stay out of the read path until a flush lands them; see the
         // stranded symbol ids below.
         boolean isLeadKeptFromReaders = false;
+        boolean isStoppedBehindLead = false;
         boolean o3Detected = false;
         long o3LateRowTs = Numbers.LONG_NULL;
         long o3SeqTxn = Numbers.LONG_NULL;
@@ -3093,6 +3131,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // cannot claim a convergence boundary, nor that nothing was removed.
                     changeMaxTsKnown = false;
                     changeInsertOnly = false;
+                    instance.noteRemovingCommitWalked(txn);
                     continue;
                 }
 
@@ -3153,6 +3192,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // insert-only either.
                     changeMaxTsKnown = false;
                     changeInsertOnly = false;
+                    instance.noteRemovingCommitWalked(txn);
                     continue;
                 }
 
@@ -3174,7 +3214,20 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // Either way, discard any rows queued earlier in this cycle,
                 // break out of the loop, and hand off to o3Replay.
                 final long latestSeen = instance.getLatestSeenTs();
-                final long txnMinTs = dataInfo.getMinTimestamp();
+                // START FROM bounds what the view reads, so a row below it neither makes a
+                // commit late nor sets the floor a repair takes from its trigger: the view
+                // never saw it and no view row depends on it. A commit straddling the
+                // boundary is placed by its lowest row at or above it, which only its
+                // timestamp column holds - the same placement the repair's segment walk
+                // gives it. One wholly below the boundary reaches no view row at all. A
+                // restore's replay raises viewLowerBoundTimestamp to its root, below which a
+                // commit is late rather than outside the view, so the placement reads the
+                // definition's boundary.
+                final long startFromTs = instance.getDefinition().getViewLowerBoundTimestamp();
+                final boolean isWhollyBelowView = dataInfo.getMaxTimestamp() < startFromTs;
+                final long txnMinTs = dataInfo.getMinTimestamp() >= startFromTs || isWhollyBelowView
+                        ? dataInfo.getMinTimestamp()
+                        : lowestRowTsAtOrAbove(instance, baseToken, walId, segmentId, dataInfo, startFromTs);
                 // A commit at or below a deferred repair's pinned snapshot is one that repair
                 // replayed, so its output can already be in the replacement the table applied.
                 // A replay that ran through the frontier left latestSeenTs at its newest row,
@@ -3209,12 +3262,35 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // The delete band reaches into the view, so this commit can have
                     // retired a base row the view holds.
                     changeInsertOnly = false;
+                } else if (isWhollyBelowView && (crossCommitO3 || dataInfo.isOutOfOrder())) {
+                    // A late commit the view cannot see and that deletes nothing it holds: a
+                    // repair over it would re-derive the view's rows unchanged, or, over a base
+                    // a removal emptied, drop rows the removal froze.
+                    instance.bumpO3RejectedCount(dataInfo.getEndRowID() - dataInfo.getStartRowID());
+                    continue;
                 }
                 // Raise the pass's change ceiling before the O3 branch: the offending
                 // commit is part of the change set the hand-off re-materialises, so it
                 // has to contribute even though the walk stops on it.
                 changeMaxTs = Math.max(changeMaxTs, effectiveCommitMaxTs(dataInfo, deleteLo));
                 if (crossCommitO3 || dataInfo.isOutOfOrder()) {
+                    // The repair this commit hands off to discards an un-flushed lead and derives
+                    // its rows again from the applied base. Readers have seen those rows, so where
+                    // the base may no longer hold some of them, the drain stops before this
+                    // commit, as the turn budget does, and keeps the rows it drained ahead of it.
+                    // incrementalRefresh flushes the lead, so the repair finds it stored, and
+                    // drains again from this commit.
+                    if (isLeadDrain && instance.getLeadRowCount() > 0) {
+                        final TableReader leadRepairReader = pinLeadRepairReader(baseToken, txn);
+                        if (leadRepairReader != null
+                                && isLeadBaseRowRemovalPossible(instance, baseToken, leadRepairReader, txn, startFromTs)) {
+                            leadRepairReader.close();
+                            advanceTo = advanceToBeforeCommit;
+                            isStoppedBehindLead = true;
+                            break;
+                        }
+                        drainResult.leadRepairReader = leadRepairReader;
+                    }
                     if (walWriter != null) {
                         walWriter.rollback();
                     }
@@ -3424,6 +3500,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         drainResult.appendedRows = appendedRows;
         drainResult.batchMaxTs = batchMaxTs;
         drainResult.isLeadKeptFromReaders = isLeadKeptFromReaders;
+        drainResult.isStoppedBehindLead = isStoppedBehindLead;
         drainResult.o3ChangeInsertOnly = changeInsertOnly;
         drainResult.o3ChangeMaxTs = changeMaxTsKnown ? changeMaxTs : Numbers.LONG_NULL;
         drainResult.o3Detected = o3Detected;
@@ -3432,6 +3509,57 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         drainResult.o3SeqTxn = o3SeqTxn;
         drainResult.stagingMaxTs = stagingMaxTs;
         drainResult.stagingMinTs = stagingMinTs;
+    }
+
+    /**
+     * The lowest designated timestamp at or above {@code floorTs} among the rows of one
+     * raw-WAL DATA commit whose maximum sits at or above {@code floorTs}, so such a row
+     * exists. Reads the segment's designated timestamp column alone, by its base-table writer
+     * index, the way {@link #classifyChangeSetSegments} does, so either drain can ask. The
+     * caller releases the segment mapping.
+     */
+    private long lowestRowTsAtOrAbove(
+            LiveViewInstance instance,
+            TableToken baseToken,
+            int walId,
+            int segmentId,
+            WalEventCursor.DataInfo dataInfo,
+            long floorTs
+    ) {
+        segmentClassifyColumnIndexes.clear();
+        try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseToken)) {
+            segmentClassifyColumnIndexes.add(baseTableMetadata.getWriterIndex(baseTableMetadata.getTimestampIndex()));
+        }
+        segmentClassifyColumnSizeShifts.clear();
+        segmentClassifyColumnSizeShifts.add(3);
+        walNameSink.clear();
+        walNameSink.put(WAL_NAME_BASE).put(walId);
+        final long startRow = dataInfo.getStartRowID();
+        final long endRow = dataInfo.getEndRowID();
+        walFrameCursor.of(
+                baseToken,
+                walNameSink,
+                segmentId,
+                endRow,
+                startRow,
+                endRow,
+                instance.getCompiledPlan().getBaseScanMetadata(),
+                segmentClassifyColumnIndexes,
+                segmentClassifyColumnSizeShifts,
+                null
+        );
+        final PageFrame frame = walFrameCursor.next(0);
+        assert frame != null : "a commit reaching floorTs holds rows";
+        final long address = frame.getPageAddress(0);
+        long lowestTs = Long.MAX_VALUE;
+        for (long row = 0, rowCount = endRow - startRow; row < rowCount; row++) {
+            final long ts = Unsafe.getUnsafe().getLong(address + (row << 3));
+            if (ts >= floorTs && ts < lowestTs) {
+                lowestTs = ts;
+            }
+        }
+        assert lowestTs != Long.MAX_VALUE : "a commit reaching floorTs holds a row at or above it";
+        return lowestTs;
     }
 
     /**
@@ -3623,7 +3751,26 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // (no reader-visible shrink) and the next fallback tick retries once
             // apply lands. Block-spinning in the downstream waitForApply instead
             // would starve this worker and deadlock the single-threaded drain.
-            ensureBaseApplied(baseToken, drainResult.o3SeqTxn);
+            //
+            // A drain that met the commit behind a lead pinned the reader the repair reads, which
+            // has applied it.
+            final boolean hasDiscardedLead = instance.getLeadRowCount() > 0;
+            final TableReader leadRepairReader = drainResult.leadRepairReader;
+            if (leadRepairReader == null) {
+                if (hasDiscardedLead) {
+                    // The drain met the commit before the base had applied it, so it could not
+                    // check that the base still holds the lead's rows. The repair waits for a
+                    // turn whose drain checks the base it reads, even if the apply has landed
+                    // since.
+                    throw LiveViewApplyLagException.instance(
+                            baseToken,
+                            drainResult.o3SeqTxn,
+                            engine.getTableSequencerAPI().getTxnTracker(baseToken).getWriterTxn()
+                    );
+                }
+                ensureBaseApplied(baseToken, drainResult.o3SeqTxn);
+            }
+            drainResult.leadRepairReader = null;
             // Discard the in-RAM lead and recompute. o3Replay re-feeds base data
             // in ts order (the lead's base rows are retained because
             // lvConsumedSeqTxn only advances at flush), rewrites disk, and rebuilds
@@ -3640,12 +3787,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // the frontier, which keeps every H the union range derives above the lead's
             // rows, and the decomposition learns that the primary runtime holds output no
             // closed-segment repair re-emits or may seal.
-            final boolean hasDiscardedLead = instance.getLeadRowCount() > 0;
             final long changeMaxTs = hasDiscardedLead && drainResult.o3ChangeMaxTs != Numbers.LONG_NULL
                     ? Math.max(drainResult.o3ChangeMaxTs, instance.getLatestSeenTs())
                     : drainResult.o3ChangeMaxTs;
             instance.setLeadRowCount(0);
-            o3Replay(instance, windowFactory, drainResult.o3LateRowTs, changeMaxTs, drainResult.o3ChangeInsertOnly, baseToken, drainResult.o3SeqTxn, drainResult.o3FromSeqTxn, hasDiscardedLead);
+            o3Replay(instance, windowFactory, drainResult.o3LateRowTs, changeMaxTs, drainResult.o3ChangeInsertOnly, baseToken, drainResult.o3SeqTxn, drainResult.o3FromSeqTxn, hasDiscardedLead, leadRepairReader);
             instance.setRefreshedUpToSeqTxn(instance.getLastProcessedSeqTxn());
             return;
         }
@@ -4796,6 +4942,93 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
+     * Whether {@code reader} may lack a base row that a row of the un-flushed lead was derived
+     * from, which the repair of the out-of-order commit {@code o3SeqTxn} would then not derive
+     * again: readers would lose a row they have seen.
+     * <p>
+     * The lead holds the output of the base commits above {@code lastProcessedSeqTxn}, and the
+     * base applies commits in seqTxn order, so only a commit above that watermark can have
+     * removed such a row, through its apply at or below the reader's seqTxn:
+     * <ul>
+     *     <li>A structural entry or a non-DATA commit - DROP PARTITION, DETACH PARTITION,
+     *     TRUNCATE, SET TTL and any other SQL operation - that the drain walked past, which
+     *     {@link LiveViewInstance#getRemovingCommitWalkedSeqTxn} records.</li>
+     *     <li>Such a commit above {@code o3SeqTxn}, which the drain has not walked, or a
+     *     REPLACE_RANGE commit there whose delete band reaches into the view. The walk reads to
+     *     the end of the sequencer log, not to the reader's seqTxn: the apply skips a DATA commit
+     *     that a later TRUNCATE or REPLACE_RANGE commit covers, and the reader can stand below
+     *     that commit.</li>
+     *     <li>TTL eviction, which the apply of any commit can run. It drops whole partitions,
+     *     oldest first, once their end falls the TTL behind the base's maximum timestamp. Every
+     *     commit that can lower that maximum is one of the above, so no apply in the window
+     *     evicted against a maximum above the reader's, and the lead's lowest row sits in a
+     *     partition the TTL has not expired at that maximum, or the check answers true.</li>
+     * </ul>
+     * The drain walks a REPLACE_RANGE commit whose band reaches no row it consumed as an
+     * in-order commit, and hands one that does over as the out-of-order commit. That commit's
+     * band is no removal here: the repair replaces the view from its low end up, where the view
+     * follows the base. A deduplicating base refreshes through the coupled path, which keeps no
+     * lead.
+     * <p>
+     * A false positive costs a flush of the lead ahead of the repair. A false negative would
+     * retract the lead's rows of the removed base rows instead of freezing them.
+     */
+    private boolean isLeadBaseRowRemovalPossible(
+            LiveViewInstance instance,
+            TableToken baseToken,
+            TableReader reader,
+            long o3SeqTxn,
+            long viewLowerBoundTimestamp
+    ) {
+        if (instance.getRemovingCommitWalkedSeqTxn() > instance.getLastProcessedSeqTxn()) {
+            return true;
+        }
+        // A WAL table is partitioned, so a TTL applies to it.
+        final int ttl = reader.getMetadata().getTtlHoursOrMonths();
+        if (ttl != 0) {
+            final LiveViewInMemoryTier tier = instance.getInMemoryTier();
+            final LiveViewInMemoryBuffer slot = tier.getSlot(tier.getPublishedIdx());
+            final int tsColIdx = instance.getCompiledPlan().getOutputMetadata().getTimestampIndex();
+            final long leadLowTs = slot.getLong(slot.rowCount() - instance.getLeadRowCount(), tsColIdx);
+            final TxReader txReader = reader.getTxFile();
+            if (TableUtils.checkTtl(
+                    txReader,
+                    ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType()),
+                    txReader.getPartitionFloor(leadLowTs),
+                    reader.getMaxTimestamp(),
+                    ttl
+            )) {
+                return true;
+            }
+        }
+        try (
+                TransactionLogCursor txnCursor = engine.getTableSequencerAPI().getCursor(baseToken, o3SeqTxn);
+                WalEventReader eventReader = leadRemovalEventReader
+        ) {
+            while (txnCursor.hasNext()) {
+                final int walId = txnCursor.getWalId();
+                if (walId <= 0) {
+                    return true;
+                }
+                leadRemovalWalPath.of(engine.getConfiguration().getDbRoot())
+                        .concat(baseToken)
+                        .concat(WAL_NAME_BASE).put(walId).slash().put(txnCursor.getSegmentId());
+                final WalEventCursor eventCursor = WalTxnDetails.openWalEFile(
+                        leadRemovalWalPath,
+                        eventReader,
+                        txnCursor.getSegmentTxn(),
+                        txnCursor.getTxn()
+                );
+                if (!WalTxnType.isDataType(eventCursor.getType())
+                        || effectiveReplaceRangeDeleteLo(eventCursor.getDataInfo(), viewLowerBoundTimestamp) != Numbers.LONG_NULL) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Reports whether the live view's table holds every block its own WAL has already
      * committed.
      * <p>
@@ -5046,6 +5279,21 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         applyAheadBounds[1] = minTs == Numbers.LONG_NULL ? Numbers.LONG_NULL : maxTs;
         applyAheadInsertOnly = insertOnly;
         return applyAheadBounds;
+    }
+
+    /**
+     * Pins the base reader the repair of the out-of-order commit {@code seqTxn} reads when it
+     * discards an un-flushed lead, or returns null when the base has not applied that commit
+     * yet. {@link #isLeadBaseRowRemovalPossible} checks this very reader, so no removal can land
+     * between the check and the repair.
+     */
+    private TableReader pinLeadRepairReader(TableToken baseToken, long seqTxn) {
+        final TableReader reader = engine.getReader(baseToken);
+        if (reader.getSeqTxn() >= seqTxn) {
+            return reader;
+        }
+        reader.close();
+        return null;
     }
 
     /**
@@ -7195,8 +7443,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      *                         raced past the trigger, rather than the raw trigger's
      * @param segmentsRepaired how many closed segments the loop published before this, for
      *                         the log
-     * @param triggerTs        the lowest row of the commits the refresh drained, which the
-     *                         residual's own bounds may sit below
+     * @param triggerTs        the trigger commit's lowest row at or above START FROM, which
+     *                         the residual's own bounds may sit below
      * @return true when the replay parked on the turn budget and owns the pinned reader
      */
     private boolean repairChangeSetResidual(
@@ -7401,6 +7649,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * @param hasDiscardedLead whether output from commits at or below fromSeqTxn needs
      *                         re-emission, including rows tied with the durable maximum;
      *                         used only when both commit floor and change ceiling are known
+     * @param pinnedReader     the base reader to repair against, applied through advanceTo,
+     *                         which this method takes over; null to pin one here
      */
     private void o3Replay(
             LiveViewInstance instance,
@@ -7411,7 +7661,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             TableToken baseToken,
             long advanceTo,
             long fromSeqTxn,
-            boolean hasDiscardedLead
+            boolean hasDiscardedLead,
+            TableReader pinnedReader
     ) throws SqlException {
         final String viewName = instance.getDefinition().getViewName();
         // Nothing has decomposed this change yet, so no resume below it may follow a key
@@ -7426,6 +7677,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             instance.setSnapshotCapability(computeSnapshotCapability(instance, windowFactory));
         }
         if (!instance.isSnapshotCapability()) {
+            Misc.free(pinnedReader);
             // No clean per-function reset API for the unmigrated families;
             // recompiling the factory would wipe everything but is heavy.
             // Match the Option 1 disposition for these LVs: log critical,
@@ -7544,7 +7796,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // The executors run off this same reader and this same plan: a resume the
         // plan rejects rebuilds from the snapshot its bounds were derived against,
         // rather than reopening at whatever apply has reached by then.
-        final TableReader reader = waitForApply(baseToken, advanceTo);
+        final TableReader reader = pinnedReader != null ? pinnedReader : waitForApply(baseToken, advanceTo);
         // True when the localized rebuild spent its turn budget and parked: it owns
         // the pinned reader from here on, and nothing this method does after the
         // repair applies to a repair that has not finished.
@@ -7804,7 +8056,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * requires checkpoint-state support. Scan pricing compares checkpoint resume with a
      * localized rebuild; ROWS discovery remains subject to its own scan budget.
      *
-     * @param triggerTs the lowest row of the commits the refresh drained, which a
+     * @param triggerTs the trigger commit's lowest row at or above START FROM, which a
      *                  preclassified residual's {@code lateRowTs} may sit above or below. It
      *                  stays the repair's correction floor {@code C} on that route as well
      */
@@ -14349,14 +14601,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             drainBaseWal(
                     instance, windowFactory, baseToken, baseMetadata, baseTimestampIndex,
                     cursorTimestampIndex, lowTimestampInclusive, highTimestampInclusive, filter, from, toSeqTxn,
-                    null, null, false, instance.getLatestSeenTs()
+                    null, null, false, instance.getLatestSeenTs(), false
             );
             if (drainResult.o3Detected) {
                 // No change ceiling: the hand-off advances to the applied point, not
                 // to the offending seqTxn, so it re-materialises commits above the
                 // ones this drain pass walked and the pass's ceiling would not bound
                 // them.
-                o3Replay(instance, windowFactory, drainResult.o3LateRowTs, Numbers.LONG_NULL, false, baseToken, toSeqTxn, Numbers.LONG_NULL, false);
+                o3Replay(instance, windowFactory, drainResult.o3LateRowTs, Numbers.LONG_NULL, false, baseToken, toSeqTxn, Numbers.LONG_NULL, false, null);
                 return REPLAY_TO_APPLIED_O3;
             }
             replayedRows += drainResult.appendedRows;
@@ -19926,6 +20178,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // kept from readers. finishLeadRefresh then publishes the lead unstamped, which routes
         // reads to disk.
         public boolean isLeadKeptFromReaders;
+        // True when a lead drain stopped before an out-of-order commit because the base may no
+        // longer hold rows the un-flushed lead was derived from. incrementalRefresh flushes the
+        // lead and drains again from that commit.
+        public boolean isStoppedBehindLead;
+        // The base reader a lead drain pinned at an out-of-order commit to prove the base still
+        // holds the lead's rows, which the repair that discards the lead reads. Null when the
+        // pass met no such commit behind a lead, or the base had not applied it yet.
+        public TableReader leadRepairReader;
         // Highest designated timestamp any commit this pass walked touched - inserted
         // rows plus the top of a REPLACE_RANGE delete band - or LONG_NULL when the
         // pass walked something whose reach cannot be read off the commit metadata (a
@@ -19959,6 +20219,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             appendedRows = 0;
             batchMaxTs = Numbers.LONG_NULL;
             isLeadKeptFromReaders = false;
+            isStoppedBehindLead = false;
+            leadRepairReader = Misc.free(leadRepairReader);
             o3FromSeqTxn = Numbers.LONG_NULL;
             o3ChangeInsertOnly = false;
             o3ChangeMaxTs = Numbers.LONG_NULL;

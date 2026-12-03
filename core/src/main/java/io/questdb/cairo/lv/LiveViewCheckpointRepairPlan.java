@@ -377,8 +377,8 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
      * below the lowest row it re-emits, is the trigger's own timestamp, as it is for the change
      * set's union range.
      *
-     * @param triggerTs               the lowest row of the commits the refresh drained, or
-     *                                {@link Numbers#LONG_NULL} for a non-DATA trigger
+     * @param triggerTs               the trigger commit's lowest row at or above START FROM,
+     *                                or {@link Numbers#LONG_NULL} for a non-DATA trigger
      * @param viewLowerBoundTimestamp START FROM boundary S
      */
     public void bindCorrectionToTrigger(long triggerTs, long viewLowerBoundTimestamp) {

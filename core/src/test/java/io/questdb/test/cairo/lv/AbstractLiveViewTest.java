@@ -1650,6 +1650,10 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
      * The position is the effective one, so it carries the suffix corrections later repairs
      * published into {@code LiveViewCheckpointRowPositionDelta} rather than only what the
      * entry itself stores.
+     * <p>
+     * A timeline that never published a generation - its first seal failed after the file was
+     * created - holds no root, as the view's own restore and compaction read it, so its ladder
+     * is empty.
      */
     protected LongList snapshotCheckpointLadder(LiveViewInstance instance) {
         final LongList ladder = new LongList();
@@ -1664,6 +1668,9 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
                         new LiveViewCheckpointRowPositionDeltaReader(engine.getConfiguration())
         ) {
             store.of(checkpointsDir);
+            if (!store.isValid()) {
+                return ladder;
+            }
             reader.of(checkpointsDir);
             deltaReader.of(checkpointsDir);
             try (LiveViewCheckpointGenerationPin pin = store.pin()) {
