@@ -4164,8 +4164,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             throw SqlException.position(lexer.lastTokenPosition()).put("'as' expected");
         }
 
-        final int viewSqlPosition = lexer.getPosition();
         final String viewSql = parser.parseViewSql(lexer, this);
+        final int viewSqlPosition = parser.getViewSqlPosition();
         if (isAuditedView(viewToken)) {
             // The new body keeps the view's audited flag, so its AUDITED declarations are held to
             // what a read of the view needs, here rather than on every read that follows.
@@ -4425,6 +4425,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 }
                 try {
                     optimise(executionContext);
+                    if (createMatViewOp == null) {
+                        validateViewColumnNames();
+                    }
                 } catch (SqlException e) {
                     e.setPosition(e.getPosition() + selectTextPosition);
                     throw e;
@@ -4803,6 +4806,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     if (viewDependencies != null) {
                         // parseViewSql() accepts a query only
                         assert model.getModelType() == ExecutionModel.QUERY;
+                        validateViewColumnNames();
                         collectViewDependencies(viewDependencies);
                     }
                 } finally {
@@ -7596,20 +7600,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     engine.getViewGraph().validateNoCycle(viewToken, queryModel);
                     runViewFactoryGenerationBarrier();
                     // A table out of date makes the loop compile the SELECT again, the dependencies included.
-                    try (RecordCursorFactory factory = generateViewSelect(compiler, queryModel, executionContext)) {
-                        final RecordMetadata metadata = factory.getMetadata();
-                        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-                            final CharSequence columnName = metadata.getColumnName(i);
-                            if (!TableUtils.isValidColumnName(columnName, configuration.getMaxFileNameLength())) {
-                                throw SqlException.position(0)
-                                        .put("invalid column name [name=")
-                                        .put(columnName)
-                                        .put(", position=")
-                                        .put(i)
-                                        .put(']');
-                            }
-                        }
-                    }
+                    Misc.free(generateViewSelect(compiler, queryModel, executionContext));
 
                     if (expiryPolicyVersion == engine.getMetadataCache().getExpiryPolicyVersion()) {
                         if (isAlterView) {
@@ -8260,6 +8251,27 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     /**
+     * Rejects an output column of the optimised plan of the SELECT of a view statement whose name a view cannot keep,
+     * at the position of the column in the SELECT. CREATE VIEW, ALTER VIEW and the compile that records the definition
+     * again after a row-expiry policy change all run it, so a view keeps the names CREATE TABLE AS SELECT keeps.
+     */
+    private void validateViewColumnNames() throws SqlException {
+        final OutputSchema output = root.getOutput();
+        final IntList positions = binder.getOutputColumnPositions(root);
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final CharSequence columnName = output.getColumnName(i);
+            if (!TableUtils.isValidColumnName(columnName, TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH)) {
+                throw SqlException.position(positions.getQuick(i))
+                        .put("invalid column name [name=")
+                        .put(columnName)
+                        .put(", position=")
+                        .put(i)
+                        .put(']');
+            }
+        }
+    }
+
+    /**
      * Trims surrounding whitespace and one optional layer of double quotes from {@code s[lo, hi)}.
      */
     private static CharSequence unquoteTrim(CharSequence s, int lo, int hi) {
@@ -8418,8 +8430,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             throw SqlException.position(lexer.lastTokenPosition()).put("'as' expected");
         }
 
-        final int viewSqlPosition = lexer.getPosition();
         final String viewSql = parser.parseViewSql(lexer, this, executionContext, viewToken);
+        final int viewSqlPosition = parser.getViewSqlPosition();
         if (isAuditedView(viewToken)) {
             // The new body keeps the view's audited flag, so its AUDITED declarations are held to
             // what a read of the view needs, here rather than on every read that follows.

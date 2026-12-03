@@ -135,6 +135,9 @@ public final class TableUtils {
     public static final String LEGACY_CHECKPOINT_DIRECTORY = "snapshot";
     public static final int LONGS_PER_TX_ATTACHED_PARTITION = 4;
     public static final int LONGS_PER_TX_ATTACHED_PARTITION_MSB = Numbers.msb(LONGS_PER_TX_ATTACHED_PARTITION);
+    // The longest name of a column CREATE TABLE AS SELECT, CREATE MATERIALIZED VIEW and the view statements take from
+    // their SELECT: most file systems allow a file name of at most 255 bytes.
+    public static final int MAX_SELECT_COLUMN_NAME_LENGTH = 255;
     public static final int MAX_SYMBOL_NULL_SCAN_ROWS = 1 << 20;
     public static final long META_COLUMN_DATA_SIZE = 32;
     public static final String META_FILE_NAME = "_meta";

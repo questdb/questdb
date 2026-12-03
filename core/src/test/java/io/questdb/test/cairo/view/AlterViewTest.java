@@ -26,9 +26,12 @@ package io.questdb.test.cairo.view;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8s;
@@ -251,11 +254,91 @@ public class AlterViewTest extends AbstractViewTest {
             drainWalAndViewQueues();
 
             // when altering the view then column names must still be valid - the same as for table creation
-            assertExceptionNoLeakCheck(
-                    "CREATE OR REPLACE VIEW " + VIEW1 + " AS (SELECT v * 10 FROM " + TABLE1 + ")",
-                    32,
-                    "invalid column name [name=v * 10"
-            );
+            final String sql = "CREATE OR REPLACE VIEW " + VIEW1 + " AS (SELECT v * 10 FROM " + TABLE1 + ")";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("* 10"), "invalid column name [name=v * 10");
+        });
+    }
+
+    @Test
+    public void testAlterViewReportsErrorsAtTheirPositionInTheStatement() throws Exception {
+        assertMemoryLeak(() -> {
+            createTableWithRows("x");
+            execute("CREATE VIEW v AS (SELECT a FROM x)");
+            drainWalAndViewQueues();
+            final String[] sqls = {
+                    "ALTER VIEW v AS (SELECT a, nope FROM x)",
+                    "ALTER VIEW v AS SELECT a, nope FROM x",
+                    "ALTER VIEW v AS  (  SELECT a, nope FROM x  )",
+                    "CREATE OR REPLACE VIEW v AS (SELECT a, nope FROM x)",
+                    "CREATE OR REPLACE VIEW v AS SELECT a, nope FROM x"
+            };
+            for (String sql : sqls) {
+                assertExceptionNoLeakCheck(sql, sql.indexOf("nope"), "Invalid column: nope");
+            }
+            assertViewDefinition("v", "SELECT a FROM x", "x");
+        });
+    }
+
+    @Test
+    public void testViewColumnNameLengthLimitIsTheSameForEveryViewStatement() throws Exception {
+        // A view keeps a column name of up to 255 characters, the limit of CREATE TABLE AS SELECT, whichever statement
+        // records it, and every view statement rejects a longer one at the position of its column.
+        assertMemoryLeak(() -> {
+            createTableWithRows("x");
+            for (int length : new int[]{128, 255}) {
+                final String name = "c".repeat(length);
+                final String viewSql = "SELECT a " + name + " FROM x";
+                execute("CREATE VIEW v AS (" + viewSql + ")");
+                drainWalAndViewQueues();
+                execute("ALTER VIEW v AS (SELECT a * 2 " + name + " FROM x)");
+                drainWalAndViewQueues();
+                assertQuery("SELECT * FROM v").noLeakCheck().expectSize().returns(name + "\n2\n4\n");
+                execute("CREATE OR REPLACE VIEW v AS (" + viewSql + ")");
+                drainWalAndViewQueues();
+                assertViewDefinition("v", viewSql, "x");
+                assertQuery("SELECT * FROM v").noLeakCheck().expectSize().returns(name + "\n1\n2\n");
+                execute("DROP VIEW v");
+                drainWalAndViewQueues();
+            }
+            final String name = "c".repeat(256);
+            final String viewSql = "SELECT a, a " + name + " FROM x";
+            final String message = "invalid column name [name=" + name + ", position=1]";
+            final String createSql = "CREATE VIEW v AS (" + viewSql + ")";
+            assertExceptionNoLeakCheck(createSql, createSql.indexOf("a " + name), message);
+            Assert.assertNull(engine.getTableTokenIfExists("v"));
+            execute("CREATE VIEW v AS (SELECT a FROM x)");
+            drainWalAndViewQueues();
+            for (String sql : new String[]{"ALTER VIEW v AS (" + viewSql + ")", "CREATE OR REPLACE " + createSql.substring(7)}) {
+                assertExceptionNoLeakCheck(sql, sql.indexOf("a " + name), message);
+            }
+            assertViewDefinition("v", "SELECT a FROM x", "x");
+        });
+    }
+
+    @Test
+    public void testViewDefinitionCompiledAgainKeepsTheColumnNamesCreateViewKeeps() throws Exception {
+        // When the row-expiry policy epoch moves as CREATE VIEW records the view, CREATE VIEW compiles the SELECT once
+        // more for the definition the view keeps, and that compile accepts every column name the first one accepts.
+        assertMemoryLeak(() -> {
+            createTableWithRows("x");
+            final String name = "c".repeat(255);
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            final AllowAllSecurityContext securityContext = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeViewCreate() {
+                    if (isPublished.compareAndSet(false, true)) {
+                        engine.getMetadataCache().publishExpiryPolicyUpdate();
+                    }
+                }
+            };
+            final String viewSql = "SELECT a " + name + " FROM x";
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext)) {
+                execute("CREATE VIEW v AS (" + viewSql + ")", context);
+            }
+            Assert.assertTrue(isPublished.get());
+            drainWalAndViewQueues();
+            assertViewDefinition("v", viewSql, "x");
+            assertQuery("SELECT * FROM v").noLeakCheck().expectSize().returns(name + "\n1\n2\n");
         });
     }
 

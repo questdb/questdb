@@ -774,7 +774,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             final String columnName = metadata.getColumnName(i);
             final TableColumnMetadata augMeta = this.augmentedColumnMetadata.get(columnName);
-            if (!TableUtils.isValidColumnName(columnName, 255)) {
+            if (!TableUtils.isValidColumnName(columnName, TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH)) {
                 throw SqlException.position(this.tableNamePosition)
                         .put("invalid column name [name=")
                         .put(columnName)

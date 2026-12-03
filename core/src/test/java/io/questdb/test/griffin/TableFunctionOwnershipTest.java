@@ -899,11 +899,12 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
             // no catch block sweeps that compiler once generation has thrown. The sweep in the
             // catch block of generateSelectOneShot() is the only one that closes the factory of
             // the pruned b and attaches its failure to the generation error.
+            final String sql = "ALTER VIEW v_ok AS (SELECT a, c, d, sin(a, a) e FROM " + SUB_QUERIES_WITH_CLOSE_FAILURE + ")";
             try {
-                execute("ALTER VIEW v_ok AS (SELECT a, c, d, sin(a, a) e FROM " + SUB_QUERIES_WITH_CLOSE_FAILURE + ")");
+                execute(sql);
                 fail("generation must fail");
             } catch (SqlException e) {
-                assertEquals(35, e.getPosition());
+                assertEquals(sql.indexOf("sin("), e.getPosition());
                 TestUtils.assertContains(e.getFlyweightMessage(), "wrong number of arguments for function `sin`");
                 assertSuppressedOnce(e, fixture.closeFailure);
             }
@@ -962,13 +963,12 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
             // once generation has thrown, so the sweep in the catch block of
             // generateSelectOneShot() is the only one that closes the factory of the pruned b
             // and attaches its failure to the generation error.
+            final String sql = "CREATE OR REPLACE VIEW v_ok AS (SELECT a, c, d, sin(a, a) e FROM " + SUB_QUERIES_WITH_CLOSE_FAILURE + ")";
             try {
-                execute("CREATE OR REPLACE VIEW v_ok AS (SELECT a, c, d, sin(a, a) e FROM " + SUB_QUERIES_WITH_CLOSE_FAILURE + ")");
+                execute(sql);
                 fail("generation must fail");
             } catch (SqlException e) {
-                // alterViewExecution() reports the position of the character before sin, as it
-                // does for an ALTER VIEW
-                assertEquals(47, e.getPosition());
+                assertEquals(sql.indexOf("sin("), e.getPosition());
                 TestUtils.assertContains(e.getFlyweightMessage(), "wrong number of arguments for function `sin`");
                 assertSuppressedOnce(e, fixture.closeFailure);
             }

@@ -618,7 +618,7 @@ public class CreateDropViewTest extends AbstractViewTest {
                     alterInnerViewAsPlanGenerates(generationCount, () -> execute(sql));
                     fail("expected [" + sql + "] to run out of attempts");
                 } catch (SqlException e) {
-                    assertEquals(sql, statement.equals("CREATE VIEW") ? 0 : sql.indexOf('('), e.getPosition());
+                    assertEquals(sql, statement.equals("CREATE VIEW") ? 0 : sql.indexOf("SELECT"), e.getPosition());
                     TestUtils.assertEquals(
                             "cached query plan cannot be used because table schema has changed [table=iv', expectedSeqTxn="
                                     + seqTxn + ", actualSeqTxn=" + getViewDefinition("iv").getSeqTxn() + ']',
