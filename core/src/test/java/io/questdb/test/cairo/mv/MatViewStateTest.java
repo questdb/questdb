@@ -1,5 +1,6 @@
 package io.questdb.test.cairo.mv;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.file.AppendableBlock;
@@ -247,29 +248,66 @@ public class MatViewStateTest extends AbstractCairoTest {
     @Test
     public void testMatViewNoStateFile() throws Exception {
         assertMemoryLeak(() -> {
-            executeWithRewriteTimestamp(
-                    "create table base_price (" +
-                            "  sym string, price double, ts #TIMESTAMP" +
-                            ") timestamp(ts) partition by DAY WAL"
-            );
-
-            final String viewSql = "select sym0, last(price0) price, ts0 " +
-                    "from (select ts as ts0, sym as sym0, price as price0 from base_price) " +
-                    "sample by 1h";
-
-            execute("create materialized view price_1h as (" + viewSql + ") partition by DAY");
-            drainWalQueue();
-            TableToken tableToken = engine.verifyTableName("price_1h");
+            final TableToken tableToken = createViewWithoutRefresh();
             try (Path path = new Path()) {
                 path.of(configuration.getDbRoot()).concat(tableToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
                 assertFalse(configuration.getFilesFacade().exists(path.$()));
-                final long coldStart = timestampType.getDriver()
-                        .fromMicros(MatViewState.COLD_START_GAP_THRESHOLD_MICROS);
-                assertQuery("select * from materialized_views()")
+                assertListedWithoutState();
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewStateFileWithoutCommittedBlock() throws Exception {
+        // A view's first state write creates _mv.s, extends it to a page, and only then commits its first block.
+        // materialized_views() lists the view as it does with no state file while the file is empty and while its
+        // version is 0, and still leaves the view out when the file is cut inside its header, which no writer does.
+        // The view's first refresh then writes its state over the uncommitted file.
+        assertMemoryLeak(() -> {
+            final TableToken tableToken = createViewWithoutRefresh();
+            final FilesFacade ff = configuration.getFilesFacade();
+            try (Path path = new Path()) {
+                path.of(configuration.getDbRoot()).concat(tableToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+
+                // the writer created the file
+                assertTrue(ff.touch(path.$()));
+                assertEquals(0, ff.length(path.$()));
+                assertListedWithoutState();
+
+                // damaged: shorter than the header
+                final long fd = ff.openRW(path.$(), CairoConfiguration.O_NONE);
+                assertTrue(fd > -1);
+                try {
+                    assertTrue(ff.truncate(fd, 8));
+                } finally {
+                    ff.close(fd);
+                }
+                assertQuery("select view_name from materialized_views()")
                         .noLeakCheck()
                         .noRandomAccess()
-                        .returns("view_name\trefresh_type\tbase_table_name\tlast_refresh_start_timestamp\tlast_refresh_finish_timestamp\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\trefresh_period_hi\trefresh_base_table_txn\tbase_table_txn\trefresh_limit\trefresh_limit_unit\ttimer_time_zone\ttimer_start\ttimer_interval\ttimer_interval_unit\tperiod_length\tperiod_length_unit\tperiod_delay\tperiod_delay_unit\trefresh_avg_commit_nanos\trefresh_avg_scan_sample_nanos\trefresh_avg_scan_range_ts_units\trefresh_gap_threshold_ts_units\ttimers_registered\texpire_clause\texpire_cleanup_every\texpire_enforcement\tbackfill_max_ts\tlast_refresh_error\tunmapped_view_columns\tignored_query_columns\n" +
-                                "price_1h\timmediate\tbase_price\t\t\tselect sym0, last(price0) price, ts0 from (select ts as ts0, sym as sym0, price as price0 from base_price) sample by 1h\tprice_1h~2\t\tvalid\t\t-1\t0\t0\t\t\t\t0\t\t0\t\t0\t\t0\t0\t0\t" + coldStart + "\t0\t\t\t\t\t\t\t\n");
+                        .returns("view_name\n");
+
+                // the writer created the file, extended it and has not committed yet
+                assertTrue(ff.removeQuiet(path.$()));
+                try (BlockFileWriter writer = new BlockFileWriter(ff, configuration.getCommitMode())) {
+                    writer.of(path.$());
+                    assertEquals(ff.getPageSize(), ff.length(path.$()));
+                    assertEquals(0, writer.getVersionVolatile());
+                    assertListedWithoutState();
+                }
+                assertEquals(ff.getPageSize(), ff.length(path.$()));
+                assertListedWithoutState();
+
+                setCurrentMicros(parseFloorPartialTimestamp("2024-09-10T10:00:00.000000Z"));
+                execute("insert into base_price values ('a', 1.0, '2024-09-10T09:00')");
+                drainWalAndMatViewQueues();
+                assertQuery("select view_name, view_status, last_refresh_finish_timestamp, refresh_base_table_txn, base_table_txn from materialized_views()")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                view_name\tview_status\tlast_refresh_finish_timestamp\trefresh_base_table_txn\tbase_table_txn
+                                price_1h\tvalid\t2024-09-10T10:00:00.000000Z\t1\t1
+                                """);
             }
         });
     }
@@ -545,6 +583,34 @@ public class MatViewStateTest extends AbstractCairoTest {
             writer.of(path);
             body.accept(writer);
         }
+    }
+
+    // The row of createViewWithoutRefresh()'s view, which has no refresh state: as with no state file.
+    private void assertListedWithoutState() throws Exception {
+        final long coldStart = timestampType.getDriver().fromMicros(MatViewState.COLD_START_GAP_THRESHOLD_MICROS);
+        assertQuery("select * from materialized_views()")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("view_name\trefresh_type\tbase_table_name\tlast_refresh_start_timestamp\tlast_refresh_finish_timestamp\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\trefresh_period_hi\trefresh_base_table_txn\tbase_table_txn\trefresh_limit\trefresh_limit_unit\ttimer_time_zone\ttimer_start\ttimer_interval\ttimer_interval_unit\tperiod_length\tperiod_length_unit\tperiod_delay\tperiod_delay_unit\trefresh_avg_commit_nanos\trefresh_avg_scan_sample_nanos\trefresh_avg_scan_range_ts_units\trefresh_gap_threshold_ts_units\ttimers_registered\texpire_clause\texpire_cleanup_every\texpire_enforcement\tbackfill_max_ts\tlast_refresh_error\tunmapped_view_columns\tignored_query_columns\n" +
+                        "price_1h\timmediate\tbase_price\t\t\tselect sym0, last(price0) price, ts0 from (select ts as ts0, sym as sym0, price as price0 from base_price) sample by 1h\tprice_1h~2\t\tvalid\t\t-1\t0\t0\t\t\t\t0\t\t0\t\t0\t\t0\t0\t0\t" + coldStart + "\t0\t\t\t\t\t\t\t\n");
+    }
+
+    // Creates an IMMEDIATE view and applies the WAL only: its first refresh, queued at CREATE, has not run, so the
+    // view has no state file.
+    private TableToken createViewWithoutRefresh() throws SqlException {
+        executeWithRewriteTimestamp(
+                "create table base_price (" +
+                        "  sym string, price double, ts #TIMESTAMP" +
+                        ") timestamp(ts) partition by DAY WAL"
+        );
+
+        final String viewSql = "select sym0, last(price0) price, ts0 " +
+                "from (select ts as ts0, sym as sym0, price as price0 from base_price) " +
+                "sample by 1h";
+
+        execute("create materialized view price_1h as (" + viewSql + ") partition by DAY");
+        drainWalQueue();
+        return engine.verifyTableName("price_1h");
     }
 
     private void executeWithRewriteTimestamp(CharSequence sqlText) throws SqlException {
