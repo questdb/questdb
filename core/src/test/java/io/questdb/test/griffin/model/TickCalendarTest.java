@@ -40,6 +40,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -4306,32 +4307,41 @@ public class TickCalendarTest {
             final long holiday = driver.parseFloorLiteral("2025-01-20T12:00:00.000000Z");
             final LongList out = new LongList();
 
-            // Pre-sorted carried shapes: $today (2025-01-27) lands after all S static slots ->
-            // unionAppendedIntervals touches only 1 appended + 1 + 1 comparison = 3 (vs S + 1 before).
+            // Range-free calendar lists pre-intersect their static run S with exchangeSchedule once
+            // at compile time so evaluate() intersects only dynamic intervals D and computes
+            // (S intersect E) union (D intersect E).
+            // Columns: {expr, expectedElems, expectedPreMergedIntervals, expectedCalUnion, expectedFinalUnion}
             final Object[][] carriedCases = {
-                    {carried780, 781, 3L, 0L},
-                    {carried1020, 1_021, 3L, 151L},
-                    {carried1020Desc, 1_021, 3L, 151L},
-                    {carried1020Ny, 1_021, 3L, 391L},
-                    {carried1020NoDur, 1_021, 3L, 0L},
-                    {twoUnsortedStatics, 601, 3L, 0L},
-                    {smallDesc, 241, 3L, 91L},
-                    {nestedStatic, 3, 3L, 0L},
+                    {carried780, 781, 0, 0L, 0L},
+                    {carried1020, 1_021, 150, 3L, 151L},
+                    {carried1020Desc, 1_021, 150, 3L, 151L},
+                    {carried1020Ny, 1_021, 390, 3L, 391L},
+                    {carried1020NoDur, 1_021, 150, 0L, 3L},
+                    {twoUnsortedStatics, 601, 0, 0L, 0L},
+                    {smallDesc, 241, 90, 3L, 91L},
+                    {nestedStatic, 3, 1, 0L, 3L},
                     // 3 dynamic single vars ($tomorrow, $today, $yesterday = 2025-01-28, 27, 26)
-                    // all land after 2025-01-24 -> exercises size - mergedEnd > 2 sort path: 3 + 1 + 1 = 5.
+                    // with empty pre-intersected static run: only the 3 dynamic vars enter
+                    // applyTickCalendarFilter() -> calUnion = 3 (vs 783 unmerged / 5 before).
                     // Monday and Tuesday sessions survive XNYS and get extended by ;1m -> finalUnionCount = 2.
-                    {multiDynamic, 783, 5L, 2L}
+                    {multiDynamic, 783, 0, 3L, 2L}
             };
+            final Interval probeBounds = new Interval();
             for (Object[] c : carriedCases) {
                 final String expr = (String) c[0];
                 final int expectedElems = (Integer) c[1];
-                final long expectedCalUnion = (Long) c[2];
-                final long expectedFinalUnion = (Long) c[3];
+                final int expectedPreMerged = (Integer) c[2];
+                final long expectedCalUnion = (Long) c[3];
+                final long expectedFinalUnion = (Long) c[4];
                 final String ctx = expr + " [" + ColumnType.nameOf(timestampType) + ']';
                 final String expected = parseTickExpr(driver, expr, monday);
                 try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
                     Assert.assertFalse(ctx, compiled.isParsedOnEvaluation());
+                    Assert.assertTrue(ctx + " preIntersected", compiled.hasPreIntersectedStaticForTesting());
+                    Assert.assertEquals(ctx + " preMergedCount", expectedPreMerged, compiled.getPreMergedStaticIntervalCountForTesting());
                     Assert.assertEquals(ctx + " elemCount", expectedElems, compiled.getElementCount());
+                    Assert.assertEquals(ctx + " maxIntervalCount", -1, compiled.getMaxIntervalCount(1_024));
+                    Assert.assertTrue(ctx + " probeBounds", compiled.computeProbeBounds(monday, probeBounds));
                     for (int rep = 0; rep < 2; rep++) {
                         out.clear();
                         final long calBefore = compiled.getCalendarUnionIntervalCountForTesting();
@@ -4344,16 +4354,19 @@ public class TickCalendarTest {
                 }
             }
 
-            // Adjacent static days pre-merge into 2 runs ([Jan 1..28], [Feb 1..Mar 28] since Feb 2025
-            // has 28 days) without changing IR elemCount (85). Monday 2025-01-27 lands inside the first
-            // run without moving the second: (2 + 2) / 2 + 2 = 4 (vs 85 before).
+            // Adjacent static days pre-merge into 2 runs ([Jan 1..28], [Feb 1..Mar 28]) and
+            // pre-intersect once against XNYS into 56 sessions without changing IR elemCount (85).
+            // evaluate() intersects only $today (2025-01-27, 1 session) and merges it into the
+            // 56 pre-intersected sessions in O(log 56) = 10 ops (vs 85 full sort).
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, manyDays, 0, manyDays.length(), 0)) {
                 Assert.assertEquals(85, compiled.getElementCount());
+                Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
+                Assert.assertEquals(56, compiled.getPreMergedStaticIntervalCountForTesting());
                 out.clear();
                 final long calBefore = compiled.getCalendarUnionIntervalCountForTesting();
                 compiled.evaluate(out, monday);
                 Assert.assertEquals(parseTickExpr(driver, manyDays, monday), intervalToString(driver, out));
-                Assert.assertEquals(4L, compiled.getCalendarUnionIntervalCountForTesting() - calBefore);
+                Assert.assertEquals(10L, compiled.getCalendarUnionIntervalCountForTesting() - calBefore);
             }
 
             // Parity across $today before static (holiday 2025-01-20 and trading day 2025-01-22)
@@ -4379,26 +4392,36 @@ public class TickCalendarTest {
         for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
             final long monday = driver.parseFloorLiteral(MONDAY_NOON);
-            for (String expr : new String[]{carried780, carried1020NoDur}) {
+            final Object[][] prefixCases = {
+                    {carried780, 0L, 0L},
+                    {carried1020NoDur, 0L, 3L}
+            };
+            for (Object[] c : prefixCases) {
+                final String expr = (String) c[0];
+                final long expectedCal = (Long) c[1];
+                final long expectedFinal = (Long) c[2];
                 final LongList expected = new LongList();
                 expected.add(1L, 2L);
                 expected.add(5L, 6L);
                 final StringSink sink = new StringSink();
                 IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, expected, sink, monday);
                 try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                    Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
                     final LongList out = new LongList();
                     out.add(1L, 2L);
                     out.add(5L, 6L);
                     final long calBefore = compiled.getCalendarUnionIntervalCountForTesting();
+                    final long finalBefore = compiled.getFinalUnionIntervalCountForTesting();
                     compiled.evaluate(out, monday);
                     Assert.assertEquals(intervalToString(driver, expected), intervalToString(driver, out));
-                    Assert.assertEquals(3L, compiled.getCalendarUnionIntervalCountForTesting() - calBefore);
+                    Assert.assertEquals(expectedCal, compiled.getCalendarUnionIntervalCountForTesting() - calBefore);
+                    Assert.assertEquals(expectedFinal, compiled.getFinalUnionIntervalCountForTesting() - finalBefore);
                 }
             }
         }
 
-        // 2. Empty exchange schedule returns early from applyTickCalendarFilter without unioning,
-        //    so trailing unionAndCheckLimit must still merge from mergedEnd (not skip!).
+        // 2. Empty exchange schedule still unions query intervals inside applyTickCalendarFilter()
+        //    so trailing unionAndCheckLimit() only enforces maxIntervals (0 union count) without duration.
         final LongList emptySchedule = new LongList();
         final CairoConfiguration emptyCalCfg = new DefaultCairoConfiguration(".") {
             @Override
@@ -4418,13 +4441,14 @@ public class TickCalendarTest {
             final LongList parsed = new LongList();
             IntervalUtils.parseTickExpr(driver, emptyCalCfg, emptyCalExpr, 0, emptyCalExpr.length(), 0, parsed, new StringSink(), monday);
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, emptyCalCfg, emptyCalExpr, 0, emptyCalExpr.length(), 0)) {
+                Assert.assertFalse(compiled.hasPreIntersectedStaticForTesting());
                 final LongList out = new LongList();
                 final long calBefore = compiled.getCalendarUnionIntervalCountForTesting();
                 final long finalBefore = compiled.getFinalUnionIntervalCountForTesting();
                 compiled.evaluate(out, monday);
                 Assert.assertEquals(intervalToString(driver, parsed), intervalToString(driver, out));
-                Assert.assertEquals(0L, compiled.getCalendarUnionIntervalCountForTesting() - calBefore);
-                Assert.assertEquals(3L, compiled.getFinalUnionIntervalCountForTesting() - finalBefore);
+                Assert.assertEquals(3L, compiled.getCalendarUnionIntervalCountForTesting() - calBefore);
+                Assert.assertEquals(0L, compiled.getFinalUnionIntervalCountForTesting() - finalBefore);
             }
         }
 
@@ -4446,8 +4470,13 @@ public class TickCalendarTest {
         }
 
         // 4. Static-only calendar lists (0 dynamic single vars): calendar union is O(1) no-op (0 count).
-        for (String staticOnly : new String[]{"[2025-01-24, 2025-01-22]#XNYS", "[2025-01-24T[00..12]:[00..59]:00]#XNYS;1m"}) {
+        for (String staticOnly : new String[]{
+                "[2025-01-24, 2025-01-22]#XNYS",
+                "[2025-01-24, 2025-01-22]#XNYS;1h",
+                "[2025-01-24T[00..12]:[00..59]:00]#XNYS;1m"
+        }) {
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(microDriver, configuration, staticOnly, 0, staticOnly.length(), 0)) {
+                Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
                 final LongList out = new LongList();
                 final long calBefore = compiled.getCalendarUnionIntervalCountForTesting();
                 compiled.evaluate(out, mondayMicro);
@@ -4501,16 +4530,482 @@ public class TickCalendarTest {
             }
         }
 
-        // 8. Negative and zero post-calendar durations over carried static slots match parseTickExpr.
+        // 8. Negative and zero post-calendar durations over carried static slots match parseTickExpr,
+        //    both when $today is disjoint (Monday) and when $today overlaps static slots in the same session (Friday).
+        final long fridayMicro = microDriver.parseFloorLiteral(FRIDAY_NOON);
         for (String expr : new String[]{
                 "[$today, 2025-01-24T[14..16]:[00..59]:00]#XNYS;-30m",
+                "[$today, 2025-01-24T[14..16]:[00..59]:00]#XNYS;-2h",
                 "[$today, 2025-01-24T[14..16]:[00..59]:00]#XNYS;-10h",
                 "[$today, 2025-01-24T[14..16]:[00..59]:00]#XNYS;0h"
         }) {
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(microDriver, configuration, expr, 0, expr.length(), 0)) {
+                Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
+                for (long now : new long[]{mondayMicro, fridayMicro}) {
+                    final LongList out = new LongList();
+                    compiled.evaluate(out, now);
+                    Assert.assertEquals(expr + " at " + now, parseTickExpr(microDriver, expr, now), intervalToString(microDriver, out));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testCompiledStaticRunPreIntersectionBoundsAndEdgeCases() throws SqlException {
+        // Custom calendars:
+        // - X5Y: 6 years of daily XNYS-like sessions (> 1,500 sessions, exceeds default 1,024 cap)
+        // - XSPLIT: 3 sessions on 2025-01-24 straddling 10:30 and 15:30 so 2 static hours split into 4 pieces
+        // - XPRE70: pre-1970 session ending at 1969-12-31T23:59:59.999999Z (microsecond -1)
+        final LongList x5y = new LongList();
+        for (LocalDate day = LocalDate.of(2020, 1, 1); day.isBefore(LocalDate.of(2026, 1, 1)); day = day.plusDays(1)) {
+            if (day.getDayOfWeek() == DayOfWeek.SATURDAY || day.getDayOfWeek() == DayOfWeek.SUNDAY) {
+                continue;
+            }
+            final long start = day.toEpochDay() * Micros.DAY_MICROS;
+            x5y.add(start + 14 * Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS, start + 21 * Micros.HOUR_MICROS - 1);
+        }
+        final LongList xsplit = new LongList();
+        final long jan24 = LocalDate.of(2025, 1, 24).toEpochDay() * Micros.DAY_MICROS;
+        xsplit.add(jan24, jan24 + 10 * Micros.HOUR_MICROS + 29 * Micros.MINUTE_MICROS + 59 * Micros.SECOND_MICROS + 999_999L);
+        xsplit.add(jan24 + 10 * Micros.HOUR_MICROS + 31 * Micros.MINUTE_MICROS, jan24 + 15 * Micros.HOUR_MICROS + 29 * Micros.MINUTE_MICROS + 59 * Micros.SECOND_MICROS + 999_999L);
+        xsplit.add(jan24 + 15 * Micros.HOUR_MICROS + 31 * Micros.MINUTE_MICROS, jan24 + Micros.DAY_MICROS - 1);
+
+        final LongList xpre70 = new LongList();
+        final long dec31 = LocalDate.of(1969, 12, 31).toEpochDay() * Micros.DAY_MICROS;
+        xpre70.add(dec31 + 14 * Micros.HOUR_MICROS, dec31 + Micros.DAY_MICROS - 1);
+
+        // Session near upper timestamp limit for both TIMESTAMP_NS (2261) and TIMESTAMP (294246)
+        // so compile-time static validation on 2025-01-24 succeeds while evaluate() overflows on $today.
+        final LongList xoverflow = new LongList();
+        xoverflow.add(jan24 + 14 * Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS, jan24 + 21 * Micros.HOUR_MICROS - 1);
+        final long y2261 = LocalDate.of(2261, 1, 15).toEpochDay() * Micros.DAY_MICROS;
+        xoverflow.add(y2261 + 14 * Micros.HOUR_MICROS, y2261 + 21 * Micros.HOUR_MICROS - 1);
+        final long nearMaxMicros = Long.MAX_VALUE - Micros.DAY_MICROS;
+        xoverflow.add(nearMaxMicros, nearMaxMicros + Micros.HOUR_MICROS);
+
+        final FactoryProvider customFp = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> exchange -> {
+                    if (Chars.equalsIgnoreCase("X5Y", exchange)) {
+                        return x5y;
+                    }
+                    if (Chars.equalsIgnoreCase("XSPLIT", exchange)) {
+                        return xsplit;
+                    }
+                    if (Chars.equalsIgnoreCase("XPRE70", exchange)) {
+                        return xpre70;
+                    }
+                    if (Chars.equalsIgnoreCase("XOVERFLOW", exchange)) {
+                        return xoverflow;
+                    }
+                    return TestTickCalendarService.INSTANCE.getSchedule(exchange);
+                };
+            }
+        };
+        final CairoConfiguration customCfg1024 = new DefaultCairoConfiguration(".") {
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return customFp;
+            }
+        };
+        final CairoConfiguration customCfgCap3 = new DefaultCairoConfiguration(".") {
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return customFp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 3;
+            }
+        };
+        final CairoConfiguration highCapCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return customFp;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4_096;
+            }
+        };
+
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long monday = driver.parseFloorLiteral(MONDAY_NOON);
+            final long holiday = driver.parseFloorLiteral("2025-01-20T12:00:00.000000Z");
+            final long saturday = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+
+            // 1. PRE_INTERSECT_SKIPPED (!staticMerged):
+            //    (a) 6 adjacent years without duration span > 1,500 sessions (> cap 1,024) -> skips
+            //        pre-intersection cleanly (1 merged span) and still fails at cap during evaluate().
+            final String sixYearsNoDur = "[$today, 2020, 2021, 2022, 2023, 2024, 2025]#X5Y";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, customCfg1024, sixYearsNoDur, 0, sixYearsNoDur.length(), 13)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                Assert.assertFalse(compiled.hasPreIntersectedStaticForTesting());
+                Assert.assertEquals(1, compiled.getPreMergedStaticIntervalCountForTesting());
                 final LongList out = new LongList();
-                compiled.evaluate(out, mondayMicro);
-                Assert.assertEquals(expr, parseTickExpr(microDriver, expr, mondayMicro), intervalToString(microDriver, out));
+                try {
+                    compiled.evaluate(out, monday);
+                    Assert.fail("Expected maxIntervals error");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage());
+                    Assert.assertEquals(13, e.getPosition());
+                    Assert.assertEquals(0, out.size());
+                }
+            }
+            //    (b) Adjacent day-precision dates spanning > cap=3 sessions with ;10d duration:
+            //        constructor skips pre-intersection (2 merged spans, !staticMerged) instead of
+            //        rejecting at compile time, and ;10d merges the sessions into 2 valid intervals.
+            final String skippedUnsortedDur = "[$today, 2025-01-02, 2025-01-03, 2025-01-10]#XNYS;10d";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, customCfgCap3, skippedUnsortedDur, 0, skippedUnsortedDur.length(), 0)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                Assert.assertFalse(compiled.hasPreIntersectedStaticForTesting());
+                Assert.assertEquals(2, compiled.getPreMergedStaticIntervalCountForTesting());
+                final LongList parsed = new LongList();
+                IntervalUtils.parseTickExpr(driver, customCfgCap3, skippedUnsortedDur, 0, skippedUnsortedDur.length(), 0, parsed, new StringSink(), monday);
+                final LongList out = new LongList();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(intervalToString(driver, parsed), intervalToString(driver, out));
+                Assert.assertEquals(4, out.size());
+            }
+
+            // 2. PRE_INTERSECT_SKIPPED (staticMerged == true): disjoint dates spanning > cap=3 sessions ->
+            //    falls back to direct IR read (preMergedStatic == null) with exact parity.
+            final String skippedSorted = "[$today, 2025-01-02, 2025-01-10]#XNYS;10d";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, customCfgCap3, skippedSorted, 0, skippedSorted.length(), 0)) {
+                Assert.assertFalse(compiled.isParsedOnEvaluation());
+                Assert.assertFalse(compiled.hasPreIntersectedStaticForTesting());
+                Assert.assertEquals(-1, compiled.getPreMergedStaticIntervalCountForTesting());
+                final LongList parsed = new LongList();
+                IntervalUtils.parseTickExpr(driver, customCfgCap3, skippedSorted, 0, skippedSorted.length(), 0, parsed, new StringSink(), monday);
+                final LongList out = new LongList();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(intervalToString(driver, parsed), intervalToString(driver, out));
+            }
+
+            // 3. PRE_INTERSECT_OVERFLOW (both staticMerged == true and !staticMerged):
+            //    schedCount=3 <= cap=3 and m=2 <= cap=3, yet S intersect E produces 4 pieces (> cap=3).
+            //    With ;2h the 4 pieces merge back to <= 3 (succeeds); without duration it throws max 3.
+            for (Object[] overflowCase : new Object[][]{
+                    {"[$today, 2025-01-24T10, 2025-01-24T15]#XSPLIT;2h", -1, true},
+                    {"[$today, 2025-01-24T15, 2025-01-24T10]#XSPLIT;2h", 2, true},
+                    {"[$today, 2025-01-24T10, 2025-01-24T15]#XSPLIT", -1, false},
+                    {"[$today, 2025-01-24T15, 2025-01-24T10]#XSPLIT", 2, false}
+            }) {
+                final String expr = (String) overflowCase[0];
+                final int expectedPreMerged = (Integer) overflowCase[1];
+                final boolean shouldSucceed = (Boolean) overflowCase[2];
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, customCfgCap3, expr, 0, expr.length(), 17)) {
+                    Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                    Assert.assertFalse(expr, compiled.hasPreIntersectedStaticForTesting());
+                    Assert.assertEquals(expr, expectedPreMerged, compiled.getPreMergedStaticIntervalCountForTesting());
+                    final LongList out = new LongList();
+                    if (shouldSucceed) {
+                        final LongList parsed = new LongList();
+                        IntervalUtils.parseTickExpr(driver, customCfgCap3, expr, 0, expr.length(), 17, parsed, new StringSink(), monday);
+                        compiled.evaluate(out, monday);
+                        Assert.assertEquals(expr, intervalToString(driver, parsed), intervalToString(driver, out));
+                    } else {
+                        try {
+                            compiled.evaluate(out, monday);
+                            Assert.fail("Expected maxIntervals error on " + expr);
+                        } catch (CairoException e) {
+                            TestUtils.assertEquals("Bracket expansion produces too many intervals (max 3)", e.getFlyweightMessage());
+                            Assert.assertEquals(17, e.getPosition());
+                            Assert.assertEquals(0, out.size());
+                        }
+                    }
+                }
+            }
+
+            // 4. Empty S' + multiple dynamic vars without duration: mergedEnd == outStart -> skips redundant final union.
+            final String multiDynNoDur = "[$tomorrow, $today, $yesterday, 2025-01-24T[00..12]:[00..59]:00]#XNYS";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, multiDynNoDur, 0, multiDynNoDur.length(), 0)) {
+                Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
+                Assert.assertEquals(0, compiled.getPreMergedStaticIntervalCountForTesting());
+                final LongList out = new LongList();
+                final long calBefore = compiled.getCalendarUnionIntervalCountForTesting();
+                final long finalBefore = compiled.getFinalUnionIntervalCountForTesting();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(parseTickExpr(driver, multiDynNoDur, monday), intervalToString(driver, out));
+                Assert.assertEquals(3L, compiled.getCalendarUnionIntervalCountForTesting() - calBefore);
+                Assert.assertEquals(0L, compiled.getFinalUnionIntervalCountForTesting() - finalBefore);
+            }
+
+            // 5. Non-empty S' + dynamic var dropped by calendar (holiday/weekend), both with and without duration.
+            for (String expr : new String[]{
+                    "[$today, 2025-01-24T[14..16]:[00..59]:00]#XNYS",
+                    "[$today, 2025-01-24T[14..16]:[00..59]:00]#XNYS;1m"
+            }) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                    Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
+                    Assert.assertEquals(150, compiled.getPreMergedStaticIntervalCountForTesting());
+                    for (long now : new long[]{holiday, saturday}) {
+                        final LongList out = new LongList();
+                        compiled.evaluate(out, now);
+                        Assert.assertEquals(expr + " at " + now, parseTickExpr(driver, expr, now), intervalToString(driver, out));
+                    }
+                }
+            }
+
+            // 6. Duration overflow after calendar on pre-intersected static run rolls back outStart > 0 prefix.
+            final String durOverflow = "[$today, 2025-01-24T[14..16]:[00..59]:00]#XOVERFLOW;2y";
+            final long overflowNow = timestampType == ColumnType.TIMESTAMP_NANO
+                    ? driver.parseFloorLiteral("2261-01-15T12:00:00.000000Z")
+                    : nearMaxMicros;
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, customCfg1024, durOverflow, 0, durOverflow.length(), 19)) {
+                Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
+                final LongList out = new LongList();
+                out.add(3L, 4L);
+                try {
+                    compiled.evaluate(out, overflowNow);
+                    Assert.fail("Expected duration overflow");
+                } catch (CairoException e) {
+                    Assert.assertEquals(19, e.getPosition());
+                    Assert.assertEquals(2, out.size());
+                    Assert.assertEquals(3L, out.getQuick(0));
+                    Assert.assertEquals(4L, out.getQuick(1));
+                }
+            }
+
+            // 7. High maxIntervalsAfterMerge (> 2,048 intervals) exercises tlCompileTmp capacity trim
+            //    while keeping exact parity across 2,500+ pre-intersected static sessions.
+            final String largeHighCap = "[$today, 2020, 2021, 2022, 2023, 2024, 2025]#X5Y";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, largeHighCap, 0, largeHighCap.length(), 0)) {
+                Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
+                Assert.assertTrue(compiled.getPreMergedStaticIntervalCountForTesting() > 1_500);
+                final LongList parsed = new LongList();
+                IntervalUtils.parseTickExpr(driver, highCapCfg, largeHighCap, 0, largeHighCap.length(), 0, parsed, new StringSink(), monday);
+                final LongList out = new LongList();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(intervalToString(driver, parsed), intervalToString(driver, out));
+            }
+        }
+
+        // 8. Pre-1970 sub-microsecond TIMESTAMP_NS timestamps (-1, -500, -1000 ns) must floor to
+        //    microsecond -1 in both parseTickExpr() and pre-intersected CompiledTickExpression.
+        final TimestampDriver nanoDriver = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO);
+        final String pre1970Expr = "[$now, 1969-12-30T[00..12]:[00..59]:00]#XPRE70";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanoDriver, customCfg1024, pre1970Expr, 0, pre1970Expr.length(), 0)) {
+            Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
+            Assert.assertEquals(0, compiled.getPreMergedStaticIntervalCountForTesting());
+            for (long now : new long[]{-1_000L, -500L, -1L}) {
+                final LongList parsed = new LongList();
+                IntervalUtils.parseTickExpr(nanoDriver, customCfg1024, pre1970Expr, 0, pre1970Expr.length(), 0, parsed, new StringSink(), now);
+                final LongList out = new LongList();
+                compiled.evaluate(out, now);
+                Assert.assertEquals(2, parsed.size());
+                Assert.assertEquals(now, parsed.getQuick(0));
+                Assert.assertEquals(now, parsed.getQuick(1));
+                Assert.assertEquals(intervalToString(nanoDriver, parsed), intervalToString(nanoDriver, out));
+            }
+        }
+    }
+
+    @Test
+    public void testEmptyExchangeScheduleWithDurationAndRanges() throws SqlException {
+        // An empty exchange schedule (size == 0) must still union query intervals inside
+        // applyTickCalendarFilter() before post-calendar duration application, and
+        // CompiledTickExpression.evaluate() must re-merge from outStart when hasDurationWithExchange
+        // is true. Otherwise post-duration overlaps stay unmerged and negative durations expose
+        // internal incremental-merge thresholds or preMergedStatic boundaries.
+        final LongList emptySchedule = new LongList();
+        final FactoryProvider emptyFp = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> exchange -> Chars.equalsIgnoreCase("XEMPTY", exchange) ? emptySchedule : null;
+            }
+        };
+        final CairoConfiguration cfgDefaultThresh = new DefaultCairoConfiguration(".") {
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return emptyFp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 256;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 1_024;
+            }
+        };
+        final CairoConfiguration cfgSmallThresh = new DefaultCairoConfiguration(".") {
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return emptyFp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 1_024;
+            }
+        };
+        final CairoConfiguration cfgSmallCap = new DefaultCairoConfiguration(".") {
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return emptyFp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 2;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 4;
+            }
+        };
+
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long monday = driver.parseFloorLiteral(MONDAY_NOON);
+            final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+
+            // 1. Static + dynamic positive duration merges 180 overlapping post-duration slots into 1 run (+ $today).
+            final String staticPosDur = "[$today, 2025-01-24T[00..02]:[00..59]:00]#XEMPTY;1m";
+            final String expectedMon = forTimestampType(
+                    "[{lo=2025-01-24T00:00:00.000000Z, hi=2025-01-24T03:00:00.999999Z},"
+                            + "{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-28T00:00:59.999999Z}]",
+                    timestampType
+            );
+            final String expectedFri = forTimestampType(
+                    "[{lo=2025-01-24T00:00:00.000000Z, hi=2025-01-25T00:00:59.999999Z}]",
+                    timestampType
+            );
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfgDefaultThresh, staticPosDur, 0, staticPosDur.length(), 0)) {
+                Assert.assertFalse(compiled.hasPreIntersectedStaticForTesting());
+                for (Object[] c : new Object[][]{{monday, expectedMon}, {friday, expectedFri}}) {
+                    final long now = (Long) c[0];
+                    final String expected = (String) c[1];
+                    final LongList parsed = new LongList();
+                    IntervalUtils.parseTickExpr(driver, cfgDefaultThresh, staticPosDur, 0, staticPosDur.length(), 0, parsed, new StringSink(), now);
+                    final LongList out = new LongList();
+                    compiled.evaluate(out, now);
+                    Assert.assertEquals(expected, intervalToString(driver, parsed));
+                    Assert.assertEquals(expected, intervalToString(driver, out));
+                }
+            }
+
+            // 2. Static-only positive duration (mergedEnd == out.size() before final union) merges 180 slots into 1.
+            final String staticOnlyPosDur = "[2025-01-24T[00..02]:[00..59]:00]#XEMPTY;1m";
+            final String expectedStaticOnly = forTimestampType(
+                    "[{lo=2025-01-24T00:00:00.000000Z, hi=2025-01-24T03:00:00.999999Z}]",
+                    timestampType
+            );
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfgDefaultThresh, staticOnlyPosDur, 0, staticOnlyPosDur.length(), 0)) {
+                final LongList parsed = new LongList();
+                IntervalUtils.parseTickExpr(driver, cfgDefaultThresh, staticOnlyPosDur, 0, staticOnlyPosDur.length(), 0, parsed, new StringSink(), monday);
+                final LongList out = new LongList();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(expectedStaticOnly, intervalToString(driver, parsed));
+                Assert.assertEquals(expectedStaticOnly, intervalToString(driver, out));
+            }
+
+            // 3. Adjacent static days + negative duration union before -2h in both parseTickExpr and CompiledTickExpression.
+            final String adjNegDur = "[$today, 2025-01-24, 2025-01-25]#XEMPTY;-2h";
+            final String expectedAdjNeg = forTimestampType(
+                    "[{lo=2025-01-24T00:00:00.000000Z, hi=2025-01-25T21:59:59.999999Z},"
+                            + "{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-27T21:59:59.999999Z}]",
+                    timestampType
+            );
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfgDefaultThresh, adjNegDur, 0, adjNegDur.length(), 0)) {
+                final LongList parsed = new LongList();
+                IntervalUtils.parseTickExpr(driver, cfgDefaultThresh, adjNegDur, 0, adjNegDur.length(), 0, parsed, new StringSink(), monday);
+                final LongList out = new LongList();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(expectedAdjNeg, intervalToString(driver, parsed));
+                Assert.assertEquals(expectedAdjNeg, intervalToString(driver, out));
+            }
+
+            // 4. Date ranges (list and bare) with negative duration must be independent of
+            //    sqlIntervalIncrementalMergeThreshold (256 vs 2) and agree between parser and IR.
+            final String[][] rangeNegCases = {
+                    {
+                            "[$today-5d..$today]#XEMPTY;-2h",
+                            forTimestampType("[{lo=2025-01-22T00:00:00.000000Z, hi=2025-01-27T21:59:59.999999Z}]", timestampType)
+                    },
+                    {
+                            "[$today-300d..$today]#XEMPTY;-2h",
+                            forTimestampType("[{lo=2024-04-02T00:00:00.000000Z, hi=2025-01-27T21:59:59.999999Z}]", timestampType)
+                    },
+                    {
+                            "$today-300d..$today#XEMPTY;-2h",
+                            forTimestampType("[{lo=2024-04-02T00:00:00.000000Z, hi=2025-01-27T21:59:59.999999Z}]", timestampType)
+                    }
+            };
+            for (String[] rc : rangeNegCases) {
+                final String expr = rc[0];
+                final String expected = rc[1];
+                for (CairoConfiguration cfg : new CairoConfiguration[]{cfgDefaultThresh, cfgSmallThresh}) {
+                    final LongList parsed = new LongList();
+                    IntervalUtils.parseTickExpr(driver, cfg, expr, 0, expr.length(), 0, parsed, new StringSink(), monday);
+                    Assert.assertEquals(expr, expected, intervalToString(driver, parsed));
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expr, 0, expr.length(), 0)) {
+                        final LongList out = new LongList();
+                        compiled.evaluate(out, monday);
+                        Assert.assertEquals(expr, expected, intervalToString(driver, out));
+                    }
+                }
+            }
+
+            // 5. Single-interval empty schedule (queryIntervalCount == 1) with and without duration.
+            for (String[] singleCase : new String[][]{
+                    {"$today#XEMPTY", forTimestampType("[{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-27T23:59:59.999999Z}]", timestampType)},
+                    {"$today#XEMPTY;1h", forTimestampType("[{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-28T00:59:59.999999Z}]", timestampType)}
+            }) {
+                final String expr = singleCase[0];
+                final String expected = singleCase[1];
+                final LongList parsed = new LongList();
+                IntervalUtils.parseTickExpr(driver, cfgDefaultThresh, expr, 0, expr.length(), 0, parsed, new StringSink(), monday);
+                Assert.assertEquals(expr, expected, intervalToString(driver, parsed));
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfgDefaultThresh, expr, 0, expr.length(), 0)) {
+                    final LongList out = new LongList();
+                    compiled.evaluate(out, monday);
+                    Assert.assertEquals(expr, expected, intervalToString(driver, out));
+                }
+            }
+
+            // 6. Empty static intervals (lo > hi from ;0s) on empty schedule without duration satisfy
+            //    assertions and keep exact parity (lo > hi is not stripped when schedule is empty).
+            final String emptySlotsExpr = "[$today, 2025-01-24T15:00;0s, 2025-01-24T16:00;0s]#XEMPTY";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfgDefaultThresh, emptySlotsExpr, 0, emptySlotsExpr.length(), 0)) {
+                final LongList out = new LongList();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(6, out.size());
+            }
+
+            // 7. Empty schedule without duration still enforces maxIntervals via trailing unionAndCheckLimit().
+            final String overCapEmpty = "[$today, 2025-01-02, 2025-01-04, 2025-01-06, 2025-01-08]#XEMPTY";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfgSmallCap, overCapEmpty, 0, overCapEmpty.length(), 23)) {
+                final LongList out = new LongList();
+                out.add(1L, 2L);
+                try {
+                    compiled.evaluate(out, monday);
+                    Assert.fail("Expected maxIntervals error");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals("Bracket expansion produces too many intervals (max 4)", e.getFlyweightMessage());
+                    Assert.assertEquals(23, e.getPosition());
+                    Assert.assertEquals(2, out.size());
+                    Assert.assertEquals(1L, out.getQuick(0));
+                    Assert.assertEquals(2L, out.getQuick(1));
+                }
             }
         }
     }

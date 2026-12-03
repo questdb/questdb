@@ -79,6 +79,10 @@ public final class IntervalUtils {
     public static final int TICK_CHECK_RANGE_ORDER = 1;
     public static final int TICK_CHECK_ALL = TICK_CHECK_RANGE_ORDER | TICK_CHECK_INTERVAL_LIMIT;
 
+    static final int PRE_INTERSECT_OK = 1;
+    static final int PRE_INTERSECT_OVERFLOW = -1;
+    static final int PRE_INTERSECT_SKIPPED = 0;
+
     private static final int COMPILE_BOUND_ONLY = 2;
     private static final int COMPILE_IR = 1;
     private static final int COMPILE_NONE = 0;
@@ -529,7 +533,7 @@ public final class IntervalUtils {
                     irList.getQuick(CompiledTickExpression.IR_HEADER_INDEX) | CompiledTickExpression.HDR_BOUND_ONLY_BIT
             );
         }
-        return new CompiledTickExpression(
+        final CompiledTickExpression compiled = new CompiledTickExpression(
                 timestampDriver,
                 configuration,
                 irList,
@@ -540,6 +544,10 @@ public final class IntervalUtils {
                 exchangeSchedule,
                 tmp
         );
+        if (tmp.capacity() > MAX_RETAINED_TIME_SUFFIX_CAPACITY) {
+            tlCompileTmp.removeAndFree();
+        }
+        return compiled;
     }
 
     public static long decodeIntervalHi(LongList out, int index) {
@@ -5901,6 +5909,42 @@ public final class IntervalUtils {
         return -1;
     }
 
+    private static long findTickCalendarScheduleRange(boolean isNanos, LongList schedule, long queryLo, long queryHi) {
+        // A microsecond session entry m covers [m * 1000, m * 1000 + 999] in nanos, so
+        // hi_ns >= queryLo iff hi_us >= floorDiv(queryLo, 1000) and
+        // lo_ns <= queryHi iff lo_us <= floorDiv(queryHi, 1000).
+        final long queryLoMicros = isNanos ? Math.floorDiv(queryLo, 1000L) : queryLo;
+        final long queryHiMicros = isNanos ? Math.floorDiv(queryHi, 1000L) : queryHi;
+        final int scheduleIntervalCount = schedule.size() / 2;
+
+        // Binary search for first schedule interval with hi >= queryLoMicros
+        int lo = 0;
+        int hi = scheduleIntervalCount;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (schedule.getQuick(mid * 2 + 1) < queryLoMicros) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        final int schedStart = lo * 2;
+
+        // Binary search for last schedule interval with lo <= queryHiMicros
+        lo = schedStart / 2;
+        hi = scheduleIntervalCount;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (schedule.getQuick(mid * 2) <= queryHiMicros) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        final int schedEnd = lo * 2; // exclusive
+        return Numbers.encodeLowHighInts(schedStart, schedEnd);
+    }
+
     /**
      * Finds the position of '@' timezone marker in the string, respecting brackets.
      * The '@' must be outside brackets and before any ';' (duration suffix).
@@ -7543,7 +7587,7 @@ public final class IntervalUtils {
             int mergedEnd
     ) {
         int queryIntervalCount = (out.size() - startIndex) / 2;
-        if (queryIntervalCount == 0 || schedule.size() == 0) {
+        if (queryIntervalCount == 0) {
             return 0;
         }
         assert schedule.size() % 2 == 0 : "odd element count in schedule";
@@ -7551,10 +7595,15 @@ public final class IntervalUtils {
         // intersectInPlace() needs ordered intervals that do not overlap: an interval that lies inside
         // an earlier one and ends inside a session would end the earlier one's piece of that session
         // at its own hi. The union sorts the query intervals and joins those that overlap or touch, so
-        // the result depends on the set of the intervals only.
+        // the result depends on the set of the intervals only, including before a post-calendar
+        // duration runs on an empty schedule, where skipping this union would expose internal
+        // incremental-merge boundaries.
         final int unionCount = queryIntervalCount > 1
                 ? unionAppendedIntervals(out, startIndex, mergedEnd)
                 : 0;
+        if (schedule.size() == 0) {
+            return unionCount;
+        }
 
         // Determine the query time range to narrow the schedule scan. The union leaves the intervals
         // sorted and apart (with every input interval satisfying hi >= lo - 1), so the largest hi is
@@ -7568,40 +7617,9 @@ public final class IntervalUtils {
         // We need the first interval whose hi >= queryLo (after conversion) and
         // the last interval whose lo <= queryHi (after conversion).
         boolean isNanos = timestampDriver == NanosTimestampDriver.INSTANCE;
-        // Convert query bounds to microseconds for comparison with the schedule.
-        // queryLo: round down (floor) so we don't miss an overlapping schedule interval.
-        // queryHi: round up (ceil) so we don't miss a schedule interval that starts
-        //          within the last sub-microsecond of the query range.
-        long queryLoMicros = isNanos ? (queryLo / 1000L) : queryLo;
-        long queryHiMicros = isNanos ? (queryHi / 1000L + (queryHi % 1000L > 0 ? 1 : 0)) : queryHi;
-
-        int scheduleIntervalCount = schedule.size() / 2;
-
-        // Binary search for first schedule interval with hi >= queryLoMicros
-        int lo = 0;
-        int hi = scheduleIntervalCount;
-        while (lo < hi) {
-            int mid = (lo + hi) >>> 1;
-            if (schedule.getQuick(mid * 2 + 1) < queryLoMicros) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        int schedStart = lo * 2;
-
-        // Binary search for last schedule interval with lo <= queryHiMicros
-        lo = schedStart / 2;
-        hi = scheduleIntervalCount;
-        while (lo < hi) {
-            int mid = (lo + hi) >>> 1;
-            if (schedule.getQuick(mid * 2) <= queryHiMicros) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        int schedEnd = lo * 2; // exclusive
+        final long range = findTickCalendarScheduleRange(isNanos, schedule, queryLo, queryHi);
+        final int schedStart = Numbers.decodeLowInt(range);
+        final int schedEnd = Numbers.decodeHighInt(range);
 
         if (schedStart >= schedEnd) {
             // No overlap - remove all query intervals
@@ -7871,6 +7889,55 @@ public final class IntervalUtils {
 
     static long resolveDurationLo(long anchor, long endExclusive) {
         return endExclusive >= anchor ? anchor : endExclusive;
+    }
+
+    /**
+     * Intersects already-merged, sorted, disjoint static intervals in {@code out[0..size)} with
+     * {@code schedule} when both the overlapping schedule slice and the resulting interval count
+     * stay within {@code maxIntervals}.
+     * <ul>
+     *   <li>{@link #PRE_INTERSECT_OK}: {@code out} holds the intersected intervals (possibly empty).</li>
+     *   <li>{@link #PRE_INTERSECT_SKIPPED}: the overlapping schedule slice exceeds {@code maxIntervals};
+     *       this method leaves {@code out} untouched.</li>
+     *   <li>{@link #PRE_INTERSECT_OVERFLOW}: the intersection exceeded {@code maxIntervals}; this method
+     *       mutated {@code out}, so the caller must rebuild it if needed.</li>
+     * </ul>
+     */
+    static int tryPreIntersectTickCalendar(
+            TimestampDriver timestampDriver,
+            LongList schedule,
+            LongList out,
+            int maxIntervals
+    ) {
+        assert out.size() > 0 && (out.size() & 1) == 0 : "invalid static intervals";
+        assert schedule.size() > 0 && (schedule.size() & 1) == 0 : "invalid schedule";
+        final boolean isNanos = timestampDriver == NanosTimestampDriver.INSTANCE;
+        final long queryLo = out.getQuick(0);
+        final long queryHi = out.getQuick(out.size() - 1);
+        assert isMaxHi(out, 0, queryHi);
+        final long range = findTickCalendarScheduleRange(isNanos, schedule, queryLo, queryHi);
+        final int schedStart = Numbers.decodeLowInt(range);
+        final int schedEnd = Numbers.decodeHighInt(range);
+        if (schedStart >= schedEnd) {
+            out.clear();
+            return PRE_INTERSECT_OK;
+        }
+        if ((schedEnd - schedStart) / 2 > maxIntervals) {
+            return PRE_INTERSECT_SKIPPED;
+        }
+        final int dividerIndex = out.size();
+        for (int i = schedStart; i < schedEnd; i++) {
+            long ts = schedule.getQuick(i);
+            if (isNanos) {
+                ts = ts * 1000L;
+                if ((i & 1) == 1) {
+                    ts += 999L;
+                }
+            }
+            out.add(ts);
+        }
+        intersectInPlace(out, dividerIndex);
+        return out.size() / 2 <= maxIntervals ? PRE_INTERSECT_OK : PRE_INTERSECT_OVERFLOW;
     }
 
     /**

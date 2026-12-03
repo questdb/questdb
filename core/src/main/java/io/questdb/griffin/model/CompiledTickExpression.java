@@ -127,6 +127,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     static final int IR_TIME_OVERRIDE_COUNT_INDEX = 3;
     static final int IR_TZ_OFFSET_INDEX = 1;
 
+    // Immutable empty list shared by expressions whose pre-merged static run has no calendar overlap;
+    // callers must never mutate preMergedStatic after construction.
+    private static final LongList EMPTY_INTERVALS = new LongList(0);
     // ---- Header (ir[0]) bit layout ----
     private static final long HDR_DAY_MASK = 0x7FL;
     private static final long HDR_DWE_BIT = 1L << 23;
@@ -159,6 +162,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final boolean hasDurationWithExchange;
     private final boolean hasElementSteps;
     private final boolean hasFixedDurationDelta;
+    private final boolean hasPreIntersectedStatic;
     private final boolean hasPreMergedStaticRun;
     // null for an expression without IR, which evaluate() parses
     private final LongList ir;
@@ -179,8 +183,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final StringSink parseSink;
     // the position of the expression, for errors
     private final int position;
-    // Non-null only when a range-free IR has unsorted or touching STATIC intervals that are
-    // unioned once at compile time without mutating ir (preserving getElementCount/getMaxIntervalCount).
+    // Non-null when a range-free IR either unions unsorted/touching STATIC intervals once at
+    // compile time or pre-intersects the static run with exchangeSchedule (without mutating ir,
+    // preserving getElementCount/getMaxIntervalCount/computeProbeBounds). Never mutated after construction.
     private final LongList preMergedStatic;
     private final int preMergedStaticCount;
     private final int preMergedStaticOff;
@@ -382,7 +387,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             this.hasPreMergedStaticRun = true;
             this.preMergedStaticOff = staticStart;
             this.preMergedStaticCount = staticCount;
-            if (staticMerged) {
+            final boolean hasCalendar = exchangeSchedule != null && exchangeSchedule.size() > 0;
+            if (staticMerged && !hasCalendar) {
+                this.hasPreIntersectedStatic = false;
                 this.preMergedStatic = null;
             } else {
                 scratch.clear();
@@ -390,13 +397,47 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 for (int p = staticStart; p < staticEnd; p += 3) {
                     scratch.add(ir.getQuick(p + 1), ir.getQuick(p + 2));
                 }
-                IntervalUtils.unionBracketExpandedIntervals(scratch, 0);
-                final LongList merged = new LongList(scratch.size());
-                merged.add(scratch);
+                if (!staticMerged) {
+                    IntervalUtils.unionBracketExpandedIntervals(scratch, 0);
+                }
+                final int preIntersectStatus = hasCalendar
+                        ? IntervalUtils.tryPreIntersectTickCalendar(
+                                timestampDriver,
+                                exchangeSchedule,
+                                scratch,
+                                configuration.getSqlIntervalMaxIntervalsAfterMerge()
+                        )
+                        : IntervalUtils.PRE_INTERSECT_SKIPPED;
+                if (preIntersectStatus == IntervalUtils.PRE_INTERSECT_OK) {
+                    this.hasPreIntersectedStatic = true;
+                    if (scratch.size() == 0) {
+                        this.preMergedStatic = EMPTY_INTERVALS;
+                    } else {
+                        final LongList merged = new LongList(scratch.size());
+                        merged.add(scratch);
+                        this.preMergedStatic = merged;
+                    }
+                } else {
+                    this.hasPreIntersectedStatic = false;
+                    if (staticMerged) {
+                        this.preMergedStatic = null;
+                    } else {
+                        if (preIntersectStatus == IntervalUtils.PRE_INTERSECT_OVERFLOW) {
+                            scratch.clear();
+                            for (int p = staticStart; p < staticEnd; p += 3) {
+                                scratch.add(ir.getQuick(p + 1), ir.getQuick(p + 2));
+                            }
+                            IntervalUtils.unionBracketExpandedIntervals(scratch, 0);
+                        }
+                        final LongList merged = new LongList(scratch.size());
+                        merged.add(scratch);
+                        this.preMergedStatic = merged;
+                    }
+                }
                 scratch.clear();
-                this.preMergedStatic = merged;
             }
         } else {
+            this.hasPreIntersectedStatic = false;
             this.hasPreMergedStaticRun = false;
             this.preMergedStaticOff = -1;
             this.preMergedStaticCount = 0;
@@ -435,6 +476,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.hasDurationWithExchange = false;
         this.hasElementSteps = false;
         this.hasFixedDurationDelta = false;
+        this.hasPreIntersectedStatic = false;
         this.hasPreMergedStaticRun = false;
         this.preMergedStatic = null;
         this.preMergedStaticOff = -1;
@@ -758,16 +800,36 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
         // The tick calendar filter and its duration apply to the whole result, in UTC. Own extents
         // can hold one another, as a day holds a minute of a static date, and the filter unions
-        // them before it intersects them.
+        // them before it intersects them. When preMergedStatic already holds (S intersect E),
+        // evaluate() intersects only the appended dynamic tail [mergedEnd, size) with E because
+        // ((S union D) intersect E) equals ((S intersect E) union (D intersect E)) on integer
+        // timestamps before duration application.
         if (exchangeSchedule != null) {
-            final int calendarUnionCount = IntervalUtils.applyTickCalendarFilter(
-                    timestampDriver,
-                    exchangeSchedule,
-                    outIntervals,
-                    outStart,
-                    mergedEnd
-            );
-            assert recordCalendarUnionIntervalCount(calendarUnionCount);
+            if (hasPreIntersectedStatic) {
+                if (outIntervals.size() > mergedEnd) {
+                    final int calendarUnionCount = IntervalUtils.applyTickCalendarFilter(
+                            timestampDriver,
+                            exchangeSchedule,
+                            outIntervals,
+                            mergedEnd,
+                            mergedEnd
+                    );
+                    assert recordCalendarUnionIntervalCount(calendarUnionCount);
+                }
+                if (hasDurationWithExchange && mergedEnd > outStart && outIntervals.size() > mergedEnd) {
+                    final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
+                    assert recordCalendarUnionIntervalCount(mergeCount);
+                }
+            } else {
+                final int calendarUnionCount = IntervalUtils.applyTickCalendarFilter(
+                        timestampDriver,
+                        exchangeSchedule,
+                        outIntervals,
+                        outStart,
+                        mergedEnd
+                );
+                assert recordCalendarUnionIntervalCount(calendarUnionCount);
+            }
             if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart)) {
                 return;
             }
@@ -778,13 +840,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // of a range (or pre-merged static run), so the union sorts only the ones after them.
         if (outIntervals.size() > outStart + 2) {
             final int finalMergedEnd;
-            if (exchangeSchedule == null || exchangeSchedule.size() == 0) {
-                finalMergedEnd = mergedEnd;
-            } else if (hasDurationWithExchange) {
+            if (hasDurationWithExchange) {
                 finalMergedEnd = outStart;
+            } else if (exchangeSchedule == null) {
+                finalMergedEnd = mergedEnd;
+            } else if (hasPreIntersectedStatic && mergedEnd > outStart && outIntervals.size() > mergedEnd) {
+                finalMergedEnd = mergedEnd;
             } else {
                 finalMergedEnd = outIntervals.size();
-                assert isSortedAndDisjoint(outIntervals, outStart);
+                assert exchangeSchedule.size() == 0 || isSortedAndDisjoint(outIntervals, outStart);
             }
             assert countUnsortedMerge(outIntervals, finalMergedEnd);
             final int finalUnionCount = unionAndCheckLimit(outIntervals, outStart, finalMergedEnd, "Bracket expansion");
@@ -794,8 +858,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
     /**
      * Returns the cumulative number of intervals sorted, merged, moved, or compared by the
-     * pre-intersection union in {@link IntervalUtils#applyTickCalendarFilter} over all evaluations
-     * of this expression. Only evaluations with assertions enabled count them.
+     * pre-intersection union in {@link IntervalUtils#applyTickCalendarFilter} and any pre-duration
+     * merge of pre-intersected static and dynamic intervals over all evaluations of this expression.
+     * Only evaluations with assertions enabled count them.
      */
     @TestOnly
     public long getCalendarUnionIntervalCountForTesting() {
@@ -991,11 +1056,29 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     /**
+     * Returns the number of intervals stored in {@code preMergedStatic}, or {@code -1} when this
+     * expression has no materialized {@code preMergedStatic} list.
+     */
+    @TestOnly
+    public int getPreMergedStaticIntervalCountForTesting() {
+        return preMergedStatic != null ? preMergedStatic.size() / 2 : -1;
+    }
+
+    /**
      * Returns whether this expression precomputed a fixed tick delta for {@code applyDuration()}.
      */
     @TestOnly
     public boolean hasFixedDurationDeltaForTesting() {
         return hasFixedDurationDelta;
+    }
+
+    /**
+     * Returns whether this expression pre-intersected its static run against {@code exchangeSchedule}
+     * at compile time so {@link #evaluate} intersects only dynamic intervals.
+     */
+    @TestOnly
+    public boolean hasPreIntersectedStaticForTesting() {
+        return hasPreIntersectedStatic;
     }
 
     /**
@@ -1481,7 +1564,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private int emitPreMergedStaticAndVars(LongList outIntervals, int outStart) {
         final int staticEnd = preMergedStaticOff + preMergedStaticCount * 3;
         if (preMergedStatic != null) {
-            outIntervals.add(preMergedStatic);
+            if (preMergedStatic.size() > 0) {
+                outIntervals.add(preMergedStatic);
+            }
         } else {
             for (int p = preMergedStaticOff; p < staticEnd; p += 3) {
                 outIntervals.add(ir.getQuick(p + 1), ir.getQuick(p + 2));

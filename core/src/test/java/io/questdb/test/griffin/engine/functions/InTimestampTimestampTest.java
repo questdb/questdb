@@ -29,14 +29,17 @@ import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TickCalendarServiceFactory;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
@@ -4629,18 +4632,24 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             try {
                 final String carried780 = "ts IN '[$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m'";
                 final String carried1020 = "ts IN '[$today, 2025-01-24T[00..16]:[00..59]:00]#XNYS;1m'";
+                final String carried1020NoDur = "ts IN '[$today, 2025-01-24T[00..16]:[00..59]:00]#XNYS'";
                 final String twoUnsorted = "ts IN '[$today, 2025-01-24T[00..04]:[00..59]:00, 2025-01-22T[00..04]:[00..59]:00]#XNYS;1m'";
                 final String manyDays = "ts IN '[$today, 2025-[01..03]-[01..28]]#XNYS;1h'";
+                final String manyDaysNoDur = "ts IN '[$today, 2025-[01..03]-[01..28]]#XNYS'";
                 // On Monday 2025-01-27:
                 // - carried780 and twoUnsorted have no static slots inside XNYS sessions -> Monday 14:30..21:00 (391 rows)
                 // - carried1020 has 150 Friday slots (14:30..16:59, +1m -> 14:30..17:00 = 151 rows) + Monday (391 rows) = 542 rows
+                // - carried1020NoDur has 150 Friday 1-second slots (14:30..16:59 = 150 rows) + Monday 14:30..20:59 (390 rows) = 540 rows
                 // - manyDays covers Friday 14:30..21:59 (450 rows) + Monday 14:30..21:59 (450 rows) in the 2-day minute table = 900 rows
+                // - manyDaysNoDur covers Friday 14:30..20:59 (390 rows) + Monday 14:30..20:59 (390 rows) = 780 rows
                 final String[][] cases = {
                         {carried780, "ts >= '2025-01-24'", "391", "2025-01-27T14:30", "2025-01-27T21:00"},
                         {twoUnsorted, "ts >= '2025-01-24'", "391", "2025-01-27T14:30", "2025-01-27T21:00"},
                         {carried1020, "ts >= '2025-01-24'", "542", "2025-01-24T14:30", "2025-01-27T21:00"},
                         {carried1020, "ts >= '2025-01-27'", "391", "2025-01-27T14:30", "2025-01-27T21:00"},
-                        {manyDays, "ts >= '2025-01-24'", "900", "2025-01-24T14:30", "2025-01-27T21:59"}
+                        {carried1020NoDur, "ts >= '2025-01-24'", "540", "2025-01-24T14:30", "2025-01-27T20:59"},
+                        {manyDays, "ts >= '2025-01-24'", "900", "2025-01-24T14:30", "2025-01-27T21:59"},
+                        {manyDaysNoDur, "ts >= '2025-01-24'", "780", "2025-01-24T14:30", "2025-01-27T20:59"}
                 };
                 for (String[] c : cases) {
                     for (String condition : new String[]{c[0] + " AND " + c[1], c[1] + " AND " + c[0]}) {
@@ -4653,6 +4662,31 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                     .returns("count\tmin\tmax\n" + c[2] + '\t' + c[3] + table[1] + '\t' + c[4] + table[1] + '\n');
                         }
                     }
+                }
+                // Lenient (compile-probe) post-calendar duration overflow on a pre-intersected static run:
+                // 2025-01-24 + 237y fits in TIMESTAMP_NS (<= 2262-04-11), while 2025-07-03 + 237y overflows
+                // during evaluate(), rolling back cleanly without throwing and keeping the outIntervals prefix.
+                final TimestampDriver nanoDriver = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO);
+                final String nanoDurOverflow = "[$today, 2025-01-24T[14..16]:[00..59]:00]#XNYS;237y";
+                final long july3Nano = nanoDriver.parseFloorLiteral("2025-07-03T12:00:00.000000Z");
+                try (
+                        CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanoDriver, configuration, nanoDurOverflow, 0, nanoDurOverflow.length(), 0);
+                        SqlExecutionContextImpl probeCtx = new SqlExecutionContextImpl(engine, 1) {
+                            @Override
+                            public boolean isCompileProbe() {
+                                return true;
+                            }
+                        }
+                ) {
+                    Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
+                    probeCtx.setNowAndFixClock(july3Nano, ColumnType.TIMESTAMP_NANO);
+                    compiled.init(null, probeCtx);
+                    final LongList out = new LongList();
+                    out.add(3L, 4L);
+                    compiled.evaluate(out);
+                    Assert.assertEquals(2, out.size());
+                    Assert.assertEquals(3L, out.getQuick(0));
+                    Assert.assertEquals(4L, out.getQuick(1));
                 }
             } finally {
                 setCurrentMicros(-1);
