@@ -97,6 +97,24 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * How the generator reads the rows of a source read's source where the source's factory serves the read no shared
+     * cursor, see {@link SourceReadPlan.Shape}: {@code readColumnIds} holds the columns whose computations decide
+     * whether the source yields the same rows each time, see {@link LogicalPlans#isResultStable}, and
+     * {@code copiedColumnIds} the columns a copy of its rows would hold, every column when it is null, see
+     * {@link #copyRejectedColumn(LogicalPlan, IntHashSet)}.
+     */
+    public static SourceReadPlan.Shape sourceReadShape(LogicalPlan source, boolean isParallelGroupByEnabled, IntHashSet readColumnIds,
+                                                       @Nullable IntHashSet copiedColumnIds) {
+        if (!LogicalPlans.isRebuildableForSourceRead(source)) {
+            return copyRejectedColumn(source, copiedColumnIds) >= 0 ? SourceReadPlan.Shape.UNREADABLE : SourceReadPlan.Shape.ROW_COPY;
+        }
+        if (LogicalPlans.isResultStable(source, isParallelGroupByEnabled, readColumnIds)) {
+            return SourceReadPlan.Shape.REREADABLE;
+        }
+        return copyRejectedColumn(source, copiedColumnIds) >= 0 ? SourceReadPlan.Shape.REBUILT : SourceReadPlan.Shape.ROW_COPY;
+    }
+
+    /**
      * The index of the first column of the plan's output a copy of its rows cannot carry, see {@link #isCopyCarried};
      * -1 when a copy carries every column. A factory that keeps copies of the rows of an input, see
      * {@link #isInputRowCopied}, reads only an input whose columns a copy carries.

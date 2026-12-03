@@ -846,7 +846,8 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks how a source read reads its source: through a shared cursor exactly when the source's factory serves them,
      * its own or that of a copy of its rows, see {@link RowCopy#SHARED}; else by building the source's plan again,
-     * which only a plan the generator may build again for it allows, see {@link LogicalPlans#isRebuildableForSourceRead}.
+     * which only the shape operator planning recorded for the read allows, see {@link SourceReadPlan.Shape#isRebuilt()},
+     * of a plan the generator may build again for it, see {@link LogicalPlans#isRebuildableForSourceRead}.
      */
     static String sourceRead(SourceReadPlan read, boolean isPlanned) {
         final ReadPlan.Algorithm algorithm = read.getAlgorithm();
@@ -858,8 +859,9 @@ final class PhysicalChoiceVerifier {
         final boolean isValid = switch (algorithm) {
             case SHARED ->
                     PhysicalProperties.supportsSharedCursors(input) == PhysicalProperties.Capability.YES && head == null;
-            case REGENERATED -> LogicalPlans.isRebuildableForSourceRead(input) && (head == null
-                    || head == PhysicalProperties.sharedHead(input) && Objects.requireNonNull(LogicalPlans.leadingOperation(input)).isHeadShared());
+            case REGENERATED ->
+                    read.getShape().isRebuilt() && LogicalPlans.isRebuildableForSourceRead(input) && (head == null
+                            || head == PhysicalProperties.sharedHead(input) && Objects.requireNonNull(LogicalPlans.leadingOperation(input)).isHeadShared());
         };
         return isValid ? null : PlanVerifier.SOURCE_READ_ALGORITHM;
     }

@@ -1871,12 +1871,19 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final SourceReadPlan read = find(plan, SourceReadPlan.class);
                 Assert.assertNotNull(read);
                 Assert.assertEquals(ReadPlan.Algorithm.REGENERATED, read.getAlgorithm());
+                Assert.assertEquals(SourceReadPlan.Shape.REREADABLE, read.getShape());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
 
                 read.setAlgorithm(ReadPlan.Algorithm.SHARED);
                 assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
                 read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+
+                read.setShape(SourceReadPlan.Shape.ROW_COPY);
+                assertFails(plan, PlanVerifier.SOURCE_READ_ALGORITHM, "SourceReadPlan");
+                read.setShape(SourceReadPlan.Shape.REBUILT);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                read.setShape(SourceReadPlan.Shape.REREADABLE);
 
                 final LogicalPlan head = read.getSharedHead();
                 final SetOperationPlan operation = (SetOperationPlan) LogicalPlans.unwrapColumnProjections(read.getTarget());
@@ -1923,6 +1930,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 Assert.assertNotNull(read);
                 Assert.assertEquals(ReadPlan.Algorithm.SHARED, read.getAlgorithm());
                 Assert.assertEquals(RowCopy.SHARED, read.getSource().getInput().getOutputCopy());
+                Assert.assertEquals(SourceReadPlan.Shape.ROW_COPY, read.getShape());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
 
                 read.setAlgorithm(ReadPlan.Algorithm.REGENERATED);

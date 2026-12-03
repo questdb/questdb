@@ -851,16 +851,6 @@ public final class LogicalPlans {
     }
 
     /**
-     * Whether a source read may read the plan's rows from a factory the generator builds for the plan again: every
-     * evaluation yields the same multiset of the columns {@code readColumnIds} holds, the columns the read pairs and
-     * those they are computed from, see {@link #isResultStable}, and the generator may build the plan again for it,
-     * see {@link #isRebuildableForSourceRead}.
-     */
-    public static boolean isRereadable(LogicalPlan plan, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
-        return isRebuildableForSourceRead(plan) && isResultStable(plan, isParallelGroupByEnabled, readColumnIds);
-    }
-
-    /**
      * Whether every evaluation of the plan within one execution yields the same multiset of rows, which is all the
      * value of a sub-query depends on: its consumers read a set or a single row. Unless {@code readColumnIds} is null,
      * only the computations of the columns it holds count, since column pruning removes the others.

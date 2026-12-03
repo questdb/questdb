@@ -2330,6 +2330,107 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSharedGroupByUnderPrunedComputedColumn() throws Exception {
+        // Column pruning drops n1 after source read inlining, so the read reaches the serial GROUP BY of m under column
+        // projections only, which then serves it a shared cursor instead of a copy of its rows
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v INT)");
+            execute("CREATE TABLE u (k INT, y INT)");
+            execute("INSERT INTO t VALUES (1, 1), (2, 2), (2, 3)");
+            execute("INSERT INTO u VALUES (1, 10), (2, 20), (2, 1)");
+            assertQuery("""
+                    SELECT m.k, l.c
+                    FROM (
+                        SELECT k, n, n + 1 n1
+                        FROM (SELECT t.k, count() n FROM t CROSS JOIN LATERAL (SELECT max(y) my FROM u WHERE u.k = t.k) l0 GROUP BY t.k)
+                    ) m
+                    CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.n) l
+                    ORDER BY m.k
+                    """)
+                    .noLeakCheck()
+                    .withPlan(enableParallelGroupBy ? """
+                            Encode sort
+                              keys: [k]
+                                VirtualRecord
+                                  functions: [m.k,coalesce(l.c,0L)]
+                                    Hash Left Outer Join Light
+                                      condition: l.__qdb_outer_ref__1_n=m.n
+                                        GroupBy vectorized: false
+                                          keys: [k]
+                                          values: [count(*)]
+                                            Hash Left Outer Join Light
+                                              condition: l0.__qdb_outer_ref__0_k=t.k
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                Hash
+                                                    GroupBy vectorized: true workers: 1
+                                                      keys: [k]
+                                                      values: [count(*)]
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: u
+                                        Hash
+                                            SelectedRecord
+                                                GroupBy vectorized: false
+                                                  keys: [__qdb_outer_ref__1_n]
+                                                  values: [count(*)]
+                                                    Filter filter: __qdb_outer_ref__1.__qdb_outer_ref__1_n<y
+                                                        Cross Join
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: u
+                                                            GroupBy vectorized: false
+                                                              keys: [__qdb_outer_ref__1_n]
+                                                                SelectedRecord
+                                                                    (Shared)
+                                                                      source: m
+                            """ : """
+                            Encode sort
+                              keys: [k]
+                                VirtualRecord
+                                  functions: [m.k,coalesce(l.c,0L)]
+                                    Hash Left Outer Join Light
+                                      condition: l.__qdb_outer_ref__1_n=m.n
+                                        GroupBy vectorized: false
+                                          keys: [k]
+                                          values: [count(*)]
+                                            Hash Left Outer Join Light
+                                              condition: l0.__qdb_outer_ref__0_k=t.k
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                Hash
+                                                    GroupBy vectorized: false
+                                                      keys: [__qdb_outer_ref__0_k]
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: u
+                                        Hash
+                                            SelectedRecord
+                                                GroupBy vectorized: false
+                                                  keys: [__qdb_outer_ref__1_n]
+                                                  values: [count(*)]
+                                                    Filter filter: __qdb_outer_ref__1.__qdb_outer_ref__1_n<y
+                                                        Cross Join
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: u
+                                                            GroupBy vectorized: false
+                                                              keys: [__qdb_outer_ref__1_n]
+                                                                SelectedRecord
+                                                                    (Shared)
+                                                                      source: m
+                            """)
+                    .returns("""
+                            k\tc
+                            1\t2
+                            2\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testSharedSourceUnderInnerOnFalse() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (id INT, k INT)");

@@ -32,13 +32,14 @@ import io.questdb.std.ObjectFactory;
  * builds the source first and the join's cursor holds the source's cursor while the read's cursor lives. Only a pass
  * that relates the read to its source follows {@link #getSource()}: column pruning, which keeps the source columns the
  * read reads, operator planning and physical properties, which read the source's planned facts, the plan copier, the
- * verifiers and the generator. Source read inlining keeps a read only where a GROUP BY of the source serves it a
+ * verifiers and the generator. Source read inlining keeps a read only where a GROUP BY of the source may serve it a
  * shared cursor, see {@link LogicalPlans#sharedReadTarget}, or where the generator could not build the source again
- * for it, see {@link LogicalPlans#isRereadable}; it replaces any other read with a copy of the source, which the later
- * passes plan like any other plan.
+ * for it, see {@link Shape#REREADABLE}; it replaces any other read with a copy of the source, which the later passes
+ * plan like any other plan.
  */
 public final class SourceReadPlan extends ReadPlan {
     public static final ObjectFactory<SourceReadPlan> FACTORY = SourceReadPlan::new;
+    private Shape shape;
     private LogicalPlan sharedHead;
     private JoinInput source;
 
@@ -55,6 +56,7 @@ public final class SourceReadPlan extends ReadPlan {
     @Override
     public void clear() {
         super.clear();
+        shape = null;
         sharedHead = null;
         source = null;
     }
@@ -67,6 +69,16 @@ public final class SourceReadPlan extends ReadPlan {
     public LogicalPlan getSharedHead() {
         checkPhysicalRead("SourceReadPlan.sharedHead");
         return sharedHead;
+    }
+
+    /**
+     * How the generator reads the source's rows where its factory serves the read no shared cursor, as operator
+     * planning records it before it plans the query level of the read, see {@link PlanToFactoryRules#sourceReadShape};
+     * null before.
+     */
+    public Shape getShape() {
+        checkPhysicalRead("SourceReadPlan.shape");
+        return shape;
     }
 
     public JoinInput getSource() {
@@ -87,6 +99,10 @@ public final class SourceReadPlan extends ReadPlan {
         return this;
     }
 
+    public void setShape(Shape shape) {
+        this.shape = shape;
+    }
+
     public void setSharedHead(LogicalPlan sharedHead) {
         this.sharedHead = sharedHead;
     }
@@ -102,7 +118,45 @@ public final class SourceReadPlan extends ReadPlan {
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
+        visitor.fact("shape", shape);
         visitor.reference("sharedHead", sharedHead);
         visitor.reference("source", source);
+    }
+
+    /**
+     * How the generator reads the rows of a source read's source where the source's factory serves the read no shared
+     * cursor, as far as the shape of the source decides it, see {@link PlanToFactoryRules#sourceReadShape}.
+     */
+    public enum Shape {
+        /**
+         * Every evaluation of the source yields the same rows of the columns the read reads, see
+         * {@link LogicalPlans#isResultStable}, and the generator may build the source again for the read, see
+         * {@link LogicalPlans#isRebuildableForSourceRead}: it builds the source again, see
+         * {@link ReadPlan.Algorithm#REGENERATED}. Source read inlining replaces such a read with a copy of the source
+         * unless a GROUP BY of the source may serve the read a shared cursor.
+         */
+        REREADABLE,
+        /**
+         * No copy of the source's rows can hold one of its columns, see {@link PlanToFactoryRules#copyRejectedColumn},
+         * and the generator may build the source again for the read: it builds the source again, as it did for every
+         * source before source reads.
+         */
+        REBUILT,
+        /**
+         * The generator reads a copy of the source's rows through a shared cursor, see {@link RowCopy#SHARED}.
+         */
+        ROW_COPY,
+        /**
+         * The generator may neither build the source again nor copy its rows: source read inlining replaces the read
+         * with a copy of the source's plan, and operator planning rejects a read it kept.
+         */
+        UNREADABLE;
+
+        /**
+         * Whether the generator builds the source again for the read.
+         */
+        public boolean isRebuilt() {
+            return this == REREADABLE || this == REBUILT;
+        }
     }
 }
