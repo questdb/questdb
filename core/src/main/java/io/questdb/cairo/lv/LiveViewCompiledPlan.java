@@ -484,7 +484,9 @@ public final class LiveViewCompiledPlan {
 
     private static int traceThroughMapping(SelectedRecordCursorFactory mapping, int index) {
         final IntList crossIndex = mapping.getColumnCrossIndex();
-        return index < crossIndex.size() ? crossIndex.getQuick(index) : -1;
+        // the index is a column of the mapping's output, which has a cross index entry per column
+        assert index < crossIndex.size() : "index past the mapping's output";
+        return crossIndex.getQuick(index);
     }
 
     /**

@@ -25,8 +25,11 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.lv.LiveViewCompiledPlan;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -498,6 +501,29 @@ public class LiveViewProjectionTest extends AbstractLiveViewTest {
             final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS SELECT ts, sym AS s FROM base";
             assertExceptionNoLeakCheck(sql, sql.indexOf("lv"), "live view select must contain at least one window function");
             Assert.assertNull(engine.getTableTokenIfExists("lv"));
+        });
+    }
+
+    @Test
+    public void testLegacyPlannerTracesAnAliasThroughTheInputMapping() throws Exception {
+        // The legacy planner maps the alias under the window, between the base scan and the window: the view column
+        // and the partition key it names trace through that mapping to the base column, while a window result traces
+        // to none.
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createBase();
+            final String select = "SELECT ts, sym AS s, avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS 2 PRECEDING) a FROM base";
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    RecordCursorFactory factory = select(compiler, select, sqlExecutionContext)
+            ) {
+                final LiveViewCompiledPlan plan = LiveViewCompiledPlan.of(factory, 0);
+                final int symIndex = plan.getBaseScanMetadata().getColumnIndex("sym");
+                Assert.assertEquals(-1, plan.getWindowInputMetadata().getColumnIndexQuiet("sym"));
+                Assert.assertEquals(symIndex, plan.traceOutputColumnToBaseScan(factory.getMetadata().getColumnIndex("s")));
+                Assert.assertEquals(symIndex, plan.traceWindowInputColumnToBaseScan(plan.getWindowInputMetadata().getColumnIndex("s")));
+                Assert.assertEquals(-1, plan.traceOutputColumnToBaseScan(factory.getMetadata().getColumnIndex("a")));
+            }
         });
     }
 

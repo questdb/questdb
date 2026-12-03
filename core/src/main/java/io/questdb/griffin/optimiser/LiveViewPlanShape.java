@@ -36,7 +36,6 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
-import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
@@ -102,19 +101,21 @@ public final class LiveViewPlanShape {
             throw SqlException.$(node.getPosition(), "live view select must be a simple scan of a single WAL base table; " +
                     "joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet");
         }
-        if (scan.getIntervalScan() != ScanPlan.IntervalScan.NONE || scan.getAccessPath() == ScanPlan.AccessPath.EMPTY) {
+        if (scan.getIntervalScan() != ScanPlan.IntervalScan.NONE) {
             // The intervals hold the predicate on the designated timestamp in the scan rather than in a residual filter,
             // which the refresh never sees, so every base row would slip through. Intervals that contradict each other
-            // leave no scan at all.
+            // leave an empty scan, which reads no WAL segment either.
             assert filter != null : "only a WHERE gives a live view's scan intervals";
             throw SqlException.$(filter.getPosition(), "live view select cannot filter on the designated timestamp yet");
         }
-        if (filter != null && filterAlgorithm(filter, scan) == FilterPlan.Algorithm.FOLDED_FALSE) {
-            // the generator builds an empty table in place of the scan, which reads no WAL segment
+        if (filter != null && scan.getResidualAlgorithm() == FilterPlan.Algorithm.FOLDED_FALSE) {
+            // The WHERE fuses into the scan under it, which the generator replaces with an empty table when the WHERE
+            // folds to false, and an empty table reads no WAL segment.
             throw SqlException.$(filter.getPosition(), "live view select cannot have a WHERE clause that is always false");
         }
         // The binder hints a live view's scan away from every index, so the refresh, which applies the residual filter
-        // row by row, never meets a predicate an index access path holds instead.
+        // row by row, never meets a predicate an index access path holds instead, and only the intervals rejected above
+        // leave an empty scan.
         assert scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES : scan.getAccessPath();
         if (scan.getScanDirection() != SortDirection.ASCENDING) {
             // A window that orders by the designated timestamp descending streams over the backward scan an ORDER BY
@@ -134,14 +135,6 @@ public final class LiveViewPlanShape {
             case AggregatePlan _ -> "GROUP BY over a window function";
             default -> "this query shape";
         };
-    }
-
-    /**
-     * How the generator applies the WHERE: the filter's own algorithm, or the scan's residual one when the filter fuses
-     * into the scan.
-     */
-    private static FilterPlan.Algorithm filterAlgorithm(FilterPlan filter, ScanPlan scan) {
-        return PlanToFactoryRules.isFusedFilter(filter) ? scan.getResidualAlgorithm() : filter.getAlgorithm();
     }
 
     /**
