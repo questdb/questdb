@@ -947,16 +947,16 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
 
             final String[] boundaryPolicies = isNano
                     ? new String[]{
-                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE to_timezone(ts, 'Europe/London') IN '$today + 236y')",
-                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE dateadd('d', -86198, ts) IN '$today')",
-                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE ts - 7447507200000000000L IN '$today')",
-                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE timestamp_floor('1d', ts) IN '$today + 236y')"
-                    }
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE to_timezone(ts, 'Europe/London') IN '$today + 236y')",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE dateadd('d', -86198, ts) IN '$today')",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE ts - 7447507200000000000L IN '$today')",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE timestamp_floor('1d', ts) IN '$today + 236y')"
+            }
                     : new String[]{
-                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE to_timezone(ts::timestamp_ns, 'Europe/London') IN '$today + 236y')",
-                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE dateadd('d', -86198, ts::timestamp_ns) IN '$today')",
-                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE timestamp_floor('1d', ts::timestamp_ns) IN '$today + 236y')"
-                    };
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE to_timezone(ts::timestamp_ns, 'Europe/London') IN '$today + 236y')",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE dateadd('d', -86198, ts::timestamp_ns) IN '$today')",
+                    "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE timestamp_floor('1d', ts::timestamp_ns) IN '$today + 236y')"
+            };
             final String readSql = "SELECT v FROM msub_mv ORDER BY v";
 
             try {
