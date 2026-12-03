@@ -757,9 +757,11 @@ Java_io_questdb_std_json_SimdJsonParser_destroy(
 // The functions that take more than six Java arguments take every argument after the sixth as a 64-bit
 // value, jlong or a pointer, and narrow it here: on macOS/aarch64, HotSpot compiles no native wrapper
 // for a method that passes a narrower argument on the stack, and runs every call through the
-// interpreter instead. See the note on the natives in SimdJsonParser.java.
+// interpreter instead. Each function also exports only its JNI long-mangled signature name (no short
+// name alias) so a stale binary fails fast with UnsatisfiedLinkError on every platform rather than
+// silently shifting packed Darwin AAPCS64 stack slots. See SimdJsonParser.java and SimdJsonParserTest.
 JNIEXPORT void JNICALL
-Java_io_questdb_std_json_SimdJsonParser_queryPointerUtf8(
+Java_io_questdb_std_json_SimdJsonParser_queryPointerUtf80__JJJJZJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -800,7 +802,7 @@ Java_io_questdb_std_json_SimdJsonParser_queryPointerUtf8(
 }
 
 JNIEXPORT jlong JNICALL
-Java_io_questdb_std_json_SimdJsonParser_queryPointerValue(
+Java_io_questdb_std_json_SimdJsonParser_queryPointerValue0__JJJJJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -827,7 +829,7 @@ Java_io_questdb_std_json_SimdJsonParser_queryPointerValue(
 }
 
 JNIEXPORT jboolean JNICALL
-Java_io_questdb_std_json_SimdJsonParser_queryPointerBoolean(
+Java_io_questdb_std_json_SimdJsonParser_queryPointerBoolean0__JJJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -850,7 +852,7 @@ Java_io_questdb_std_json_SimdJsonParser_queryPointerBoolean(
 }
 
 JNIEXPORT jshort JNICALL
-Java_io_questdb_std_json_SimdJsonParser_queryPointerShort(
+Java_io_questdb_std_json_SimdJsonParser_queryPointerShort0__JJJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -890,7 +892,7 @@ Java_io_questdb_std_json_SimdJsonParser_queryPointerShort(
 }
 
 JNIEXPORT jint JNICALL
-Java_io_questdb_std_json_SimdJsonParser_queryPointerInt(
+Java_io_questdb_std_json_SimdJsonParser_queryPointerInt0__JJJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -930,7 +932,7 @@ Java_io_questdb_std_json_SimdJsonParser_queryPointerInt(
 }
 
 JNIEXPORT jlong JNICALL
-Java_io_questdb_std_json_SimdJsonParser_queryPointerLong(
+Java_io_questdb_std_json_SimdJsonParser_queryPointerLong0__JJJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -967,7 +969,7 @@ Java_io_questdb_std_json_SimdJsonParser_queryPointerLong(
 }
 
 JNIEXPORT jdouble JNICALL
-Java_io_questdb_std_json_SimdJsonParser_queryPointerDouble(
+Java_io_questdb_std_json_SimdJsonParser_queryPointerDouble0__JJJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -1000,7 +1002,7 @@ Java_io_questdb_std_json_SimdJsonParser_queryPointerDouble(
 // matrix. String data (VARCHAR/TIMESTAMP) goes into the shared string_sink with
 // packed (offset << 32 | length) stored in each column_result_t::value.
 JNIEXPORT void JNICALL
-Java_io_questdb_std_json_SimdJsonParser_extractAllArrayElements(
+Java_io_questdb_std_json_SimdJsonParser_extractAllArrayElements0__JJJJZZJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -1051,7 +1053,7 @@ Java_io_questdb_std_json_SimdJsonParser_extractAllArrayElements(
 //   < 0: negated element count, extraction skipped (caller must grow buffer and retry)
 //     0: empty/invalid array (check result->error)
 JNIEXPORT jint JNICALL
-Java_io_questdb_std_json_SimdJsonParser_queryAndExtractArray(
+Java_io_questdb_std_json_SimdJsonParser_queryAndExtractArray0__JJJJZJJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,

@@ -24,9 +24,14 @@
 
 package io.questdb.test.std.json;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.log.LogFactory;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
+import io.questdb.std.bytes.NativeByteSink;
 import io.questdb.std.json.SimdJsonError;
 import io.questdb.std.json.SimdJsonNumberType;
 import io.questdb.std.json.SimdJsonParser;
@@ -34,6 +39,7 @@ import io.questdb.std.json.SimdJsonResult;
 import io.questdb.std.json.SimdJsonType;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
+import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.GcUtf8String;
 import io.questdb.test.tools.TestUtils;
 import org.junit.AfterClass;
@@ -41,6 +47,8 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
@@ -762,6 +770,50 @@ public class SimdJsonParserTest {
     }
 
     @Test
+    public void testBundledNativeLibrariesExportMangledStackArgSymbols() throws IOException {
+        // Every SimdJsonParser native method that passes arguments on the AArch64 stack must bind
+        // through a JNI long-mangled symbol (encoded parameter signature) with no short-name alias.
+        // Without this, a stale binary whose C++ parameters differ (e.g. jint vs jlong) binds by
+        // short name and silently shifts stack slots on Darwin AAPCS64 while still passing on Linux.
+        final ObjList<Method> stackArgNatives = new ObjList<>();
+        for (Method method : SimdJsonParser.class.getDeclaredMethods()) {
+            if (Modifier.isNative(method.getModifiers()) && hasStackArguments(method)) {
+                stackArgNatives.add(method);
+            }
+        }
+        Assert.assertTrue("Expected at least 9 stack-argument natives", stackArgNatives.size() >= 9);
+
+        final String devLibExt;
+        if (Os.isOSX()) {
+            devLibExt = ".dylib";
+        } else if (Os.isWindows()) {
+            devLibExt = ".dll";
+        } else {
+            devLibExt = ".so";
+        }
+        final String devLibPath = "/io/questdb/bin-local/libquestdb" + devLibExt;
+        try (InputStream devStream = Os.class.getResourceAsStream(devLibPath)) {
+            if (devStream != null) {
+                assertLibraryExportsMangledStackArgSymbols(devLibPath, devStream.readAllBytes(), Os.isOSX(), stackArgNatives);
+                return;
+            }
+        }
+
+        final String[] bundledLibs = {
+                "/io/questdb/bin/darwin-aarch64/libquestdb.dylib",
+                "/io/questdb/bin/linux-aarch64/libquestdb.so",
+                "/io/questdb/bin/linux-x86-64/libquestdb.so",
+                "/io/questdb/bin/windows-x86-64/libquestdb.dll"
+        };
+        for (String libPath : bundledLibs) {
+            try (InputStream is = Os.class.getResourceAsStream(libPath)) {
+                Assert.assertNotNull("Missing bundled native library resource: " + libPath, is);
+                assertLibraryExportsMangledStackArgSymbols(libPath, is.readAllBytes(), libPath.endsWith(".dylib"), stackArgNatives);
+            }
+        }
+    }
+
+    @Test
     public void testConstructDestruct() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             SimdJsonParser parser = new SimdJsonParser();
@@ -884,8 +936,123 @@ public class SimdJsonParserTest {
                 }
             }
         }
-        // queryAndExtractArray() and extractAllArrayElements() pass five arguments each on the stack
+        // queryAndExtractArray0() and extractAllArrayElements0() pass five arguments each on the stack
         Assert.assertTrue(stackArgumentCount >= 10);
+    }
+
+    @Test
+    public void testQueryAndExtractArrayAndFallback() throws Exception {
+        // Exercises queryAndExtractArray(), extractAllArrayElements(), and countArrayElements()
+        // directly across non-zero values, JSON null, missing fields, overflow truncation,
+        // capacity-too-small fallback, and scalar arrays.
+        final int descSize = 32;
+        final int resultSize = 24;
+        final int colCount = 2;
+        final String objectArrayJson = "[{\"a\":42,\"s\":\"hello\"},{\"a\":null},{\"a\":-7,\"s\":\"longer_than_8_bytes\"}]";
+        final String scalarArrayJson = "[10,null,-5]";
+
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    DirectUtf8Sink jsonSink = new DirectUtf8Sink(objectArrayJson.length() + SimdJsonParser.SIMDJSON_PADDING);
+                    DirectUtf8Sink nameA = new DirectUtf8Sink(4);
+                    DirectUtf8Sink nameS = new DirectUtf8Sink(4);
+                    DirectUtf8Sink stringBuf = new DirectUtf8Sink(64)
+            ) {
+                jsonSink.put(objectArrayJson);
+                Assert.assertEquals(3, parser.countArrayElements(jsonSink, result));
+
+                nameA.put("a");
+                nameS.put("s");
+
+                final long descsPtr = Unsafe.calloc((long) colCount * descSize, MemoryTag.NATIVE_DEFAULT);
+                long resultsSize = 4L * colCount * resultSize;
+                long resultsPtr = Unsafe.calloc(resultsSize, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    // Column 0: INT "a"
+                    Unsafe.putLong(descsPtr, nameA.ptr());
+                    Unsafe.putLong(descsPtr + 8, nameA.size());
+                    Unsafe.putInt(descsPtr + 16, ColumnType.INT);
+                    Unsafe.putInt(descsPtr + 20, 8);
+                    Unsafe.putLong(descsPtr + 24, 0);
+
+                    // Column 1: VARCHAR "s" with max size 8 to trigger truncation on element 2
+                    final long desc1 = descsPtr + descSize;
+                    Unsafe.putLong(desc1, nameS.ptr());
+                    Unsafe.putLong(desc1 + 8, nameS.size());
+                    Unsafe.putInt(desc1 + 16, ColumnType.VARCHAR);
+                    Unsafe.putInt(desc1 + 20, 8);
+                    Unsafe.putLong(desc1 + 24, 0);
+
+                    // Fast path: capacity >= element count extracts all 3 rows in one pass
+                    stringBuf.clear();
+                    try (NativeByteSink nativeSink = stringBuf.borrowDirectByteSink()) {
+                        final int count = parser.queryAndExtractArray(
+                                jsonSink, result, descsPtr, resultsPtr, colCount, 4, nativeSink.ptr()
+                        );
+                        Assert.assertEquals(3, count);
+                    }
+                    Assert.assertEquals(SimdJsonError.SUCCESS, result.getError());
+                    Assert.assertEquals(SimdJsonType.OBJECT, result.getType());
+                    assertBulkObjectExtraction(resultsPtr, colCount, resultSize, stringBuf);
+
+                    // Capacity-too-small path returns negated element count (-3)
+                    stringBuf.clear();
+                    try (NativeByteSink nativeSink = stringBuf.borrowDirectByteSink()) {
+                        final int count = parser.queryAndExtractArray(
+                                jsonSink, result, descsPtr, resultsPtr, colCount, 1, nativeSink.ptr()
+                        );
+                        Assert.assertEquals(-3, count);
+                    }
+                    Assert.assertEquals(SimdJsonError.SUCCESS, result.getError());
+                    Assert.assertEquals(SimdJsonType.OBJECT, result.getType());
+
+                    // Fallback extractAllArrayElements() into a freshly zeroed buffer
+                    resultsPtr = Unsafe.free(resultsPtr, resultsSize, MemoryTag.NATIVE_DEFAULT);
+                    resultsSize = 3L * colCount * resultSize;
+                    resultsPtr = Unsafe.calloc(resultsSize, MemoryTag.NATIVE_DEFAULT);
+                    stringBuf.clear();
+                    try (NativeByteSink nativeSink = stringBuf.borrowDirectByteSink()) {
+                        parser.extractAllArrayElements(
+                                jsonSink, true, descsPtr, resultsPtr, colCount, 3, nativeSink.ptr()
+                        );
+                    }
+                    assertBulkObjectExtraction(resultsPtr, colCount, resultSize, stringBuf);
+
+                    // Scalar array extraction via extractAllArrayElements()
+                    jsonSink.clear();
+                    jsonSink.put(scalarArrayJson);
+                    resultsPtr = Unsafe.free(resultsPtr, resultsSize, MemoryTag.NATIVE_DEFAULT);
+                    resultsSize = 3L * resultSize;
+                    resultsPtr = Unsafe.calloc(resultsSize, MemoryTag.NATIVE_DEFAULT);
+                    stringBuf.clear();
+                    try (NativeByteSink nativeSink = stringBuf.borrowDirectByteSink()) {
+                        parser.extractAllArrayElements(
+                                jsonSink, false, descsPtr, resultsPtr, 1, 3, nativeSink.ptr()
+                        );
+                    }
+                    Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(resultsPtr + 8));
+                    Assert.assertEquals(10, (int) Unsafe.getLong(resultsPtr));
+                    Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(resultsPtr + resultSize + 8));
+                    Assert.assertEquals(SimdJsonType.NULL, Unsafe.getInt(resultsPtr + resultSize + 12));
+                    Assert.assertEquals(Numbers.INT_NULL, (int) Unsafe.getLong(resultsPtr + resultSize));
+                    Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(resultsPtr + 2L * resultSize + 8));
+                    Assert.assertEquals(-5, (int) Unsafe.getLong(resultsPtr + 2L * resultSize));
+
+                    // Empty and invalid JSON arrays return 0 from countArrayElements()
+                    jsonSink.clear();
+                    jsonSink.put("[]");
+                    Assert.assertEquals(0, parser.countArrayElements(jsonSink, result));
+                    jsonSink.clear();
+                    jsonSink.put("not json");
+                    Assert.assertEquals(0, parser.countArrayElements(jsonSink, result));
+                } finally {
+                    if (resultsPtr != 0) {
+                        Unsafe.free(resultsPtr, resultsSize, MemoryTag.NATIVE_DEFAULT);
+                    }
+                    Unsafe.free(descsPtr, (long) colCount * descSize, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        });
     }
 
     @Test
@@ -1225,8 +1392,131 @@ public class SimdJsonParserTest {
         });
     }
 
+    private static void assertBulkObjectExtraction(long resultsPtr, int colCount, int resultSize, DirectUtf8Sink stringBuf) {
+        // Row 0: a=42, s="hello"
+        final long r0c0 = resultsPtr;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r0c0 + 8));
+        Assert.assertEquals(SimdJsonType.NUMBER, Unsafe.getInt(r0c0 + 12));
+        Assert.assertEquals(42, (int) Unsafe.getLong(r0c0));
+
+        final long r0c1 = resultsPtr + resultSize;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r0c1 + 8));
+        Assert.assertEquals(SimdJsonType.STRING, Unsafe.getInt(r0c1 + 12));
+        Assert.assertEquals(0, Unsafe.getInt(r0c1 + 20));
+        final long packed = Unsafe.getLong(r0c1);
+        final int offset = (int) (packed >>> 32);
+        final int len = (int) (packed & 0xFFFFFFFFL);
+        final DirectUtf8String view = new DirectUtf8String();
+        view.of(stringBuf.ptr() + offset, stringBuf.ptr() + offset + len, true);
+        TestUtils.assertEquals("hello", view);
+
+        // Row 1: a=null, s missing
+        final long r1c0 = resultsPtr + (long) colCount * resultSize;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r1c0 + 8));
+        Assert.assertEquals(SimdJsonType.NULL, Unsafe.getInt(r1c0 + 12));
+        Assert.assertEquals(Numbers.INT_NULL, (int) Unsafe.getLong(r1c0));
+
+        final long r1c1 = r1c0 + resultSize;
+        Assert.assertEquals(SimdJsonError.NO_SUCH_FIELD, Unsafe.getInt(r1c1 + 8));
+
+        // Row 2: a=-7, s truncated (> 8 bytes)
+        final long r2c0 = resultsPtr + 2L * colCount * resultSize;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r2c0 + 8));
+        Assert.assertEquals(-7, (int) Unsafe.getLong(r2c0));
+
+        final long r2c1 = r2c0 + resultSize;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r2c1 + 8));
+        Assert.assertEquals(SimdJsonType.STRING, Unsafe.getInt(r2c1 + 12));
+        Assert.assertEquals(1, Unsafe.getInt(r2c1 + 20));
+    }
+
+    private static void assertLibraryExportsMangledStackArgSymbols(
+            String libPath,
+            byte[] binary,
+            boolean isDarwin,
+            ObjList<Method> stackArgNatives
+    ) {
+        final String classPrefix = "Java_" + SimdJsonParser.class.getName().replace('.', '_') + "_";
+        for (int i = 0, n = stackArgNatives.size(); i < n; i++) {
+            final Method method = stackArgNatives.getQuick(i);
+            final String shortSymbol = classPrefix + method.getName().replace("_", "_1");
+            final String longSymbol = shortSymbol + "__" + jniParameterSignature(method);
+            Assert.assertTrue(
+                    libPath + " must export signature-mangled JNI symbol " + longSymbol + " (rebuild native libs?)",
+                    containsExportedSymbol(binary, longSymbol, isDarwin)
+            );
+            Assert.assertFalse(
+                    libPath + " must not export unmangled short JNI symbol " + shortSymbol,
+                    containsExportedSymbol(binary, shortSymbol, isDarwin)
+            );
+        }
+    }
+
+    private static boolean containsExportedSymbol(byte[] binary, String symbol, boolean isDarwin) {
+        final byte[] pattern = ((isDarwin ? "_" : "") + symbol).getBytes(StandardCharsets.US_ASCII);
+        final int patternLen = pattern.length;
+        outer:
+        for (int i = 0, limit = binary.length - patternLen; i < limit; i++) {
+            if (i > 0 && binary[i - 1] != 0) {
+                continue;
+            }
+            if (binary[i + patternLen] != 0) {
+                continue;
+            }
+            for (int j = 0; j < patternLen; j++) {
+                if (binary[i + j] != pattern[j]) {
+                    continue outer;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     private static String escape(String json) {
         return json.replace("\"", "\\\"");
+    }
+
+    private static boolean hasStackArguments(Method method) {
+        // JNIEnv, and the class or the instance
+        int integerRegisterCount = 2;
+        int floatRegisterCount = 0;
+        for (Class<?> type : method.getParameterTypes()) {
+            if (type == float.class || type == double.class) {
+                if (floatRegisterCount++ >= 8) {
+                    return true;
+                }
+            } else if (integerRegisterCount++ >= 8) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String jniParameterSignature(Method method) {
+        final StringBuilder sb = new StringBuilder();
+        for (Class<?> type : method.getParameterTypes()) {
+            if (type == boolean.class) {
+                sb.append('Z');
+            } else if (type == byte.class) {
+                sb.append('B');
+            } else if (type == char.class) {
+                sb.append('C');
+            } else if (type == short.class) {
+                sb.append('S');
+            } else if (type == int.class) {
+                sb.append('I');
+            } else if (type == long.class) {
+                sb.append('J');
+            } else if (type == float.class) {
+                sb.append('F');
+            } else if (type == double.class) {
+                sb.append('D');
+            } else {
+                throw new AssertionError("Unsupported JNI parameter type in " + method.getName() + ": " + type.getName());
+            }
+        }
+        return sb.toString();
     }
 
     private static GcUtf8String path2Pointer(String path) {
