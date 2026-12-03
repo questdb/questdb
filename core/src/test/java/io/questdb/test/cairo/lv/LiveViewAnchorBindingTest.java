@@ -26,8 +26,12 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -139,8 +143,8 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
 
     @Test
     public void testAnchorTakesAnyExpressionTheSelectTakes() throws Exception {
-        // CASE, IN and BETWEEN anchors, which the stored anchor text does not render back faithfully. Each
-        // anchor steps once, between the first two rows, so the sums are 1, then 2 and 2 + 4.
+        // CASE, IN and BETWEEN anchors, which the parser rewrites into forms of its own. Each anchor steps once,
+        // between the first two rows, so the sums are 1, then 2 and 2 + 4.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final String[] anchors = {
@@ -208,6 +212,144 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testLegacyPlannerRefreshesAnchorsTheNewPlannerCreated() throws Exception {
+        // The new planner creates the views and refreshes the first two rows, then the server switches to the
+        // legacy planner, which compiles each anchor from the text the view stores. The anchor of a row steps
+        // when l moves into or out of 2..3, so each view restarts its sum at the second and the fourth row:
+        // 1, 2, 2 + 4, 8. A legacy anchor that read another expression would restart the sums elsewhere.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String[] anchors = {
+                    "CASE WHEN l > 1 AND l < 4 THEN 2 ELSE 1 END",
+                    "CASE WHEN l IN (2, 3) THEN 1 ELSE 0 END",
+                    "CASE WHEN l BETWEEN 2 AND 3 THEN 1 ELSE 0 END",
+                    "CASE WHEN NOT l IN (2, 3) THEN 0 ELSE 1 END",
+                    "CASE WHEN l NOT BETWEEN 2 AND 3 THEN 0 ELSE 1 END",
+                    "(l BETWEEN 2 AND 3)::int + 1"
+            };
+            final byte[][] identities = new byte[anchors.length][];
+            for (int i = 0; i < anchors.length; i++) {
+                final String select = "SELECT ts, sym, l, sum(x) OVER w a FROM base "
+                        + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION " + anchors[i] + ")";
+                execute(String.format(PREFIX, "lv" + i) + select);
+                identities[i] = checkpointIdentity(select);
+            }
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'a', 1, 1),
+                    ('2024-01-01T00:00:01.000000Z', 'a', 2, 2)""");
+            refresh(viewNames(anchors.length));
+
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            engine.getLiveViewRegistry().clear();
+            engine.buildViewGraphs();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T00:00:02.000000Z', 'a', 4, 3),
+                    ('2024-01-01T00:00:03.000000Z', 'a', 8, 5)""");
+            refresh(viewNames(anchors.length));
+            for (int i = 0; i < anchors.length; i++) {
+                assertNoRefreshFaults("lv" + i);
+                assertQuery("SELECT ts, a FROM lv" + i + " ORDER BY ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\ta
+                                2024-01-01T00:00:00.000000Z\t1.0
+                                2024-01-01T00:00:01.000000Z\t2.0
+                                2024-01-01T00:00:02.000000Z\t6.0
+                                2024-01-01T00:00:03.000000Z\t8.0
+                                """);
+                // the legacy planner compiles the window to the identity the new planner wrote its checkpoints with
+                final String select = "SELECT ts, sym, l, sum(x) OVER w a FROM base "
+                        + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION " + anchors[i] + ")";
+                Assert.assertArrayEquals(anchors[i], identities[i], checkpointIdentity(select));
+            }
+        });
+    }
+
+    @Test
+    public void testLegacyPlannerRefreshesAnchorsOnSelectAliases() throws Exception {
+        // PARTITION BY s and ANCHOR EXPRESSION m name the SELECT aliases of sym and l, in a view the new planner
+        // creates and the legacy planner refreshes after the switch. lv_e restarts a sum where the m of its s
+        // changes; lv_d at each midnight.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute(String.format(PREFIX, "lv_e") + "SELECT ts, sym AS s, l AS m, sum(x) OVER w a FROM base "
+                    + "WINDOW w AS (PARTITION BY s ORDER BY ts ANCHOR EXPRESSION m)");
+            execute(String.format(PREFIX, "lv_d") + "SELECT ts, sym AS s, sum(x) OVER w a FROM base "
+                    + "WINDOW w AS (PARTITION BY s ORDER BY ts ANCHOR DAILY '00:00')");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T01:00:00.000000Z', 'a', 1, 1),
+                    ('2024-01-01T02:00:00.000000Z', 'b', 10, 1)""");
+            refresh("lv_e", "lv_d");
+
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            engine.getLiveViewRegistry().clear();
+            engine.buildViewGraphs();
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T03:00:00.000000Z', 'a', 2, 2),
+                    ('2024-01-02T01:00:00.000000Z', 'b', 20, 1),
+                    ('2024-01-02T02:00:00.000000Z', 'a', 4, 2)""");
+            refresh("lv_e", "lv_d");
+            assertNoRefreshFaults("lv_e");
+            assertQuery("SELECT * FROM lv_e ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts\tm\ta
+                            2024-01-01T01:00:00.000000Z\ta\t1\t1.0
+                            2024-01-01T02:00:00.000000Z\tb\t1\t10.0
+                            2024-01-01T03:00:00.000000Z\ta\t2\t2.0
+                            2024-01-02T01:00:00.000000Z\tb\t1\t30.0
+                            2024-01-02T02:00:00.000000Z\ta\t2\t6.0
+                            """);
+            assertNoRefreshFaults("lv_d");
+            assertQuery("SELECT * FROM lv_d ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts\ta
+                            2024-01-01T01:00:00.000000Z\ta\t1.0
+                            2024-01-01T02:00:00.000000Z\tb\t10.0
+                            2024-01-01T03:00:00.000000Z\ta\t3.0
+                            2024-01-02T01:00:00.000000Z\tb\t20.0
+                            2024-01-02T02:00:00.000000Z\ta\t4.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLegacyPlannerRefusesToRefreshAnAnchorOnAColumnTheSelectDoesNotRead() throws Exception {
+        // The legacy planner compiles the anchor against the columns the SELECT reads, which leave out l. The
+        // view fails on the missing column, which no retry brings back, rather than resetting its window by
+        // anything else, and says so.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute(String.format(PREFIX, "lv") + "SELECT ts, sym, sum(x) OVER w a FROM base "
+                    + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION l)");
+            execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1, 1)");
+            refresh("lv");
+
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            engine.getLiveViewRegistry().clear();
+            engine.buildViewGraphs();
+            execute("INSERT INTO base VALUES ('2024-01-01T00:00:01.000000Z', 'a', 2, 2)");
+            refresh("lv");
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertNotNull(instance);
+            Assert.assertTrue(instance.isInvalid());
+            TestUtils.assertEquals("live view anchor does not compile under the legacy planner [error=Invalid column: l]",
+                    instance.getInvalidationReason());
+        });
+    }
+
+    @Test
     public void testLegacyPlannerRefreshesAViewTheNewPlannerCreated() throws Exception {
         // A view the new planner created and refreshed takes rows after the server switched to the legacy
         // planner, which compiles the anchor from the stored text.
@@ -234,6 +376,31 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
             refresh("lv_d", "lv_e");
             assertTwoDays();
         });
+    }
+
+    // the encoded checkpoint identity of the first window function the SELECT compiles to, as a live view compiles it
+    private static byte[] checkpointIdentity(String select) throws Exception {
+        sqlExecutionContext.setLiveViewCompile(true);
+        try (RecordCursorFactory factory = select(select)) {
+            RecordCursorFactory root = factory;
+            while (root instanceof QueryProgress) {
+                root = root.getBaseFactory();
+            }
+            while (!(root instanceof WindowRecordCursorFactory)) {
+                root = root.getBaseFactory();
+            }
+            return ((WindowRecordCursorFactory) root).getWindowFunctions().getQuick(0).checkpointFunctionIdentity().getEncoded();
+        } finally {
+            sqlExecutionContext.setLiveViewCompile(false);
+        }
+    }
+
+    private static String[] viewNames(int count) {
+        final String[] names = new String[count];
+        for (int i = 0; i < count; i++) {
+            names[i] = "lv" + i;
+        }
+        return names;
     }
 
     private void assertTwoDays() throws Exception {

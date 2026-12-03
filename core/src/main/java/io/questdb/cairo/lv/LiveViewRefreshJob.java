@@ -1773,17 +1773,26 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             LiveViewAnchor anchor = wf.getLiveViewAnchor();
             if (anchor == null && isViewSelectCompiledByLegacyPlanner) {
-                anchor = legacyAnchor = LiveViewLegacyAnchor.compile(
-                        engine.getConfiguration(),
-                        engine.getFunctionFactoryCache(),
-                        compiler,
-                        instance.getDefinition().getViewName(),
-                        instance.getDefinition().getAnchorSpec(),
-                        projectedMeta,
-                        wf.getWindowFunctions(),
-                        wf.getAnchorableWindowFunctions(),
-                        executionContext
-                );
+                try {
+                    anchor = legacyAnchor = LiveViewLegacyAnchor.compile(
+                            engine.getConfiguration(),
+                            engine.getFunctionFactoryCache(),
+                            compiler,
+                            instance.getDefinition().getViewName(),
+                            instance.getDefinition().getAnchorSpec(),
+                            projectedMeta,
+                            wf.getWindowFunctions(),
+                            wf.getAnchorableWindowFunctions(),
+                            executionContext
+                    );
+                } catch (SqlException e) {
+                    // The legacy planner compiles the anchor from the stored text against the columns its SELECT
+                    // reads, which need not hold every column the anchor of a view the new planner created reads.
+                    // No retry changes that, so the view invalidates naming the cause once the retries run out.
+                    instance.setPendingInvalidationReason("live view anchor does not compile under the legacy planner [error="
+                            + e.getFlyweightMessage() + ']');
+                    throw e;
+                }
             }
             if (anchor == null) {
                 return null;
