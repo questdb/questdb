@@ -27,9 +27,12 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -908,6 +911,308 @@ public class MatViewExpiryTickRangeTest extends AbstractCairoTest {
                         .returns(allRows);
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
+                sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
+            }
+        });
+    }
+
+    @Test
+    public void testWindowPolicyMonotonicTickCachedAcrossOverflow() throws Exception {
+        // A cached plain SELECT over a window EXPIRE ROWS MV whose self-subquery filters on
+        // g(ts) IN '<date-var>' must keep working after the clock crosses into an uninvertible
+        // boundary (neither throwing with a synthetic windowSql position nor dropping matching
+        // rows under lenient evaluation), while a reader's own query still fails closed.
+        final int jitMode = sqlExecutionContext.getJitMode();
+        final boolean isParallelFilterEnabled = sqlExecutionContext.isParallelFilterEnabled();
+        final long t1 = MicrosFormatUtils.parseTimestamp("2026-04-09T12:00:00.000000Z");
+        final long t2 = MicrosFormatUtils.parseTimestamp("2026-04-10T12:00:00.000000Z");
+        final long t3 = MicrosFormatUtils.parseTimestamp("2030-01-01T12:00:00.000000Z");
+        final long r03 = MicrosFormatUtils.parseTimestamp("2026-04-09T03:00:00.000000Z");
+        final long r12 = MicrosFormatUtils.parseTimestamp("2026-04-09T12:00:00.000000Z");
+        final boolean isNano = timestampType == TestTimestampType.NANO;
+        final String tsExpr = isNano ? "ts" : "ts::timestamp_ns";
+        final String allRows = "v\n1\n2\n3\n";
+        final String activeRows = "v\n2\n3\n";
+        assertMemoryLeak(() -> {
+            setCurrentMicros(t1);
+            execute("CREATE TABLE msub_base (k SYMBOL, v INT, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO msub_base VALUES
+                    ('a', 1, '2026-04-01T00:00:00.000000Z'),
+                    ('a', 2, '2026-04-02T00:00:00.000000Z'),
+                    ('b', 3, '2026-04-03T00:00:00.000000Z')
+                    """);
+            execute("CREATE MATERIALIZED VIEW msub_mv AS (SELECT * FROM msub_base)");
+            drainWalAndMatViewQueues();
+
+            final String[] boundaryPolicies = isNano
+                    ? new String[]{
+                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE to_timezone(ts, 'Europe/London') IN '$today + 236y')",
+                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE dateadd('d', -86198, ts) IN '$today')",
+                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE ts - 7447507200000000000L IN '$today')",
+                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE timestamp_floor('1d', ts) IN '$today + 236y')"
+                    }
+                    : new String[]{
+                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE to_timezone(ts::timestamp_ns, 'Europe/London') IN '$today + 236y')",
+                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE dateadd('d', -86198, ts::timestamp_ns) IN '$today')",
+                            "v < max(v) OVER (PARTITION BY k) AND k IN (SELECT k FROM msub_mv WHERE timestamp_floor('1d', ts::timestamp_ns) IN '$today + 236y')"
+                    };
+            final String readSql = "SELECT v FROM msub_mv ORDER BY v";
+
+            try {
+                for (String policy : boundaryPolicies) {
+                    setCurrentMicros(t1);
+                    execute("ALTER MATERIALIZED VIEW msub_mv SET EXPIRE ROWS WHEN " + policy);
+                    drainWalAndMatViewQueues();
+
+                    for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(mode);
+                        for (boolean isParallel : new boolean[]{true, false}) {
+                            sqlExecutionContext.setParallelFilterEnabled(isParallel);
+                            setCurrentMicros(t1);
+                            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                                final CompiledQuery cq = compiler.compile(readSql, sqlExecutionContext);
+                                Assert.assertTrue(cq.isCacheable());
+                                try (RecordCursorFactory cached = cq.getRecordCursorFactory()) {
+                                    final QueryAssertion assertion = new QueryAssertion(engine, cached).withContext(sqlExecutionContext);
+                                    assertion.returns(allRows);
+
+                                    setCurrentMicros(t2);
+                                    assertion.returns(allRows);
+                                    assertQuery(readSql).noLeakCheck().inferRandomAccess().sizeMayVary().returns(allRows);
+
+                                    if (policy.contains("'$today'")) {
+                                        setCurrentMicros(t3);
+                                        assertion.returns(allRows);
+                                        assertQuery(readSql).noLeakCheck().inferRandomAccess().sizeMayVary().returns(allRows);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Reversed range in a monotonic self-subquery compiles at 03:00 and follows the clock.
+                sqlExecutionContext.setJitMode(jitMode);
+                sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
+                setCurrentMicros(r03);
+                execute("CREATE TABLE mrev_base (k SYMBOL, v INT, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("""
+                        INSERT INTO mrev_base VALUES
+                        ('a', 1, '2026-04-08T12:00:00.000000Z'),
+                        ('a', 2, '2026-04-09T02:00:00.000000Z'),
+                        ('b', 3, '2026-04-09T10:00:00.000000Z')
+                        """);
+                execute("CREATE MATERIALIZED VIEW mrev_mv AS (SELECT * FROM mrev_base)");
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW mrev_mv SET EXPIRE ROWS WHEN v < max(v) OVER (PARTITION BY k)"
+                        + " AND k IN (SELECT k FROM mrev_mv WHERE to_timezone(ts, 'Europe/London') IN '$today..$now - 6h')");
+                drainWalAndMatViewQueues();
+
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile("SELECT v FROM mrev_mv ORDER BY v", sqlExecutionContext);
+                    Assert.assertTrue(cq.isCacheable());
+                    try (RecordCursorFactory cached = cq.getRecordCursorFactory()) {
+                        final QueryAssertion assertion = new QueryAssertion(engine, cached).withContext(sqlExecutionContext);
+                        assertion.returns(allRows);
+                        setCurrentMicros(r12);
+                        assertion.returns(activeRows);
+                        setCurrentMicros(r03);
+                        assertion.returns(allRows);
+                    }
+                }
+
+                // Matching-row lenient fallback check: on default TIMESTAMP, 2262-04-10 fits in
+                // TIMESTAMP_NS and matches to_timezone(ts::timestamp_ns, 'Europe/London') IN '$today + 236y'
+                // on 2026-04-10, so ('a', 1) must expire under both normal and background-job reads.
+                if (!isNano) {
+                    setCurrentMicros(t1);
+                    execute("CREATE TABLE mlen_base (k SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR WAL");
+                    execute("""
+                            INSERT INTO mlen_base VALUES
+                            ('a', 1, '2026-04-01T00:00:00.000000Z'),
+                            ('b', 3, '2026-04-03T00:00:00.000000Z'),
+                            ('a', 2, '2262-04-10T12:00:00.000000Z')
+                            """);
+                    execute("CREATE MATERIALIZED VIEW mlen_mv AS (SELECT * FROM mlen_base)");
+                    drainWalAndMatViewQueues();
+                    execute("ALTER MATERIALIZED VIEW mlen_mv SET EXPIRE ROWS WHEN v < max(v) OVER (PARTITION BY k)"
+                            + " AND k IN (SELECT k FROM mlen_mv WHERE to_timezone(ts::timestamp_ns, 'Europe/London') IN '$today + 236y')");
+                    drainWalAndMatViewQueues();
+
+                    final String lenSql = "SELECT v FROM mlen_mv ORDER BY v";
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        final CompiledQuery cq = compiler.compile(lenSql, sqlExecutionContext);
+                        Assert.assertTrue(cq.isCacheable());
+                        try (RecordCursorFactory cached = cq.getRecordCursorFactory()) {
+                            final QueryAssertion normalAssertion = new QueryAssertion(engine, cached).withContext(sqlExecutionContext);
+                            normalAssertion.returns(allRows);
+
+                            setCurrentMicros(t2);
+                            assertQuery(lenSql).noLeakCheck().inferRandomAccess().sizeMayVary().returns(activeRows);
+                            normalAssertion.returns(activeRows);
+
+                            final SqlExecutionContextImpl bgCtx = new SqlExecutionContextImpl(engine, 1) {
+                                @Override
+                                public boolean isBackgroundJob() {
+                                    return true;
+                                }
+                            };
+                            bgCtx.with(sqlExecutionContext.getSecurityContext(), null, null);
+                            bgCtx.initNow();
+                            new QueryAssertion(engine, cached).withContext(bgCtx).returns(activeRows);
+                        }
+                    }
+                }
+
+                // A reader's own monotonic TICK query still fails closed on cached overflow.
+                setCurrentMicros(t1);
+                final String readerSql = "SELECT count() FROM msub_base WHERE dateadd('d', -86198, " + tsExpr + ") IN '$today'";
+                try (RecordCursorFactory readerFactory = select(readerSql)) {
+                    setCurrentMicros(t2);
+                    try (RecordCursor cursor = readerFactory.getCursor(sqlExecutionContext)) {
+                        TestUtils.drainCursor(cursor);
+                        Assert.fail("reader cached query should fail closed on overflow");
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals("TICK interval is out of range of the timestamp function", e.getFlyweightMessage());
+                        Assert.assertEquals(readerSql.indexOf("'$"), e.getPosition());
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+                sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
+            }
+        });
+    }
+
+    @Test
+    public void testWindowPolicyMonotonicTickSqlPlans() throws Exception {
+        // Pin the SQL execution plans for window EXPIRE ROWS monotonic TICK subqueries:
+        // - at a safe compile clock (T1), the plan keeps BOTH interval pruning and the residual filter;
+        // - at an overflowing compile clock (T2), the plan falls back to [MIN, MAX] with the residual filter;
+        // - a non-expiry reader query over the base table keeps the filter-free interval-scan fast path.
+        final boolean isParallelFilterEnabled = sqlExecutionContext.isParallelFilterEnabled();
+        final long t1 = MicrosFormatUtils.parseTimestamp("2026-04-09T12:00:00.000000Z");
+        final long t2 = MicrosFormatUtils.parseTimestamp("2026-04-10T12:00:00.000000Z");
+        final boolean isNano = timestampType == TestTimestampType.NANO;
+        final String tsExpr = isNano ? "ts" : "ts::timestamp_ns";
+        final String tzIntervalT1 = isNano
+                ? "intervals: [(\"2262-04-08T23:00:00.000000000Z\",\"2262-04-09T22:59:59.999999999Z\")]"
+                : "intervals: [(\"2262-04-08T23:00:00.000000Z\",\"2262-04-09T22:59:59.999999Z\")]";
+        final String daIntervalT1 = isNano
+                ? "intervals: [(\"2262-04-10T00:00:00.000000000Z\",\"2262-04-10T23:59:59.999999999Z\")]"
+                : "intervals: [(\"2262-04-10T00:00:00.000000Z\",\"2262-04-10T23:59:59.999999Z\")]";
+        final String day2262_04_09 = "[" + NanosTimestampDriver.floor("2262-04-09T00:00:00.000000000Z")
+                + "," + NanosTimestampDriver.floor("2262-04-09T23:59:59.999999999Z") + "]";
+        final String day2262_04_10 = "[" + NanosTimestampDriver.floor("2262-04-10T00:00:00.000000000Z")
+                + "," + NanosTimestampDriver.floor("2262-04-10T23:59:59.999999999Z") + "]";
+        final String day2026_04_09 = "[" + NanosTimestampDriver.floor("2026-04-09T00:00:00.000000000Z")
+                + "," + NanosTimestampDriver.floor("2026-04-09T23:59:59.999999999Z") + "]";
+        final String day2026_04_10 = "[" + NanosTimestampDriver.floor("2026-04-10T00:00:00.000000000Z")
+                + "," + NanosTimestampDriver.floor("2026-04-10T23:59:59.999999999Z") + "]";
+        final String tzFilterT1 = "filter: to_timezone(" + tsExpr + ") in " + day2262_04_09;
+        final String tzFilterT2 = "filter: to_timezone(" + tsExpr + ") in " + day2262_04_10;
+        final String daFilterT1 = "filter: dateadd('d',-86198," + tsExpr + ") in " + day2026_04_09;
+        final String daFilterT2 = "filter: dateadd('d',-86198," + tsExpr + ") in " + day2026_04_10;
+        final String allRows = "v\n1\n2\n3\n";
+        assertMemoryLeak(() -> {
+            setCurrentMicros(t1);
+            execute("CREATE TABLE psub_base (k SYMBOL, v INT, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO psub_base VALUES
+                    ('a', 1, '2026-04-01T00:00:00.000000Z'),
+                    ('a', 2, '2026-04-02T00:00:00.000000Z'),
+                    ('b', 3, '2026-04-03T00:00:00.000000Z')
+                    """);
+            execute("CREATE MATERIALIZED VIEW psub_mv AS (SELECT * FROM psub_base)");
+            drainWalAndMatViewQueues();
+
+            try {
+                // 1. to_timezone(..., 'Europe/London') IN '$today + 236y'
+                execute("ALTER MATERIALIZED VIEW psub_mv SET EXPIRE ROWS WHEN v < max(v) OVER (PARTITION BY k)"
+                        + " AND k IN (SELECT k FROM psub_mv WHERE to_timezone(" + tsExpr + ", 'Europe/London') IN '$today + 236y')");
+                drainWalAndMatViewQueues();
+
+                for (boolean isParallel : new boolean[]{true, false}) {
+                    sqlExecutionContext.setParallelFilterEnabled(isParallel);
+                    final String filterOperator = isParallel ? "Async Filter" : "Filter";
+
+                    setCurrentMicros(t1);
+                    assertQuery("SELECT v FROM psub_mv ORDER BY v")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .withPlanContaining(
+                                    filterOperator,
+                                    tzFilterT1,
+                                    "Interval forward scan on: psub_mv",
+                                    tzIntervalT1
+                            )
+                            .returns(allRows);
+
+                    setCurrentMicros(t2);
+                    assertQuery("SELECT v FROM psub_mv ORDER BY v")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .withPlanContaining(
+                                    filterOperator,
+                                    tzFilterT2,
+                                    "Interval forward scan on: psub_mv",
+                                    "intervals: [(\"MIN\",\"MAX\")]"
+                            )
+                            .returns(allRows);
+                }
+
+                // 2. dateadd('d', -86198, ...) IN '$today'
+                setCurrentMicros(t1);
+                execute("ALTER MATERIALIZED VIEW psub_mv SET EXPIRE ROWS WHEN v < max(v) OVER (PARTITION BY k)"
+                        + " AND k IN (SELECT k FROM psub_mv WHERE dateadd('d', -86198, " + tsExpr + ") IN '$today')");
+                drainWalAndMatViewQueues();
+
+                sqlExecutionContext.setParallelFilterEnabled(true);
+                assertQuery("SELECT v FROM psub_mv ORDER BY v")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .withPlanContaining(
+                                "Async Filter",
+                                daFilterT1,
+                                "Interval forward scan on: psub_mv",
+                                daIntervalT1
+                        )
+                        .returns(allRows);
+
+                setCurrentMicros(t2);
+                assertQuery("SELECT v FROM psub_mv ORDER BY v")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .withPlanContaining(
+                                "Async Filter",
+                                daFilterT2,
+                                "Interval forward scan on: psub_mv",
+                                "intervals: [(\"MIN\",\"MAX\")]"
+                        )
+                        .returns(allRows);
+
+                // 3. Control: non-expiry queries over the base table keep the filter-free fast path.
+                setCurrentMicros(t1);
+                assertQuery("SELECT count() FROM psub_base WHERE to_timezone(ts, 'Europe/London') IN '$today'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("Interval forward scan on: psub_base")
+                        .withPlanNotContaining("ilter")
+                        .returns("count\n0\n");
+                assertQuery("SELECT count() FROM psub_base WHERE dateadd('d', -1, ts) IN '$today'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("Interval forward scan on: psub_base")
+                        .withPlanNotContaining("ilter")
+                        .returns("count\n0\n");
+            } finally {
                 sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
             }
         });

@@ -2148,6 +2148,80 @@ public class WhereClauseParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExpiryPolicyMonotonicTickKeepsResidualFilter() throws Exception {
+        // An EXPIRE ROWS policy with a monotonic g(ts) IN '<date-var>' predicate must keep its
+        // residual filter even when the compile-time clock inverts cleanly. Reusing the same
+        // RuntimeIntrinsicIntervalModel after the clock crosses into an uninvertible boundary
+        // then falls back to [MIN, MAX] instead of throwing with an internal position, while the
+        // reader's own predicate still drops the filter and fails closed on overflow.
+        final long t1 = MicrosFormatUtils.parseTimestamp("2026-04-09T12:00:00.000000Z");
+        final long t2 = MicrosFormatUtils.parseTimestamp("2026-04-10T12:00:00.000000Z");
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String tsExpr = isNano ? "timestamp" : "timestamp::timestamp_ns";
+        final String[][] cases = {
+                {
+                        "to_timezone(" + tsExpr + ", 'Europe/London') IN '$today + 236y'",
+                        replaceTimestampSuffix("[{lo=2262-04-08T23:00:00.000000Z, hi=2262-04-09T22:59:59.999999Z}]")
+                },
+                {
+                        "dateadd('d', -86198, " + tsExpr + ") IN '$today'",
+                        replaceTimestampSuffix("[{lo=2262-04-10T00:00:00.000000Z, hi=2262-04-10T23:59:59.999999Z}]")
+                }
+        };
+        final LongList fullRange = new LongList();
+        fullRange.add(Long.MIN_VALUE, Long.MAX_VALUE);
+        final String unconstrained = GriffinParserTestUtils.intervalToString(driver, fullRange).toString();
+        try {
+            for (String[] c : cases) {
+                final String expr = c[0];
+                final String expectedT1 = c[1];
+
+                setCurrentMicros(t1);
+                final IntrinsicModel policyModel = expiryPolicyModelOf(expr);
+                Assert.assertTrue(expr, policyModel.hasIntervalFilters());
+                Assert.assertNotNull(expr, policyModel.filter);
+                try (RuntimeIntrinsicIntervalModel sm = policyModel.buildIntervalModel()) {
+                    TestUtils.assertEquals(
+                            expr,
+                            expectedT1,
+                            GriffinParserTestUtils.intervalToString(driver, sm.calculateIntervals(sqlExecutionContext))
+                    );
+                    setCurrentMicros(t2);
+                    TestUtils.assertEquals(
+                            expr,
+                            unconstrained,
+                            GriffinParserTestUtils.intervalToString(driver, sm.calculateIntervals(sqlExecutionContext))
+                    );
+                }
+
+                // A reader's own predicate still drops the residual filter at T1 and fails closed at T2.
+                setCurrentMicros(t1);
+                final IntrinsicModel readerModel = modelOf(expr);
+                Assert.assertTrue(expr, readerModel.hasIntervalFilters());
+                Assert.assertNull(expr, readerModel.filter);
+                try (RuntimeIntrinsicIntervalModel sm = readerModel.buildIntervalModel()) {
+                    TestUtils.assertEquals(
+                            expr,
+                            expectedT1,
+                            GriffinParserTestUtils.intervalToString(driver, sm.calculateIntervals(sqlExecutionContext))
+                    );
+                    setCurrentMicros(t2);
+                    try {
+                        sm.calculateIntervals(sqlExecutionContext);
+                        Assert.fail("reader monotonic TICK should fail closed on overflow: " + expr);
+                    } catch (CairoException e) {
+                        TestUtils.assertEquals(expr, "TICK interval is out of range of the timestamp function", e.getFlyweightMessage());
+                        Assert.assertEquals(expr, expr.indexOf("'$"), e.getPosition());
+                    }
+                }
+            }
+        } finally {
+            setCurrentMicros(-1);
+        }
+    }
+
+    @Test
     public void testExpiryPolicyTickRangeBeforeItStarts() throws Exception {
         // A read evaluates the EXPIRE ROWS policy of a table, whose nodes SqlParser marks, without the
         // range order check, see ExpressionNode.isExpiryPolicy: at 03:00, the range from 09:30 to "now"

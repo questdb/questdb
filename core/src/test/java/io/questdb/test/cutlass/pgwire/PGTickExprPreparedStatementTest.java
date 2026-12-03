@@ -393,6 +393,65 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
     }
 
     @Test
+    public void testPreparedReadOfWindowExpiringViewMonotonicTickAcrossOverflow() throws Exception {
+        // Reusing a PGWire prepared statement or cached select over a window EXPIRE ROWS MV
+        // whose self-subquery filters on g(ts) IN '<date-var>' must keep succeeding after the
+        // clock crosses into an uninvertible monotonic boundary instead of throwing with an
+        // internal windowSql position.
+        final long t1 = MicrosFormatUtils.parseTimestamp("2026-04-09T12:00:00.000000Z");
+        final long t2 = MicrosFormatUtils.parseTimestamp("2026-04-10T12:00:00.000000Z");
+        final long t3 = MicrosFormatUtils.parseTimestamp("2030-01-01T12:00:00.000000Z");
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            setCurrentMicros(t1);
+            try (Statement st = connection.createStatement()) {
+                st.execute("CREATE TABLE base_ns (k SYMBOL, v INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                st.execute("""
+                        INSERT INTO base_ns VALUES
+                        ('a', 1, '2026-04-01T00:00:00.000000000Z'),
+                        ('a', 2, '2026-04-02T00:00:00.000000000Z'),
+                        ('b', 3, '2026-04-03T00:00:00.000000000Z')
+                        """);
+                st.execute("CREATE MATERIALIZED VIEW mv_tz AS (SELECT * FROM base_ns)");
+                st.execute("CREATE MATERIALIZED VIEW mv_da AS (SELECT * FROM base_ns)");
+            }
+            drainWalAndMatViewQueues();
+            try (Statement st = connection.createStatement()) {
+                st.execute("ALTER MATERIALIZED VIEW mv_tz SET EXPIRE ROWS WHEN v < max(v) OVER (PARTITION BY k)"
+                        + " AND k IN (SELECT k FROM mv_tz WHERE to_timezone(ts, 'Europe/London') IN '$today + 236y')");
+                st.execute("ALTER MATERIALIZED VIEW mv_da SET EXPIRE ROWS WHEN v < max(v) OVER (PARTITION BY k)"
+                        + " AND k IN (SELECT k FROM mv_da WHERE dateadd('d', -86198, ts) IN '$today')");
+            }
+            drainWalAndMatViewQueues();
+
+            final String expected = "v[INTEGER]\n1\n2\n3\n";
+            // 1. Reused PreparedStatement across T1 -> T2 (and T3 for dateadd).
+            try (
+                    PreparedStatement psTz = connection.prepareStatement("SELECT v FROM mv_tz ORDER BY v");
+                    PreparedStatement psDa = connection.prepareStatement("SELECT v FROM mv_da ORDER BY v")
+            ) {
+                currentMicros = t1;
+                assertRows(psTz, expected);
+                assertRows(psDa, expected);
+                currentMicros = t2;
+                assertRows(psTz, expected);
+                assertRows(psDa, expected);
+                currentMicros = t3;
+                assertRows(psDa, expected);
+            }
+
+            // 2. Fresh PreparedStatement hitting PG select cache (tasCache) across T1 -> T2.
+            currentMicros = t1;
+            try (PreparedStatement ps1 = connection.prepareStatement("SELECT v FROM mv_tz ORDER BY v")) {
+                assertRows(ps1, expected);
+            }
+            currentMicros = t2;
+            try (PreparedStatement ps2 = connection.prepareStatement("SELECT v FROM mv_tz ORDER BY v")) {
+                assertRows(ps2, expected);
+            }
+        });
+    }
+
+    @Test
     public void testPreparedStaticDateTickCalendarDurationFollowsNowOfEachRun() throws Exception {
         // A statement prepared once with a literal with a fixed date, a date variable, a tick calendar
         // and a duration selects, on the day of each run, the session of the fixed date, Friday

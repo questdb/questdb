@@ -1856,10 +1856,13 @@ public final class WhereClauseParser implements Mutable {
      * {@link TimestampMonotonicInverter} inverts it when the scan opens. Where every function of
      * the chain inverts any intervals exactly, the scan selects exactly the rows that the
      * predicate holds for, and no residual filter remains, see {@link #isTickInversionExact}.
-     * Otherwise the predicate stays a residual filter, as for any runtime bound. A date-variable
-     * literal that {@link IntervalUtils#compileTickExpr} rejects never falls back to the static
-     * compile-time inversion below; returning {@code false} leaves it to the residual {@code in()}
-     * filter so it fails with the same error as plain {@code ts IN}.
+     * An {@code EXPIRE ROWS} policy keeps its residual filter so a cached read neither fails
+     * with a synthetic error position nor drops matches under lenient evaluation if the clock
+     * later moves past the chain's invertible range. Otherwise the predicate stays a residual
+     * filter, as for any runtime bound. A date-variable literal that
+     * {@link IntervalUtils#compileTickExpr} rejects never falls back to the static compile-time
+     * inversion below; returning {@code false} leaves it to the residual {@code in()} filter so
+     * it fails with the same error as plain {@code ts IN}.
      */
     private boolean analyzeMonotonicTimestampInInterval(
             IntrinsicModel model,
@@ -1901,7 +1904,10 @@ public final class WhereClauseParser implements Mutable {
                     if (foldInvertProbe(head) == MonotonicTimestampFunction.NONE) {
                         return false;
                     }
-                    final boolean isExact = isTickInversionExact(head, tickExpr, executionContext);
+                    // Keep the residual filter for EXPIRE ROWS policies so a cached plan
+                    // neither fails a read nor drops matches under lenient evaluation if
+                    // the clock later moves past the monotonic chain's invertible range.
+                    final boolean isExact = !inArg.isExpiryPolicy && isTickInversionExact(head, tickExpr, executionContext);
                     final TimestampMonotonicInverter inverter = new TimestampMonotonicInverter(head, tickExpr, outDriver, isExact, inArg.position);
                     // ownership transferred to the inverter
                     head = null;
