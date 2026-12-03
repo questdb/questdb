@@ -143,6 +143,19 @@ public interface FunctionFactory {
      * <p>
      * If this method returns normally, it closes every argument that the function it
      * returned will not close later in its {@link Function#close()}.
+     * <p>
+     * In finer detail, the exact meaning of "arguments" is the contents of the {@code args}
+     * list. This method may modify it:
+     * <ul>
+     *   <li>If it removes an argument, it has taken ownership of it and is now fully
+     *     responsible for it getting closed exactly once and at the right time. It may
+     *     pass it to the function it will return, and then the function must close it.
+     *     Otherwise, it must close it before completing (whether normally or by throwing).
+     *   <li>If it adds an argument, the rules stated above now apply to it.
+     *   <li>As a special case, it may remove an argument, wrap it in a new function, and
+     *     then add that function back to the args list. The original function is now
+     *     effectively still in the args list and the rules above still apply.
+     * </ul>
      *
      * @param position            the position in the SQL statement
      * @param args                the list of function arguments
