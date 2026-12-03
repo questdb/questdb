@@ -230,6 +230,12 @@ pub struct ColumnChunkBuffers {
     pub page_buffers_size: usize,
     pub page_buffers: Vec<Vec<u8>>,
 
+    /// 1 when VarcharSlice entries of the chunk may point into the source column chunk, which
+    /// lends a page that needs no decompression as it is: whatever maps or pins the source must
+    /// then outlive the entries. 0 when every entry points into `data_vec` or `page_buffers`.
+    /// Read from Java via the `chunkBorrowsSourceOffset` field offset; `reset` clears it.
+    pub borrows_source: usize,
+
     /// Address and run count of `top_rows`, refreshed with the data pointers and read from
     /// Java via the `chunkTopRowsPtrOffset` and `chunkTopRowsCountOffset` field offsets.
     pub top_rows_ptr: *const [u64; 2],

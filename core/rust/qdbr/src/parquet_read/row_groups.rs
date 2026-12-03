@@ -115,6 +115,42 @@ impl RowGroupBuffers {
         Ok(())
     }
 
+    /// Frees the aux entries of `count` decoded chunks from `start`, keeping the data and page
+    /// buffers their VarcharSlice entries point into. See [`ColumnChunkBuffers::release_aux`].
+    pub fn release_aux(&mut self, start: usize, count: usize) -> ParquetResult<()> {
+        for chunk in self.chunk_range(start, count)? {
+            chunk.release_aux();
+        }
+        Ok(())
+    }
+
+    /// Frees every buffer of `count` decoded chunks from `start`. See
+    /// [`ColumnChunkBuffers::release_all`].
+    pub fn release_chunks(&mut self, start: usize, count: usize) -> ParquetResult<()> {
+        for chunk in self.chunk_range(start, count)? {
+            chunk.release_all();
+        }
+        Ok(())
+    }
+
+    fn chunk_range(
+        &mut self,
+        start: usize,
+        count: usize,
+    ) -> ParquetResult<&mut [ColumnChunkBuffers]> {
+        let columns = self.column_bufs.len();
+        let end = start
+            .checked_add(count)
+            .filter(|&end| end <= columns)
+            .ok_or_else(|| {
+                fmt_err!(
+                    InvalidLayout,
+                    "chunk range is out of bounds [start={start}, count={count}, columns={columns}]"
+                )
+            })?;
+        Ok(&mut self.column_bufs[start..end])
+    }
+
     /// Deep-copies the first `col_count` decoded column buffers into a fresh,
     /// self-owned `RowGroupBuffers`. The streaming parquet export uses this to detach
     /// the encoder's pending partition from decode buffers that a decode resource
@@ -219,7 +255,11 @@ pub(crate) fn decompress_varchar_slice_data<'a>(
                 descriptor: &page.descriptor,
             })
         }
-        _ => decompress_sliced_data(page, reusable_buf),
+        _ => {
+            // The page needs no decompression, so its values are lent from the source.
+            owner.borrows_source = 1;
+            decompress_sliced_data(page, reusable_buf)
+        }
     }
 }
 
@@ -1839,6 +1879,7 @@ pub(super) fn decompress_varchar_slice_dict<'bufs>(
     let num_values = dict_page.num_values;
     let is_sorted = dict_page.is_sorted;
     let (ptr, len) = if dict_page.compression == parquet2::compression::Compression::Uncompressed {
+        owner.borrows_source = 1;
         (dict_page.buffer.as_ptr(), dict_page.buffer.len())
     } else {
         let pooled = buf_pool.pooled_capacity();
@@ -4501,7 +4542,7 @@ mod multi_dict_tests {
     use crate::allocator::TestAllocatorState;
     use parquet2::compression::Compression;
     use parquet2::metadata::Descriptor;
-    use parquet2::page::{DataPageHeader, DataPageHeaderV1};
+    use parquet2::page::{DataPageHeader, DataPageHeaderV1, DataPageHeaderV2};
     use parquet2::schema::types::PrimitiveType;
 
     fn make_snappy_data(compressed: &[u8], uncompressed_size: usize) -> SlicedDataPage<'_> {
@@ -4516,6 +4557,47 @@ mod multi_dict_tests {
             buffer: compressed,
             compression: Compression::Snappy,
             uncompressed_size,
+            descriptor: Descriptor {
+                primitive_type: PrimitiveType::from_physical(
+                    "c".to_string(),
+                    PhysicalType::ByteArray,
+                ),
+                max_def_level: 0,
+                max_rep_level: 0,
+            },
+        }
+    }
+
+    fn make_page(
+        buf: &[u8],
+        compression: Compression,
+        encoding: Encoding,
+        v2_is_compressed: Option<bool>,
+    ) -> SlicedDataPage<'_> {
+        let header = match v2_is_compressed {
+            None => DataPageHeader::V1(DataPageHeaderV1 {
+                num_values: 1,
+                encoding: encoding.into(),
+                definition_level_encoding: Encoding::Rle.into(),
+                repetition_level_encoding: Encoding::Rle.into(),
+                statistics: None,
+            }),
+            Some(is_compressed) => DataPageHeader::V2(DataPageHeaderV2 {
+                num_values: 1,
+                num_nulls: 0,
+                num_rows: 1,
+                encoding: encoding.into(),
+                definition_levels_byte_length: 0,
+                repetition_levels_byte_length: 0,
+                is_compressed: Some(is_compressed),
+                statistics: None,
+            }),
+        };
+        SlicedDataPage {
+            header,
+            buffer: buf,
+            compression,
+            uncompressed_size: buf.len(),
             descriptor: Descriptor {
                 primitive_type: PrimitiveType::from_physical(
                     "c".to_string(),
@@ -5263,6 +5345,108 @@ mod multi_dict_tests {
         assert_ne!(page1_view.as_ptr(), page2.buffer.as_ptr());
         // Uncompressed pages do not allocate, so persistent stays empty.
         assert!(persistent.is_empty());
+    }
+
+    /// VarcharSlice entries point into a page that needs no decompression, or into an
+    /// uncompressed dictionary, as the source lends it, so the chunk records the borrow until a
+    /// reset; decompressed pages and dictionaries, and dictionary-encoded data pages, whose values
+    /// come from the dictionary, borrow nothing.
+    #[test]
+    fn borrowed_pages_mark_the_chunk() {
+        let payload: Vec<u8> = (0..32u8).collect();
+        let compressed = snappy_compress(&payload);
+        let mut reusable: Vec<u8> = Vec::new();
+        let mut persistent: Vec<Vec<u8>> = Vec::new();
+        let mut pool = PageBufferPool::default();
+        let mut owner = ColumnChunkBuffers::new(TestAllocatorState::new().allocator());
+
+        let snappy_page = make_snappy_data(&compressed, payload.len());
+        decompress_varchar_slice_data(
+            &snappy_page,
+            &mut reusable,
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+        )
+        .unwrap();
+        decompress_varchar_slice_dict(
+            make_snappy_dict(&compressed, payload.len(), 4),
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+        )
+        .unwrap();
+        let indices = make_page(
+            &payload,
+            Compression::Uncompressed,
+            Encoding::RleDictionary,
+            None,
+        );
+        decompress_varchar_slice_data(
+            &indices,
+            &mut reusable,
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+        )
+        .unwrap();
+        assert_eq!(
+            owner.borrows_source, 0,
+            "owned pages must not mark the chunk"
+        );
+
+        decompress_varchar_slice_dict(
+            make_uncompressed_dict(&payload, 4),
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+        )
+        .unwrap();
+        assert_eq!(
+            owner.borrows_source, 1,
+            "an uncompressed dictionary is borrowed"
+        );
+        owner.reset();
+        assert_eq!(owner.borrows_source, 0, "reset must clear the mark");
+
+        let plain = make_page(&payload, Compression::Uncompressed, Encoding::Plain, None);
+        decompress_varchar_slice_data(
+            &plain,
+            &mut reusable,
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+        )
+        .unwrap();
+        assert_eq!(
+            owner.borrows_source, 1,
+            "an uncompressed column's page is borrowed"
+        );
+        owner.reset();
+
+        let stored = make_page(
+            &payload,
+            Compression::Snappy,
+            Encoding::DeltaLengthByteArray,
+            Some(false),
+        );
+        decompress_varchar_slice_data(
+            &stored,
+            &mut reusable,
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+        )
+        .unwrap();
+        assert_eq!(
+            owner.borrows_source, 1,
+            "a V2 page stored uncompressed is borrowed"
+        );
+        // The entries' copies still point into the source once the chunk frees its own entries.
+        owner.release_aux();
+        assert_eq!(owner.borrows_source, 1, "release_aux must keep the mark");
+        owner.release_all();
+        assert_eq!(owner.borrows_source, 0, "release_all must clear the mark");
     }
 
     /// Pins the load-bearing `buf.clear()` in `decompress_varchar_slice_dict`:

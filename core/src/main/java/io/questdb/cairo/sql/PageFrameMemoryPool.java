@@ -304,6 +304,86 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     /**
+     * The decoded bytes that the distinct Parquet base leases of the cached frame buffers hold,
+     * measured from their buffers, and the bytes the cache counts for them, other than the lease
+     * of the prepared window, which holds its whole decoded base while the window reads it.
+     * Returns {@code {held, counted}}.
+     */
+    @TestOnly
+    public long[] getRetainedBaseLeaseBytes() {
+        final PartitionFrameWindowContext.ParquetBaseLease prepared = partitionFrameWindowContext != null
+                ? partitionFrameWindowContext.baseLease()
+                : null;
+        final ObjList<PartitionFrameWindowContext.ParquetBaseLease> leases = new ObjList<>();
+        long held = 0;
+        long counted = 0;
+        for (DecodedFrameBuffers buffers = lruHead; buffers != null; buffers = buffers.next) {
+            for (int i = 0, n = buffers.baseLeases.size(); i < n; i++) {
+                final PartitionFrameWindowContext.ParquetBaseLease lease = buffers.baseLeases.getQuick(i);
+                if (lease != prepared && leases.indexOf(lease) < 0) {
+                    leases.add(lease);
+                    held += lease.heldBytes();
+                    counted += lease.isCacheAccounted() ? lease.bytes() : 0;
+                }
+            }
+        }
+        return new long[]{held, counted};
+    }
+
+    /**
+     * The distinct Parquet base leases the cached frame buffers retain, not counting the
+     * prepared window's own reference.
+     */
+    @TestOnly
+    public int getRetainedBaseLeaseCount() {
+        final ObjList<PartitionFrameWindowContext.ParquetBaseLease> leases = new ObjList<>();
+        for (DecodedFrameBuffers buffers = lruHead; buffers != null; buffers = buffers.next) {
+            for (int i = 0, n = buffers.baseLeases.size(); i < n; i++) {
+                final PartitionFrameWindowContext.ParquetBaseLease lease = buffers.baseLeases.getQuick(i);
+                if (leases.indexOf(lease) < 0) {
+                    leases.add(lease);
+                }
+            }
+        }
+        return leases.size();
+    }
+
+    /**
+     * The distinct Parquet base leases the cached frame buffers retain that still hold the
+     * chunk resource mapping or pinning their source, other than the prepared window's lease,
+     * which holds it while the window reads the base.
+     */
+    @TestOnly
+    public int getRetainedBaseLeaseResourceCount() {
+        final PartitionFrameWindowContext.ParquetBaseLease prepared = partitionFrameWindowContext != null
+                ? partitionFrameWindowContext.baseLease()
+                : null;
+        final ObjList<PartitionFrameWindowContext.ParquetBaseLease> leases = new ObjList<>();
+        for (DecodedFrameBuffers buffers = lruHead; buffers != null; buffers = buffers.next) {
+            for (int i = 0, n = buffers.baseLeases.size(); i < n; i++) {
+                final PartitionFrameWindowContext.ParquetBaseLease lease = buffers.baseLeases.getQuick(i);
+                if (lease != prepared && lease.holdsResource() && leases.indexOf(lease) < 0) {
+                    leases.add(lease);
+                }
+            }
+        }
+        return leases.size();
+    }
+
+    /**
+     * The decode resources the cached frame buffers retain: chunk leases for a Parquet frame,
+     * native decode outputs for a custom frame.
+     */
+    @TestOnly
+    public int getRetainedDecodeResourceCount() {
+        int count = 0;
+        for (DecodedFrameBuffers buffers = lruHead; buffers != null; buffers = buffers.next) {
+            count += (int) buffers.decodeResources.size();
+        }
+        return count;
+    }
+
+    /**
      * Navigates to the given frame, potentially deserializing it to in-memory format
      * (for Parquet partitions). After this call, the input record can be used to access
      * any row within the frame.
@@ -1116,9 +1196,10 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
         try {
             if (isPartitionFrameDecodeActive()) {
-                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
+                // Selected-rows decodes copy values to spill instead of keeping a full row-group lease.
+                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, false);
                 decodedFrameBuffers.decodeRowFiltered(
-                        partitionFrameWindowContext.decoder(), decodeColumns, rowGroupLo, rowGroupHi,
+                        partitionFrameWindowContext, decodeColumns, rowGroupLo, rowGroupHi,
                         recordAtRows.getAddress() + 8L * sliceLo, sliceHi - sliceLo
                 );
             } else {
@@ -1139,8 +1220,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         final int rowGroupIndex = addressCache.getParquetRowGroup(frameIndex);
         try {
             if (isPartitionFrameDecodeActive()) {
-                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
-                decodedFrameBuffers.decode(partitionFrameWindowContext.decoder(), decodeColumns, decodeLo, decodeHi, frameRowLo);
+                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, true);
+                decodedFrameBuffers.decode(partitionFrameWindowContext, decodeColumns, decodeLo, decodeHi, frameRowLo);
             } else {
                 decodedFrameBuffers.decode(activeDecoder, decodeColumns, rowGroupIndex, decodeLo, decodeHi, frameRowLo);
             }
@@ -1220,10 +1301,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         };
     }
 
-    // A custom (cold-delta) frame materializes into native buffers, so it presents as NATIVE to
-    // records and cursors even though its storage format is PARQUET (or NATIVE with delta runs).
+    // A custom (cold-delta) frame decodes VARCHAR as VARCHAR_SLICE entries and every other type
+    // into native buffers, the layout of a decoded parquet frame, so it presents as PARQUET to
+    // records and cursors whatever its storage format.
     private byte getDecodedFrameFormat(int frameIndex, byte storageFormat) {
-        return addressCache.getPartitionFrameState(frameIndex) != 0 ? PartitionFormat.NATIVE : storageFormat;
+        return addressCache.getPartitionFrameState(frameIndex) != 0 ? PartitionFormat.PARQUET : storageFormat;
     }
 
     private DirectLongList getNullColumnAddresses() {
@@ -1250,9 +1332,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     // and its decoded window spans the requested rows. An empty-window binding
     // (currentDecodedFrameBuffers == null) never covers a non-empty request.
     private boolean isFrameMemoryCovering(int frameIndex, int inFrameRowLo, int inFrameRowHi) {
-        // A true native frame is fully mapped and always covers. A custom (cold-delta) frame also
-        // reports NATIVE but is served by a windowed decode buffer, so it must fall through to the
-        // window-bounds check below instead of claiming blanket coverage.
+        // A true native frame is fully mapped and always covers. A custom (cold-delta) frame
+        // reports PARQUET and is served by a windowed decode buffer, so it falls through to the
+        // window-bounds check below.
         if (frameMemory.frameFormat == PartitionFormat.NATIVE && frameMemory.currentDecodedFrameBuffers == null) {
             return true;
         }
@@ -1499,12 +1581,17 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private void resolveCustomFrameColumn(int i, ColumnMapping columnMapping) {
         // Custom (cold-delta) frames use the original writer index as a stable column ID and decode to the
         // current column type: a delta-active partition freezes its physical type and rejects
-        // ALTER COLUMN TYPE, so no lazy source->target conversion is pending here.
+        // ALTER COLUMN TYPE, so no lazy source->target conversion is pending here. VARCHAR decodes as
+        // VARCHAR_SLICE entries, which point into the decode resource's retained buffers.
         final int decoderColumn = columnMapping.getOriginalWriterIndex(i);
         if (decoderColumn < 0) {
             return;
         }
-        final int columnType = addressCache.getColumnTypes().getQuick(i);
+        int columnType = addressCache.getColumnTypes().getQuick(i);
+        if (ColumnType.tagOf(columnType) == ColumnType.VARCHAR) {
+            columnType = ColumnType.VARCHAR_SLICE;
+        }
+        assert ColumnType.tagOf(columnType) != ColumnType.VARCHAR : "custom frames never decode plain VARCHAR";
         queryToSlot.setQuick(i, addDecodeSlotIfAbsent(decoderColumn, columnType));
     }
 
@@ -2121,6 +2208,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private class DecodedFrameBuffers implements IndexReader.SourceRowResolver, QuietCloseable {
         private final DirectLongList auxPageAddresses;
         private final DirectLongList auxPageSizes;
+        // Parquet base leases of the custom frame windows whose decode resources this buffer
+        // retains: slices may point into a lease, so it lives as long as those resources.
+        private final ObjList<PartitionFrameWindowContext.ParquetBaseLease> baseLeases = new ObjList<>();
         // Per query column, PageFrameMemory.COLUMN_TOP_ROWS_STRIDE longs: the address and count of
         // the column-top runs of its decode slot and the frame row of their buffer row 0. Lets a
         // lazy fixed->var conversion surface NULL for column-top rows (decoded as an in-band 0).
@@ -2248,12 +2338,15 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             remapColumns(frameRowLo);
         }
 
-        public void decode(PartitionFrameDecoder decoder, DirectIntList columns, int rowLo, int rowHi, int frameRowLo) {
+        public void decode(PartitionFrameWindowContext context, DirectIntList columns, int rowLo, int rowHi, int frameRowLo) {
             // This buffer is being repurposed for a new frame; drop the prior frame's pins.
             releaseDecodeResources();
             clearAddresses();
+            final PartitionFrameDecoder decoder = context.decoder();
             final long resource = decoder.decodeSubframe(rowGroupBuffers, rowLo, rowHi);
             retainDecodeResource(decoder, resource);
+            retainBaseLease(context, columns);
+            final long retainedBytes = decoder.getLastRetainedHeapBytes();
             if (frameRowLo == 0) {
                 sourceRowRefsAddress = decoder.sourceRowRefsAddress(resource);
                 sourceRowRefsRowCount = rowHi - rowLo;
@@ -2261,7 +2354,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             }
             if (columns.size() > 0) {
                 slotCount = (int) (columns.size() / 2);
-                decodedBytes = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
+                decodedBytes = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(0, slotCount) + retainedBytes : 0;
             } else {
                 slotCount = 0;
                 decodedBytes = 0;
@@ -2381,7 +2474,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
 
         public long decodeRemainingColumns(
-                PartitionFrameDecoder decoder,
+                PartitionFrameWindowContext context,
                 IntHashSet filterColumnIndexes,
                 DirectIntList columns,
                 int rowLo,
@@ -2393,13 +2486,16 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 return 0;
             }
             final int columnOffset = slotCount;
+            final PartitionFrameDecoder decoder = context.decoder();
             final long resource = decoder.materializeRemaining(
                     rowGroupBuffers, columnOffset, columns, rowLo, rowHi,
                     filteredRows.getAddress(), filteredRows.size(), fillWithNulls
             );
             retainDecodeResource(decoder, resource);
+            retainBaseLease(context, columns);
+            final long retainedBytes = decoder.getLastRetainedHeapBytes();
             final int extraSlots = (int) (columns.size() / 2);
-            final long extra = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(columnOffset, extraSlots) : 0;
+            final long extra = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(columnOffset, extraSlots) + retainedBytes : 0;
             if (extraSlots > 0) {
                 slotCount += extraSlots;
             }
@@ -2439,7 +2535,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
 
         public void decodeRowFiltered(
-                PartitionFrameDecoder decoder,
+                PartitionFrameWindowContext context,
                 DirectIntList columns,
                 int rowLo,
                 int rowHi,
@@ -2450,13 +2546,16 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             releaseDecodeResources();
             clearAddresses();
             if (columns.size() > 0) {
+                final PartitionFrameDecoder decoder = context.decoder();
                 final long resource = decoder.decodeFilteredSubframe(
                         rowGroupBuffers, 0, rowLo, rowHi,
                         localRowsAddr, localRowCount, true
                 );
                 retainDecodeResource(decoder, resource);
+                retainBaseLease(context, columns);
+                final long retainedBytes = decoder.getLastRetainedHeapBytes();
                 slotCount = (int) (columns.size() / 2);
-                decodedBytes = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
+                decodedBytes = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(0, slotCount) + retainedBytes : 0;
             } else {
                 slotCount = 0;
                 decodedBytes = 0;
@@ -2539,7 +2638,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
         // Releases the chunk leases this buffer holds via the releaser that acquired them -- the
         // parquet decoder for a parquet frame, the partition frame decoder for a custom frame
-        // (a no-op for the legacy/OSS decoders, which hold no per-decode resource).
+        // (a no-op for the legacy/OSS decoders, which hold no per-decode resource) -- and then
+        // the Parquet base leases those custom-frame resources point into.
         private void releaseDecodeResources() {
             for (long i = 0, n = decodeResources.size(); i < n; i++) {
                 if (resourceReleaser != null) {
@@ -2548,6 +2648,16 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             }
             decodeResources.clear();
             resourceReleaser = null;
+            for (int i = 0, n = baseLeases.size(); i < n; i++) {
+                final PartitionFrameWindowContext.ParquetBaseLease lease = baseLeases.getQuick(i);
+                if (lease.releaseFromCache() && lease.isCacheAccounted()) {
+                    lease.setCacheAccounted(false);
+                    cachedBytes -= lease.bytes();
+                    assert cachedBytes >= 0 : "cachedBytes underflow: " + cachedBytes;
+                }
+                lease.release();
+            }
+            baseLeases.clear();
         }
 
         // Fan the decoded buffers out to query columns. decodeColumns is
@@ -2649,6 +2759,35 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                     auxPageSizes.set(q, rowGroupBuffers.getChunkAuxSize(columnOffset + slot));
                 }
             }
+        }
+
+        // Retains the prepared window's Parquet base lease once per buffer when the decoded columns
+        // include VARCHAR_SLICE, and counts each distinct lease once in cachedBytes.
+        private void retainBaseLease(PartitionFrameWindowContext context, DirectIntList columns) {
+            final PartitionFrameWindowContext.ParquetBaseLease lease = context.baseLease();
+            if (lease == null || !hasSliceColumn(columns)) {
+                return;
+            }
+            for (int i = 0, n = baseLeases.size(); i < n; i++) {
+                if (baseLeases.getQuick(i) == lease) {
+                    return;
+                }
+            }
+            lease.retain();
+            baseLeases.add(lease);
+            if (lease.retainInCache() && isAccountingEnabled()) {
+                lease.setCacheAccounted(true);
+                cachedBytes += lease.bytes();
+            }
+        }
+
+        private static boolean hasSliceColumn(DirectIntList columns) {
+            for (long i = 1, n = columns.size(); i < n; i += 2) {
+                if (ColumnType.tagOf(columns.get(i)) == ColumnType.VARCHAR_SLICE) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         // Takes ownership of the lease the just-completed decode acquired, if any. All leases in one
@@ -2823,9 +2962,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 final long extra;
                 try {
                     if (isPartitionFrameDecodeActive()) {
-                        partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, currentDecodedFrameBuffers.rowGroupBuffers);
+                        partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, currentDecodedFrameBuffers.rowGroupBuffers, true);
                         extra = currentDecodedFrameBuffers.decodeRemainingColumns(
-                                partitionFrameWindowContext.decoder(),
+                                partitionFrameWindowContext,
                                 filterColumnIndexes,
                                 decodeColumns,
                                 rowGroupLo,
