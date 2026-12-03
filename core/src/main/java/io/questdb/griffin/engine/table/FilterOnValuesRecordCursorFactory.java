@@ -270,23 +270,20 @@ public class FilterOnValuesRecordCursorFactory extends AbstractPageFrameRecordCu
     }
 
     private void findDuplicates() {
-        // Bind variable values may repeat. The list is sorted, so equal values are adjacent:
-        // compact the distinct values to the front, in order, and swap each duplicate behind
-        // them. The row cursor factories scan only the first cursorFactoriesIdx[0] entries.
-        // The duplicates stay in the list, so they are still closed with it.
-        final int n = cursorFactories.size();
-        int distinct = n > 0 ? 1 : 0;
-        for (int i = 1; i < n; i++) {
-            if (!equals(symbol(distinct - 1), symbol(i))) {
-                if (i != distinct) {
-                    final FunctionBasedRowCursorFactory duplicate = cursorFactories.getQuick(distinct);
-                    cursorFactories.setQuick(distinct, cursorFactories.getQuick(i));
-                    cursorFactories.setQuick(i, duplicate);
-                }
-                distinct++;
+        // bind variable actual values might repeat, so to remove adjacent duplicates
+        // go through the list and if duplicate is found push it to the end of the list
+        int idx = 0;
+        int max = cursorFactories.size();
+        while (idx < max - 1) {
+            final CharSequence symbol = symbol(idx++);
+            while (idx < max && equals(symbol, symbol(idx))) {
+                final FunctionBasedRowCursorFactory tmp = cursorFactories.get(idx);
+                cursorFactories.remove(idx);
+                cursorFactories.add(tmp);
+                max--;
             }
         }
-        cursorFactoriesIdx[0] = distinct;
+        cursorFactoriesIdx[0] = max;
     }
 
     private CharSequence symbol(int idx) {
