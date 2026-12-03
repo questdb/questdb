@@ -75,8 +75,9 @@ import org.jetbrains.annotations.TestOnly;
  * above it. Neither side depends on where the anchor moves, so neither a base
  * partition drop, a TRUNCATE, a clock step back or a base reader failure before the
  * backfill applies, nor base rows that arrive while a refresh runs, lets a refresh
- * replace an accepted backfill. The boot load seeds the frontier from the view's
- * unapplied WAL; once the backfill applies, the persisted backfill frontier covers it.
+ * replace an accepted backfill. The boot load and a promote seed the frontier from the
+ * view's unapplied WAL; once the backfill applies, the persisted backfill frontier covers
+ * it, on a replica too, which keeps it in the view's state file.
  * <p>
  * Refresh-job writes carry {@link WalTxnType#MAT_VIEW_DATA} or
  * {@link WalTxnType#DATA} with {@link WalUtils#WAL_DEDUP_MODE_REPLACE_RANGE} and

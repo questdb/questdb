@@ -979,7 +979,8 @@ public class CairoEngine implements Closeable, WriterSource {
                     // Boot path: read the on-disk definition when the graph has not seen this view yet,
                     // adding it to the graph and creating its state. createState=false here so a view
                     // already present in the graph keeps its existing state -- buildViewGraphs runs once
-                    // at boot before the store has any state.
+                    // at boot before the store has any state. The load also walks the view's unapplied WAL, see
+                    // loadMatViewUnappliedWal().
                     loadMatViewIntoStore(
                             matViewStateStore,
                             tableToken,
@@ -991,13 +992,6 @@ public class CairoEngine implements Closeable, WriterSource {
                             matViewStateReader,
                             false
                     );
-                    // Only the boot load records a pending definition: the WAL apply job starts once the engine is
-                    // READY (ServerMain), so it applies or skips the event on the state this load created. A promote
-                    // hydrates a store while the WAL apply runs, which resolves an event it applies before the install
-                    // on no state of that store, and would leave the recorded event pending, see
-                    // MatViewState.isDefinitionPending(). A caller of this method with running jobs breaks that order.
-                    // The same walk seeds the accepted-backfill frontier before any refresh runs.
-                    loadMatViewUnappliedWal(tableToken, path, pathLen, walEventReader);
                 }
                 if (tableToken.isLiveView()) {
                     if (TableUtils.isLiveViewDropSentinelFileExists(configuration, path, tableToken.getDirName())) {
@@ -3154,6 +3148,10 @@ public class CairoEngine implements Closeable, WriterSource {
      * populated rather than empty. Idempotent: a view that already has state is re-initialized from
      * disk, not duplicated.
      * <p>
+     * Each view's state also records the user backfills that the view's WAL holds unapplied, as the boot load does,
+     * but not the pending definition, see {@code loadMatViewUnappliedWal()}: on a replica, and on a demoted primary,
+     * nothing recorded the old primary's accepted backfills in memory.
+     * <p>
      * Used by the enterprise role switch: a promote hydrates a PRIVATE, not-yet-installed
      * {@link MatViewStateStore} and installs it into the engine only after hydration completes
      * and a final closing check passes. Keeping the store private for the whole load means a
@@ -4625,6 +4623,17 @@ public class CairoEngine implements Closeable, WriterSource {
                 && (path.length() == len || path.charAt(len) == Files.SEPARATOR);
     }
 
+    private static void logMatViewLoadFailure(TableToken tableToken, Throwable th) {
+        final LogRecord rec = LOG.error().$("could not load materialized view [view=").$(tableToken);
+        if (th instanceof CairoException ce) {
+            rec.$(", msg=").$safe(ce.getFlyweightMessage())
+                    .$(", errno=").$(ce.getErrno());
+        } else {
+            rec.$(", msg=").$safe(th.getMessage());
+        }
+        rec.I$();
+    }
+
     /**
      * Pass 2 of the ANCHOR EXPRESSION validator — the function-property half applied to
      * the post-constant-fold
@@ -5359,7 +5368,8 @@ public class CairoEngine implements Closeable, WriterSource {
      * {@link #hydrateMatViewStateStore(MatViewStateStore)} (role promote, {@code forceCreateState=true}).
      * When {@code forceCreateState} is true, a view already present in the graph still has its state
      * created so a freshly built store on promote is populated; when false, only a brand-new graph
-     * entry gets its state created (the boot semantics).
+     * entry gets its state created (the boot semantics). Between the two, it walks the view's unapplied
+     * WAL, see {@code loadMatViewUnappliedWal()}.
      */
     private void loadMatViewIntoStore(
             MatViewStateStore target,
@@ -5372,13 +5382,15 @@ public class CairoEngine implements Closeable, WriterSource {
             MatViewStateReader matViewStateReader,
             boolean forceCreateState
     ) {
+        final MatViewDefinition viewDefinition;
+        final MatViewState state;
         try {
-            MatViewDefinition viewDefinition = dependentViewGraph.getViewDefinition(tableToken);
-            if (viewDefinition == null) {
-                viewDefinition = new MatViewDefinition();
+            MatViewDefinition definition = dependentViewGraph.getViewDefinition(tableToken);
+            if (definition == null) {
+                definition = new MatViewDefinition();
                 MatViewDefinition.readFrom(
                         this,
-                        viewDefinition,
+                        definition,
                         reader,
                         path,
                         pathLen,
@@ -5386,126 +5398,145 @@ public class CairoEngine implements Closeable, WriterSource {
                 );
                 // A view on a dependency loop, which two concurrent base changes of ALTER MATERIALIZED VIEW ...
                 // WITH BASE can leave, still loads with its edge and state, and goes invalid below.
-                if (dependentViewGraph.addView(viewDefinition, true)) {
-                    target.createViewState(viewDefinition);
+                if (dependentViewGraph.addView(definition, true)) {
+                    target.createViewState(definition);
                 }
             } else if (forceCreateState && target.getViewState(tableToken) == null) {
                 // The graph already knows this view but the (freshly built) store has no state for
                 // it yet -- the role-promote rehydration case. Create the state from the graph
                 // definition so the store is populated rather than empty.
-                target.createViewState(viewDefinition);
+                target.createViewState(definition);
+            }
+            viewDefinition = definition;
+            state = target.getViewState(tableToken);
+        } catch (Throwable th) {
+            logMatViewLoadFailure(tableToken, th);
+            return;
+        }
+        // Can be null if the state store implementation is no-op.
+        // The no-op state store does nothing on view creation and other operations
+        // and is used when mat views are disabled.
+        if (state == null) {
+            return;
+        }
+        // Only the boot load records a pending definition: the WAL apply job starts once the engine is READY
+        // (ServerMain), so it applies or skips the event on the state this load created. A promote hydrates a store
+        // while the WAL apply runs, which resolves an event it applies before the install on no state of that store,
+        // and would leave the recorded event pending, see MatViewState.isDefinitionPending(). A caller of this method
+        // with running jobs breaks that order.
+        // The walk runs before the state file read below: a promote hydrates while the WAL apply runs, and the apply
+        // writes a backfill's record to the state file before it commits the backfill. So a backfill that the walk
+        // finds applied, or whose purged event it cannot read, is in the file that the read below takes, and one
+        // that applies after the walk is in the walk's records. The other order loses a backfill that applies
+        // between the read and the walk.
+        loadMatViewUnappliedWal(state, tableToken, path, pathLen, walEventReader, !forceCreateState);
+        try {
+            final TableToken baseTableToken = tableNameRegistry.getTableToken(viewDefinition.getBaseTableName());
+            final boolean baseTableExists = baseTableToken != null && !tableNameRegistry.isTableDropped(baseTableToken);
+            if (!baseTableExists) {
+                // Print a warning, but let the mat view load in invalid state.
+                LOG.info().$("base table for materialized view does not exist [table=").$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .I$();
+                target.enqueueInvalidate(tableToken, "base table does not exist");
+                return;
             }
 
-            final MatViewState state = target.getViewState(tableToken);
-            // Can be null if the state store implementation is no-op.
-            // The no-op state store does nothing on view creation and other operations
-            // and is used when mat views are disabled.
-            if (state != null) {
-                final TableToken baseTableToken = tableNameRegistry.getTableToken(viewDefinition.getBaseTableName());
-                final boolean baseTableExists = baseTableToken != null && !tableNameRegistry.isTableDropped(baseTableToken);
-                if (!baseTableExists) {
-                    // Print a warning, but let the mat view load in invalid state.
-                    LOG.info().$("base table for materialized view does not exist [table=").$safe(viewDefinition.getBaseTableName())
-                            .$(", view=").$(tableToken)
-                            .I$();
-                    target.enqueueInvalidate(tableToken, "base table does not exist");
-                    return;
-                }
+            if (!baseTableToken.isWal()) {
+                // Print a warning, but let the mat view load in invalid state.
+                LOG.info().$("base table for materialized view is not WAL table [table=").$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .I$();
+                target.enqueueInvalidate(tableToken, "base table is not WAL table");
+                return;
+            }
 
-                if (!baseTableToken.isWal()) {
-                    // Print a warning, but let the mat view load in invalid state.
-                    LOG.info().$("base table for materialized view is not WAL table [table=").$safe(viewDefinition.getBaseTableName())
-                            .$(", view=").$(tableToken)
-                            .I$();
-                    target.enqueueInvalidate(tableToken, "base table is not WAL table");
-                    return;
-                }
-
-                // The view's base table id comes from a view state event that the view's WAL has not applied yet,
-                // or else from the state file, so the scan stops at the applied transactions.
-                final long appliedSeqTxn = readMatViewAppliedSeqTxn(tableToken, path, pathLen);
-                path.trimTo(pathLen).concat(tableToken);
-                if (!WalUtils.readMatViewState(path, tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, appliedSeqTxn)) {
-                    LOG.info().$("could not find materialized view state, default values will be used [table=")
-                            .$safe(viewDefinition.getBaseTableName())
-                            .$(", view=").$(tableToken)
-                            .I$();
-                    // No persisted state means the view has never refreshed (default watermark -1). On a
-                    // role-promote rehydrate the freshly built store must still schedule the initial
-                    // incremental refresh, otherwise a view that was created but never refreshed before a
-                    // demote is rebuilt as a valid, empty, watermark -1 view that nothing ever kickstarts
-                    // -- it never converges to the base table (#310). Mirror the REFRESH_TYPE_IMMEDIATE
-                    // kickstart on the persisted-state path below; timer/period views are driven by the
-                    // timer job and need no incremental kickstart here.
-                    if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
-                        target.enqueueIncrementalRefresh(tableToken);
-                    }
-                    return;
-                }
-
-                state.initFromReader(matViewStateReader);
-                if (dependentViewGraph.isOnDependencyLoop(viewDefinition)) {
-                    // No refresh can follow a loop; RESUME and REFRESH ... FULL refuse the view until ALTER
-                    // MATERIALIZED VIEW ... WITH BASE moves it off the loop.
-                    LOG.info().$("materialized view is on a dependency loop [view=").$(tableToken)
-                            .$(", baseTable=").$safe(viewDefinition.getBaseTableName())
-                            .I$();
-                    target.enqueueInvalidate(tableToken, "circular dependency");
-                    return;
-                }
-                if (state.isInvalid()) {
-                    return;
-                }
-                long baseTableLastTxn = getTableSequencerAPI().lastTxn(baseTableToken);
-                if (state.getLastRefreshBaseTxn() > baseTableLastTxn) {
-                    LOG.info().$("materialized view is ahead of base table and cannot be synchronized [table=")
-                            .$safe(viewDefinition.getBaseTableName())
-                            .$(", view=").$(tableToken)
-                            .$(", matViewBaseTxn=").$(state.getLastRefreshBaseTxn())
-                            .$(", baseTableTxn=").$(baseTableLastTxn)
-                            .I$();
-                    target.enqueueInvalidate(tableToken, "materialized view is ahead of base table and cannot be synchronized");
-                } else if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
-                    // Kickstart immediate refresh. A base TRUNCATE in the gap the refresh scans keeps the view
-                    // valid: the scan's TRUNCATE cut drops the intervals queued before it.
+            // The view's base table id comes from a view state event that the view's WAL has not applied yet,
+            // or else from the state file, so the scan stops at the applied transactions.
+            final long appliedSeqTxn = readMatViewAppliedSeqTxn(tableToken, path, pathLen);
+            path.trimTo(pathLen).concat(tableToken);
+            if (!WalUtils.readMatViewState(path, tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, appliedSeqTxn)) {
+                LOG.info().$("could not find materialized view state, default values will be used [table=")
+                        .$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .I$();
+                // No persisted state means the view has never refreshed (default watermark -1). On a
+                // role-promote rehydrate the freshly built store must still schedule the initial
+                // incremental refresh, otherwise a view that was created but never refreshed before a
+                // demote is rebuilt as a valid, empty, watermark -1 view that nothing ever kickstarts
+                // -- it never converges to the base table (#310). Mirror the REFRESH_TYPE_IMMEDIATE
+                // kickstart on the persisted-state path below; timer/period views are driven by the
+                // timer job and need no incremental kickstart here.
+                if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
                     target.enqueueIncrementalRefresh(tableToken);
                 }
+                return;
+            }
+
+            state.initFromReader(matViewStateReader);
+            if (dependentViewGraph.isOnDependencyLoop(viewDefinition)) {
+                // No refresh can follow a loop; RESUME and REFRESH ... FULL refuse the view until ALTER
+                // MATERIALIZED VIEW ... WITH BASE moves it off the loop.
+                LOG.info().$("materialized view is on a dependency loop [view=").$(tableToken)
+                        .$(", baseTable=").$safe(viewDefinition.getBaseTableName())
+                        .I$();
+                target.enqueueInvalidate(tableToken, "circular dependency");
+                return;
+            }
+            if (state.isInvalid()) {
+                return;
+            }
+            long baseTableLastTxn = getTableSequencerAPI().lastTxn(baseTableToken);
+            if (state.getLastRefreshBaseTxn() > baseTableLastTxn) {
+                LOG.info().$("materialized view is ahead of base table and cannot be synchronized [table=")
+                        .$safe(viewDefinition.getBaseTableName())
+                        .$(", view=").$(tableToken)
+                        .$(", matViewBaseTxn=").$(state.getLastRefreshBaseTxn())
+                        .$(", baseTableTxn=").$(baseTableLastTxn)
+                        .I$();
+                target.enqueueInvalidate(tableToken, "materialized view is ahead of base table and cannot be synchronized");
+            } else if (viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                // Kickstart immediate refresh. A base TRUNCATE in the gap the refresh scans keeps the view
+                // valid: the scan's TRUNCATE cut drops the intervals queued before it.
+                target.enqueueIncrementalRefresh(tableToken);
             }
         } catch (Throwable th) {
-            final LogRecord rec = LOG.error().$("could not load materialized view [view=").$(tableToken);
-            if (th instanceof CairoException ce) {
-                rec.$(", msg=").$safe(ce.getFlyweightMessage())
-                        .$(", errno=").$(ce.getErrno());
-            } else {
-                rec.$(", msg=").$safe(th.getMessage());
-            }
-            rec.I$();
+            logMatViewLoadFailure(tableToken, th);
         }
     }
 
     // Reads the transactions that the view's WAL holds committed and not applied, newest first, down to the view's
-    // applied seqTxn or to the newest MAT_VIEW_DEFINITION event, and records in the view's state:
-    // - that definition event, see MatViewState#getPendingDefinitionSeqTxn();
+    // applied seqTxn, and records in the view's state:
+    // - at boot, the newest MAT_VIEW_DEFINITION event, where the walk stops, see
+    //   MatViewState#getPendingDefinitionSeqTxn();
     // - the user backfills above it, in the accepted-backfill frontier and its bucket end, see
     //   MatViewState#getAcceptedBackfillFrontier() and MatViewState#getAcceptedBackfillBucketEnd():
     //   the commit-time check recorded them in memory, which the restart lost, and the persisted backfill frontier
     //   covers them only once they apply. A backfill below the definition applies before any refresh runs, since every
-    //   refresh waits for the definition, so the persisted frontier covers it in time. The frontier is seeded under the
-    //   boot definition's REFRESH LIMIT, which the WAL apply job uses for the persisted frontier, and only when the
+    //   refresh waits for the definition, so the persisted frontier covers it in time. A promote records no pending
+    //   definition, so no refresh waits for it, and the walk goes on past it: on a replica, and on a demoted
+    //   primary, nothing recorded the old primary's accepted backfills. The frontier is seeded under the loaded
+    //   definition's REFRESH LIMIT, which the WAL apply job uses for the persisted frontier, and only when the
     //   view has a frozen zone: without REFRESH LIMIT, or with the wall-clock escape hatch on, no refresh folds it.
     // It reads the sequencer's log, whose open drops a torn tail whose seqTxns later commits take, and opens the event
     // files of each segment once, for its newest transaction that the walk reads. A record whose log entry or event
     // cannot be read, or whose event is not its own, claims nothing: the consumers of the pending definition release it
     // only when the WAL apply applies or skips a definition event there. An unknown applied seqTxn or log records
     // nothing.
-    private void loadMatViewUnappliedWal(TableToken viewToken, Path path, int pathLen, WalEventReader walEventReader) {
-        final MatViewState state = matViewStateStore.getViewState(viewToken);
-        if (state == null) {
-            return;
-        }
+    private void loadMatViewUnappliedWal(
+            MatViewState state,
+            TableToken viewToken,
+            Path path,
+            int pathLen,
+            WalEventReader walEventReader,
+            boolean isRecordingPendingDefinition
+    ) {
         final MatViewDefinition bootDefinition = state.getViewDefinition();
         final int refreshLimitHoursOrMonths = bootDefinition.getRefreshLimitHoursOrMonths();
         final boolean isSeedingAcceptedBackfill = refreshLimitHoursOrMonths != 0 && !configuration.isMatViewRefreshLimitWallClockEnabled();
+        if (!isSeedingAcceptedBackfill && !isRecordingPendingDefinition) {
+            return;
+        }
         // built on the first backfill the walk seeds; null when the stored sampler params are unreadable
         TimestampSampler backfillSampler = null;
         // a cursor that missed its record, asserted past the catch below, which would swallow the assertion
@@ -5611,7 +5642,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                         continue;
                     }
-                    if (type == WalTxnType.MAT_VIEW_DEFINITION) {
+                    if (type == WalTxnType.MAT_VIEW_DEFINITION && isRecordingPendingDefinition) {
                         state.recordPendingDefinitionSeqTxn(seqTxn);
                         LOG.info().$("materialized view definition waits in its WAL, refreshes and view ALTERs wait for it [view=")
                                 .$(viewToken)
