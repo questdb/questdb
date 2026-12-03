@@ -62,12 +62,13 @@ import org.jetbrains.annotations.Nullable;
  * rows itself, so the base computes its rows once per execution for all of them.
  */
 public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory {
+    // Records the shared cursor that opened the cursor, until getCursor() takes the cursor over or that shared cursor
+    // closes it.
+    private final SharedCursorHandover handover = new SharedCursorHandover();
     private final boolean isShared;
     private final boolean isStrict;
     private RecordCursorFactory base;
     private DelegatingRecordCursor cursor;
-    // Set while a shared cursor opened the cursor and getCursor() has not handed it over yet.
-    private final SharedCursorHandover handover = new SharedCursorHandover();
     private ObjList<SharedRecordCursor> sharedCursors;
 
     /**
