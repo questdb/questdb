@@ -160,6 +160,10 @@ public class QwpSchemaSenderInferenceE2ETest extends AbstractQwpWebSocketTest {
     public void testMissingTableInferenceDoesNotBypassCreateAuthorization() throws Exception {
         DenyAllSecurityContext context = new DenyAllSecurityContext() {
             @Override
+            public void authorizeAutoCreateOwner() {
+            }
+
+            @Override
             public void authorizeHttp() {
             }
 

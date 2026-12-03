@@ -172,6 +172,54 @@ public class QwpSchemaStringGeoHashE2ETest extends AbstractQwpWebSocketTest {
         });
     }
 
+    @Test
+    public void testSparseGeoHashPreservesPrecisionAfterClientRowRejection() throws Exception {
+        runInContext(port -> {
+            execute("create table schema_geo_sparse_rollback "
+                    + "(value geohash(20b), marker string, ts timestamp) "
+                    + "timestamp(ts) partition by day wal");
+            try (QwpWebSocketSender sender = connectWs(port, 0, 0, TimeUnit.MILLISECONDS.toNanos(Integer.MAX_VALUE - 1L))) {
+                sender.table("schema_geo_sparse_rollback")
+                        .stringColumn("value", null)
+                        .stringColumn("marker", "A")
+                        .at(1_000_000L, ChronoUnit.MICROS);
+                sender.stringColumn("value", "u33d")
+                        .stringColumn("marker", "rejected-1");
+                LineSenderSchemaException err1 = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.stringColumn("ts", "2026-01-01T00:00:00.000EST")
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, err1.getReason());
+                sender.stringColumn("marker", "B")
+                        .at(2_000_000L, ChronoUnit.MICROS);
+                long fsn1 = sender.flushAndGetSequence();
+                Assert.assertTrue(fsn1 >= 0);
+                Assert.assertTrue(sender.awaitAckedFsn(fsn1, 10_000));
+
+                sender.table("schema_geo_sparse_rollback")
+                        .stringColumn("marker", "C")
+                        .at(3_000_000L, ChronoUnit.MICROS);
+                sender.geoHashColumn("value", "u33d")
+                        .stringColumn("marker", "rejected-2");
+                LineSenderSchemaException err2 = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.stringColumn("ts", "2026-01-01T00:00:00.000EST")
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, err2.getReason());
+                sender.stringColumn("marker", "D")
+                        .at(4_000_000L, ChronoUnit.MICROS);
+                long fsn2 = sender.flushAndGetSequence();
+                Assert.assertTrue(fsn2 > fsn1);
+                Assert.assertTrue(sender.awaitAckedFsn(fsn2, 10_000));
+            }
+            drainWalQueue();
+            assertQuery("select marker from schema_geo_sparse_rollback order by ts")
+                    .noLeakCheck().expectSize().returns("marker\nA\nB\nC\nD\n");
+            assertGeoRows("schema_geo_sparse_rollback", 20,
+                    new long[]{-1, -1, -1, -1}, new boolean[]{true, true, true, true});
+        });
+    }
+
     private void assertNativeMaxContext(int port, int bits, boolean bitmap) throws Exception {
         String tableName = "legacy_geo_native_" + bits + (bitmap ? "_bitmap" : "_plain");
         execute("create table " + tableName + " (value geohash(" + bits + "b), ts timestamp) timestamp(ts) partition by day wal");
