@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -44,12 +45,15 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -60,14 +64,17 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -207,6 +214,43 @@ public class ShowTableStorageTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCancelledDiskSizeNotSwallowedWhenTableDropped() throws Exception {
+        final FileStepHookFilesFacade ff = new FileStepHookFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createTable("x", true);
+            final AtomicBoolean isCancelled = new AtomicBoolean();
+            ff.onFindFirst(Files.SEPARATOR + engine.verifyTableName("x").getDirName(), () -> {
+                executeOnOtherThread("DROP TABLE x");
+                isCancelled.set(true);
+            });
+            try (
+                    SqlExecutionContextImpl executionContext = TestUtils.createSqlExecutionCtx(engine, 1);
+                    RecordCursorFactory factory = engine.select("SELECT diskSize FROM table_storage() WHERE tableName = 'x'", executionContext)
+            ) {
+                executionContext.with(new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER) {
+                    @Override
+                    public void statefulThrowExceptionIfTripped() {
+                        if (isCancelled.get()) {
+                            throw CairoException.queryCancelled();
+                        }
+                    }
+                });
+                try (RecordCursor cursor = factory.getCursor(executionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    try {
+                        cursor.getRecord().getLong(0);
+                        Assert.fail("cancelled diskSize read must not be swallowed");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                    }
+                }
+            }
+            Assert.assertTrue(ff.hasFired());
+            Assert.assertNull(engine.getTableTokenIfExists("x"));
+        });
+    }
+
+    @Test
     public void testCountExcludesSystemTables() throws Exception {
         assertMemoryLeak(() -> {
             createTable("x", false);
@@ -222,6 +266,42 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns("tableName\nx\n");
+        });
+    }
+
+    @Test
+    public void testCursorPausedAfterRowCountDoesNotHoldTxnOpen() throws Exception {
+        final OpenHandleAssertingFilesFacade ff = new OpenHandleAssertingFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createTable("x", false);
+            try (
+                    RecordCursorFactory factory = select("SELECT rowCount FROM table_storage() WHERE tableName = 'x'");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(3L, cursor.getRecord().getLong(0));
+                // While the cursor is still open after reading rowCount, no handle inside x~ may remain open.
+                executeOnOtherThread("RENAME TABLE x TO y");
+                executeOnOtherThread("DROP TABLE y");
+                Assert.assertFalse(cursor.hasNext());
+            }
+            Assert.assertNull(engine.getTableTokenIfExists("x"));
+            Assert.assertNull(engine.getTableTokenIfExists("y"));
+
+            createTable("x", false);
+            final long expectedDiskSize = getDirSize("x");
+            try (
+                    RecordCursorFactory factory = select("SELECT diskSize FROM table_storage() WHERE tableName = 'x'");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(expectedDiskSize, cursor.getRecord().getLong(0));
+                executeOnOtherThread("RENAME TABLE x TO y");
+                executeOnOtherThread("DROP TABLE y");
+                Assert.assertFalse(cursor.hasNext());
+            }
+            Assert.assertNull(engine.getTableTokenIfExists("x"));
+            Assert.assertNull(engine.getTableTokenIfExists("y"));
         });
     }
 
@@ -356,6 +436,57 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                             tableName\twalEnabled\tpartitionBy\tpartitionCount\trowCount
                             lv\ttrue\tHOUR\t0\t0
                             """);
+        });
+    }
+
+    @Test
+    public void testNonWalDdlBusyWhileReadingTxnAndDiskSize() throws Exception {
+        final FileStepHookFilesFacade ff = new FileStepHookFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createTable("x", false);
+            final String dirName = engine.verifyTableName("x").getDirName();
+            final long expectedDiskSize = getDirSize("x");
+            // Warm tableMetadataPool so openRO on _txn hits TableStorageRecord's TxReader, not pool initialization.
+            assertQuery("SELECT partitionBy FROM table_storage() WHERE tableName = 'x'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("partitionBy\nDAY\n");
+
+            final Runnable assertDdlBusy = () -> {
+                assertDdlFailsBusy("RENAME TABLE x TO y");
+                Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+                Assert.assertNull(engine.getTableTokenIfExists("y"));
+                assertDdlFailsBusy("DROP TABLE x");
+                Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+            };
+
+            final String[] steps = {
+                    "open _txn",
+                    "table listing",
+                    "partition mtime read",
+                    "partition dir size walk",
+                    "uncached table dir size walk"
+            };
+            final Runnable[] armers = {
+                    () -> ff.onOpenRO(Files.SEPARATOR + dirName + Files.SEPARATOR + TableUtils.TXN_FILE_NAME, assertDdlBusy),
+                    () -> ff.onFindFirst(Files.SEPARATOR + dirName, assertDdlBusy),
+                    () -> ff.onLastModified(Files.SEPARATOR + "2024-01-01", assertDdlBusy),
+                    () -> ff.onDirSize(Files.SEPARATOR + "2024-01-01", assertDdlBusy),
+                    () -> {
+                        setProperty(PropertyKey.CAIRO_TABLE_STORAGE_CACHE_TTL, 0);
+                        ff.onDirSize(Files.SEPARATOR + dirName, assertDdlBusy);
+                    }
+            };
+
+            for (int i = 0; i < steps.length; i++) {
+                armers[i].run();
+                assertQuery("SELECT diskSize FROM table_storage() WHERE tableName = 'x'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("diskSize\n" + expectedDiskSize + "\n");
+                Assert.assertTrue("hook did not fire for step: " + steps[i], ff.hasFired());
+            }
+            assertQuery("SELECT count() FROM x").noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
         });
     }
 
@@ -596,6 +727,146 @@ public class ShowTableStorageTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTableVanishedBeforeDiskSizeAndTxnFirstLoad() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String ddl : new String[]{"DROP TABLE x", "RENAME TABLE x TO y"}) {
+                // First load is diskSize (loaded == 0)
+                createTable("x", false);
+                try (
+                        RecordCursorFactory factory = select("SELECT * FROM table_storage() WHERE tableName = 'x'");
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    final Record record = cursor.getRecord();
+                    Assert.assertTrue(cursor.hasNext());
+                    executeOnOtherThread(ddl);
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
+                    Assert.assertNull(record.getStrA(2));
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(3));
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(4));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                if (engine.getTableTokenIfExists("y") != null) {
+                    execute("DROP TABLE y");
+                }
+
+                // First load is rowCount (loaded == 0 -> loadTxn fails before metadata)
+                createTable("x", false);
+                try (
+                        RecordCursorFactory factory = select("SELECT * FROM table_storage() WHERE tableName = 'x'");
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    final Record record = cursor.getRecord();
+                    Assert.assertTrue(cursor.hasNext());
+                    executeOnOtherThread(ddl);
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(4));
+                    Assert.assertNull(record.getStrA(2));
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(3));
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                if (engine.getTableTokenIfExists("y") != null) {
+                    execute("DROP TABLE y");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTableVanishedBetweenCountsAndDiskSizeKeepsCounts() throws Exception {
+        assertMemoryLeak(() -> {
+            for (boolean isWal : new boolean[]{false, true}) {
+                for (String ddl : new String[]{"DROP TABLE x", "RENAME TABLE x TO y"}) {
+                    createTable("x", isWal);
+                    try (
+                            RecordCursorFactory factory = select("SELECT * FROM table_storage() WHERE tableName = 'x'");
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                    ) {
+                        final Record record = cursor.getRecord();
+                        Assert.assertTrue(cursor.hasNext());
+                        TestUtils.assertEquals("x", record.getStrA(0));
+                        TestUtils.assertEquals("DAY", record.getStrA(2));
+                        Assert.assertEquals(3L, record.getLong(3));
+                        Assert.assertEquals(3L, record.getLong(4));
+
+                        executeOnOtherThread(ddl);
+
+                        Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
+                        // Re-reading every column keeps the values already loaded before the DDL.
+                        TestUtils.assertEquals("DAY", record.getStrA(2));
+                        Assert.assertEquals(3L, record.getLong(3));
+                        Assert.assertEquals(3L, record.getLong(4));
+                        Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                    Assert.assertNull(engine.getTableTokenIfExists("x"));
+                    if (engine.getTableTokenIfExists("y") != null) {
+                        execute("DROP TABLE y");
+                    }
+                    drainWalQueue();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTableVanishedBetweenMetadataAndDiskSizeKeepsPartitionBy() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String ddl : new String[]{"DROP TABLE x", "RENAME TABLE x TO y"}) {
+                createTable("x", false);
+                try (
+                        RecordCursorFactory factory = select("SELECT * FROM table_storage() WHERE tableName = 'x'");
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    final Record record = cursor.getRecord();
+                    Assert.assertTrue(cursor.hasNext());
+                    TestUtils.assertEquals("DAY", record.getStrA(2));
+
+                    executeOnOtherThread(ddl);
+
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
+                    TestUtils.assertEquals("DAY", record.getStrA(2));
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(3));
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(4));
+                    Assert.assertEquals(Numbers.LONG_NULL, record.getLong(5));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertNull(engine.getTableTokenIfExists("x"));
+                if (engine.getTableTokenIfExists("y") != null) {
+                    execute("DROP TABLE y");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTxnReadFailureOfLiveTableFailsDiskSizeQuery() throws Exception {
+        final TxnFaultFilesFacade ff = new TxnFaultFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createTable("x", false);
+            // Warm tableMetadataPool so failNextTxnOpen() trips TableStorageRecord's TxReader.
+            assertQuery("SELECT partitionBy FROM table_storage() WHERE tableName = 'x'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("partitionBy\nDAY\n");
+            try (
+                    RecordCursorFactory factory = select("SELECT diskSize FROM table_storage() WHERE tableName = 'x'");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                ff.of(sqlExecutionContext.getTableToken("x").getDirName());
+                ff.failNextTxnOpen();
+                try {
+                    cursor.getRecord().getLong(0);
+                    Assert.fail("the query hid a live table it could not read");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not open");
+                }
+            }
+            Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+        });
+    }
+
+    @Test
     public void testTxnReadFailureOfLiveTableFailsQuery() throws Exception {
         // _txn of the live non-WAL table exists but does not open: the failure says nothing about
         // a DROP or RENAME, so the query fails instead of hiding the table behind NULLs
@@ -622,6 +893,40 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("tableName\twalEnabled\tpartitionBy\tpartitionCount\trowCount\tdiskSize\n" +
                             "v\ttrue\tN/A\t0\t0\t" + getDirSize("v") + "\n");
+        });
+    }
+
+    @Test
+    public void testWalDdlAllowedWhileReadingDiskSize() throws Exception {
+        final FileStepHookFilesFacade ff = new FileStepHookFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            createTable("w", true);
+            final TableToken token = engine.verifyTableName("w");
+            final AtomicBoolean isPurgeLocked = new AtomicBoolean(true);
+            ff.onFindFirst(Files.SEPARATOR + token.getDirName(), () -> {
+                executeOnOtherThread("RENAME TABLE w TO w2");
+                // While table_storage() holds the metadata lease, background purge cannot lock the directory.
+                final boolean isLocked = engine.lockReadersAndMetadata(token);
+                isPurgeLocked.set(isLocked);
+                if (isLocked) {
+                    engine.unlockReadersAndMetadata(token);
+                }
+            });
+            try (
+                    RecordCursorFactory factory = select("SELECT diskSize FROM table_storage() WHERE tableName = 'w'");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertTrue(cursor.getRecord().getLong(0) > 0);
+                Assert.assertFalse(cursor.hasNext());
+            }
+            Assert.assertTrue(ff.hasFired());
+            Assert.assertFalse("lockReadersAndMetadata must see table_storage()'s metadata lease", isPurgeLocked.get());
+            Assert.assertNull(engine.getTableTokenIfExists("w"));
+            Assert.assertNotNull(engine.getTableTokenIfExists("w2"));
+            // Once diskSize finishes, background purge can lock the table normally.
+            Assert.assertTrue(engine.lockReadersAndMetadata(token));
+            engine.unlockReadersAndMetadata(token);
         });
     }
 
@@ -655,6 +960,37 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                     .returns("tableName\twalEnabled\tpartitionBy\tpartitionCount\trowCount\tdiskSize\n" +
                             "w\ttrue\tDAY\t3\t3\t" + getDirSize("w") + "\n");
         });
+    }
+
+    private static void assertDdlFailsBusy(String sql) {
+        final AtomicReference<Throwable> error = new AtomicReference<>();
+        final Thread thread = new Thread(() -> {
+            try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+                engine.execute(sql, executionContext);
+            } catch (Throwable th) {
+                error.set(th);
+            } finally {
+                Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
+                Path.clearThreadLocals();
+            }
+        });
+        thread.start();
+        try {
+            thread.join(TimeUnit.MINUTES.toMillis(1));
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
+        }
+        Assert.assertFalse("the statement did not complete", thread.isAlive());
+        final Throwable th = error.get();
+        Assert.assertNotNull("expected busy error for: " + sql, th);
+        if (!(th instanceof CairoException e)) {
+            throw new AssertionError("expected CairoException for: " + sql, th);
+        }
+        final CharSequence msg = e.getFlyweightMessage();
+        Assert.assertTrue(
+                "expected busy/lock error for '" + sql + "', got: " + msg,
+                Chars.contains(msg, "busy") || Chars.contains(msg, "could not lock")
+        );
     }
 
     private static void assertListedRows(RecordCursorFactory factory, SqlExecutionContext executionContext, String expected) throws SqlException {
@@ -700,28 +1036,57 @@ public class ShowTableStorageTest extends AbstractCairoTest {
     }
 
     // Runs a query whose filter reads the partitioning of the non-WAL table x and whose projection then reads its
-    // row count, while a DROP or RENAME of x starts when the query opens _txn of x, after the filter passed the
-    // row. The DDL deletes or moves the table directory and parks before the engine retires the name x.
+    // row count, while a DROP or RENAME of x starts between loadMetadata() and loadTxn(), after the filter passed
+    // the row. The DDL deletes or moves the table directory and parks before the engine retires the name x.
     private static void assertFilteredRowOfVanishingTable(String ddl) throws Exception {
         final DdlParkingFilesFacade ff = new DdlParkingFilesFacade();
         assertMemoryLeak(ff, () -> {
-            createTable("x", false);
-            ff.of(sqlExecutionContext.getTableToken("x").getDirName(), ddl);
-            ff.startDdlOnTxnOpen();
-            try {
-                assertRowsReadTwice(
-                        "SELECT rowCount, partitionBy FROM table_storage() WHERE partitionBy = 'DAY'",
-                        """
-                                rowCount\tpartitionBy
-                                null\tDAY
-                                null\tDAY
-                                """
-                );
-            } finally {
-                ff.releaseDdl();
+            final AtomicInteger metadataCalls = new AtomicInteger();
+            final DefaultTestCairoConfiguration config = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            try (
+                    CairoEngine localEngine = new CairoEngine(config) {
+                        @Override
+                        public TableMetadata getTableMetadata(TableToken tableToken) {
+                            if (Chars.equals("x", tableToken.getTableName()) && metadataCalls.incrementAndGet() == 2) {
+                                ff.startDdlAndAwaitPark();
+                            }
+                            return super.getTableMetadata(tableToken);
+                        }
+                    };
+                    SqlExecutionContext executionContext = new SqlExecutionContextImpl(localEngine, 1).with(AllowAllSecurityContext.INSTANCE)
+            ) {
+                localEngine.execute("CREATE TABLE x (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", executionContext);
+                localEngine.execute("""
+                        INSERT INTO x VALUES
+                            ('2024-01-01T00:00:00.000000Z', 1),
+                            ('2024-01-02T00:00:00.000000Z', 2),
+                            ('2024-01-03T00:00:00.000000Z', 3)
+                        """, executionContext);
+                localEngine.releaseAllWriters();
+                metadataCalls.set(0);
+                ff.of(localEngine, localEngine.verifyTableName("x").getDirName(), ddl);
+                try {
+                    assertRowsReadTwice(
+                            localEngine,
+                            executionContext,
+                            "SELECT rowCount, partitionBy FROM table_storage() WHERE partitionBy = 'DAY'",
+                            """
+                                    rowCount\tpartitionBy
+                                    null\tDAY
+                                    null\tDAY
+                                    """
+                    );
+                } finally {
+                    ff.releaseDdl();
+                }
+                ff.assertDdlCompleted();
+                Assert.assertNull(localEngine.getTableTokenIfExists("x"));
             }
-            ff.assertDdlCompleted();
-            Assert.assertNull(engine.getTableTokenIfExists("x"));
         });
     }
 
@@ -791,13 +1156,13 @@ public class ShowTableStorageTest extends AbstractCairoTest {
     // Reads the row of the non-WAL table x while a DROP or RENAME of x is in flight: the DDL runs on
     // another thread, deletes or moves the table directory, and parks before the engine retires the
     // name x, so the token of x stays current while its files are gone. With isMetadataRead, the
-    // query reads the metadata of x before the DDL starts, and the DDL runs when the query opens
+    // query reads the metadata of x before the DDL starts, and the DDL runs before the query reads
     // _txn; otherwise the query lists and reads x while the DDL is parked.
     private static void assertRowOfVanishingTable(String ddl, boolean isMetadataRead) throws Exception {
         final DdlParkingFilesFacade ff = new DdlParkingFilesFacade();
         assertMemoryLeak(ff, () -> {
             createTable("x", false);
-            ff.of(sqlExecutionContext.getTableToken("x").getDirName(), ddl);
+            ff.of(engine, sqlExecutionContext.getTableToken("x").getDirName(), ddl);
             try {
                 if (!isMetadataRead) {
                     ff.startDdlAndAwaitPark();
@@ -810,7 +1175,7 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                     Assert.assertTrue(cursor.hasNext());
                     if (isMetadataRead) {
                         TestUtils.assertEquals("DAY", record.getStrA(2));
-                        ff.startDdlOnTxnOpen();
+                        ff.startDdlAndAwaitPark();
                     }
                     Assert.assertEquals(Numbers.LONG_NULL, record.getLong(4));
                     TestUtils.assertEquals("x", record.getStrA(0));
@@ -835,10 +1200,14 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
     // Runs the query and prints each row twice: every read of a column within a row must return the same value.
     private static void assertRowsReadTwice(String sql, String expected) throws SqlException {
+        assertRowsReadTwice(engine, sqlExecutionContext, sql, expected);
+    }
+
+    private static void assertRowsReadTwice(CairoEngine targetEngine, SqlExecutionContext context, String sql, String expected) throws SqlException {
         final StringSink rows = new StringSink();
         try (
-                RecordCursorFactory factory = select(sql);
-                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                RecordCursorFactory factory = targetEngine.select(sql, context);
+                RecordCursor cursor = factory.getCursor(context)
         ) {
             final RecordMetadata metadata = factory.getMetadata();
             CursorPrinter.println(metadata, rows);
@@ -970,18 +1339,8 @@ public class ShowTableStorageTest extends AbstractCairoTest {
         private volatile Thread ddlThread;
         private volatile String dirName;
         private volatile Throwable error;
-        private volatile boolean isDdlOnTxnOpen;
         private volatile boolean isParked;
-        private volatile String txnFileSuffix;
-
-        @Override
-        public long length(LPSZ name) {
-            if (isDdlOnTxnOpen && Utf8s.endsWithAscii(name, txnFileSuffix)) {
-                isDdlOnTxnOpen = false;
-                startDdlAndAwaitPark();
-            }
-            return super.length(name);
-        }
+        private volatile CairoEngine targetEngine;
 
         @Override
         public int rename(LPSZ from, LPSZ to) {
@@ -1013,10 +1372,10 @@ public class ShowTableStorageTest extends AbstractCairoTest {
             Assert.assertFalse("DDL did not complete", ddlThread.isAlive());
         }
 
-        private void of(String dirName, String ddlSql) {
+        private void of(CairoEngine targetEngine, String dirName, String ddlSql) {
+            this.targetEngine = targetEngine;
             this.ddlSql = ddlSql;
             this.dirName = dirName;
-            this.txnFileSuffix = Files.SEPARATOR + dirName + Files.SEPARATOR + TableUtils.TXN_FILE_NAME;
         }
 
         private void parkDdl(LPSZ path) {
@@ -1037,8 +1396,8 @@ public class ShowTableStorageTest extends AbstractCairoTest {
 
         private void startDdlAndAwaitPark() {
             final Thread ddlThread = new Thread(() -> {
-                try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
-                    engine.execute(ddlSql, executionContext);
+                try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(targetEngine)) {
+                    targetEngine.execute(ddlSql, executionContext);
                 } catch (Throwable th) {
                     error = th;
                 } finally {
@@ -1055,10 +1414,6 @@ public class ShowTableStorageTest extends AbstractCairoTest {
                 throw new AssertionError("DDL did not park", error);
             }
         }
-
-        private void startDdlOnTxnOpen() {
-            isDdlOnTxnOpen = true;
-        }
     }
 
     private static class DirListingRecordingFilesFacade extends TestFilesFacadeImpl {
@@ -1074,6 +1429,163 @@ public class ShowTableStorageTest extends AbstractCairoTest {
         public long getDirSize(Path path) {
             listedDirs.add(path.toString());
             return super.getDirSize(path);
+        }
+    }
+
+    // Runs a one-shot hook when the table_storage() query reaches a specific file-system step.
+    private static class FileStepHookFilesFacade extends TestFilesFacadeImpl {
+        private volatile String dirSizeSuffix;
+        private volatile String findFirstSuffix;
+        private volatile boolean hasFired;
+        private volatile Runnable hook;
+        private volatile String lastModifiedSuffix;
+        private volatile String openROSuffix;
+
+        @Override
+        public long findFirst(LPSZ path) {
+            final long handle = super.findFirst(path);
+            final String suffix = findFirstSuffix;
+            if (handle > 0 && suffix != null && Utf8s.endsWithAscii(path, suffix)) {
+                findFirstSuffix = null;
+                fire();
+            }
+            return handle;
+        }
+
+        @Override
+        public long getDirSize(Path path) {
+            final String suffix = dirSizeSuffix;
+            if (suffix != null && Utf8s.endsWithAscii(path, suffix)) {
+                dirSizeSuffix = null;
+                fire();
+            }
+            return super.getDirSize(path);
+        }
+
+        @Override
+        public long getLastModified(LPSZ path) {
+            final String suffix = lastModifiedSuffix;
+            if (suffix != null && Utf8s.endsWithAscii(path, suffix)) {
+                lastModifiedSuffix = null;
+                fire();
+            }
+            return super.getLastModified(path);
+        }
+
+        @Override
+        public long openRO(LPSZ name) {
+            final long fd = super.openRO(name);
+            final String suffix = openROSuffix;
+            if (fd > -1 && suffix != null && Utf8s.endsWithAscii(name, suffix)) {
+                openROSuffix = null;
+                fire();
+            }
+            return fd;
+        }
+
+        private void fire() {
+            hasFired = true;
+            hook.run();
+        }
+
+        private boolean hasFired() {
+            return hasFired;
+        }
+
+        private void onDirSize(String suffix, Runnable hook) {
+            hasFired = false;
+            this.hook = hook;
+            this.dirSizeSuffix = suffix;
+        }
+
+        private void onFindFirst(String suffix, Runnable hook) {
+            hasFired = false;
+            this.hook = hook;
+            this.findFirstSuffix = suffix;
+        }
+
+        private void onLastModified(String suffix, Runnable hook) {
+            hasFired = false;
+            this.hook = hook;
+            this.lastModifiedSuffix = suffix;
+        }
+
+        private void onOpenRO(String suffix, Runnable hook) {
+            hasFired = false;
+            this.hook = hook;
+            this.openROSuffix = suffix;
+        }
+    }
+
+    // Tracks open read-only file descriptors and directory-listing handles, and fails rename() or
+    // unlinkOrRemove() when any handle inside the target directory is still open (NTFS invariant).
+    private static class OpenHandleAssertingFilesFacade extends TestFilesFacadeImpl {
+        private final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Long, String> openFinds = new ConcurrentHashMap<>();
+
+        @Override
+        public boolean close(long fd) {
+            openFds.remove(fd);
+            return super.close(fd);
+        }
+
+        @Override
+        public long findClose(long findPtr) {
+            openFinds.remove(findPtr);
+            return super.findClose(findPtr);
+        }
+
+        @Override
+        public long findFirst(LPSZ path) {
+            final long handle = super.findFirst(path);
+            if (handle > 0) {
+                openFinds.put(handle, Utf8s.stringFromUtf8Bytes(path));
+            }
+            return handle;
+        }
+
+        @Override
+        public long openRO(LPSZ name) {
+            final long fd = super.openRO(name);
+            if (fd > -1) {
+                openFds.put(fd, Utf8s.stringFromUtf8Bytes(name));
+            }
+            return fd;
+        }
+
+        @Override
+        public long openRONoCache(LPSZ path) {
+            final long fd = super.openRONoCache(path);
+            if (fd > -1) {
+                openFds.put(fd, Utf8s.stringFromUtf8Bytes(path));
+            }
+            return fd;
+        }
+
+        @Override
+        public int rename(LPSZ from, LPSZ to) {
+            assertNoOpenHandlesUnder(Utf8s.stringFromUtf8Bytes(from));
+            return super.rename(from, to);
+        }
+
+        @Override
+        public boolean unlinkOrRemove(Path path, Log log) {
+            assertNoOpenHandlesUnder(path.toString());
+            return super.unlinkOrRemove(path, log);
+        }
+
+        private void assertNoOpenHandlesUnder(String dir) {
+            final String prefix = dir + Files.SEPARATOR;
+            for (String p : openFds.values()) {
+                if (p.equals(dir) || p.startsWith(prefix)) {
+                    throw new AssertionError("open file handle under " + dir + ": " + p);
+                }
+            }
+            for (String p : openFinds.values()) {
+                if (p.equals(dir) || p.startsWith(prefix)) {
+                    throw new AssertionError("open directory find handle under " + dir + ": " + p);
+                }
+            }
         }
     }
 
