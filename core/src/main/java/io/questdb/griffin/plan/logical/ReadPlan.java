@@ -99,9 +99,9 @@ public abstract sealed class ReadPlan extends LogicalPlan permits DomainReadPlan
         /**
          * From a factory the generator builds for the target's plan again. A source read takes it when the source's
          * plan yields the same rows on every evaluation and holds nothing the generator builds once, or no copy of its
-         * rows can hold its columns, see {@link SourceReadPlan.Shape#isRebuilt()}; a domain read when the producer serves no shared cursors, such as a
-         * posting-index distinct: the producer's plan then reads no shared factory and holds no decorrelation domain,
-         * so building it again is free of side effects.
+         * rows can hold its columns, see {@link SourceReadPlan.Shape#isRebuilt()}; a domain read when the producer
+         * serves no shared cursors, such as a posting-index distinct: the producer's plan then reads no shared factory
+         * and holds no decorrelation domain, so building it again is free of side effects.
          */
         REGENERATED,
         /**

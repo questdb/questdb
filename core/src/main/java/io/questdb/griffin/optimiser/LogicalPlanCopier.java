@@ -511,8 +511,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
 
     /**
      * Copies the subtree, giving the columns it defines fresh ids. Reads the rows of each input of the join
-     * {@code plan} that {@code readInputs} holds, when it is not null, through a source read of the input, which pairs a
-     * column of its own with each output column of the input, instead of copying the input's plan, see
+     * {@code plan} that {@code readInputs} holds, when it is not null, through a source read of the input, which pairs
+     * a column of its own with each output column of the input, instead of copying the input's plan, see
      * {@link SourceReadPlan}; the copy of the join then designates the timestamp its steps deliver, as a source read
      * designates none.
      */

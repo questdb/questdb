@@ -502,9 +502,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * Reads the rows of the read's source through the columns the read pairs: through a shared cursor of the factory
      * the frame holds for the source, which the generator built before the read, or from a factory it builds for the
      * source's plan again, see {@link ReadPlan.Algorithm}. A read of a source the generator freed as part of a factory
-     * whose rows it proves empty reads no rows, see {@link GenerationFrame#isFreed(int)}. That build reads the head of the source's set
-     * operations through a shared cursor of the factory the frame holds for the head where operator planning records
-     * one, see {@link SourceReadPlan#getSharedHead()}.
+     * whose rows it proves empty reads no rows, see {@link GenerationFrame#isFreed(int)}. That build reads the head of
+     * the source's set operations through a shared cursor of the factory the frame holds for the head where operator
+     * planning records one, see {@link SourceReadPlan#getSharedHead()}.
      */
     private RecordCursorFactory generateSourceRead(GenerationFrame frame, SourceReadPlan read, SqlExecutionContext executionContext) throws SqlException {
         final LogicalPlan source = read.getSource().getInput();

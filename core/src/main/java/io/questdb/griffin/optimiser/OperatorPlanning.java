@@ -1477,12 +1477,12 @@ final class OperatorPlanning implements Mutable {
      * Decides how the generator reads the rows of the source of the read, the master input that defines the outer
      * columns of a decorrelation domain, which the generator builds before the read in the same frame, see
      * {@link #isGenerated}: through a shared cursor of the factory it builds for the source when that factory serves
-     * them; else as the shape of the source the walk recorded for the read decides, see {@link SourceReadPlan#getShape()}:
-     * from a factory it builds for the source's plan again, which reads the head of the source's set operations through
-     * a shared cursor where the head serves them, see {@link SourceReadPlan#getSharedHead()}, or through a shared
-     * cursor of a copy of the source's rows, which the join then reads too, see {@link RowCopy#SHARED}. Counts each
-     * shared cursor of a GROUP BY it plans, see {@link AggregatePlan#getSharedConsumerCount()}. Rejects a source the
-     * generator may neither build again nor copy.
+     * them; else as the shape of the source the walk recorded for the read decides, see
+     * {@link SourceReadPlan#getShape()}: from a factory it builds for the source's plan again, which reads the head of
+     * the source's set operations through a shared cursor where the head serves them, see
+     * {@link SourceReadPlan#getSharedHead()}, or through a shared cursor of a copy of the source's rows, which the join
+     * then reads too, see {@link RowCopy#SHARED}. Counts each shared cursor of a GROUP BY it plans, see
+     * {@link AggregatePlan#getSharedConsumerCount()}. Rejects a source the generator may neither build again nor copy.
      */
     private void planSourceRead(SourceReadPlan read) throws SqlException {
         final JoinInput source = read.getSource();
@@ -2248,8 +2248,9 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Records the shape of the read's source, judged by the columns the read reads, see {@link SourceReadPlan#getShape()},
-     * and counts the read on the aggregate it will read through a shared cursor, see {@link #sourceReadTarget}.
+     * Records the shape of the read's source, judged by the columns the read reads, see
+     * {@link SourceReadPlan#getShape()}, and counts the read on the aggregate it will read through a shared cursor, see
+     * {@link #sourceReadTarget}.
      */
     private void countSourceRead(SourceReadPlan read) {
         sourceColumnReads.ofSourceRead(read, sourceReadColumnIds);

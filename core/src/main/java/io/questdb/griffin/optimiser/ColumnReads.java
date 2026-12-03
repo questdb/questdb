@@ -276,14 +276,6 @@ final class ColumnReads implements Mutable {
     }
 
     /**
-     * Starts a walk from the root, whose consumer reads all of its output columns, into the given read set.
-     */
-    /**
-     * Collects into {@code readColumnIds} the columns the source read reads from its source and, under the source, the
-     * input columns each plan reads to compute the columns it holds that are read: whether the source yields the same
-     * rows for the read when the generator builds it again depends on those alone, see {@link SourceReadPlan.Shape#REREADABLE}.
-     */
-    /**
      * Collects into {@code readColumnIds} every column the plan reads: its output columns and, under them, the input
      * columns each plan reads to compute the columns it holds that are read.
      */
@@ -293,6 +285,12 @@ final class ColumnReads implements Mutable {
         this.readColumnIds = null;
     }
 
+    /**
+     * Collects into {@code readColumnIds} the columns the source read reads from its source and, under the source, the
+     * input columns each plan reads to compute the columns it holds that are read: whether the source yields the same
+     * rows for the read when the generator builds it again depends on those alone, see
+     * {@link SourceReadPlan.Shape#REREADABLE}.
+     */
     void ofSourceRead(SourceReadPlan read, IntHashSet readColumnIds) {
         clear();
         this.readColumnIds = readColumnIds;
@@ -302,6 +300,9 @@ final class ColumnReads implements Mutable {
         this.readColumnIds = null;
     }
 
+    /**
+     * Starts a walk from the root, whose consumer reads all of its output columns, into the given read set.
+     */
     void of(LogicalPlan root, IntHashSet readColumnIds) {
         clear();
         this.readColumnIds = readColumnIds;

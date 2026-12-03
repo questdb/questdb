@@ -41,14 +41,14 @@ import io.questdb.std.IntIntHashMap;
 /**
  * Replaces each source read of a decorrelated plan, see {@link SourceReadPlan}, whose source serves it no shared
  * cursor, see {@link LogicalPlans#sharedReadTarget}, and which the generator would build again for it, see
- * {@link SourceReadPlan.Shape#REREADABLE}, with a projection of the read's columns from a copy of the source, which the later
- * passes plan like any other plan: a filter the domain's GROUP BY runs, an index that yields the distinct keys. It runs
- * after filter placement, so the copy holds the filters placement moved into the source, and places the filter
+ * {@link SourceReadPlan.Shape#REREADABLE}, with a projection of the read's columns from a copy of the source, which the
+ * later passes plan like any other plan: a filter the domain's GROUP BY runs, an index that yields the distinct keys.
+ * It runs after filter placement, so the copy holds the filters placement moved into the source, and places the filter
  * placement left over a read into the copy, see {@link FilterPushdown#pushIntoInlinedRead}. It decides every read
  * before it replaces any: a read whose source holds a source read stays, since a copy of a source copies the copies in
  * it, which would double the plan at each nested LATERAL join, unless no copy of the source's rows can hold a column
- * the query reads, see {@link SourceReadPlan.Shape#UNREADABLE}: the generator could neither build the source again
- * for the read nor share a copy of its rows, so the read takes a copy of the source's plan.
+ * the query reads, see {@link SourceReadPlan.Shape#UNREADABLE}: the generator could neither build the source again for
+ * the read nor share a copy of its rows, so the read takes a copy of the source's plan.
  */
 final class SourceReadInlining implements OptimiserPass {
     private final OptimiserContext context;

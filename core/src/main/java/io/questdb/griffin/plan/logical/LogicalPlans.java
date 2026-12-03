@@ -1025,10 +1025,6 @@ public final class LogicalPlans {
     }
 
     /**
-     * The leading branch of the set operations under the column projections of the plan, or the plan itself; the
-     * generator builds the head of a set operation from it.
-     */
-    /**
      * The set operation whose left input is the head of the plan's set operations, see {@link #leadingBranch}; null
      * when the plan is no set operation under column projections.
      */
@@ -1041,6 +1037,10 @@ public final class LogicalPlans {
         return leading;
     }
 
+    /**
+     * The leading branch of the set operations under the column projections of the plan, or the plan itself; the
+     * generator builds the head of a set operation from it.
+     */
     public static LogicalPlan leadingBranch(LogicalPlan plan) {
         while (unwrapColumnProjections(plan) instanceof SetOperationPlan operation) {
             plan = operation.getLeft();
@@ -1308,11 +1308,6 @@ public final class LogicalPlans {
     }
 
     /**
-     * The GROUP BY that serves a source read of the plan a shared cursor, see {@link SourceReadPlan}: the plan's own
-     * under column projections, or the head of its set operations, see {@link #leadingBranch}, unless it groups by
-     * grouping sets; null for any other plan.
-     */
-    /**
      * The GROUP BY whose factory hands out the shared cursors of the factory the generator builds for the plan: the
      * plan's own under column projections, when none of them, the GROUP BY included, is read through a copy of its
      * rows, see {@link LogicalPlan#getOutputCopy()}; null for any other plan.
@@ -1330,6 +1325,11 @@ public final class LogicalPlans {
         return null;
     }
 
+    /**
+     * The GROUP BY that serves a source read of the plan a shared cursor, see {@link SourceReadPlan}: the plan's own
+     * under column projections, or the head of its set operations, see {@link #leadingBranch}, unless it groups by
+     * grouping sets; null for any other plan.
+     */
     public static @Nullable AggregatePlan sharedReadTarget(LogicalPlan plan) {
         return unwrapColumnProjections(leadingBranch(plan)) instanceof AggregatePlan aggregate && !aggregate.hasGroupingSets()
                 ? aggregate : null;
