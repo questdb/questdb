@@ -268,12 +268,15 @@ public class LiveViewBindVariableRejectTest extends AbstractLiveViewTest {
             assertSelectRejected(where + "x IN (SELECT x FROM other WHERE x > $1)", "$1", one);
             assertSelectRejected(where + "sym IN (SELECT $1 FROM other)", "$1", service -> service.setStr(0, "A"));
             assertSelectRejected(where + "sym IN (SELECT sym FROM other LIMIT $1)", "$1", service -> service.setLong(0, 1));
-            assertSelectRejected(
-                    "SELECT b.ts, b.sym, sum(b.x) OVER (PARTITION BY b.sym ORDER BY b.ts ROWS 10 PRECEDING) s "
-                            + "FROM base b JOIN other o ON b.sym = o.sym AND o.x = $1",
-                    "$1",
-                    one
-            );
+            // the parser refuses the join before the compiler reads the variable in its ON clause
+            final String join = PREFIX + "SELECT b.ts, b.sym, sum(b.x) OVER (PARTITION BY b.sym ORDER BY b.ts ROWS 10 PRECEDING) s "
+                    + "FROM base b JOIN other o ON b.sym = o.sym AND o.x = $1";
+            bind(one);
+            try {
+                assertCreateRejected("lv", join, positionOf(join, "JOIN"), "live view requires a single base table in FROM clause");
+            } finally {
+                bindVariableService.clear();
+            }
             assertSelectRejected("SELECT ts, sym, " + W + " s FROM base UNION ALL SELECT ts, sym, $1 FROM base", "$1", one);
             assertSelectRejected("SELECT ts, sym, " + W + " s FROM base EXCEPT SELECT ts, sym, $1 FROM base", "$1", one);
             assertSelectRejected("SELECT ts, sym, " + W + " s FROM base INTERSECT SELECT ts, sym, $1 FROM base", "$1", one);

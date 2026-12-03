@@ -250,7 +250,7 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
             assertRejectedAtStatementToken(
                     "SELECT ts, sym, p99, max(p99) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) m "
                             + "FROM (SELECT ts, sym, percentile_cont(v, 0.99) p99 FROM base SAMPLE BY 1m)",
-                    "SELECT",
+                    "(SELECT ts, sym, percentile_cont",
                     "live view requires a single base table in FROM clause"
             );
         });

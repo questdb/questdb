@@ -3369,7 +3369,14 @@ public class SqlParser {
             lexer.unparseLast();
         }
         // The query starts at its first token, as it does where CREATE compiles the stored text on its own.
-        final QueryModel queryModel = parseDml(lexer, lexer.lastTokenPosition(), sqlParserCallback);
+        final QueryModel queryModel;
+        try {
+            // the ')' that closes the parentheses ends a SELECT without FROM
+            createViewMode = hasParens;
+            queryModel = parseDml(lexer, lexer.lastTokenPosition(), sqlParserCallback);
+        } finally {
+            createViewMode = false;
+        }
         if (hasParens) {
             expectTok(lexer, ")");
         }
@@ -3414,16 +3421,24 @@ public class SqlParser {
         builder.setSelectModel(queryModel);
 
         // extract base table name from query model
-        QueryModel from = queryModel.getNestedModel() != null ? queryModel.getNestedModel() : queryModel;
-        if (from.getTableName() == null) {
-            throw SqlException.$(selectStart, "live view requires a single base table in FROM clause");
+        final QueryModel from = queryModel.getNestedModel();
+        if (from == null) {
+            throw SqlException.$(queryModel.getModelPosition(), "live view requires a single base table in FROM clause");
+        }
+        if (from.getJoinModels().size() > 1) {
+            // a comma join has no keyword: the second source is what the view cannot read
+            final QueryModel join = from.getJoinModels().getQuick(1);
+            throw SqlException.$(join.isCommaJoin() ? join.getSourcePosition() : join.getJoinKeywordPosition(),
+                    "live view requires a single base table in FROM clause");
+        }
+        if (from.getTableNameExpr() == null || from.getTableNameExpr().type != ExpressionNode.LITERAL) {
+            throw SqlException.$(from.getSourcePosition(), "live view requires a single base table in FROM clause");
         }
         builder.setBaseTableName(Chars.toString(from.getTableName()));
         // Position of the base table name in the source SQL; engine-side
         // validation rules that reject based on the base table (DEDUP keys,
         // missing designated timestamp, live-on-live) point at this offset.
-        final ExpressionNode baseNameExpr = from.getTableNameExpr();
-        builder.setBaseTableNamePosition(baseNameExpr != null ? baseNameExpr.position : selectStart);
+        builder.setBaseTableNamePosition(from.getTableNameExpr().position);
 
         // Validate ANCHOR usage on each named window. Inline anchor expressions
         // attached to anonymous OVER (...) clauses inside SELECT columns are also
@@ -5329,6 +5344,7 @@ public class SqlParser {
             if (tok == null || Chars.equals(tok, ';') || Chars.equals(tok, ')')) { // token can also be ';' on query boundary
                 QueryModel nestedModel = queryModelPool.next();
                 nestedModel.setModelPosition(modelPosition);
+                nestedModel.setSourcePosition(modelPosition);
                 ExpressionNode tableNameExpr = expressionNodePool.next().of(ExpressionNode.FUNCTION, "long_sequence", 0, lexer.lastTokenPosition());
                 tableNameExpr.paramCount = 1;
                 tableNameExpr.rhs = ONE;
@@ -5604,6 +5620,7 @@ public class SqlParser {
 
     private QueryModel parseFromClause(GenericLexer lexer, QueryModel model, QueryModel masterModel, SqlParserCallback sqlParserCallback) throws SqlException {
         CharSequence tok = expectTableNameOrSubQuery(lexer);
+        model.setSourcePosition(lexer.lastTokenPosition());
 
         // copy decls down
         model.copyDeclsFrom(masterModel, false);
@@ -5801,6 +5818,7 @@ public class SqlParser {
                 pivotMode = true;
                 QueryModel pivotModel = queryModelPool.next();
                 pivotModel.setModelPosition(lexer.lastTokenPosition());
+                pivotModel.setSourcePosition(lexer.lastTokenPosition());
                 pivotModel.setNestedModel(model);
                 tok = parsePivot(lexer, pivotModel, sqlParserCallback);
                 model = pivotModel;
@@ -6667,6 +6685,7 @@ public class SqlParser {
         }
 
         tok = expectTableNameOrSubQuery(lexer);
+        final int sourcePosition = lexer.lastTokenPosition();
 
         // UNNEST in comma position: FROM t, UNNEST(...)
         if (isUnnestKeyword(tok) && joinType == QueryModel.JOIN_CROSS) {
@@ -6692,6 +6711,7 @@ public class SqlParser {
         joinModel.copyDeclsFrom(decls, false);
         joinModel.setJoinType(joinType);
         joinModel.setJoinKeywordPosition(errorPos);
+        joinModel.setSourcePosition(sourcePosition);
         joinModel.setIsCommaJoin(isCommaJoin);
 
         if (Chars.equals(tok, '(')) {
@@ -6942,6 +6962,7 @@ public class SqlParser {
             // This model represents the virtual table with offset/timestamp columns
             QueryModel syntheticOffsetModel = queryModelPool.next();
             syntheticOffsetModel.setJoinType(QueryModel.JOIN_CROSS);
+            syntheticOffsetModel.setJoinKeywordPosition(errorPos);
             syntheticOffsetModel.setAlias(aliasNode);
 
             // Move HorizonJoinContext to the synthetic model
@@ -8319,6 +8340,7 @@ public class SqlParser {
     private QueryModel pivotParent(QueryModel pivot) {
         final QueryModel parent = queryModelPool.next();
         parent.setModelPosition(pivot.getModelPosition());
+        parent.setSourcePosition(pivot.getSourcePosition());
         parent.setNestedModel(pivot);
         return parent;
     }

@@ -130,8 +130,8 @@ public class LiveViewPlanShapeTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             createBase();
             assertRejected("SELECT b.ts, b.sym, avg(b.px) OVER (PARTITION BY b.sym ORDER BY b.ts ROWS 2 PRECEDING) a "
-                            + "FROM base b JOIN base c ON (sym)", "SELECT",
-                    "live view select must be a simple scan of a single WAL base table; joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet");
+                            + "FROM base b JOIN base c ON (sym)", "JOIN",
+                    "live view requires a single base table in FROM clause");
             assertRejected("SELECT ts, sym, " + W + " a FROM base LATEST ON ts PARTITION BY sym", "SELECT",
                     "live view select must be a simple scan of a single WAL base table; joins, subqueries, GROUP BY, ORDER BY and LIMIT are not supported yet");
         });
