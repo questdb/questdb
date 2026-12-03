@@ -1538,6 +1538,95 @@ public class WalTableFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOomInColumnTaskSuspendsTableWithItsError() throws Exception {
+        // The column task that appends in-order WAL rows to the last partition writes the column file through the
+        // facade under mixed IO, so the facade fails the task rather than the writer thread
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, "true");
+        final AtomicBoolean isColumnWriteFailing = new AtomicBoolean();
+        final LongHashSet partitionColumnFds = new LongHashSet();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                synchronized (partitionColumnFds) {
+                    partitionColumnFds.remove(fd);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long copyData(long srcFd, long destFd, long offsetSrc, long destOffset, long length) {
+                checkColumnWrite(destFd);
+                return super.copyData(srcFd, destFd, offsetSrc, destOffset, length);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1 && Utf8s.endsWithAscii(name, Files.SEPARATOR + "v.d") && Utf8s.containsAscii(name, Files.SEPARATOR + "2024-01-01")) {
+                    synchronized (partitionColumnFds) {
+                        partitionColumnFds.add(fd);
+                    }
+                }
+                return fd;
+            }
+
+            @Override
+            public long write(long fd, long address, long len, long offset) {
+                checkColumnWrite(fd);
+                return super.write(fd, address, len, offset);
+            }
+
+            private void checkColumnWrite(long fd) {
+                if (isColumnWriteFailing.get()) {
+                    synchronized (partitionColumnFds) {
+                        if (partitionColumnFds.contains(fd)) {
+                            throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory writing column");
+                        }
+                    }
+                }
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setCurrentMicros(0);
+            execute("CREATE TABLE column_task_oom (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO column_task_oom VALUES (1, '2024-01-01T00:00')");
+            drainWalQueue();
+            // One transaction into one partition leaves nothing to reduce, so the error suspends the table
+            execute("INSERT INTO column_task_oom VALUES (2, '2024-01-01T01:00'), (3, '2024-01-01T02:00')");
+            isColumnWriteFailing.set(true);
+            drainWalQueue();
+            isColumnWriteFailing.set(false);
+            // Before, the writer replaced the task's error with "commit failed, see logs for details"
+            assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = 'column_task_oom'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            suspended\terrorTag\terrorMessage\tmemoryPressure
+                            true\tOUT OF MEMORY\tout of memory writing column\t2
+                            """);
+
+            setCurrentMicros((configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000);
+            execute("ALTER TABLE column_task_oom RESUME WAL");
+            drainWalQueue();
+            assertQuery("SELECT suspended, memoryPressure FROM wal_tables() WHERE name = 'column_task_oom'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\tmemoryPressure\nfalse\t1\n");
+            assertQuery("SELECT v, ts FROM column_task_oom")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T01:00:00.000000Z
+                            3\t2024-01-01T02:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testOomOpeningWriterSuspendsTable() throws Exception {
         AtomicBoolean failWriterOpen = new AtomicBoolean();
         FilesFacade ff = new TestFilesFacadeImpl() {
