@@ -57,8 +57,11 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntPredicate;
 
 public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
@@ -1486,6 +1489,42 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE b_adv (k BOOLEAN, v INT)");
             execute("INSERT INTO b_adv SELECT (x <= 10), ((x * 17) % 100)::INT FROM long_sequence(1510)");
 
+            // Independent primitive-array model matching a_s107, b_s107, a_adv, and b_adv.
+            final int[] aBoolK = new int[n];
+            final int[] aKi = new int[n];
+            final int[] aX = new int[n];
+            final int[] aV = new int[n];
+            final int[] bBoolK = new int[n];
+            final int[] bKi = new int[n];
+            final int[] bV = new int[n];
+            for (int i = 0; i < n; i++) {
+                final int x = i + 1;
+                aBoolK[i] = (x % 20 == 0) ? 1 : 0;
+                aKi[i] = (x % 20 != 0) ? Numbers.INT_NULL : ((x % 50) + 1);
+                aX[i] = x;
+                aV[i] = (x * 31) % 100;
+                bBoolK[i] = (x % 20 == 0) ? 1 : 0;
+                bKi[i] = (x % 20 != 0) ? Numbers.INT_NULL : ((x % 50) + 1);
+                bV[i] = (x * 17) % 100;
+            }
+            final int[] aAdvK = new int[3_000];
+            final int[] aAdvV = new int[3_000];
+            for (int i = 0; i < aAdvK.length; i++) {
+                final int x = i + 1;
+                aAdvK[i] = (x <= 1_500) ? 1 : 0;
+                aAdvV[i] = (x * 31) % 100;
+            }
+            final int[] bAdvK = new int[1_510];
+            final int[] bAdvV = new int[1_510];
+            for (int i = 0; i < bAdvK.length; i++) {
+                final int x = i + 1;
+                bAdvK[i] = (x <= 10) ? 1 : 0;
+                bAdvV[i] = (x * 17) % 100;
+            }
+            final IntPredicate inCTrue = k -> k == 1;
+            final IntPredicate inCNonNull = k -> k >= 1 && k <= 50;
+            final IntPredicate inCSelX = x -> x >= 100 && x <= 2_000 && x % 100 == 0;
+
             final String[] linearQueries = {
                     "SELECT count() FROM a_s107 a LEFT JOIN b_s107 b ON a.v < b.v JOIN c_true c ON a.k = c.k WHERE a.k = b.k",
                     "SELECT count() FROM a_s107 a LEFT JOIN b_s107 b ON a.v < b.v JOIN c_nonnull c ON a.ki = c.ki WHERE a.ki = b.ki",
@@ -1499,16 +1538,33 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     "SELECT count() FROM a_s107 a FULL JOIN b_s107 b ON a.v < b.v JOIN c_nonnull c ON a.ki = c.ki WHERE a.ki = b.ki",
                     "SELECT count() FROM a_adv a LEFT JOIN b_adv b ON a.v < b.v JOIN c_true c ON a.k = c.k WHERE a.k = b.k",
             };
+            final long[] expectedCounts = {
+                    masterOnlyOuterJoinOracle(aBoolK, aBoolK, aV, null, bBoolK, bV, inCTrue, 0, 0, "LEFT", 0, null)[0],
+                    masterOnlyOuterJoinOracle(aKi, aKi, aV, null, bKi, bV, inCNonNull, Numbers.INT_NULL, Numbers.INT_NULL, "LEFT", 0, null)[0],
+                    masterOnlyOuterJoinOracle(aBoolK, aX, aV, null, bBoolK, bV, inCSelX, 0, Numbers.INT_NULL, "LEFT", 0, null)[0],
+                    masterOnlyOuterJoinOracle(aKi, aX, aV, null, bKi, bV, inCSelX, Numbers.INT_NULL, Numbers.INT_NULL, "LEFT", 0, null)[0],
+                    masterOnlyOuterJoinOracle(aBoolK, aBoolK, aV, null, bBoolK, bV, inCTrue, 0, 0, "LEFT", 1, null)[0],
+                    masterOnlyOuterJoinOracle(aBoolK, aBoolK, aV, null, bBoolK, bV, inCTrue, 0, 0, "LEFT", 2, null)[0],
+                    masterOnlyOuterJoinOracle(aBoolK, aBoolK, aV, null, bBoolK, bV, inCTrue, 0, 0, "RIGHT", 0, null)[0],
+                    masterOnlyOuterJoinOracle(aBoolK, aBoolK, aV, null, bBoolK, bV, inCTrue, 0, 0, "FULL", 0, null)[0],
+                    masterOnlyOuterJoinOracle(aKi, aKi, aV, null, bKi, bV, inCNonNull, Numbers.INT_NULL, Numbers.INT_NULL, "RIGHT", 0, null)[0],
+                    masterOnlyOuterJoinOracle(aKi, aKi, aV, null, bKi, bV, inCNonNull, Numbers.INT_NULL, Numbers.INT_NULL, "FULL", 0, null)[0],
+                    masterOnlyOuterJoinOracle(aAdvK, aAdvK, aAdvV, null, bAdvK, bAdvV, inCTrue, 0, 0, "LEFT", 0, null)[0],
+            };
 
-            for (String sql : linearQueries) {
-                final String expected = fetchFullFatOracle(sql);
-                assertQuery(sql)
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .returns(expected);
+            for (int q = 0; q < linearQueries.length; q++) {
+                final String sql = linearQueries[q];
+                final String expected = "count\n" + expectedCounts[q] + "\n";
 
                 for (boolean isFullFat : new boolean[]{false, true}) {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("impliedKey: true")
+                            .returns(expected);
+
                     final long[] rowsAndChecks = countRowsAndBreakerChecks(sql, isFullFat);
                     Assert.assertEquals(1L, rowsAndChecks[0]);
                     Assert.assertTrue(
@@ -1533,6 +1589,269 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .returns("count\n2500\n");
+            }
+        });
+    }
+
+    @Test
+    public void testPrePhase2MasterOnlyJoinKeyFilterLongChainKeptDroppedAndNullPaths() throws Exception {
+        // Exercises every ImpliedKeyFilterGate long-chain path after the 1,024-row sample turns
+        // the pre-probe gate off, in both Light (LIFO LongChain) and Full-Fat (FIFO RecordChain):
+        // 1. Kept master rows hitting >=20-row buckets:
+        //    - k=2 (20 all-matching): isRowDroppedOnLongChain() returns false in the resume loop
+        //    - k=3 (16 miss + 5 match + 16 miss): symmetric padding forces both LIFO Light and
+        //      FIFO Full-Fat through step 16 in the initial loop with isRowDroppedOnLongChain() == false
+        //    - k=NULL kept unmatched + kept matching: initial-loop kept check, !masterDroppedInChain == true,
+        //      NULL-extension emission, and resume-loop kept check
+        //    - k=NULL dropped row + 1,500 trailing dropped rows: initial-loop masterDroppedInChain = true; break;
+        //      and re-arm keeping breaker checks linear
+        // 2. Dropped NULL-key master row with slave-only ON (slaveHasAnyFilterMatch == false) and
+        //    throwing intervening WHERE (a.x = 1 OR b.ch < 9): kills mutations to !masterDroppedInChain
+        //    because shouldEmitNullExtendedMaster() would otherwise emit the dropped NULL-extended row
+        //    into FilteredRecordCursorFactory and throw ImplicitCastException on b.ch == '\0'.
+        // 3. RIGHT and FULL joins with NULL in c (!isPhase3PrunedByMasterNull) hitting >=16-row
+        //    NULL buckets in both the initial and resume loops: exercises canPruneCurrentMasterRow() == false
+        //    so Phase 2 still calls markSlaveMatched() and Phase 3 emits no spurious slave rows.
+        final long maxLinearChecks = 50_000L;
+        assertMemoryLeak(() -> {
+            // 1. Post-1,024 kept-row and dropped-row long-chain buckets (LEFT JOIN)
+            execute("CREATE TABLE c_long (x INT)");
+            execute("INSERT INTO c_long VALUES (1)");
+
+            execute("CREATE TABLE b_long (id INT, k INT, v INT)");
+            execute("INSERT INTO b_long VALUES (1, 1, 100)");
+            execute("INSERT INTO b_long SELECT (100 + x)::INT, 2, 100 FROM long_sequence(20)");
+            execute("INSERT INTO b_long SELECT (200 + x)::INT, 3, CASE WHEN x BETWEEN 17 AND 21 THEN 100 ELSE 0 END FROM long_sequence(37)");
+            execute("INSERT INTO b_long SELECT (300 + x)::INT, null, 50 FROM long_sequence(200)");
+
+            execute("CREATE TABLE a_long (id INT, k INT, x INT, v INT)");
+            execute("INSERT INTO a_long SELECT x::INT, 1, 1, 10 FROM long_sequence(1024)");
+            execute("""
+                    INSERT INTO a_long VALUES
+                        (1025, 2, 1, 10),
+                        (1026, 3, 1, 10),
+                        (1027, null, 1, 10),
+                        (1028, null, 1, 200),
+                        (1029, null, 1, 200),
+                        (1030, null, 1, 200)
+                    """);
+            execute("INSERT INTO a_long SELECT (1030 + x)::INT, null, 999, 200 FROM long_sequence(1501)");
+
+            final int aLongLen = 1_024 + 6 + 1_501;
+            final int[] aLongK = new int[aLongLen];
+            final int[] aLongX = new int[aLongLen];
+            final int[] aLongV = new int[aLongLen];
+            for (int i = 0; i < 1_024; i++) {
+                aLongK[i] = 1;
+                aLongX[i] = 1;
+                aLongV[i] = 10;
+            }
+            aLongK[1_024] = 2;
+            aLongX[1_024] = 1;
+            aLongV[1_024] = 10;
+            aLongK[1_025] = 3;
+            aLongX[1_025] = 1;
+            aLongV[1_025] = 10;
+            aLongK[1_026] = Numbers.INT_NULL;
+            aLongX[1_026] = 1;
+            aLongV[1_026] = 10;
+            for (int i = 1_027; i <= 1_029; i++) {
+                aLongK[i] = Numbers.INT_NULL;
+                aLongX[i] = 1;
+                aLongV[i] = 200;
+            }
+            for (int i = 1_030; i < aLongLen; i++) {
+                aLongK[i] = Numbers.INT_NULL;
+                aLongX[i] = 999;
+                aLongV[i] = 200;
+            }
+
+            final int bLongLen = 1 + 20 + 37 + 200;
+            final int[] bLongId = new int[bLongLen];
+            final int[] bLongK = new int[bLongLen];
+            final int[] bLongV = new int[bLongLen];
+            int bPos = 0;
+            bLongId[bPos] = 1;
+            bLongK[bPos] = 1;
+            bLongV[bPos++] = 100;
+            for (int i = 1; i <= 20; i++) {
+                bLongId[bPos] = 100 + i;
+                bLongK[bPos] = 2;
+                bLongV[bPos++] = 100;
+            }
+            for (int i = 1; i <= 37; i++) {
+                bLongId[bPos] = 200 + i;
+                bLongK[bPos] = 3;
+                bLongV[bPos++] = (i >= 17 && i <= 21) ? 100 : 0;
+            }
+            for (int i = 1; i <= 200; i++) {
+                bLongId[bPos] = 300 + i;
+                bLongK[bPos] = Numbers.INT_NULL;
+                bLongV[bPos++] = 50;
+            }
+
+            final IntPredicate inCLong = x -> x == 1;
+            final TreeMap<Integer, long[]> perKeyStats = new TreeMap<>();
+            masterOnlyOuterJoinOracle(
+                    aLongK, aLongX, aLongV, bLongId, bLongK, bLongV,
+                    inCLong, Numbers.INT_NULL, Numbers.INT_NULL, "LEFT", 0, perKeyStats
+            );
+            final String expectedLongBuckets = formatPerKeyOracle(perKeyStats);
+
+            final String longChainSql = """
+                    SELECT a.k, count() cnt, count(b.id) matched, sum(b.id) bsum
+                    FROM a_long a
+                    LEFT JOIN b_long b ON a.v < b.v
+                    JOIN c_long c ON a.x = c.x
+                    WHERE a.k = b.k
+                    GROUP BY a.k
+                    ORDER BY 1
+                    """;
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+                assertQuery(longChainSql)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .expectSize()
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns(expectedLongBuckets);
+
+                final long[] rowsAndChecks = countRowsAndBreakerChecks(longChainSql, isFullFat);
+                Assert.assertEquals(4L, rowsAndChecks[0]);
+                Assert.assertTrue(
+                        "expected linear breaker checks after initial-loop re-arm (< " + maxLinearChecks
+                                + "), got " + rowsAndChecks[1] + " for fullFat=" + isFullFat,
+                        rowsAndChecks[1] < maxLinearChecks
+                );
+            }
+
+            // 2. Dropped NULL-key master row with slave-only ON (slaveHasAnyFilterMatch == false)
+            //    and throwing intervening WHERE (a.x = 1 OR b.ch < 9).
+            execute("CREATE TABLE b_drop_so (k INT, v INT, ch CHAR)");
+            execute("INSERT INTO b_drop_so VALUES (1, 1, '1')");
+            execute("INSERT INTO b_drop_so SELECT null, 1, '1' FROM long_sequence(20)");
+
+            execute("CREATE TABLE a_drop_so (id INT, k INT, x INT)");
+            execute("INSERT INTO a_drop_so SELECT x::INT, 1, 1 FROM long_sequence(1023)");
+            execute("""
+                    INSERT INTO a_drop_so VALUES
+                        (1024, null, 1),
+                        (1025, null, 999),
+                        (1026, null, 999)
+                    """);
+
+            final String slaveOnlyThrowingWhereSql = """
+                    SELECT a.id, b.v
+                    FROM a_drop_so a
+                    LEFT JOIN b_drop_so b ON b.v > 50
+                    JOIN c_long c ON a.x = c.x
+                    WHERE a.k = b.k AND (a.x = 1 OR b.ch < 9)
+                    """;
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String modeSuffix = isFullFat ? "" : " Light";
+                assertQuery(slaveOnlyThrowingWhereSql)
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .noRandomAccess()
+                        .expectSize(isFullFat)
+                        .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "Filter")
+                        .withPlanNotContaining("Nested Loop")
+                        .returns("id\tv\n1024\tnull\n");
+            }
+
+            // 3. Post-1,024 RIGHT and FULL joins with NULL in c (!isPhase3PrunedByMasterNull):
+            //    dropped NULL-key master row hits >=16-row NULL bucket in initial loop (a_rf_init)
+            //    and resume loop (a_rf_resume); canPruneCurrentMasterRow() must return false so
+            //    markSlaveMatched() still runs and Phase 3 emits no spurious unmatched slave rows.
+            execute("CREATE TABLE c_null (x INT)");
+            execute("INSERT INTO c_null VALUES (1), (null)");
+
+            execute("CREATE TABLE b_rf (id INT, k INT, v INT)");
+            execute("INSERT INTO b_rf VALUES (1, 1, 300)");
+            execute("INSERT INTO b_rf SELECT (100 + x)::INT, null, CASE WHEN x BETWEEN 17 AND 21 THEN 100 WHEN x = 38 THEN 0 ELSE 5 END FROM long_sequence(38)");
+            execute("INSERT INTO b_rf SELECT (500 + x)::INT, 2, 300 FROM long_sequence(20)");
+
+            execute("CREATE TABLE a_rf_init (id INT, k INT, x INT, v INT)");
+            execute("INSERT INTO a_rf_init SELECT x::INT, 1, 1, 200 FROM long_sequence(1024)");
+            execute("INSERT INTO a_rf_init VALUES (1025, null, 999, 50), (1026, 2, 1, 200)");
+
+            execute("CREATE TABLE a_rf_resume (id INT, k INT, x INT, v INT)");
+            execute("INSERT INTO a_rf_resume SELECT x::INT, 1, 1, 200 FROM long_sequence(1024)");
+            execute("INSERT INTO a_rf_resume VALUES (1025, null, 999, 1), (1026, 2, 1, 200)");
+
+            final int[] bRfId = new int[59];
+            final int[] bRfK = new int[59];
+            final int[] bRfV = new int[59];
+            bRfId[0] = 1;
+            bRfK[0] = 1;
+            bRfV[0] = 300;
+            for (int x = 1; x <= 38; x++) {
+                bRfId[x] = 100 + x;
+                bRfK[x] = Numbers.INT_NULL;
+                bRfV[x] = (x >= 17 && x <= 21) ? 100 : (x == 38 ? 0 : 5);
+            }
+            for (int x = 1; x <= 20; x++) {
+                bRfId[38 + x] = 500 + x;
+                bRfK[38 + x] = 2;
+                bRfV[38 + x] = 300;
+            }
+
+            final int[] aRfK = new int[1_026];
+            final int[] aRfX = new int[1_026];
+            final int[] aRfInitV = new int[1_026];
+            final int[] aRfResumeV = new int[1_026];
+            for (int i = 0; i < 1_024; i++) {
+                aRfK[i] = 1;
+                aRfX[i] = 1;
+                aRfInitV[i] = 200;
+                aRfResumeV[i] = 200;
+            }
+            aRfK[1_024] = Numbers.INT_NULL;
+            aRfX[1_024] = 999;
+            aRfInitV[1_024] = 50;
+            aRfResumeV[1_024] = 1;
+            aRfK[1_025] = 2;
+            aRfX[1_025] = 1;
+            aRfInitV[1_025] = 200;
+            aRfResumeV[1_025] = 200;
+
+            final IntPredicate inCNull = x -> x == 1 || x == Numbers.INT_NULL;
+            final String[][] rfCases = {
+                    {"a_rf_init", "c_null", "RIGHT"},
+                    {"a_rf_init", "c_null", "FULL"},
+                    {"a_rf_resume", "c_null", "RIGHT"},
+                    {"a_rf_resume", "c_null", "FULL"},
+                    {"a_rf_init", "c_long", "RIGHT"},
+                    {"a_rf_init", "c_long", "FULL"},
+            };
+            for (String[] rfCase : rfCases) {
+                final String tableA = rfCase[0];
+                final String tableC = rfCase[1];
+                final String joinType = rfCase[2];
+                final int[] aVals = tableA.equals("a_rf_init") ? aRfInitV : aRfResumeV;
+                final IntPredicate inC = tableC.equals("c_null") ? inCNull : inCLong;
+                final long[] stats = masterOnlyOuterJoinOracle(
+                        aRfK, aRfX, aVals, bRfId, bRfK, bRfV,
+                        inC, Numbers.INT_NULL, Numbers.INT_NULL, joinType, 0, null
+                );
+                final String expected = "cnt\ta_matched\tb_matched\tbsum\n"
+                        + stats[0] + '\t' + stats[1] + '\t' + stats[2] + '\t' + stats[3] + '\n';
+                final String rfSql = "SELECT count() cnt, count(a.id) a_matched, count(b.id) b_matched, sum(b.id) bsum "
+                        + "FROM " + tableA + " a " + joinType + " JOIN b_rf b ON a.v < b.v "
+                        + "JOIN " + tableC + " c ON a.x = c.x WHERE a.k = b.k";
+                final String joinPlan = joinType.equals("RIGHT") ? "Hash Right Outer Join" : "Hash Full Outer Join";
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    final String modeSuffix = isFullFat ? "" : " Light";
+                    assertQuery(rfSql)
+                            .noLeakCheck()
+                            .fullFatJoins(isFullFat)
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining(joinPlan + modeSuffix, "impliedKey: true")
+                            .withPlanNotContaining("Nested Loop")
+                            .returns(expected);
+                }
             }
         });
     }
@@ -3924,6 +4243,108 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
         } else {
             sb.append(v);
         }
+    }
+
+    private static String formatPerKeyOracle(TreeMap<Integer, long[]> perKeyStats) {
+        final StringBuilder sb = new StringBuilder("k\tcnt\tmatched\tbsum\n");
+        for (Map.Entry<Integer, long[]> entry : perKeyStats.entrySet()) {
+            appendInt(sb, entry.getKey());
+            final long[] bucket = entry.getValue();
+            sb.append('\t').append(bucket[0])
+                    .append('\t').append(bucket[1])
+                    .append('\t');
+            if (bucket[1] == 0L) {
+                sb.append("null");
+            } else {
+                sb.append(bucket[2]);
+            }
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static long[] masterOnlyOuterJoinOracle(
+            int[] aKey,
+            int[] aCKey,
+            int[] aVal,
+            int[] bId,
+            int[] bKey,
+            int[] bVal,
+            IntPredicate isInC,
+            int keyNullSentinel,
+            int cKeyNullSentinel,
+            String joinType,
+            int onKind,
+            TreeMap<Integer, long[]> perKeyStats
+    ) {
+        final boolean isPreservingMaster = joinType.equals("LEFT") || joinType.equals("FULL");
+        final boolean isPreservingSlave = joinType.equals("RIGHT") || joinType.equals("FULL");
+        final int na = aKey.length;
+        final int nb = bKey.length;
+        final boolean[] isSlaveMatched = isPreservingSlave ? new boolean[nb] : null;
+        long totalCount = 0L;
+        long masterMatchedCount = 0L;
+        long slaveMatchedCount = 0L;
+        long slaveIdSum = 0L;
+        for (int i = 0; i < na; i++) {
+            final int ak = aKey[i];
+            final int ac = aCKey[i];
+            final int av = aVal[i];
+            final boolean isMasterInC = isInC.test(ac);
+            boolean hasMasterMatch = false;
+            for (int j = 0; j < nb; j++) {
+                final boolean isOnPass = switch (onKind) {
+                    case 0 -> av < bVal[j];
+                    case 1 -> av > 50;
+                    case 2 -> bVal[j] > 50;
+                    default -> throw new AssertionError("unexpected onKind=" + onKind);
+                };
+                if (isOnPass) {
+                    hasMasterMatch = true;
+                    if (isSlaveMatched != null) {
+                        isSlaveMatched[j] = true;
+                    }
+                    if (isMasterInC && ak == bKey[j]) {
+                        final int bid = bId != null ? bId[j] : 0;
+                        totalCount++;
+                        masterMatchedCount++;
+                        slaveMatchedCount++;
+                        slaveIdSum += bid;
+                        if (perKeyStats != null) {
+                            final long[] bucket = perKeyStats.computeIfAbsent(ak, k -> new long[3]);
+                            bucket[0]++;
+                            bucket[1]++;
+                            bucket[2] += bid;
+                        }
+                    }
+                }
+            }
+            if (isPreservingMaster && !hasMasterMatch && isMasterInC && ak == keyNullSentinel) {
+                totalCount++;
+                masterMatchedCount++;
+                if (perKeyStats != null) {
+                    final long[] bucket = perKeyStats.computeIfAbsent(ak, k -> new long[3]);
+                    bucket[0]++;
+                }
+            }
+        }
+        if (isSlaveMatched != null && isInC.test(cKeyNullSentinel)) {
+            for (int j = 0; j < nb; j++) {
+                if (!isSlaveMatched[j] && bKey[j] == keyNullSentinel) {
+                    final int bid = bId != null ? bId[j] : 0;
+                    totalCount++;
+                    slaveMatchedCount++;
+                    slaveIdSum += bid;
+                    if (perKeyStats != null) {
+                        final long[] bucket = perKeyStats.computeIfAbsent(keyNullSentinel, k -> new long[3]);
+                        bucket[0]++;
+                        bucket[1]++;
+                        bucket[2] += bid;
+                    }
+                }
+            }
+        }
+        return new long[]{totalCount, masterMatchedCount, slaveMatchedCount, slaveIdSum};
     }
 
     private static ObjList<MutationStep> mutationSteps(MutationStep... steps) {
