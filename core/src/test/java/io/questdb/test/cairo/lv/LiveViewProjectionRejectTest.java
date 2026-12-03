@@ -124,10 +124,11 @@ public class LiveViewProjectionRejectTest extends AbstractLiveViewTest {
                     intervalColumnMessage("b")
             );
             // A view without the designated timestamp is turned away by the check that runs
-            // before this one, at the view name: what it lacks comes before what it has.
+            // before this one, at the SELECT: what it lacks comes before what it has.
+            final String noTimestamp = lv("SELECT sym, NULL n, " + WINDOW + " AS w FROM base");
             assertFailsExactly(
-                    lv("SELECT sym, NULL n, " + WINDOW + " AS w FROM base"),
-                    "CREATE LIVE VIEW ".length(),
+                    noTimestamp,
+                    noTimestamp.indexOf("SELECT"),
                     "live view select must project the base table's designated timestamp 'ts' as a plain column"
             );
             Assert.assertNull(engine.getTableTokenIfExists("lv"));

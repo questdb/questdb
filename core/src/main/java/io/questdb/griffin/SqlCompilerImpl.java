@@ -117,6 +117,7 @@ import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.RenameTableModel;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.optimiser.LiveViewPlanShape;
 import io.questdb.griffin.optimiser.SqlOptimiser;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -226,6 +227,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private final TableFunctionSources functionSources;
     private final JoinGraphBuilder joinGraphBuilder;
     private final ListColumnFilter listColumnFilter = new ListColumnFilter();
+    private final LiveViewPlanShape liveViewPlanShape = new LiveViewPlanShape();
     // Name and position of each bare name in the last materialized view query compiled by compileMatViewQuery()
     // that binding read as a call to a zero-argument function, such as `version`; see
     // buildStoredMatViewSql().
@@ -7029,6 +7031,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         try {
             planTables.refresh(executionContext);
             optimiser.planAccessPaths(root, codeGenerator.getGenerationDepth(), executionContext.isTimestampRequired(), executionContext);
+            liveViewPlanShape.reject(root, planTables, executionContext);
             factory = codeGenerator.generate(root, executionContext);
         } catch (Throwable th) {
             final Throwable failure = closePrepared(th);

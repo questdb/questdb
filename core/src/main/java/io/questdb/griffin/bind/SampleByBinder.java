@@ -40,7 +40,6 @@ import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SubsampleValidator;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
-import io.questdb.griffin.engine.window.LiveViewWindowDescription;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
@@ -1154,10 +1153,7 @@ final class SampleByBinder {
                 QueryModel.ORDER_DIRECTION_ASCENDING);
         call.windowExpression = syntax;
         windowBinder.normalizeWindowFrame(syntax, executionContext);
-        final WindowSpec spec = windowBinder.newSpec(syntax);
-        if (executionContext.isLiveViewCompile()) {
-            spec.setLiveViewDescription(LiveViewWindowDescription.of(syntax));
-        }
+        final WindowSpec spec = windowBinder.newSpec(syntax, executionContext);
         spec.addOrderBy(timestampId, SortDirection.ASCENDING, output.getColumnName(timestampIndex), subsample.position);
         final FunctionExpression function;
         try {

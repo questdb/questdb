@@ -330,6 +330,9 @@ final class ProjectionFactoryGenerator {
                     for (int j = 0, m = spec.getPartitionBy().size(); j < m; j++) {
                         addColumnReferences(frame, spec.getPartitionBy().getQuick(j), 1);
                     }
+                    if (spec.getAnchor() != null) {
+                        addColumnReferences(frame, spec.getAnchor(), 1);
+                    }
                     final IntList columns = spec.getOrderByColumnIds();
                     for (int j = 0, m = columns.size(); j < m; j++) {
                         final int columnId = columns.getQuick(j);

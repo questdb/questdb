@@ -79,7 +79,6 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.CompiledQuery;
-import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
@@ -89,9 +88,9 @@ import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
 import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
+import io.questdb.griffin.engine.window.LiveViewLegacyAnchor;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
-import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -112,7 +111,6 @@ import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
-import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -348,6 +346,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     // Whether the state the last deriveFrontierState derived is the restore of a root sitting at
     // the view's new frontier itself, which a resume's publication tail keeps rather than replaces.
     private boolean isFrontierRootRestored;
+    // Whether the legacy planner compiled the factory the last compileViewSelect returned. That planner compiles no
+    // anchor into the factory, so only a view it compiled anchors on the stored anchor text.
+    private boolean isViewSelectCompiledByLegacyPlanner;
     // Fault, race and behaviour points a test installs. Production never replaces NONE.
     private LiveViewRefreshHooks hooks = LiveViewRefreshHooks.NONE;
     private long lastLagScanUs = Numbers.LONG_NULL;
@@ -1705,6 +1706,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         executionContext.setLiveViewCompile(true);
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             final CompiledQuery cq = compiler.compile(instance.getDefinition().getViewSql(), executionContext);
+            isViewSelectCompiledByLegacyPlanner = compiler.isCompiledByLegacyPlanner();
             return cq.getRecordCursorFactory();
         } finally {
             executionContext.setLiveViewCompile(false);
@@ -1724,9 +1726,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
-     * Compiles the persisted anchor expression as a {@link Function} that evaluates
-     * against records shaped by the live view's projected metadata (i.e. the same
-     * shape as records emitted by {@link WalSegmentRecordCursor}). Stashed on the
+     * Takes the anchor {@link Function} the compiled factory carries, which evaluates
+     * against records shaped as the window's input. Stashed on the
      * {@link LiveViewInstance}; consumed by the runtime hookup that wraps the
      * source cursor with {@link LiveViewWindow#processRow(Record)}.
      */
@@ -1761,48 +1762,41 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * owns its own copy.
      */
     private @Nullable LiveViewWindow buildAnchorWindow(LiveViewInstance instance, LiveViewCompiledPlan plan) throws SqlException {
-        LiveViewDefinition.LvAnchorSpec spec = instance.getDefinition().getAnchorSpec();
-        if (spec == null || spec.anchorExpressionSql == null) {
-            return null;
-        }
+        final WindowRecordCursorFactory wf = plan.getWindowFactory();
+        // The records reaching the anchor dispatch at runtime have the shape of the window's input, which the window
+        // functions, their PARTITION BY keys and the anchor read.
+        final RecordMetadata projectedMeta = plan.getWindowInputMetadata();
+        LiveViewAnchor legacyAnchor = null;
         Function fn = null;
         LiveViewWindow window = null;
         boolean committed = false;
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            // Re-parse just the anchor expression text into an ExpressionNode.
-            // Going via generateExecutionModel does not work because the optimiser
-            // strips named windows after copying their spec into referencing
-            // SELECT-column WindowExpressions, and copySpecFrom does not carry the
-            // anchor spec across.
-            ExpressionNode anchorNode = compiler.parseExpression(spec.anchorExpressionSql);
-            if (anchorNode == null) {
-                throw CairoException.critical(0)
-                        .put("live view anchor expression failed to parse [view=")
-                        .put(instance.getDefinition().getViewName())
-                        .put(", sql=").put(spec.anchorExpressionSql)
-                        .put(']');
+            LiveViewAnchor anchor = wf.getLiveViewAnchor();
+            if (anchor == null && isViewSelectCompiledByLegacyPlanner) {
+                try {
+                    anchor = legacyAnchor = LiveViewLegacyAnchor.compile(
+                            engine.getConfiguration(),
+                            engine.getFunctionFactoryCache(),
+                            compiler,
+                            instance.getDefinition().getViewName(),
+                            instance.getDefinition().getAnchorSpec(),
+                            projectedMeta,
+                            wf.getWindowFunctions(),
+                            wf.getAnchorableWindowFunctions(),
+                            executionContext
+                    );
+                } catch (SqlException e) {
+                    // The legacy planner compiles the anchor from the stored text against the columns its SELECT
+                    // reads, which need not hold every column the anchor of a view the new planner created reads.
+                    // No retry changes that, so the view invalidates naming the cause once the retries run out.
+                    instance.setPendingInvalidationReason("live view anchor does not compile under the legacy planner [error="
+                            + e.getFlyweightMessage() + ']');
+                    throw e;
+                }
             }
-            // Resolve against the window's input metadata. That is what the window
-            // functions and their PARTITION BY keys resolve against, and it is the shape
-            // of the records reaching the anchor dispatch at runtime - which sits above
-            // any alias or pre-window projection, precisely so a window partitioned by
-            // `sym AS s` finds `s` here. With no projection in the tree it is the leaf
-            // scan's metadata, which is what WalSegmentRecordCursor emits directly.
-            RecordMetadata projectedMeta = plan.getWindowInputMetadata();
-            if (projectedMeta == null) {
-                throw CairoException.critical(0)
-                        .put("live view anchor compile could not resolve projected metadata [view=")
-                        .put(instance.getDefinition().getViewName())
-                        .put(']');
+            if (anchor == null) {
+                return null;
             }
-            FunctionParser fp = new FunctionParser(engine.getConfiguration(), engine.getFunctionFactoryCache());
-            executionContext.setLiveViewCompile(true);
-            try {
-                fn = fp.parseFunction(anchorNode, projectedMeta, executionContext);
-            } finally {
-                executionContext.setLiveViewCompile(false);
-            }
-            WindowRecordCursorFactory wf = plan.getWindowFactory();
             // Reset only the anchored WINDOW's functions (UNBOUNDED PRECEDING ... CURRENT
             // ROW frames). A bounded ROWS/RANGE window declared alongside the anchored one
             // must keep sliding across anchor crossings -- dispatching resetPartition to it
@@ -1814,24 +1808,19 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         .put(instance.getDefinition().getViewName())
                         .put(']');
             }
+            fn = anchor.takeFunction();
             // The tracker was acquired by ensureCompiledFactory before it called us, so the
             // anchor map allocates against it from its first byte.
             window = LiveViewWindow.build(
                     engine.getConfiguration(),
                     compiler.getAsm(),
-                    spec.windowName,
+                    anchor.getWindowName(),
                     projectedMeta,
-                    spec.partitionColumnNames,
+                    anchor.getPartitionColumnIndexes(),
                     fn,
                     anchoredFunctions,
-                    isAnchorMonotoneWithBaseOrder(anchorNode, projectedMeta),
-                    LiveViewCheckpointFunctionCompiler.anchorPlan(
-                            spec,
-                            anchorNode,
-                            projectedMeta,
-                            wf.getWindowFunctions(),
-                            anchoredFunctions
-                    ),
+                    anchor.isMonotone(),
+                    anchor.getCheckpointPlan(),
                     wf.getCheckpointWindowStatePlan(),
                     instance.getMemoryTracker()
             );
@@ -1850,6 +1839,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 Misc.free(window);
                 Misc.free(fn);
             }
+            Misc.free(legacyAnchor);
         }
     }
 
@@ -1999,7 +1989,6 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private static void recordSegmentRepairGates(LiveViewInstance instance, LiveViewCompiledPlan plan) {
         final WindowRecordCursorFactory windowFactory = plan.getWindowFactory();
         final LiveViewWindow anchorWindow = instance.getAnchorWindow();
-        final LiveViewDefinition.LvAnchorSpec spec = instance.getDefinition().getAnchorSpec();
         instance.setSegmentRepairGates(
                 LiveViewSegmentRepairEnvelope.segmentScopeGate(
                         windowFactory.getWindowFunctions(),
@@ -2009,60 +1998,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 ),
                 LiveViewSegmentRepairEnvelope.keyedScanGate(
                         plan,
-                        anchorWindow == null || spec == null ? null : spec.partitionColumnNames,
+                        anchorWindow == null ? null : anchorWindow.getPartitionColumnIndexes(),
                         windowFactory.getWindowFunctions()
                 )
         );
-    }
-
-    /**
-     * Walks the compiled SELECT factory chain down to the leaf
-     * {@code PageFrameRecordCursorFactory} and returns its projected metadata.
-     * That metadata matches the records {@link WalSegmentRecordCursor} emits at
-     * runtime, so an anchor {@code Function} compiled against it will produce
-     * correct results when invoked on the LV's source rows.
-     */
-    /**
-     * Determines whether the anchor expression is provably monotone non-decreasing
-     * with the base scan order, which is the enabling condition for frontier-gated
-     * anchor-map compaction (see {@link LiveViewWindow}). During incremental refresh
-     * the base page-frame cursor emits rows in ascending designated-timestamp order,
-     * so an anchor that never dips below a value it has already produced advances with
-     * the stream and the sweep may safely evict partitions two buckets behind the
-     * frontier. An anchor that can dip back - into an already-evicted bucket - resets
-     * the accumulator and silently undercounts; such anchors must keep every
-     * partition.
-     * <p>
-     * The check is an allowlist of expression forms provably monotone non-decreasing
-     * in the ascending designated timestamp (see {@link #isProvablyMonotoneAnchor}):
-     * the bare designated timestamp column, a two-argument {@code timestamp_floor} /
-     * {@code date_trunc} (the pure UTC floor), or a {@code dateadd} with a constant
-     * stride and a constant fixed-duration-unit period (calendar {@code 'M'} / {@code 'y'}
-     * periods are excluded - their day-of-month clamp is non-monotone), each composable
-     * over another such form.
-     * <p>
-     * It is deliberately conservative because the failure modes are asymmetric: a
-     * false negative only forgoes compaction (more resident memory, still correct),
-     * whereas a false positive drops live state a later dip row revisits (silent
-     * undercount). So it inspects the wrapping FUNCTIONS, not merely the column
-     * references - a non-monotone function of the designated timestamp reads only that
-     * column yet is not monotone (e.g. {@code dateadd('d', hour(ts), ts)} climbs
-     * intra-day then dips ~23 days at each midnight; {@code to_timezone} dips an hour
-     * at DST fall-back), so a column-identity check alone would wrongly enable
-     * compaction. The three-argument (from-offset) and timezone-aware floor variants
-     * are excluded although they are monotone: the allowlist admits the plain UTC floor
-     * alone, so they forgo compaction, and
-     * {@code instanceof MonotonicTimestampFunction} is not a sound gate either -
-     * {@code to_timezone} implements it (for interval pruning) despite that dip. The
-     * runtime latch in {@link LiveViewWindow} remains a backstop for a
-     * monotone-looking anchor whose values decrease at runtime.
-     */
-    private static boolean isAnchorMonotoneWithBaseOrder(ExpressionNode anchorNode, RecordMetadata projectedMeta) {
-        final int tsIndex = projectedMeta.getTimestampIndex();
-        if (tsIndex < 0) {
-            return false;
-        }
-        return isProvablyMonotoneAnchor(anchorNode, projectedMeta, tsIndex);
     }
 
     /**
@@ -2187,148 +2126,6 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     .$(", error=").$(t).I$();
             return false;
         }
-    }
-
-    /**
-     * Returns {@code true} when {@code node} and its entire subtree carry no reference
-     * to a base column - every leaf is a constant, or a literal that does not resolve
-     * to a projected column. Used to confirm that a monotone-preserving function's
-     * non-timestamp arguments (the stride, unit, offset) are constant, so the function
-     * applies a fixed transform to every row rather than a row-dependent one. A
-     * null-token literal reads as a reference (returns {@code false}), the safe
-     * direction: an unresolvable leaf forgoes compaction instead of assuming it is a
-     * constant.
-     */
-    private static boolean containsNoColumnReference(ExpressionNode node, RecordMetadata projectedMeta) {
-        if (node == null) {
-            return true;
-        }
-        if (node.type == ExpressionNode.LITERAL) {
-            return node.token != null && projectedMeta.getColumnIndexQuiet(node.token) < 0;
-        }
-        // paramCount <= 2 stores children in lhs/rhs; > 2 stores them in args.
-        if (node.paramCount > 2) {
-            for (int i = 0, n = node.args.size(); i < n; i++) {
-                if (!containsNoColumnReference(node.args.getQuick(i), projectedMeta)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        return containsNoColumnReference(node.lhs, projectedMeta)
-                && containsNoColumnReference(node.rhs, projectedMeta);
-    }
-
-    /**
-     * Confirms an allowlisted monotone-preserving call has exactly one argument that
-     * is itself a monotone form (the timestamp carrier) while every other argument is
-     * a constant (carries no column reference). This is order-agnostic across the
-     * child slots, so it does not depend on which of {@code lhs}/{@code rhs} holds the
-     * timestamp. A variable stride such as {@code hour(ts)} carries a column reference,
-     * so it fails the constant check and the call is rejected.
-     */
-    private static boolean hasSingleMonotoneArgRestConstant(ExpressionNode node, RecordMetadata projectedMeta, int tsIndex) {
-        int monotoneArgs = 0;
-        // paramCount <= 2 stores children in lhs/rhs; > 2 stores them in args.
-        if (node.paramCount > 2) {
-            for (int i = 0, n = node.args.size(); i < n; i++) {
-                final ExpressionNode arg = node.args.getQuick(i);
-                if (isProvablyMonotoneAnchor(arg, projectedMeta, tsIndex)) {
-                    monotoneArgs++;
-                } else if (!containsNoColumnReference(arg, projectedMeta)) {
-                    return false;
-                }
-            }
-        } else {
-            for (int i = 0; i < 2; i++) {
-                final ExpressionNode arg = i == 0 ? node.lhs : node.rhs;
-                if (arg == null) {
-                    continue;
-                }
-                if (isProvablyMonotoneAnchor(arg, projectedMeta, tsIndex)) {
-                    monotoneArgs++;
-                } else if (!containsNoColumnReference(arg, projectedMeta)) {
-                    return false;
-                }
-            }
-        }
-        return monotoneArgs == 1;
-    }
-
-    /**
-     * Recursive worker for {@link #isAnchorMonotoneWithBaseOrder}. Returns
-     * {@code true} only for expression forms provably monotone non-decreasing in the
-     * ascending designated timestamp:
-     * <ul>
-     *     <li>the designated-timestamp column itself (strictly increasing);</li>
-     *     <li>a two-argument {@code timestamp_floor} / {@code date_trunc} - the pure
-     *     UTC floor, monotone non-decreasing - whose timestamp argument is itself a
-     *     monotone form and whose stride argument is constant. The three- and
-     *     five-argument (from-offset / timezone) overloads are left out of the
-     *     allowlist;</li>
-     *     <li>a three-argument {@code dateadd} whose stride is constant and whose
-     *     period is a constant fixed-duration unit (a fixed offset applied to every
-     *     row) and whose timestamp argument is a monotone form. A variable stride is
-     *     not monotone and is rejected because the stride argument then carries a
-     *     column reference. A calendar-unit period ({@code 'M'} / {@code 'y'}) is
-     *     rejected by {@link #hasConstFixedDurationPeriod} because day-of-month
-     *     clamping makes it non-monotone by up to one unit.</li>
-     * </ul>
-     * Any other function, operator, or column reference returns {@code false}.
-     */
-    private static boolean isProvablyMonotoneAnchor(ExpressionNode node, RecordMetadata projectedMeta, int tsIndex) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == ExpressionNode.LITERAL) {
-            // The lone monotone leaf is the designated timestamp column, which the
-            // incremental scan emits in ascending order. Any other column - a
-            // non-designated TIMESTAMP is the dangerous case - can dip backward.
-            return node.token != null && projectedMeta.getColumnIndexQuiet(node.token) == tsIndex;
-        }
-        if (node.type != ExpressionNode.FUNCTION || node.token == null) {
-            return false;
-        }
-        if (node.paramCount == 2
-                && (Chars.equalsIgnoreCase(node.token, "timestamp_floor")
-                || Chars.equalsIgnoreCase(node.token, "date_trunc"))) {
-            return hasSingleMonotoneArgRestConstant(node, projectedMeta, tsIndex);
-        }
-        if (node.paramCount == 3 && Chars.equalsIgnoreCase(node.token, "dateadd")
-                && hasConstFixedDurationPeriod(node)) {
-            return hasSingleMonotoneArgRestConstant(node, projectedMeta, tsIndex);
-        }
-        return false;
-    }
-
-    /**
-     * Confirms the period argument of a three-argument {@code dateadd} is a constant
-     * fixed-duration unit. A fixed-duration unit ({@code s}/{@code m}/{@code h}/{@code d}/
-     * {@code w}/...) adds the same constant to every row, so the add is monotone
-     * non-decreasing in the ascending timestamp. A calendar unit ({@code 'M'} month or
-     * {@code 'y'} year) clamps day-of-month ({@link io.questdb.std.datetime.microtime.Micros#addMonths}),
-     * so it is non-monotone by up to one unit: a later row can produce an anchor below one
-     * an earlier row already produced (e.g. Jan 30 and Jan 31 both clamp to Feb 28), which
-     * revisits an already-evicted bucket and silently undercounts. This is the same gate
-     * {@code TimestampAddFunctionFactory} applies before treating {@code dateadd} as a
-     * {@code MonotonicTimestampFunction} for interval pruning.
-     * <p>
-     * The period is {@code dateadd}'s FIRST SQL argument; args are stored inverted (see
-     * {@code SqlParser}), so it is the last list item. Anything not provably a constant
-     * single-character fixed-duration-unit literal is rejected, forgoing compaction, which
-     * is the safe direction (still correct, just more resident memory).
-     */
-    private static boolean hasConstFixedDurationPeriod(ExpressionNode node) {
-        final ExpressionNode period = node.args.getLast();
-        if (period == null || period.type != ExpressionNode.CONSTANT || period.token == null) {
-            return false;
-        }
-        // The period is a quoted single-character unit literal, e.g. 'M'; require exactly 'X'.
-        final CharSequence token = period.token;
-        if (token.length() != 3 || !Chars.isQuoted(token)) {
-            return false;
-        }
-        return CommonUtils.isFixedDurationUnit(token.charAt(1));
     }
 
     /**

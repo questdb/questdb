@@ -24470,9 +24470,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
         // date_trunc-of-literal: length('hello') folds to the constant 5
         // before the validator walks it, so the top-level isConstant() check
         // is the surface that fires the reject. Position must land on the
-        // ANCHOR keyword in the user's CREATE SQL - validateAnchorPurity walks
-        // a re-parsed expression tree, so the rootPosition has to come from
-        // the captured LvAnchorSpec rather than the re-parse.
+        // ANCHOR keyword in the user's CREATE SQL.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +

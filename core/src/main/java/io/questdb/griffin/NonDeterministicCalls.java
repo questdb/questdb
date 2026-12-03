@@ -45,6 +45,21 @@ public final class NonDeterministicCalls implements PlanExpressionVisitor, PlanV
     private CharSequence offenderName;
     private int offenderPosition = -1;
 
+    /**
+     * Finds the first non-deterministic call the expression holds, in the order {@link #reject} searches; returns its
+     * name, or null when the expression holds none. {@link #getOffenderPosition()} then gives the position of the call.
+     */
+    public CharSequence findOffender(BoundExpression expression) {
+        offenderName = null;
+        offenderPosition = -1;
+        findOffender0(expression);
+        return offenderName;
+    }
+
+    public int getOffenderPosition() {
+        return offenderPosition;
+    }
+
     public void reject(LogicalPlan plan, SqlExecutionContext executionContext) throws SqlException {
         if (executionContext.allowNonDeterministicFunctions()) {
             return;
@@ -101,7 +116,7 @@ public final class NonDeterministicCalls implements PlanExpressionVisitor, PlanV
     @Override
     public BoundExpression visitExpression(BoundExpression expression) {
         if (offenderName == null) {
-            findOffender(expression);
+            findOffender0(expression);
         }
         return expression;
     }
@@ -110,13 +125,13 @@ public final class NonDeterministicCalls implements PlanExpressionVisitor, PlanV
         return executionContext.isLiveViewCompile() ? "live view" : "materialized view";
     }
 
-    private boolean findOffender(BoundExpression expression) {
+    private boolean findOffender0(BoundExpression expression) {
         if (expression instanceof CursorExpression cursor) {
             cursor.getPlan().walkBottomUp(this);
         } else if (expression instanceof FunctionExpression call) {
             for (int i = call.getArgumentCount() - 1; i > -1; i--) {
                 final BoundExpression argument = call.argumentAt(i);
-                if (argument != null && findOffender(argument)) {
+                if (argument != null && findOffender0(argument)) {
                     return true;
                 }
             }

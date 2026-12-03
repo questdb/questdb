@@ -628,6 +628,14 @@ final class BindContext implements Mutable {
     }
 
     /**
+     * Whether the query binding now is the statement's own, rather than a sub-query of an expression, which binds at a
+     * depth of its own.
+     */
+    boolean isStatementQuery() {
+        return scopes.depth() == 0;
+    }
+
+    /**
      * Keeps the rows of the input whose last column, a boolean the input computes to decide it, is true, and drops that
      * column.
      */

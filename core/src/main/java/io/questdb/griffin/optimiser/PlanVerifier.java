@@ -1310,6 +1310,10 @@ public final class PlanVerifier {
             }
             site = "window ORDER BY";
             resolveAll(input, spec.getOrderByColumnIds());
+            if (spec.getAnchor() != null) {
+                site = "ANCHOR";
+                expression(input, spec.getAnchor());
+            }
         }
         site = null;
         final OutputSchema output = window.getOutput();

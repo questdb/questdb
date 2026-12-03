@@ -227,7 +227,7 @@ final class UpdateBinder implements Mutable {
         try (TableRecordMetadata metadata = executionContext.getMetadataForWrite(token)) {
             final boolean isSequenced = !executionContext.isWalApplication() && executionContext.getCairoEngine().isWalTable(metadata.getTableToken());
             target.of(tableName.token, tableName.position, metadata.getTableToken(), metadata.getTableId(), metadata.getMetadataVersion(), isSequenced);
-            final ScanPlan scan = binder.bindScan(source, tableName, metadata.getTableToken(), metadata.getMetadataVersion());
+            final ScanPlan scan = binder.bindScan(source, tableName, metadata.getTableToken(), metadata.getMetadataVersion(), executionContext);
             for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
                 binder.bindScanColumn(scan, i, metadata.getColumnName(i), metadata.getColumnType(i), metadata.isSymbolTableStatic(i),
                         metadata.isColumnIndexed(i), i == metadata.getTimestampIndex());

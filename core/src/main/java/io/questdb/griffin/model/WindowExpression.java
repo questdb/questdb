@@ -100,11 +100,9 @@ public final class WindowExpression extends QueryColumn {
     // For OVER window_name syntax - stores the referenced window name
     private CharSequence windowName;
     private int windowNamePosition;
-    // Compiler-only identity retained after the optimizer expands OVER window_name
-    // and clears windowName. This survives cloning so checkpoint identities do not
-    // depend on optimizer object traversal.
+    // The name the WINDOW clause gives the window OVER window_name resolves to, which the binder keeps
+    // after it expands the reference and clears windowName.
     private CharSequence resolvedWindowName;
-    private boolean resolvedWindowAnchored;
 
     private WindowExpression() {
     }
@@ -171,7 +169,17 @@ public final class WindowExpression extends QueryColumn {
         windowName = null;
         windowNamePosition = 0;
         resolvedWindowName = null;
-        resolvedWindowAnchored = false;
+    }
+
+    /**
+     * Takes the ANCHOR clause of the window, sharing its expression.
+     */
+    public void copyAnchorFrom(WindowExpression source) {
+        anchorKind = source.anchorKind;
+        anchorExpression = source.anchorExpression;
+        anchorPosition = source.anchorPosition;
+        anchorDailyTimeUs = source.anchorDailyTimeUs;
+        anchorDailyTimeZone = source.anchorDailyTimeZone;
     }
 
     /**
@@ -389,10 +397,6 @@ public final class WindowExpression extends QueryColumn {
         return framingMode != FRAMING_RANGE || rowsLoKind != PRECEDING || rowsHiKind != CURRENT || rowsHiExpr != null || rowsLoExpr != null;
     }
 
-    public boolean isResolvedWindowAnchored() {
-        return resolvedWindowAnchored;
-    }
-
     /**
      * @return {@code true} iff this window column is the internal {@code __keep_subsample} keep flag
      * created by {@code SampleByBinder#bindSubsample}. Only such columns may be
@@ -497,9 +501,8 @@ public final class WindowExpression extends QueryColumn {
         this.rowsLoKindPos = rowsLoKindPos;
     }
 
-    public void setResolvedWindow(CharSequence resolvedWindowName, boolean resolvedWindowAnchored) {
+    public void setResolvedWindowName(CharSequence resolvedWindowName) {
         this.resolvedWindowName = resolvedWindowName;
-        this.resolvedWindowAnchored = resolvedWindowAnchored;
     }
 
     public void setWindowName(CharSequence windowName, int windowNamePosition) {
@@ -559,7 +562,6 @@ public final class WindowExpression extends QueryColumn {
         dst.windowName = windowName;
         dst.windowNamePosition = windowNamePosition;
         dst.resolvedWindowName = resolvedWindowName;
-        dst.resolvedWindowAnchored = resolvedWindowAnchored;
         return dst;
     }
 
@@ -579,7 +581,6 @@ public final class WindowExpression extends QueryColumn {
         dst.windowName = this.windowName;
         dst.windowNamePosition = this.windowNamePosition;
         dst.resolvedWindowName = this.resolvedWindowName;
-        dst.resolvedWindowAnchored = this.resolvedWindowAnchored;
         dst.anchorKind = this.anchorKind;
         dst.anchorExpression = ExpressionNode.deepClone(expressionNodePool, anchorExpression);
         dst.anchorDailyTimeUs = this.anchorDailyTimeUs;

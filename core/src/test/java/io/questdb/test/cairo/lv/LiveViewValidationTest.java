@@ -56,7 +56,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * when it sits in a WHERE that admits or drops rows). CREATE therefore rejects
  * non-deterministic functions in the projection, the WHERE filter and window-function
  * arguments - the same guard materialized views arm around their SELECT. (The ANCHOR
- * EXPRESSION is validated separately by validateAnchorPurity and is not covered here.)
+ * EXPRESSION has checks of its own, see LiveViewCompileErrorPositionTest.)
  */
 public class LiveViewValidationTest extends AbstractCairoTest {
 

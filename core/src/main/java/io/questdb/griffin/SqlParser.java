@@ -27,10 +27,8 @@ package io.questdb.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.CairoTable;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
-import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.RowExpiryUtil;
@@ -3424,42 +3422,13 @@ public class SqlParser {
         final ExpressionNode baseNameExpr = from.getTableNameExpr();
         builder.setBaseTableNamePosition(baseNameExpr != null ? baseNameExpr.position : selectStart);
 
-        // Validate ORDER BY on each named window: CREATE-time validation requires
-        // the ORDER BY column to be the base table's designated timestamp,
-        // ascending. Caught at parse time so the LV never reaches the engine with a
-        // shape its WAL-row-order processing can't honor.
-        validateLiveViewWindowOrderBy(queryModel, from.getTableName());
-
         // Validate ANCHOR usage on each named window. Inline anchor expressions
         // attached to anonymous OVER (...) clauses inside SELECT columns are also
         // captured by the parser but live in the SELECT-column WindowExpressions;
-        // we walk the named-window map here.
+        // we walk the named-window map here. The rules on what a window call may
+        // keep across rows read the bound windows, see
+        // LiveViewCheckpointFunctionCompiler.validateCall.
         validateLiveViewAnchors(queryModel);
-
-        // Enforce the bare-unbounded-window rule, which validateLiveViewAnchors
-        // used to carry: a PARTITION-BY-keyed window over the default frame needs
-        // an ANCHOR to bound its per-partition state. Resolved per window-function
-        // call rather than per window definition, because the state the rule is
-        // about belongs to the calls.
-        rejectBareUnboundedWindows(queryModel);
-
-        // Defense-in-depth lead() reject. The factory-side check inside
-        // CairoEngine only fires when the planner picks a window factory
-        // that exposes lead - a future planner path that bypasses both
-        // CachedWindowRecordCursorFactory and WindowRecordCursorFactory
-        // would silently accept lead-only LVs. Surface it at the parser
-        // level too. Runs before the finite-influence gate so a lead() over
-        // the default frame is named for what actually disqualifies it: lead
-        // reads forward and ignores the frame entirely, so "bound the frame"
-        // would be advice that cannot help.
-        rejectLeadInSelect(queryModel);
-
-        // Enforce the finite-influence scope cut: unanchored ranking functions
-        // (row_number / rank / dense_rank) and unbounded frame starts have no
-        // finite forward influence and are rejected at CREATE. Runs after
-        // validateLiveViewAnchors so the named-window anchor kinds it inspects
-        // are already validated.
-        validateLiveViewFiniteInfluence(queryModel);
 
         // Capture the (at most one) anchored named WINDOW for persistence in _lv.
         // The runtime side reads this back to compile the anchor expression and
@@ -3644,74 +3613,6 @@ public class SqlParser {
         sink.put(minutes);
     }
 
-    /**
-     * Validates the ORDER BY clause of every named WINDOW in a live-view SELECT
-     * against the requirement that windows order rows by the base table's
-     * designated timestamp ascending. The base table is resolved via
-     * {@link CairoEngine#getTableTokenIfExists(CharSequence)}; if the base can't
-     * be resolved (e.g. concurrent DROP, mistyped name) this validator skips the
-     * column-name match so the engine surfaces the primary "base does not exist"
-     * error rather than a misleading ORDER-BY message.
-     */
-    private void validateLiveViewWindowOrderBy(QueryModel queryModel, CharSequence baseTableName) throws SqlException {
-        LowerCaseCharSequenceObjHashMap<WindowExpression> named = queryModel.getNamedWindows();
-        if (named.size() == 0) {
-            return;
-        }
-        String designatedTsName = null;
-        if (baseTableName != null) {
-            // the error below names the designated timestamp, which must not disclose an invisible table
-            final TableToken baseToken = getVisibleTableTokenIfExists(baseTableName);
-            if (baseToken != null) {
-                try (MetadataCacheReader metaRO = cairoEngine.getMetadataCache().readLock()) {
-                    final CairoTable baseTable = metaRO.getTable(baseToken);
-                    if (baseTable != null) {
-                        CharSequence n = baseTable.getTimestampName();
-                        if (n != null) {
-                            designatedTsName = Chars.toString(n);
-                        }
-                    }
-                }
-            }
-        }
-        if (designatedTsName == null) {
-            return;
-        }
-
-        ObjList<CharSequence> keys = named.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            WindowExpression w = named.get(keys.getQuick(i));
-            if (w == null) {
-                continue;
-            }
-            ObjList<ExpressionNode> orderBy = w.getOrderBy();
-            IntList orderDir = w.getOrderByDirection();
-            int fallbackPos = w.getAnchorPosition();
-            if (fallbackPos <= 0 && w.getPartitionBy().size() > 0) {
-                fallbackPos = w.getPartitionBy().getQuick(0).position;
-            }
-            if (orderBy.size() == 0) {
-                throw SqlException.$(fallbackPos,
-                        "live view named WINDOW must ORDER BY ").put(designatedTsName);
-            }
-            if (orderBy.size() > 1) {
-                throw SqlException.$(orderBy.getQuick(1).position,
-                                "live view named WINDOW must ORDER BY a single column (")
-                        .put(designatedTsName).put(')');
-            }
-            ExpressionNode tsNode = orderBy.getQuick(0);
-            if (tsNode.type != ExpressionNode.LITERAL
-                    || !Chars.equalsIgnoreCase(tsNode.token, designatedTsName)) {
-                throw SqlException.$(tsNode.position,
-                        "live view named WINDOW must ORDER BY ").put(designatedTsName);
-            }
-            if (orderDir.size() > 0
-                    && orderDir.getQuick(0) == QueryModel.ORDER_DIRECTION_DESCENDING) {
-                throw SqlException.$(tsNode.position,
-                        "live view named WINDOW must ORDER BY ").put(designatedTsName).put(" ASC");
-            }
-        }
-    }
 
     private static void validateLiveViewAnchors(QueryModel queryModel) throws SqlException {
         LowerCaseCharSequenceObjHashMap<WindowExpression> named = queryModel.getNamedWindows();
@@ -3725,7 +3626,8 @@ public class SqlParser {
             if (w.getAnchorKind() == WindowExpression.ANCHOR_KIND_NONE) {
                 // An unanchored window is this validator's business only through the
                 // bare-unbounded rule, which reads the calls over the window rather
-                // than the definition and so runs in rejectBareUnboundedWindows.
+                // than the definition and so runs on the bound windows, see
+                // LiveViewCheckpointFunctionCompiler.validateCall.
                 continue;
             }
             anchoredCount++;
@@ -3776,497 +3678,6 @@ public class SqlParser {
         }
     }
 
-    /**
-     * Enforces the bare-unbounded-window rule: a window carrying the default frame
-     * ({@code RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW}, spelled or left
-     * implicit) together with a {@code PARTITION BY} keeps per-partition state for a
-     * partition count that grows without bound, so it must carry an ANCHOR to reset.
-     * Bounded frames stay allowed without one; so does a single-partition window
-     * ({@code OVER ()}), whose state is O(1).
-     * <p>
-     * The rule reads the calls over a window rather than the window itself, because
-     * the state it is about is the calls'.
-     * {@link #hasStatelessCurrentRowShape} names the one family that keeps none:
-     * {@code last_value} respecting nulls over a frame ending at the current row,
-     * whose {@code computeNext} reads the row it was handed and whose partitioned
-     * implementation is constructed with no map at all. A window every call of which
-     * is that family is admitted; one call that is not takes the reject for the whole
-     * window, since a single growing map is enough.
-     * <p>
-     * The carve-out additionally requires the window to ORDER BY. An unordered
-     * default RANGE frame makes every row a peer of every other and compiles to the
-     * whole-partition {@code last_value} - a per-partition map after all - so it keeps
-     * this reject rather than being handed on to a downstream one.
-     * <p>
-     * A named window no call references keeps the reject too. Vacuously, every one of
-     * its zero calls is stateless, but admitting a definition on the strength of
-     * having no user would relax more than the shape this carve-out proves.
-     * <p>
-     * The same unreferenced-definition rule covers anchored windows, for a different
-     * reason. An ANCHOR bounds the state of the calls over its window, so a definition
-     * no call references anchors nothing: the runtime would capture the anchor spec,
-     * find no function for {@code resetPartition} to dispatch to, and fail every refresh
-     * cycle until the flush-retry budget invalidates the view. Refusing it at CREATE
-     * reports the mistake where the user can still fix it, and keeps the runtime's
-     * "an anchored window always has at least one function" invariant load-bearing.
-     */
-    private static void rejectBareUnboundedWindows(QueryModel queryModel) throws SqlException {
-        final LowerCaseCharSequenceObjHashMap<WindowExpression> named = queryModel.getNamedWindows();
-        final ObjList<QueryColumn> columns = queryModel.getColumns();
-        // Named definitions a stateless call has vouched for. Collected during the
-        // walk and read after it, because a definition is only cleared by its calls.
-        final ObjList<WindowExpression> vouchedFor = new ObjList<>();
-        // Named definitions some call resolves to, whether or not that call clears the
-        // bare-unbounded rule. Read after the walk by the unreferenced-definition arms.
-        final ObjList<WindowExpression> referenced = new ObjList<>();
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            QueryColumn qc = columns.getQuick(i);
-            if (qc.isWindowExpression()) {
-                rejectBareUnboundedWindowCall(qc.getAst(), (WindowExpression) qc, named, vouchedFor, referenced);
-            }
-            // Window calls nested in an arithmetic / function tree carry their OVER
-            // clause on the function node itself; walk for those too.
-            walkForBareUnboundedWindow(qc.getAst(), named, vouchedFor, referenced);
-        }
-        ObjList<CharSequence> keys = named.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            WindowExpression w = named.get(keys.getQuick(i));
-            if (w == null) {
-                continue;
-            }
-            if (w.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE) {
-                if (referenced.indexOf(w) < 0) {
-                    throw SqlException.$(positionOfWindow(w, null), "live view anchored WINDOW '")
-                            .put(keys.getQuick(i))
-                            .put("' is not referenced by any window function; an ANCHOR bounds the state of the calls over its window, so it has nothing to reset. A window inheriting from it, e.g. WINDOW w2 AS (")
-                            .put(keys.getQuick(i))
-                            .put(" ORDER BY ts), does not carry its ANCHOR either - the call has to name it directly, e.g. OVER ")
-                            .put(keys.getQuick(i));
-                }
-                continue;
-            }
-            if (isBareUnboundedWindow(w) && vouchedFor.indexOf(w) < 0) {
-                throw bareUnboundedWindowReject(positionOfWindow(w, null));
-            }
-        }
-    }
-
-    /**
-     * Recursive AST walk for the nested case of {@link #rejectBareUnboundedWindows}:
-     * a window function with an inline {@code OVER (...)} embedded inside a larger
-     * expression carries its window on {@code node.windowExpression}.
-     */
-    private static void walkForBareUnboundedWindow(
-            ExpressionNode node,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named,
-            ObjList<WindowExpression> vouchedFor,
-            ObjList<WindowExpression> referenced
-    ) throws SqlException {
-        if (node == null) {
-            return;
-        }
-        if (node.windowExpression != null) {
-            rejectBareUnboundedWindowCall(node, node.windowExpression, named, vouchedFor, referenced);
-        }
-        if (node.paramCount < 3) {
-            walkForBareUnboundedWindow(node.lhs, named, vouchedFor, referenced);
-            walkForBareUnboundedWindow(node.rhs, named, vouchedFor, referenced);
-        } else if (node.args != null) {
-            for (int i = 0, n = node.paramCount; i < n; i++) {
-                walkForBareUnboundedWindow(node.args.getQuick(i), named, vouchedFor, referenced);
-            }
-        }
-    }
-
-    /**
-     * Applies the bare-unbounded-window rule to one window call, recording the
-     * definition in {@code vouchedFor} when the call clears it. See
-     * {@link #rejectBareUnboundedWindows}.
-     */
-    private static void rejectBareUnboundedWindowCall(
-            ExpressionNode fn,
-            WindowExpression window,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named,
-            ObjList<WindowExpression> vouchedFor,
-            ObjList<WindowExpression> referenced
-    ) throws SqlException {
-        if (fn == null || fn.type != ExpressionNode.FUNCTION || fn.token == null) {
-            return;
-        }
-        // Record the definition this call resolves to before the anchored short-circuit
-        // below: an anchored definition is exempt from the bare-unbounded rule but still
-        // has to have a user, and this is the only walk that sees the calls.
-        if (window != null && window.isNamedWindowReference()) {
-            final WindowExpression def = named.get(window.getWindowName());
-            if (def != null && referenced.indexOf(def) < 0) {
-                referenced.add(def);
-            }
-        }
-        if (isAnchoredWindow(window, named)) {
-            return;
-        }
-        // A named reference carries neither frame nor PARTITION BY of its own, so
-        // both halves of the shape are read off the definition it resolves to.
-        final WindowExpression frame = resolveFrameWindow(window, named);
-        if (frame == null || !isBareUnboundedWindow(frame)) {
-            return;
-        }
-        if (frame.getOrderBy().size() > 0 && hasStatelessCurrentRowShape(fn, window, named)) {
-            vouchedFor.add(frame);
-            return;
-        }
-        throw bareUnboundedWindowReject(positionOfWindow(frame, fn));
-    }
-
-    /**
-     * Reports whether {@code window} is a PARTITION-BY-keyed window over the default
-     * frame - the shape {@link #rejectBareUnboundedWindows} governs. Takes the
-     * definition a named reference resolves to, not the reference.
-     */
-    private static boolean isBareUnboundedWindow(WindowExpression window) {
-        return !window.isNonDefaultFrame() && window.getPartitionBy().size() > 0;
-    }
-
-    private static SqlException bareUnboundedWindowReject(int position) {
-        return SqlException.$(position,
-                "live view unbounded window must have an ANCHOR clause; bare unbounded windows are not supported. Add an ANCHOR to bound per-partition state, e.g. ANCHOR EXPRESSION timestamp_floor('1d', ts)");
-    }
-
-    /**
-     * Parser-side half of the finite-influence scope cut (see
-     * {@code io.questdb.cairo.lv.LiveViewCheckpointContracts.DependencyKind}).
-     * The localized out-of-order repair the checkpoint timeline relies on can
-     * only bound its work when every window function has a finite forward
-     * influence boundary {@code H}. Two shapes have none, and both are rejected
-     * at CREATE, naming the function:
-     * <ul>
-     *     <li>Ranking functions - {@code row_number()}, {@code rank()},
-     *     {@code dense_rank()} - running unanchored: an out-of-order row shifts
-     *     every following row's rank without bound.</li>
-     *     <li>Any window function over a frame starting at UNBOUNDED PRECEDING:
-     *     an out-of-order row joins the frame of every following row, so it can
-     *     move every later value the function produces. That is plainly true of
-     *     an accumulator, and true of the value functions too - a row inserted
-     *     below a partition's current earliest row becomes the
-     *     {@code first_value} of every frame above it, and shifts what
-     *     {@code nth_value} counts to.</li>
-     * </ul>
-     * The rule reads the frame rather than the function, so a window function
-     * added later is covered without being listed anywhere. It still costs the
-     * shapes whose influence is in fact finite, and two of those are now proven
-     * and carved out, both of them {@code last_value} respecting nulls:
-     * {@link #hasHighBoundStateExtent} admits {@code ROWS ... AND K PRECEDING},
-     * which accumulates nothing, so its state is the {@code K} values behind it
-     * and a late row moves only the {@code K} outputs above it; and
-     * {@link #hasStatelessCurrentRowShape} admits a frame ending at
-     * {@code CURRENT ROW}, which reads the row it is handed and moves nothing at
-     * all. Every other unbounded start keeps the reject, because an unproven
-     * bound means a late row replays the whole history rather than an interval,
-     * and a frame the planner can bound is the price of admission.
-     * <p>
-     * The anchored, per-segment-reset forms have a finite {@code H} (the
-     * segment end) and stay eligible; they route through the fixed-anchor
-     * dependency kind.
-     * <p>
-     * Partitioned-but-unanchored ranking (e.g. {@code row_number() OVER
-     * (PARTITION BY sym ORDER BY ts)}) is already turned away by
-     * {@link #rejectBareUnboundedWindows}; this closes the remaining
-     * single-partition {@code OVER ()} / {@code OVER (ORDER BY ts)} hole, which
-     * that rule deliberately leaves open for O(1)-state single-partition
-     * windows. The frame reject closes that same
-     * hole plus the one an explicit frame opens: a window declaring
-     * {@code ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW} is a non-default
-     * frame, so the bare-unbounded rule skips it however it is partitioned.
-     */
-    private static void validateLiveViewFiniteInfluence(QueryModel queryModel) throws SqlException {
-        LowerCaseCharSequenceObjHashMap<WindowExpression> named = queryModel.getNamedWindows();
-        ObjList<QueryColumn> columns = queryModel.getColumns();
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            QueryColumn qc = columns.getQuick(i);
-            if (qc.isWindowExpression()) {
-                rejectUnboundedInfluence(qc.getAst(), (WindowExpression) qc, named);
-            }
-            // Window calls nested in an arithmetic / function tree carry their
-            // OVER clause on the function node itself; walk for those too.
-            walkForUnboundedInfluence(qc.getAst(), named);
-        }
-    }
-
-    /**
-     * Recursive AST walk for the nested case of {@link #validateLiveViewFiniteInfluence}:
-     * a window function with an inline {@code OVER (...)} embedded inside a larger
-     * expression carries its window on {@code node.windowExpression}.
-     */
-    private static void walkForUnboundedInfluence(
-            ExpressionNode node,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named
-    ) throws SqlException {
-        if (node == null) {
-            return;
-        }
-        if (node.windowExpression != null) {
-            rejectUnboundedInfluence(node, node.windowExpression, named);
-        }
-        if (node.paramCount < 3) {
-            walkForUnboundedInfluence(node.lhs, named);
-            walkForUnboundedInfluence(node.rhs, named);
-        } else if (node.args != null) {
-            for (int i = 0, n = node.paramCount; i < n; i++) {
-                walkForUnboundedInfluence(node.args.getQuick(i), named);
-            }
-        }
-    }
-
-    /**
-     * Applies both finite-influence rejects to one window call. See
-     * {@link #validateLiveViewFiniteInfluence}.
-     */
-    private static void rejectUnboundedInfluence(
-            ExpressionNode fn,
-            WindowExpression window,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named
-    ) throws SqlException {
-        if (fn == null || fn.type != ExpressionNode.FUNCTION || fn.token == null) {
-            return;
-        }
-        rejectUnanchoredRanking(fn, window, named);
-        rejectUnboundedFrameStart(fn, window, named);
-    }
-
-    /**
-     * Throws when {@code fn} reads from an unbounded frame start over a window
-     * no anchor resets. See {@link #validateLiveViewFiniteInfluence}.
-     */
-    private static void rejectUnboundedFrameStart(
-            ExpressionNode fn,
-            WindowExpression window,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named
-    ) throws SqlException {
-        if (isAnchoredWindow(window, named)
-                || !hasUnboundedFrameStart(window, named)
-                || hasHighBoundStateExtent(fn, window, named)
-                || hasStatelessCurrentRowShape(fn, window, named)) {
-            return;
-        }
-        throw SqlException.$(fn.position, "live view select cannot use ")
-                .put(fn.token)
-                .put("() over a frame starting at UNBOUNDED PRECEDING; it has no finite out-of-order influence boundary, ")
-                .put("so a late row would replay the whole history. ")
-                .put("Bound the frame, e.g. ROWS BETWEEN 1000 PRECEDING AND CURRENT ROW, or add an ANCHOR to reset per segment, ")
-                .put("e.g. WINDOW w AS (PARTITION BY <key> ORDER BY <ts> ANCHOR EXPRESSION timestamp_floor('1d', <ts>))");
-    }
-
-    /**
-     * Reports whether the frame governing {@code window} starts at UNBOUNDED
-     * PRECEDING. A frame start is bounded only when it names a row or time
-     * offset ({@code N PRECEDING}) or the current row; the parser leaves that
-     * offset in {@code rowsLoExpr}, so a PRECEDING start with no expression is
-     * the unbounded one. This is also the shape a window declaring no frame
-     * carries, since the SQL default is RANGE BETWEEN UNBOUNDED PRECEDING AND
-     * CURRENT ROW, and the shape {@code CUMULATIVE} desugars to.
-     */
-    private static boolean hasUnboundedFrameStart(
-            WindowExpression window,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named
-    ) {
-        final WindowExpression frame = resolveFrameWindow(window, named);
-        if (frame == null) {
-            // An unresolvable reference carries no frame this parse can read;
-            // the default it would inherit is unbounded, so treat it as such.
-            return true;
-        }
-        return frame.getRowsLoKind() == WindowExpression.PRECEDING && frame.getRowsLoExpr() == null;
-    }
-
-    /**
-     * Reports whether {@code fn} is the one call whose state the frame's <b>end</b>
-     * bounds rather than its start, and which therefore keeps a finite forward
-     * influence over an unbounded frame start: {@code last_value} respecting
-     * nulls over {@code ROWS BETWEEN ... AND K PRECEDING}.
-     * <p>
-     * It emits the row {@code K} back and accumulates nothing, so its state is
-     * the {@code K} values behind the current row however far back the frame
-     * says it starts, and a late row shifts only the {@code K} outputs above it.
-     * That is what the repair planner reads as the descriptor's state extent,
-     * and the compiler applies the same three narrowings this does.
-     * {@code IGNORE NULLS} scans the whole frame for the last non-null, so it is
-     * bounded by the frame's start like an accumulator; and a frame end at the
-     * current row leaves no ring at all - it compiles to a stateless per-row
-     * projection, a family whose admission needs a stateless window function to
-     * be able to declare itself.
-     * <p>
-     * A RANGE end keeps the reject for a reason of its own: it is a timestamp
-     * offset rather than a row, so it names no row for the state to be. The
-     * emitted value is the newest base row at or below {@code t - V}, which an
-     * unbounded start lets reach arbitrarily far back, and a row inserted at
-     * {@code m} moves every output from {@code m + V} up to the {@code + V} of
-     * whichever base row supersedes it next. Both distances are the data's
-     * rather than the lag's, so no bound follows from {@code V} - rows at 0s,
-     * 100s and 200s under a one-second lag move the output at 100s from a change
-     * at 50s. The bounded RANGE start needs none of this: its own width bounds
-     * the state and the forward influence alike.
-     * <p>
-     * The shape is read syntactically, because the parser has neither folded
-     * frame bound expressions to numbers nor picked a factory yet. So a couple
-     * of spellings pass here and are turned away further on for carrying no
-     * checkpoint surface: {@code AND 0 PRECEDING}, which folds to the stateless
-     * family, and a window with no {@code PARTITION BY}, whose ROWS-frame
-     * implementation has no checkpoint state whatever its frame starts at. For
-     * those this decides which reject names them, not whether they are one.
-     */
-    private static boolean hasHighBoundStateExtent(
-            ExpressionNode fn,
-            WindowExpression window,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named
-    ) {
-        // IGNORE NULLS lives on the call rather than on the named definition, so
-        // the two halves are read from the windows that carry them.
-        if (window.isIgnoreNulls() || !Chars.equalsLowerCaseAscii(fn.token, "last_value")) {
-            return false;
-        }
-        final WindowExpression frame = resolveFrameWindow(window, named);
-        return frame != null
-                && frame.getFramingMode() == WindowExpression.FRAMING_ROWS
-                && ((frame.getRowsHiKind() == WindowExpression.PRECEDING && frame.getRowsHiExpr() != null)
-                // EXCLUDE CURRENT ROW is the same shape with the smallest lag: the runtime
-                // rewrites the frame end to one row below the current one before any factory
-                // sees it, so the ring holds a single value.
-                || (frame.getRowsHiKind() == WindowExpression.CURRENT
-                && frame.getExclusionKind() == WindowExpression.EXCLUDE_CURRENT_ROW));
-    }
-
-    /**
-     * Reports whether {@code fn} is the call that reads no history at all over an
-     * unbounded frame start: {@code last_value} respecting nulls over a frame
-     * ending at {@code CURRENT ROW}.
-     * <p>
-     * Its whole {@code computeNext} is a read of the argument off the row it was
-     * handed, so it accumulates nothing, keeps nothing, and moves no output but
-     * the changed row's own. That holds however far back the frame says it
-     * starts - an unbounded start and a bounded one compile to one class - which
-     * is what makes the reject an over-rejection here rather than a scope cut.
-     * <p>
-     * The two narrowings match the family the factory dispatches to.
-     * {@code IGNORE NULLS} keeps the last non-null across rows and so is bounded
-     * by the frame's start like an accumulator. {@code EXCLUDE CURRENT ROW}
-     * rewrites the frame end to one row below the current one before any factory
-     * sees it, which is a ring of one value rather than no ring, and
-     * {@link #hasHighBoundStateExtent} is what admits that shape.
-     * <p>
-     * Read syntactically like its sibling, so a spelling that folds to some other
-     * family passes here and is turned away downstream instead: a {@code RANGE}
-     * default frame with no {@code ORDER BY} makes every row a peer of every
-     * other and compiles to the whole-partition or whole-result-set
-     * {@code last_value}, whose influence really is unbounded, and the
-     * per-function checkpoint gate or the factory-shape one names it. This
-     * decides which reject such a query gets, not whether it is one.
-     * <p>
-     * A PARTITION-BY-keyed window carrying the default frame - {@code OVER
-     * (PARTITION BY <key> ORDER BY <ts>)} and its explicit {@code RANGE BETWEEN
-     * UNBOUNDED PRECEDING AND CURRENT ROW} spelling, which
-     * {@code WindowExpression.isNonDefaultFrame()} reads as the same thing - answers
-     * to the bare-unbounded-window rule as well, and this predicate is what clears
-     * it there too: {@link #rejectBareUnboundedWindows} admits such a window when
-     * every call over it has this shape, on the strength of the same no-map
-     * implementation. It adds one narrowing of its own, an ORDER BY, because an
-     * unordered default RANGE frame compiles to the whole-partition family instead.
-     */
-    private static boolean hasStatelessCurrentRowShape(
-            ExpressionNode fn,
-            WindowExpression window,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named
-    ) {
-        if (window.isIgnoreNulls() || !Chars.equalsLowerCaseAscii(fn.token, "last_value")) {
-            return false;
-        }
-        final WindowExpression frame = resolveFrameWindow(window, named);
-        return frame != null
-                && frame.getRowsHiKind() == WindowExpression.CURRENT
-                && frame.getExclusionKind() != WindowExpression.EXCLUDE_CURRENT_ROW;
-    }
-
-    /**
-     * Resolves the window whose frame governs {@code window}: an {@code OVER w}
-     * reference carries no frame of its own and takes the named definition's.
-     * <p>
-     * Base-window inheritance ({@code WINDOW w2 AS (w1 ...)}) is not followed,
-     * because a live view cannot reach it: the optimizer expands an inherited
-     * window into a cached, multi-pass factory, which the live-view eligibility
-     * gate turns away before this frame ever matters. Were that to change, an
-     * inheriting window would read as its own default frame - unbounded - and
-     * be rejected, which is the conservative direction.
-     */
-    private static WindowExpression resolveFrameWindow(
-            WindowExpression window,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named
-    ) {
-        if (window == null) {
-            return null;
-        }
-        return window.isNamedWindowReference() ? named.get(window.getWindowName()) : window;
-    }
-
-    /**
-     * Throws when {@code fn} is a ranking window function ({@code row_number} /
-     * {@code rank} / {@code dense_rank}) whose window {@code window} is not
-     * anchored. See {@link #validateLiveViewFiniteInfluence}.
-     */
-    private static void rejectUnanchoredRanking(
-            ExpressionNode fn,
-            WindowExpression window,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named
-    ) throws SqlException {
-        if (!isRankingFunctionToken(fn.token)) {
-            return;
-        }
-        if (isAnchoredWindow(window, named)) {
-            return;
-        }
-        throw SqlException.$(fn.position, "live view select cannot use ")
-                .put(fn.token)
-                .put("() without an anchored WINDOW; it has no finite out-of-order influence boundary. ")
-                .put("Add an ANCHOR to reset per segment, e.g. WINDOW w AS (PARTITION BY <key> ORDER BY <ts> ANCHOR EXPRESSION timestamp_floor('1d', <ts>))");
-    }
-
-    /**
-     * Resolves whether {@code window} carries an ANCHOR clause. A named-window
-     * reference ({@code OVER w}) inherits the anchor kind of its definition in
-     * {@code named}; an inline window carries its own.
-     */
-    private static boolean isAnchoredWindow(
-            WindowExpression window,
-            LowerCaseCharSequenceObjHashMap<WindowExpression> named
-    ) {
-        if (window == null) {
-            return false;
-        }
-        if (window.isNamedWindowReference()) {
-            WindowExpression def = named.get(window.getWindowName());
-            return def != null && def.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE;
-        }
-        return window.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE;
-    }
-
-    private static boolean isRankingFunctionToken(CharSequence token) {
-        return token != null
-                && (Chars.equalsLowerCaseAscii(token, "row_number")
-                || Chars.equalsLowerCaseAscii(token, "rank")
-                || Chars.equalsLowerCaseAscii(token, "dense_rank"));
-    }
-
-    /**
-     * Walks the SELECT columns and inline OVER trees looking for any
-     * {@code lead(...)} function call. The factory-side reject inside
-     * {@code CairoEngine} only fires when the planner picks a window factory
-     * exposing lead; a future planner change could bypass both factories for
-     * a lead-only query. This walk is the parser-level safety net.
-     */
-    private static void rejectLeadInSelect(QueryModel queryModel) throws SqlException {
-        ObjList<QueryColumn> columns = queryModel.getColumns();
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            walkForLeadCall(columns.getQuick(i).getAst());
-        }
-    }
 
     private static void validateInlineWindow(WindowExpression w, ExpressionNode fallback) throws SqlException {
         // An OVER <named-window> reference inherits all checks from the named
@@ -4282,19 +3693,14 @@ public class SqlParser {
             throw SqlException.$(positionOfWindow(w, fallback),
                     "ANCHOR is only supported on named WINDOW clauses; declare the window with WINDOW <name> AS (...) and reference it from the SELECT");
         }
-        // The bare-unbounded reject an inline window also answers to lives in
-        // rejectBareUnboundedWindows, which reads the call the window belongs to.
+        // The bare-unbounded reject an inline window also answers to reads the
+        // bound window of the call, see LiveViewCheckpointFunctionCompiler.validateCall.
     }
 
     /**
-     * Recursive AST walk implementing the parser-side half of the anchor-expression
-     * validator. Rejects subqueries, bind variables, and function calls that the planner
-     * would later resolve to runtime-state ({@code now}, {@code current_timestamp},
-     * {@code systimestamp}) or random ({@code rnd_*}) functions. The function-property
-     * checks (constant-fold, isGroupBy, isRandom, isRuntimeConstant, isNonDeterministic)
-     * are Pass 2; they need the compiled {@code io.questdb.cairo.sql.Function} tree
-     * and live in {@code CairoEngine.validateAnchorPurity} (called at CREATE time
-     * after the SELECT factory has been compiled).
+     * Recursive AST walk rejecting the sub-queries and bind variables of an anchor expression,
+     * which only the text of the expression shows. The binder rejects the rest of what an
+     * anchor cannot be, non-deterministic calls included, see {@code WindowBinder.bindAnchor}.
      */
     private static void walkAnchorExpressionForPurity(ExpressionNode node) throws SqlException {
         if (node == null) {
@@ -4305,21 +3711,6 @@ public class SqlParser {
         }
         if (node.type == ExpressionNode.BIND_VARIABLE) {
             throw SqlException.$(node.position, "ANCHOR EXPRESSION must not reference bind variables");
-        }
-        if (node.type == ExpressionNode.FUNCTION) {
-            CharSequence token = node.token;
-            if (token != null) {
-                if (Chars.startsWithLowerCase(token, "rnd_")) {
-                    throw SqlException.$(node.position,
-                            "ANCHOR EXPRESSION must be deterministic; ").put(token).put("() is not allowed");
-                }
-                if (SqlKeywords.isNowKeyword(token)
-                        || isCurrentTimestampToken(token)
-                        || isSystimestampToken(token)) {
-                    throw SqlException.$(node.position,
-                            "ANCHOR EXPRESSION must be deterministic; ").put(token).put("() is not allowed");
-                }
-            }
         }
         if (node.lhs != null) {
             walkAnchorExpressionForPurity(node.lhs);
@@ -4334,28 +3725,6 @@ public class SqlParser {
         }
     }
 
-    /**
-     * Recursive AST walk for the parser-side lead() reject. Any function
-     * node whose token equals "lead" is rejected at its position with the
-     * same wording the factory-side reject in CairoEngine uses.
-     */
-    private static void walkForLeadCall(ExpressionNode node) throws SqlException {
-        if (node == null) {
-            return;
-        }
-        if (node.type == ExpressionNode.FUNCTION && node.token != null
-                && Chars.equalsLowerCaseAscii(node.token, "lead")) {
-            throw SqlException.$(node.position, "lead() is not supported in live views; use lag() for lookback");
-        }
-        if (node.paramCount < 3) {
-            walkForLeadCall(node.lhs);
-            walkForLeadCall(node.rhs);
-        } else if (node.args != null) {
-            for (int i = 0, n = node.paramCount; i < n; i++) {
-                walkForLeadCall(node.args.getQuick(i));
-            }
-        }
-    }
 
     private static void walkInlineWindows(ExpressionNode node) throws SqlException {
         if (node == null) {
@@ -4372,43 +3741,6 @@ public class SqlParser {
                 walkInlineWindows(node.args.getQuick(i));
             }
         }
-    }
-
-    private static boolean isCurrentTimestampToken(CharSequence token) {
-        return token.length() == 17
-                && (token.charAt(0) | 32) == 'c'
-                && (token.charAt(1) | 32) == 'u'
-                && (token.charAt(2) | 32) == 'r'
-                && (token.charAt(3) | 32) == 'r'
-                && (token.charAt(4) | 32) == 'e'
-                && (token.charAt(5) | 32) == 'n'
-                && (token.charAt(6) | 32) == 't'
-                && token.charAt(7) == '_'
-                && (token.charAt(8) | 32) == 't'
-                && (token.charAt(9) | 32) == 'i'
-                && (token.charAt(10) | 32) == 'm'
-                && (token.charAt(11) | 32) == 'e'
-                && (token.charAt(12) | 32) == 's'
-                && (token.charAt(13) | 32) == 't'
-                && (token.charAt(14) | 32) == 'a'
-                && (token.charAt(15) | 32) == 'm'
-                && (token.charAt(16) | 32) == 'p';
-    }
-
-    private static boolean isSystimestampToken(CharSequence token) {
-        return token.length() == 12
-                && (token.charAt(0) | 32) == 's'
-                && (token.charAt(1) | 32) == 'y'
-                && (token.charAt(2) | 32) == 's'
-                && (token.charAt(3) | 32) == 't'
-                && (token.charAt(4) | 32) == 'i'
-                && (token.charAt(5) | 32) == 'm'
-                && (token.charAt(6) | 32) == 'e'
-                && (token.charAt(7) | 32) == 's'
-                && (token.charAt(8) | 32) == 't'
-                && (token.charAt(9) | 32) == 'a'
-                && (token.charAt(10) | 32) == 'm'
-                && (token.charAt(11) | 32) == 'p';
     }
 
     private ExecutionModel parseCreateMatView(
@@ -10402,9 +9734,7 @@ public class SqlParser {
         // CairoEngine.createLiveView compiles the SELECT a live view stores in the caller's context, with the
         // live view compile and the determinism guard armed. The caller's bind values are visible there, but
         // every refresh and restart compiles the same text with nothing bound.
-        isLiveViewSelectParse = executionContext.isLiveViewCompile()
-                && !executionContext.isLiveViewRefresh()
-                && !executionContext.allowNonDeterministicFunctions();
+        isLiveViewSelectParse = executionContext.isLiveViewCreateCompile();
         final ExecutionModel model;
         try {
             model = parse0(lexer, executionContext, sqlParserCallback);
