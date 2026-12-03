@@ -297,6 +297,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     public boolean releaseIdleUnpoolable() {
         final long thread = Thread.currentThread().threadId();
         boolean removed = false;
+        Throwable closeFailure = null;
         for (Entry<T> e : entries.values()) {
             do {
                 for (int i = 0; i < segmentSize; i++) {
@@ -309,8 +310,17 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                                 try {
                                     closeTenant(thread, e, i, PoolListener.EV_EXPIRE, PoolConstants.CR_IDLE);
                                 } catch (Throwable th) {
-                                    Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
-                                    throw th;
+                                    final TableToken token = current.getTableToken();
+                                    LOG.critical().$("error on closing idle unpoolable pool item [table=").$(token)
+                                            .$(", error=").$(th).I$();
+                                    if (closeFailure == null) {
+                                        closeFailure = th;
+                                    } else if (th instanceof Error && !(closeFailure instanceof Error)) {
+                                        th.addSuppressed(closeFailure);
+                                        closeFailure = th;
+                                    } else if (closeFailure != th) {
+                                        closeFailure.addSuppressed(th);
+                                    }
                                 }
                             }
                             Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
@@ -320,6 +330,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                 e = e.next;
             } while (e != null);
         }
+        CairoException.rethrowCleanupFailure(closeFailure);
         return removed;
     }
 

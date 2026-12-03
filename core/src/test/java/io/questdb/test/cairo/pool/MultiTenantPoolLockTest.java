@@ -56,6 +56,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class MultiTenantPoolLockTest extends AbstractCairoTest {
     private static final TableToken TOKEN = new TableToken("t", "t~1", null, 1, false, false, false);
+    private static final TableToken TOKEN2 = new TableToken("t2", "t2~2", null, 2, false, false, false);
 
     @Test
     public void testFailedLocksAmongConcurrentGetsLeaveNoSlotHeld() throws Exception {
@@ -228,6 +229,71 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testReleaseIdleUnpoolableContinuesPastCloseFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 2))) {
+                final TestTenant t0 = pool.get(TOKEN);
+                final TestTenant t1 = pool.get(TOKEN);
+                final TestTenant t2 = pool.get(TOKEN);
+                final TestTenant u0 = pool.get(TOKEN2);
+                t0.close();
+                t1.close();
+                t2.close();
+                u0.close();
+
+                pool.setPoolable(false);
+                pool.failNextCloseOnce();
+                try {
+                    pool.releaseIdleUnpoolable();
+                    Assert.fail("releaseIdleUnpoolable must surface the close failure");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "tenant close failed");
+                }
+
+                // Every remaining slot across segments and entries was still closed and freed.
+                int closedCount = (t0.isClosed ? 1 : 0) + (t1.isClosed ? 1 : 0) + (t2.isClosed ? 1 : 0) + (u0.isClosed ? 1 : 0);
+                Assert.assertEquals("all non-failing idle tenants must be closed", 3, closedCount);
+                assertEverySlotFree(pool);
+                for (Map.Entry<CharSequence, AbstractMultiTenantPool.Entry<TestTenant>> me : pool.entries().entrySet()) {
+                    for (AbstractMultiTenantPool.Entry<TestTenant> e = me.getValue(); e != null; e = e.getNext()) {
+                        for (int i = 0, n = pool.getSegmentSize(); i < n; i++) {
+                            Assert.assertNull(e.getTenant(i));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testReleaseIdleUnpoolablePromotesErrorOverEarlierException() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 1))) {
+                final TestTenant t0 = pool.get(TOKEN);
+                final TestTenant t1 = pool.get(TOKEN);
+                t0.close();
+                t1.close();
+
+                pool.setPoolable(false);
+                pool.setCloseFailures(
+                        CairoException.critical(0).put("non-fatal close failure"),
+                        new Error("fatal close error")
+                );
+                try {
+                    pool.releaseIdleUnpoolable();
+                    Assert.fail("releaseIdleUnpoolable must promote Error over earlier Exception");
+                } catch (Error e) {
+                    Assert.assertEquals("fatal close error", e.getMessage());
+                    Assert.assertEquals(1, e.getSuppressed().length);
+                    Assert.assertTrue(e.getSuppressed()[0] instanceof CairoException);
+                }
+
+                assertEverySlotFree(pool);
+            }
+        });
+    }
+
     // Takes n tenants at once, each from its own slot, and returns them
     private static void assertCapacity(TestPool pool, int n) {
         final TestTenant[] tenants = new TestTenant[n];
@@ -321,6 +387,10 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
     private static class TestPool extends AbstractMultiTenantPool<TestTenant> {
         // closes left before a physical close fails, -1 when closes do not fail
         private final AtomicInteger closesBeforeFailure = new AtomicInteger(-1);
+        private final AtomicInteger failureScriptIdx = new AtomicInteger();
+        private final AtomicBoolean failOnce = new AtomicBoolean();
+        private volatile Throwable[] failureScript;
+        private volatile boolean poolable = true;
 
         TestPool(CairoConfiguration configuration) {
             super(configuration, configuration.getReaderPoolMaxSegments(), configuration.getInactiveReaderTTL());
@@ -328,6 +398,19 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
 
         void failCloseAfter(int closeCount) {
             closesBeforeFailure.set(closeCount);
+        }
+
+        void failNextCloseOnce() {
+            failOnce.set(true);
+        }
+
+        void setCloseFailures(Throwable... failures) {
+            failureScriptIdx.set(0);
+            failureScript = failures;
+        }
+
+        void setPoolable(boolean poolable) {
+            this.poolable = poolable;
         }
 
         @Override
@@ -346,11 +429,26 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
             return new TestTenant(this, tableToken, rootEntry, entry, index);
         }
 
+        @Override
+        protected boolean shouldReturnToPool(TestTenant tenant) {
+            return poolable;
+        }
+
         boolean returnTenant(TestTenant tenant) {
             return returnToPool(tenant);
         }
 
         void tenantClosing() {
+            final Throwable[] script = failureScript;
+            if (script != null) {
+                final int idx = failureScriptIdx.getAndIncrement();
+                if (idx < script.length && script[idx] != null) {
+                    CairoException.rethrowCleanupFailure(script[idx]);
+                }
+            }
+            if (failOnce.compareAndSet(true, false)) {
+                throw CairoException.critical(0).put("tenant close failed");
+            }
             final int left = closesBeforeFailure.getAndUpdate(n -> n > 0 ? n - 1 : n);
             if (left == 0) {
                 throw CairoException.critical(0).put("tenant close failed");
