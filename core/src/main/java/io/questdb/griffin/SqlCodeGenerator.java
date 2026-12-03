@@ -4086,6 +4086,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        // Back up sub-query WHERE clauses before owner compilation consumes them, so
+        // compileWorkerFiltersConditionally() and filter-stealing operators restore them.
+        backupWhereClause(filterExpr);
         if (!hasScanFilterCopy(filterExpr)) {
             final Function filter = compileBooleanFilter(filterExpr, metadata, executionContext);
             lastPrunedFilterExpr = filterExpr;
@@ -7347,7 +7350,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         Record nullRecord = null;
         ObjList<Function> perWorkerFilters = null;
         try {
-            backupWhereClause(filterExpr);
+            restoreWhereClause(unprunedProbeExpr);
             probeFilter = compileProbeFilter(unprunedProbeExpr, baseMetadata, executionContext);
             nullRecord = NullRecordFactory.getInstance(baseMetadata);
             if (probeFilter.isConstant()) {
@@ -7778,8 +7781,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         try {
             // back up in case if the above factory steals the filter
             model.setBackupWhereClause(deepClone(expressionNodePool, filterExpr));
-            // back up in case filters need to be compiled again
-            backupWhereClause(filterExpr);
             model.setWhereClause(null);
         } catch (Throwable e) {
             Misc.free(filter, e);
@@ -19342,6 +19343,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
             if (node.lhs != null) {
                 sqlNodeStack.push(node.lhs);
+            }
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                sqlNodeStack.push(node.args.getQuick(i));
             }
 
             if (node.rhs != null) {

@@ -50,6 +50,7 @@ import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Files;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.Path;
@@ -987,6 +988,211 @@ public class ParallelFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTouchSubQueryInParallelFilter() throws Exception {
+        WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+        TestUtils.execute(
+                pool,
+                (engine, compiler, sqlExecutionContext) -> {
+                    engine.execute(
+                            """
+                                    CREATE TABLE c AS (
+                                        SELECT
+                                            x::int AS id,
+                                            timestamp_sequence('2024-01-01T00:00:00.000000Z', 86_400_000_000L / 2) AS ts
+                                        FROM long_sequence(10)
+                                    ) TIMESTAMP(ts) PARTITION BY DAY
+                                    """,
+                            sqlExecutionContext
+                    );
+                    engine.execute(
+                            """
+                                    CREATE TABLE t AS (
+                                        SELECT
+                                            x::int AS id,
+                                            'a' || x AS s,
+                                            timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) AS ts
+                                        FROM long_sequence(5_000)
+                                    ) TIMESTAMP(ts) PARTITION BY DAY
+                                    """,
+                            sqlExecutionContext
+                    );
+                    if (convertToParquet) {
+                        execute(
+                                compiler,
+                                "ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0",
+                                sqlExecutionContext
+                        );
+                    }
+                    engine.execute(
+                            """
+                                    CREATE TABLE tcov (
+                                        id INT,
+                                        sym SYMBOL INDEX INCLUDE(id),
+                                        ts TIMESTAMP
+                                    ) TIMESTAMP(ts) PARTITION BY DAY
+                                    """,
+                            sqlExecutionContext
+                    );
+                    engine.execute(
+                            """
+                                    INSERT INTO tcov
+                                    SELECT
+                                        x::int AS id,
+                                        ('k' || (x % 2))::symbol AS sym,
+                                        timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) AS ts
+                                    FROM long_sequence(5_000)
+                                    """,
+                            sqlExecutionContext
+                    );
+                    engine.execute(
+                            """
+                                    CREATE TABLE b AS (
+                                        SELECT
+                                            x::int AS id,
+                                            timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) AS ts
+                                        FROM long_sequence(5_001)
+                                    ) TIMESTAMP(ts) PARTITION BY DAY
+                                    """,
+                            sqlExecutionContext
+                    );
+
+                    final String singleDayTouch = querySingleStr(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT touch(SELECT * FROM c WHERE ts IN '2024-01-01')"
+                    );
+                    final String fullTableTouch = querySingleStr(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT touch(SELECT * FROM c)"
+                    );
+                    Assert.assertNotEquals(singleDayTouch, fullTableTouch);
+
+                    final long expectedSum5k = 5_000L * 5_001L / 2L;
+                    final long expectedOddSum2500 = 2_500L * 2_500L;
+
+                    // 1. Plain Async Filter (generateFilter0) with regex + touch()
+                    final String regexTouchSql = "SELECT id, s FROM t WHERE s ~ 'a' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
+                    assertPlanContains(compiler, sqlExecutionContext, regexTouchSql, "Async Filter workers: 4");
+                    assertRowCountAndIdSum(compiler, sqlExecutionContext, regexTouchSql, 5_000L, expectedSum5k);
+                    assertRowCountAndIdSum(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT id, s FROM t WHERE s ~ 'a' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + fullTableTouch + "'",
+                            0L,
+                            0L
+                    );
+
+                    // 2. Plain Async Filter (generateFilter0) without regex (TouchTableFunc itself is non-thread-safe)
+                    final String idTouchSql = "SELECT id FROM t WHERE id > 0 AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
+                    assertPlanContains(compiler, sqlExecutionContext, idTouchSql, "Async Filter workers: 4");
+                    assertRowCountAndIdSum(compiler, sqlExecutionContext, idTouchSql, 5_000L, expectedSum5k);
+
+                    // 3. Filter stealing into AsyncGroupByNotKeyed
+                    final String countAggSql = "SELECT count(), sum(id) FROM t WHERE s ~ 'a' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
+                    assertQuery(countAggSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\tsum\n5000\t12502500\n");
+
+                    // 4. Filter stealing into AsyncTopK
+                    final String topKSql = "SELECT id FROM t WHERE s ~ 'a' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "' ORDER BY id DESC LIMIT 5";
+                    assertQuery(topKSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    id
+                                    5000
+                                    4999
+                                    4998
+                                    4997
+                                    4996
+                                    """);
+
+                    // 5. Covering-index residual filter (compileFilter -> wrapCoveringWithFilter)
+                    final String coveringEqSql = "SELECT id, sym FROM tcov WHERE sym = 'k1' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
+                    assertPlanContains(compiler, sqlExecutionContext, coveringEqSql, "Async Filter workers: 4");
+                    assertPlanContains(compiler, sqlExecutionContext, coveringEqSql, "CoveringIndex on: sym");
+                    assertRowCountAndIdSum(compiler, sqlExecutionContext, coveringEqSql, 2_500L, expectedOddSum2500);
+                    assertRowCountAndIdSum(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT id, sym FROM tcov WHERE sym = 'k1' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + fullTableTouch + "'",
+                            0L,
+                            0L
+                    );
+
+                    // 6. Adaptive symbol pattern + covering index (tryGenerateAdaptiveSymbolPattern -> wrapAdaptiveSymbolPatternWithFilter)
+                    final String adaptivePatternSql = "SELECT id, sym FROM tcov WHERE sym ~ 'k' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
+                    assertPlanContains(compiler, sqlExecutionContext, adaptivePatternSql, "Async Filter workers: 4");
+                    assertPlanContains(compiler, sqlExecutionContext, adaptivePatternSql, "AdaptiveSymbolPattern");
+                    assertRowCountAndIdSum(compiler, sqlExecutionContext, adaptivePatternSql, 5_000L, expectedSum5k);
+                    assertRowCountAndIdSum(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT id, sym FROM tcov WHERE sym ~ 'k' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + fullTableTouch + "'",
+                            0L,
+                            0L
+                    );
+
+                    // 7. 3+ argument functions (node.args in processNodeQueryModels): coalesce and CASE
+                    final String coalesceSql = "SELECT id FROM t WHERE s ~ 'a' AND coalesce(null, null, touch(SELECT * FROM c WHERE ts IN '2024-01-01')) = '" + singleDayTouch + "'";
+                    assertPlanContains(compiler, sqlExecutionContext, coalesceSql, "Async Filter workers: 4");
+                    assertRowCountAndIdSum(compiler, sqlExecutionContext, coalesceSql, 5_000L, expectedSum5k);
+                    assertRowCountAndIdSum(
+                            compiler,
+                            sqlExecutionContext,
+                            "SELECT id FROM t WHERE s ~ 'a' AND coalesce(null, null, touch(SELECT * FROM c WHERE ts IN '2024-01-01')) = '" + fullTableTouch + "'",
+                            0L,
+                            0L
+                    );
+
+                    final String caseSql = "SELECT id FROM t WHERE s ~ 'a' AND CASE WHEN id > 0 THEN touch(SELECT * FROM c WHERE ts IN '2024-01-01') ELSE '' END = '" + singleDayTouch + "'";
+                    assertPlanContains(compiler, sqlExecutionContext, caseSql, "Async Filter workers: 4");
+                    assertRowCountAndIdSum(compiler, sqlExecutionContext, caseSql, 5_000L, expectedSum5k);
+
+                    // 8. RIGHT JOIN with pruned SCAN_FILTER_COPY_DIRECT alongside touch()
+                    final String rightJoinPrunedSql = "SELECT count(), sum(a.id) FROM (SELECT * FROM t WHERE touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "') a RIGHT JOIN b ON a.id = b.id WHERE a.s ~ 'a'";
+                    assertPlanContains(compiler, sqlExecutionContext, rightJoinPrunedSql, "Async Filter workers: 4");
+                    assertPlanContains(compiler, sqlExecutionContext, rightJoinPrunedSql, "Filter filter: a.s ~ a");
+                    assertQuery(rightJoinPrunedSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\tsum\n5000\t12502500\n");
+
+                    // 9. RIGHT JOIN with conditional scan filter over a bind variable (generateConditionalFilterOverFactory)
+                    final String condScanSql = "SELECT a.id, b.id bid FROM (SELECT * FROM t) a RIGHT JOIN b ON a.id = b.id WHERE a.id = $1";
+                    sqlExecutionContext.getBindVariableService().clear();
+                    sqlExecutionContext.getBindVariableService().setInt(0, 42);
+                    assertPlanContains(compiler, sqlExecutionContext, condScanSql, "Conditional Filter");
+                    assertQuery(condScanSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("id\tbid\n42\t42\n");
+                    sqlExecutionContext.getBindVariableService().setInt(0, Numbers.INT_NULL);
+                    assertQuery(condScanSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("id\tbid\nnull\t5001\n");
+                },
+                configuration,
+                LOG
+        );
+    }
+
+    @Test
     public void testVarcharBindVariable() throws Exception {
         testStrBindVariable("VARCHAR", SqlJitMode.JIT_MODE_ENABLED);
     }
@@ -1003,6 +1209,30 @@ public class ParallelFilterTest extends AbstractCairoTest {
         TestUtils.assertContains(sink, fragment);
     }
 
+    private static void assertRowCountAndIdSum(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String sql,
+            long expectedCount,
+            long expectedSum
+    ) throws Exception {
+        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+            for (int run = 0; run < 3; run++) {
+                long count = 0;
+                long sum = 0;
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    final Record record = cursor.getRecord();
+                    while (cursor.hasNext()) {
+                        count++;
+                        sum += record.getInt(0);
+                    }
+                }
+                Assert.assertEquals("row count mismatch on run " + run + " for: " + sql, expectedCount, count);
+                Assert.assertEquals("id sum mismatch on run " + run + " for: " + sql, expectedSum, sum);
+            }
+        }
+    }
+
     private static void dumpLongColumn(SqlCompiler compiler, SqlExecutionContext ctx, String sql, StringSink sink) throws Exception {
         try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory();
              RecordCursor cursor = factory.getCursor(ctx)) {
@@ -1010,6 +1240,14 @@ public class ParallelFilterTest extends AbstractCairoTest {
             while (cursor.hasNext()) {
                 sink.put(record.getLong(0)).put('\n');
             }
+        }
+    }
+
+    private static String querySingleStr(SqlCompiler compiler, SqlExecutionContext ctx, String sql) throws Exception {
+        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory();
+             RecordCursor cursor = factory.getCursor(ctx)) {
+            Assert.assertTrue(cursor.hasNext());
+            return cursor.getRecord().getStrA(0).toString();
         }
     }
 
