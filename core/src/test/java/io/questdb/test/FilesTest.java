@@ -30,6 +30,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogError;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.CarrierIdentity;
 import io.questdb.std.Chars;
 import io.questdb.std.FdCache;
 import io.questdb.std.Files;
@@ -42,10 +43,13 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.cairo.fuzz.FailureFileFacade;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -62,7 +66,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.tools.TestUtils.assertContains;
 import static io.questdb.test.tools.TestUtils.assertMemoryLeak;
@@ -88,6 +94,38 @@ public class FilesTest {
                     Assert.assertEquals(10, Files.length(path.$()));
                     Files.allocate(fd, 120);
                     Assert.assertEquals(120, Files.length(path.$()));
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAllocateFromKnownLength() throws Exception {
+        assertMemoryLeak(() -> {
+            File temp = temporaryFolder.newFile();
+            TestUtils.writeStringToFile(temp, "abcde");
+            try (Path path = new Path().of(temp.getAbsolutePath())) {
+                long fd = Files.openRW(path.$());
+                try {
+                    // Grows from the length the caller knows the file has, and keeps what is below it.
+                    Assert.assertTrue(Files.allocate(fd, 5, 4096));
+                    Assert.assertEquals(4096, Files.length(path.$()));
+                    Assert.assertTrue(Files.allocate(fd, 4096, 3 * 4096));
+                    Assert.assertEquals(3 * 4096, Files.length(path.$()));
+                    // A size at or below the known length is a no-op, never a shrink.
+                    Assert.assertTrue(Files.allocate(fd, 3 * 4096, 4096));
+                    Assert.assertEquals(3 * 4096, Files.length(path.$()));
+                    final long buf = Unsafe.malloc(5, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        Assert.assertEquals(5, Files.read(fd, buf, 5, 0));
+                        for (int i = 0; i < 5; i++) {
+                            Assert.assertEquals('a' + i, Unsafe.getByte(buf + i));
+                        }
+                    } finally {
+                        Unsafe.free(buf, 5, MemoryTag.NATIVE_DEFAULT);
+                    }
                 } finally {
                     Files.close(fd);
                 }
@@ -178,6 +216,40 @@ public class FilesTest {
                         Assert.assertEquals(M100 + i, Files.length(path.$()));
                     }
                 } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAllocateRange() throws Exception {
+        assertMemoryLeak(() -> {
+            File temp = temporaryFolder.newFile();
+            TestUtils.writeStringToFile(temp, "abcde");
+            try (Path path = new Path().of(temp.getAbsolutePath())) {
+                final long fd = Files.openRW(path.$());
+                final long buf = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    Assert.assertTrue(Files.allocate(fd, Files.PAGE_SIZE));
+                    Assert.assertEquals(Files.PAGE_SIZE, Files.length(path.$()));
+
+                    Assert.assertTrue(Files.allocate(fd, Files.PAGE_SIZE, 3 * Files.PAGE_SIZE));
+                    Assert.assertEquals(3 * Files.PAGE_SIZE, Files.length(path.$()));
+                    if (Os.isLinux() || Os.isFreeBSD()) {
+                        // posix_fallocate: a range that ends inside the file neither shrinks it nor fails.
+                        // macOS and Windows delegate to allocate(), which sets the length to size, as at base.
+                        Assert.assertTrue(Files.allocate(fd, Files.PAGE_SIZE, 2 * Files.PAGE_SIZE));
+                        Assert.assertEquals(3 * Files.PAGE_SIZE, Files.length(path.$()));
+                    }
+
+                    // the bytes below the range stay intact
+                    Assert.assertEquals(5, Files.read(fd, buf, 5, 0));
+                    for (int i = 0; i < 5; i++) {
+                        Assert.assertEquals('a' + i, Unsafe.getByte(buf + i));
+                    }
+                } finally {
+                    Unsafe.free(buf, Long.BYTES, MemoryTag.NATIVE_DEFAULT);
                     Files.close(fd);
                 }
             }
@@ -311,6 +383,217 @@ public class FilesTest {
         });
     }
 
+    /**
+     * A recursive copy or hard link whose destination directory, or its copy of a subdirectory, cannot be created
+     * must close the source listing it has already opened. It used to return before the block that closes it,
+     * leaving one open directory per failed call, which neither the fd count nor the memory tags show.
+     */
+    @Test
+    public void testCopyRecursiveAndHardLinkRecursiveCloseListingWhenMkdirFails() throws Exception {
+        assertMemoryLeak(() -> {
+            final int mkdirMode = 509;
+            final AtomicInteger openListings = new AtomicInteger();
+            final AtomicReference<String> failingMkdir = new AtomicReference<>();
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public long findClose(long findPtr) {
+                    if (findPtr > 0) {
+                        openListings.decrementAndGet();
+                    }
+                    return super.findClose(findPtr);
+                }
+
+                @Override
+                public long findFirst(LPSZ path) {
+                    final long findPtr = super.findFirst(path);
+                    if (findPtr > 0) {
+                        openListings.incrementAndGet();
+                    }
+                    return findPtr;
+                }
+
+                @Override
+                public int mkdir(LPSZ path, int mode) {
+                    return Utf8s.stringFromUtf8Bytes(path).equals(failingMkdir.get()) ? -1 : super.mkdir(path, mode);
+                }
+            };
+            final java.nio.file.Path root = temporaryFolder.newFolder().toPath().toRealPath();
+            final java.nio.file.Path srcDir = root.resolve("src");
+            java.nio.file.Files.createDirectories(srcDir.resolve("subdir"));
+            java.nio.file.Files.writeString(srcDir.resolve("file"), "abcde");
+            java.nio.file.Files.writeString(srcDir.resolve("subdir").resolve("file2"), "efgh");
+            final int attempts = 10;
+            try (Path src = new Path(); Path dst = new Path()) {
+                for (boolean isHardLink : new boolean[]{false, true}) {
+                    for (boolean isNested : new boolean[]{false, true}) {
+                        final int descriptorsBefore = countOpenDescriptorsUnder(srcDir);
+                        for (int i = 0; i < attempts; i++) {
+                            final java.nio.file.Path dstDir = root.resolve("dst-" + isHardLink + "-" + isNested + "-" + i);
+                            failingMkdir.set((isNested ? dstDir.resolve("subdir") : dstDir).toString());
+                            src.of(srcDir.toString());
+                            dst.of(dstDir.toString());
+                            final int rc = isHardLink ? ff.hardLinkDirRecursive(src, dst, mkdirMode) : ff.copyRecursive(src, dst, mkdirMode);
+                            Assert.assertEquals(-1, rc);
+                        }
+                        // /proc/self/fd is the operating system's own count, on Linux; the facade count holds everywhere
+                        Assert.assertEquals("descriptors left open under the source [hardLink=" + isHardLink + ", nested=" + isNested + ']',
+                                descriptorsBefore, countOpenDescriptorsUnder(srcDir));
+                        Assert.assertEquals("source listings left open [hardLink=" + isHardLink + ", nested=" + isNested + ']',
+                                0, openListings.get());
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * A file can vanish between the listing of its directory and its link or copy: the column purge job removes
+     * superseded column files from a partition directory that DETACH or FORCE REINDEX is linking. The walk must skip
+     * the vanished entry, as a walk that listed the directory after the removal would. A failure while the source is
+     * still there must still fail the walk, and a failure other than a missing file must leave errno to the caller.
+     */
+    @Test
+    public void testCopyRecursiveAndHardLinkRecursiveSkipEntryRemovedAfterListing() throws Exception {
+        assertMemoryLeak(() -> {
+            final int mkdirMode = 509;
+            final AtomicReference<String> failure = new AtomicReference<>();
+            final AtomicInteger failedSourceChecks = new AtomicInteger();
+            final AtomicInteger fakeErrno = new AtomicInteger(-1);
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public int copy(LPSZ from, LPSZ to) {
+                    return invoke(from) ? super.copy(from, to) : -1;
+                }
+
+                @Override
+                public int errno() {
+                    return fakeErrno.get() > -1 ? fakeErrno.get() : super.errno();
+                }
+
+                @Override
+                public boolean exists(LPSZ path) {
+                    if (failure.get() != null && Utf8s.endsWithAscii(path, failure.get())) {
+                        failedSourceChecks.incrementAndGet();
+                    }
+                    return super.exists(path);
+                }
+
+                @Override
+                public int hardLink(LPSZ src, LPSZ hardLink) {
+                    return invoke(src) ? super.hardLink(src, hardLink) : -1;
+                }
+
+                // false when the operation must fail without touching the file system
+                private boolean invoke(LPSZ src) {
+                    final String name = Utf8s.stringFromUtf8Bytes(src);
+                    if (name.endsWith("gone") || name.endsWith("gone2")) {
+                        // a purge removes the file after the walk listed it
+                        Assert.assertTrue(super.removeQuiet(src));
+                        return true;
+                    }
+                    if (failure.get() != null && name.endsWith(failure.get())) {
+                        return false;
+                    }
+                    return true;
+                }
+            };
+            final java.nio.file.Path root = temporaryFolder.newFolder().toPath();
+            final java.nio.file.Path srcDir = root.resolve("src");
+            java.nio.file.Files.createDirectories(srcDir.resolve("subdir"));
+            java.nio.file.Files.writeString(srcDir.resolve("keep"), "abcde");
+            java.nio.file.Files.writeString(srcDir.resolve("subdir").resolve("keep2"), "efgh");
+            try (Path src = new Path(); Path dst = new Path()) {
+                for (boolean isHardLink : new boolean[]{false, true}) {
+                    // the walk skips the files that vanish and links or copies the rest
+                    java.nio.file.Files.writeString(srcDir.resolve("gone"), "x");
+                    java.nio.file.Files.writeString(srcDir.resolve("subdir").resolve("gone2"), "y");
+                    java.nio.file.Path dstDir = root.resolve("dst-" + isHardLink);
+                    src.of(srcDir.toString());
+                    dst.of(dstDir.toString());
+                    Assert.assertEquals(0, isHardLink ? ff.hardLinkDirRecursive(src, dst, mkdirMode) : ff.copyRecursive(src, dst, mkdirMode));
+                    Assert.assertEquals("abcde", java.nio.file.Files.readString(dstDir.resolve("keep")));
+                    Assert.assertEquals("efgh", java.nio.file.Files.readString(dstDir.resolve("subdir").resolve("keep2")));
+                    Assert.assertFalse(java.nio.file.Files.exists(dstDir.resolve("gone")));
+                    Assert.assertFalse(java.nio.file.Files.exists(dstDir.resolve("subdir").resolve("gone2")));
+                    Assert.assertFalse(java.nio.file.Files.exists(srcDir.resolve("gone")));
+
+                    // a missing-file error while the source is still there fails the walk
+                    failure.set("keep2");
+                    fakeErrno.set(CairoException.ERRNO_FILE_DOES_NOT_EXIST);
+                    failedSourceChecks.set(0);
+                    dstDir = root.resolve("dst-enoent-" + isHardLink);
+                    dst.of(dstDir.toString());
+                    Assert.assertEquals(-1, isHardLink ? ff.hardLinkDirRecursive(src, dst, mkdirMode) : ff.copyRecursive(src, dst, mkdirMode));
+                    Assert.assertEquals(1, failedSourceChecks.get());
+
+                    // any other error fails the walk without probing the source, which could change errno
+                    fakeErrno.set(18);
+                    failedSourceChecks.set(0);
+                    dstDir = root.resolve("dst-exdev-" + isHardLink);
+                    dst.of(dstDir.toString());
+                    Assert.assertEquals(-1, isHardLink ? ff.hardLinkDirRecursive(src, dst, mkdirMode) : ff.copyRecursive(src, dst, mkdirMode));
+                    Assert.assertEquals(0, failedSourceChecks.get());
+                    failure.set(null);
+                    fakeErrno.set(-1);
+                }
+            }
+        });
+    }
+
+    /**
+     * On a file system that reports no entry types (XFS without ftype, some FUSE and network file systems) the
+     * recursive copy and hard link must ask whether an entry is a directory; they used to open every file as a
+     * directory and fail with ENOTDIR. A file system that reports types must not pay for the question.
+     */
+    @Test
+    public void testCopyRecursiveAndHardLinkRecursiveWhenEntryTypesAreUnknown() throws Exception {
+        assertMemoryLeak(() -> {
+            final int mkdirMode = 509;
+            final AtomicBoolean isEntryTypeUnknown = new AtomicBoolean();
+            final AtomicInteger dirChecks = new AtomicInteger();
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public int findType(long findPtr) {
+                    return isEntryTypeUnknown.get() ? Files.DT_UNKNOWN : super.findType(findPtr);
+                }
+
+                @Override
+                public boolean isDirOrSoftLinkDir(LPSZ path) {
+                    dirChecks.incrementAndGet();
+                    return super.isDirOrSoftLinkDir(path);
+                }
+            };
+            final java.nio.file.Path root = temporaryFolder.newFolder().toPath();
+            final java.nio.file.Path srcDir = root.resolve("src");
+            java.nio.file.Files.createDirectories(srcDir.resolve("subdir").resolve("nested"));
+            java.nio.file.Files.writeString(srcDir.resolve("file"), "abcde");
+            java.nio.file.Files.writeString(srcDir.resolve("subdir").resolve("file2"), "efgh");
+            java.nio.file.Files.writeString(srcDir.resolve("subdir").resolve("nested").resolve("file3"), "ij");
+            try (Path src = new Path(); Path dst = new Path()) {
+                for (boolean isUnknown : new boolean[]{false, true}) {
+                    for (boolean isHardLink : new boolean[]{false, true}) {
+                        final java.nio.file.Path dstDir = root.resolve("dst-" + isUnknown + "-" + isHardLink);
+                        src.of(srcDir.toString());
+                        dst.of(dstDir.toString());
+                        dirChecks.set(0);
+                        isEntryTypeUnknown.set(isUnknown);
+                        final int rc;
+                        try {
+                            rc = isHardLink ? ff.hardLinkDirRecursive(src, dst, mkdirMode) : ff.copyRecursive(src, dst, mkdirMode);
+                        } finally {
+                            isEntryTypeUnknown.set(false);
+                        }
+                        Assert.assertEquals(0, rc);
+                        Assert.assertEquals("one directory check per entry listed as unknown, none for typed entries", isUnknown ? 5 : 0, dirChecks.get());
+                        Assert.assertEquals("abcde", java.nio.file.Files.readString(dstDir.resolve("file")));
+                        Assert.assertEquals("efgh", java.nio.file.Files.readString(dstDir.resolve("subdir").resolve("file2")));
+                        Assert.assertEquals("ij", java.nio.file.Files.readString(dstDir.resolve("subdir").resolve("nested").resolve("file3")));
+                    }
+                }
+            }
+        });
+    }
+
     @Test
     public void testDeatch() throws Exception {
         assertMemoryLeak(() -> {
@@ -396,6 +679,27 @@ public class FilesTest {
     }
 
     @Test
+    public void testDirectoryContentSizeDepthLimit() throws Exception {
+        Assume.assumeFalse(Os.isWindows());
+        assertMemoryLeak(() -> {
+            final String root = temporaryFolder.newFolder("deep").getAbsolutePath();
+            try (Path path = new Path().of(root)) {
+                // a 10-byte file at every nesting level, from the root (depth 0) down to depth 69
+                for (int depth = 0; depth < 70; depth++) {
+                    if (depth > 0) {
+                        Assert.assertEquals(0, Files.mkdir(path.concat("d").$(), 0755));
+                    }
+                    final int len = path.size();
+                    createTempFile(path, "f", "0123456789");
+                    path.trimTo(len);
+                }
+                // the walk does not descend below depth 63, which bounds its stack and descriptor use
+                Assert.assertEquals(64 * 10, Files.getDirSize(path.of(root)));
+            }
+        });
+    }
+
+    @Test
     public void testDirectoryContentSizeNonExistingDirectory() {
         try (Path path = new Path().of("banana")) {
             Assert.assertEquals(0L, Files.getDirSize(path));
@@ -410,6 +714,26 @@ public class FilesTest {
             createTempFile(path, "small.txt", content);
             Assert.assertEquals(0L, Files.getDirSize(path));
         }
+    }
+
+    @Test
+    public void testDirectoryContentSizeSymlinkCycle() throws Exception {
+        Assume.assumeFalse(Os.isWindows());
+        assertMemoryLeak(() -> {
+            final String root = temporaryFolder.newFolder("cycle", "sub").getParentFile().getAbsolutePath();
+            try (Path path = new Path(); Path link = new Path()) {
+                createTempFile(path.of(root), "a.d", "0123456789");
+                createTempFile(path.of(root).concat("sub"), "b.d", "01234");
+                // links back to an ancestor and to the directory itself
+                Assert.assertEquals(0, Files.softLink(path.of(root).$(), link.of(root).concat("sub").concat("up").$()));
+                Assert.assertEquals(0, Files.softLink(path.of(root).$(), link.of(root).concat("self").$()));
+                // the walk stops at directories already on its descent path, so it terminates
+                // and counts each file once
+                Assert.assertEquals(15, Files.getDirSize(path.of(root)));
+                // sub/up leads to the root, which holds a.d, and the root leads back to sub
+                Assert.assertEquals(15, Files.getDirSize(path.of(root).concat("sub")));
+            }
+        });
     }
 
     @Test
@@ -541,6 +865,191 @@ public class FilesTest {
     }
 
     @Test
+    public void testFindPathOfFd() throws Exception {
+        Assume.assumeTrue(Files.isPathLookupSupported());
+        assertMemoryLeak(() -> {
+            final File file = temporaryFolder.newFile("a.d");
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long fd = Files.openRW(path.$());
+                try {
+                    // the OS names a file by its real path: on macOS the temp dir is under /var -> /private/var
+                    Assert.assertEquals(realPath(file), Files.findPathOfFd(fd));
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFindPathOfFdAfterRename() throws Exception {
+        Assume.assumeTrue(Files.isPathLookupSupported());
+        assertMemoryLeak(() -> {
+            final File file = temporaryFolder.newFile("a.d");
+            final File renamed = new File(file.getParentFile(), "b.d");
+            try (
+                    Path path = new Path().of(file.getAbsolutePath());
+                    Path renamedPath = new Path().of(renamed.getAbsolutePath())
+            ) {
+                final long fd = Files.openRW(path.$());
+                try {
+                    Assert.assertEquals(Files.FILES_RENAME_OK, Files.rename(path.$(), renamedPath.$()));
+                    Assert.assertEquals(realPath(renamed), Files.findPathOfFd(fd));
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFindPathOfFdOfDeletedFile() throws Exception {
+        Assume.assumeTrue(Files.isPathLookupSupported());
+        // Windows names a deleted file by where its volume keeps it, which depends on the delete semantics
+        Assume.assumeFalse(Os.isWindows());
+        assertMemoryLeak(() -> {
+            final File file = temporaryFolder.newFile("a.d");
+            final String realPath = realPath(file);
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long fd = Files.openRW(path.$());
+                try {
+                    Assert.assertTrue(Files.remove(path.$()));
+                    // Linux names it by the path it had, macOS by none: it is in no directory
+                    Assert.assertEquals(Os.isLinux() ? realPath : null, Files.findPathOfFd(fd));
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFindPathOfFdOfDirectory() throws Exception {
+        Assume.assumeTrue(Files.isPathLookupSupported());
+        // the directory barriers flush a directory descriptor, and Windows takes none
+        Assume.assumeFalse(Os.isWindows());
+        assertMemoryLeak(() -> {
+            final File dir = temporaryFolder.newFolder("db");
+            try (Path path = new Path().of(dir.getAbsolutePath())) {
+                final long fd = Files.openRO(path.$());
+                try {
+                    Assert.assertEquals(realPath(dir), Files.findPathOfFd(fd));
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFindPathOfFdOfNoFile() {
+        Assert.assertNull(Files.findPathOfFd(-1));
+    }
+
+    @Test
+    public void testFindPathOfFdThroughSoftLink() throws Exception {
+        Assume.assumeTrue(Files.isPathLookupSupported());
+        // a table IN VOLUME is a soft link, and creating one on Windows takes a privilege CI may not have
+        Assume.assumeFalse(Os.isWindows());
+        assertMemoryLeak(() -> {
+            final File volume = temporaryFolder.newFolder("volume");
+            final File link = new File(temporaryFolder.getRoot(), "link");
+            try (
+                    Path volumePath = new Path().of(volume.getAbsolutePath());
+                    Path linkPath = new Path().of(link.getAbsolutePath())
+            ) {
+                Assert.assertEquals(0, Files.softLink(volumePath.$(), linkPath.$()));
+                linkPath.concat("a.d");
+                final long fd = Files.openRW(linkPath.$());
+                try {
+                    // the OS names the file by the link's target
+                    Assert.assertEquals(realPath(volume) + Files.SEPARATOR + "a.d", Files.findPathOfFd(fd));
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFindPathOfMapping() throws Exception {
+        Assume.assumeTrue(Files.isPathLookupSupported());
+        assertMemoryLeak(() -> {
+            final File file = temporaryFolder.newFile("a.d");
+            final long size = 2 * Files.PAGE_SIZE;
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long fd = Files.openRW(path.$());
+                try {
+                    Assert.assertTrue(Files.allocate(fd, size));
+                    final long address = Files.mmap(fd, size, 0, Files.MAP_RW, MemoryTag.MMAP_DEFAULT);
+                    try {
+                        final String expected = realPath(file);
+                        // msync names the mapping's first byte, but any byte of it names the file
+                        Assert.assertEquals(expected, Files.findPathOfMapping(address));
+                        Assert.assertEquals(expected, Files.findPathOfMapping(address + Files.PAGE_SIZE + 7));
+                        Assert.assertEquals(expected, Files.findPathOfMapping(address + size - 1));
+                    } finally {
+                        Files.munmap(address, size, MemoryTag.MMAP_DEFAULT);
+                    }
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFindPathOfMappingOfDeletedFile() throws Exception {
+        Assume.assumeTrue(Files.isPathLookupSupported());
+        // Windows does not delete a mapped file
+        Assume.assumeFalse(Os.isWindows());
+        assertMemoryLeak(() -> {
+            final File file = temporaryFolder.newFile("a.d");
+            final String realPath = realPath(file);
+            final long size = Files.PAGE_SIZE;
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long fd = Files.openRW(path.$());
+                try {
+                    Assert.assertTrue(Files.allocate(fd, size));
+                    final long address = Files.mmap(fd, size, 0, Files.MAP_RW, MemoryTag.MMAP_DEFAULT);
+                    try {
+                        Assert.assertTrue(Files.remove(path.$()));
+                        // Linux names it by the path it had, macOS by none: it is in no directory
+                        Assert.assertEquals(Os.isLinux() ? realPath : null, Files.findPathOfMapping(address));
+                    } finally {
+                        Files.munmap(address, size, MemoryTag.MMAP_DEFAULT);
+                    }
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFindPathOfMappingOfNoFile() throws Exception {
+        assertMemoryLeak(() -> {
+            final long address = Unsafe.malloc(64, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Assert.assertNull(Files.findPathOfMapping(address));
+            } finally {
+                Unsafe.free(address, 64, MemoryTag.NATIVE_DEFAULT);
+            }
+            // above every mapping
+            Assert.assertNull(Files.findPathOfMapping(-1));
+        });
+    }
+
+    @Test
+    public void testGetFileSystemStatusTellsApfsByName() throws Exception {
+        // macOS numbers file system types in the order it loads them: HFS+ takes 0x19 on macOS 26, a number APFS had on
+        // macOS 15. The status must follow the name of the file system, on disk images of both.
+        Assume.assumeTrue(Os.isOSX());
+        assertFileSystemStatusOfImage("APFS", "apfs", true);
+        assertFileSystemStatusOfImage("HFS+", "hfs", false);
+    }
+
+    @Test
     public void testHardLinkAsciiName() throws Exception {
         assertHardLinkPreservesFileContent("some_column.d");
     }
@@ -663,12 +1172,91 @@ public class FilesTest {
     }
 
     @Test
+    public void testIsPageCacheResident() throws Exception {
+        // mincore(2) reports which pages of a mapping are in memory: those a read brought in,
+        // not those that nothing read. Only Linux asks; elsewhere no range is in memory.
+        assertMemoryLeak(() -> {
+            // a sparse file: nothing of it is in memory until something reads it
+            final long fileSize = 64 * 1024 * 1024;
+            final long readSize = 4 * 1024 * 1024;
+            final File temp = temporaryFolder.newFile();
+            try (Path path = new Path().of(temp.getAbsolutePath())) {
+                final long fdrw = Files.openRW(path.$());
+                try {
+                    Assert.assertTrue(Files.truncate(fdrw, fileSize));
+                } finally {
+                    Files.close(fdrw);
+                }
+                final long fd = Files.openRO(path.$());
+                try {
+                    final long address = Files.mmap(fd, fileSize, 0, Files.MAP_RO, MemoryTag.MMAP_DEFAULT);
+                    try {
+                        final boolean isLinux = Os.isLinux();
+                        final long pageSize = Files.PAGE_SIZE;
+                        Assert.assertFalse(Files.isPageCacheResident(address, pageSize));
+                        long sink = 0;
+                        for (long p = 0; p < readSize; p += pageSize) {
+                            sink += Unsafe.getByte(address + p);
+                        }
+                        Assert.assertEquals(0, sink);
+                        // 1,024 pages of 4 KiB: more than one mincore(2) call reports on
+                        Assert.assertEquals(isLinux, Files.isPageCacheResident(address, readSize));
+                        Assert.assertEquals(isLinux, FilesFacadeImpl.INSTANCE.isPageCacheResident(address, readSize));
+                        // a range inside a page
+                        Assert.assertEquals(isLinux, Files.isPageCacheResident(address + 100, 10));
+                        // a worker thread, which binds as a carrier, see CarrierIdentity, gets the same answers
+                        runOnCarrier(() -> {
+                            Assert.assertEquals(isLinux, Files.isPageCacheResident(address, readSize));
+                            Assert.assertEquals(isLinux, FilesFacadeImpl.INSTANCE.isPageCacheResident(address, readSize));
+                            Assert.assertFalse(Files.isPageCacheResident(address + fileSize - readSize, readSize));
+                            Assert.assertFalse(Files.isPageCacheResident(address, fileSize));
+                        });
+                        // The far end of the file, which nothing read: the fault read-around that
+                        // brought the first 4 MiB in reaches no further than a few hundred KiB past them.
+                        Assert.assertFalse(Files.isPageCacheResident(address + fileSize - readSize, readSize));
+                        Assert.assertFalse(Files.isPageCacheResident(address + fileSize - 1, 1));
+                        // a range in memory at its start only: a later mincore(2) call finds the gap
+                        Assert.assertFalse(Files.isPageCacheResident(address, fileSize));
+                        Assert.assertFalse(FilesFacadeImpl.INSTANCE.isPageCacheResident(address, fileSize));
+                        // nothing to report on
+                        Assert.assertFalse(Files.isPageCacheResident(address, 0));
+                        Assert.assertFalse(Files.isPageCacheResident(address, -1));
+                        // mincore(2) fails on a range that nothing maps
+                        Assert.assertFalse(Files.isPageCacheResident(0, pageSize));
+                    } finally {
+                        Files.munmap(address, fileSize, MemoryTag.MMAP_DEFAULT);
+                    }
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testLastModified() throws Exception {
         LogFactory.getLog(FilesTest.class); // so that it is not accounted in assertMemoryLeak
         assertMemoryLeak(() -> {
             try (Path path = new Path()) {
                 assertLastModified(path, DateFormatUtils.parseUTCDate("2015-10-17T10:00:00.000Z"));
                 assertLastModified(path, 122222212222L);
+            }
+        });
+    }
+
+    @Test
+    public void testLastModifiedOfDirectory() throws Exception {
+        assertMemoryLeak(() -> {
+            final String dir = temporaryFolder.newFolder("mtime").getAbsolutePath();
+            try (Path path = new Path()) {
+                final long before = Files.getLastModified(path.of(dir).$());
+                Assert.assertTrue(before > 0);
+                // file systems take timestamps from a clock that ticks every few milliseconds
+                Os.sleep(50);
+                // creating an entry changes the modification time of the directory, which
+                // TableDiskSizeCache relies on
+                createTempFile(path.of(dir), "f.d", "data");
+                Assert.assertTrue(Files.getLastModified(path.of(dir).$()) > before);
             }
         });
     }
@@ -723,6 +1311,71 @@ public class FilesTest {
     public void testLongFd2() {
         long unuqFd = Numbers.encodeLowHighInts(Integer.MAX_VALUE, 1000);
         Assert.assertTrue(unuqFd > 0);
+    }
+
+    @Test
+    public void testMadviseWillNeedCountsOnlyAcceptedRequests() {
+        // no mapping holds the first page of the address space, so madvise(2) fails the
+        // request with ENOMEM, and madviseWillNeed() does not count it. Other platforms
+        // send nothing.
+        final int errnoNoMemory = 12;
+        Assert.assertEquals(0, Files.madviseWillNeed(0, Files.PAGE_SIZE));
+        if (Os.isLinux()) {
+            Assert.assertEquals(errnoNoMemory, Os.errno());
+        }
+        Assert.assertEquals(0, FilesFacadeImpl.INSTANCE.madviseWillNeed(0, Files.PAGE_SIZE));
+    }
+
+    @Test
+    public void testMadviseWillNeedSplitsTheRangeIntoRequests() throws Exception {
+        // Linux reads at most its readahead size of one MADV_WILLNEED request and drops the
+        // rest, so madviseWillNeed() sends a range as page-aligned requests of at most
+        // 128 KiB, and counts the ones the kernel accepts. Other platforms send nothing.
+        assertMemoryLeak(() -> {
+            final long fileSize = 1024 * 1024;
+            final File temp = temporaryFolder.newFile();
+            try (Path path = new Path().of(temp.getAbsolutePath())) {
+                final long fdrw = Files.openRW(path.$());
+                try {
+                    Assert.assertTrue(Files.allocate(fdrw, fileSize));
+                } finally {
+                    Files.close(fdrw);
+                }
+                final long fd = Files.openRO(path.$());
+                try {
+                    final long address = Files.mmap(fd, fileSize, 0, Files.MAP_RO, MemoryTag.MMAP_DEFAULT);
+                    try {
+                        final boolean isLinux = Os.isLinux();
+                        Assert.assertEquals(isLinux, Files.isMadviseWillNeedSupported());
+                        Assert.assertEquals(isLinux, FilesFacadeImpl.INSTANCE.isMadviseWillNeedSupported());
+                        final long requestSize = 128 * 1024;
+                        Assert.assertEquals(requestSize, Files.MADV_WILLNEED_REQUEST_SIZE);
+                        // the whole file
+                        Assert.assertEquals(isLinux ? 8 : 0, Files.madviseWillNeed(address, fileSize));
+                        Assert.assertEquals(isLinux ? 8 : 0, FilesFacadeImpl.INSTANCE.madviseWillNeed(address, fileSize));
+                        // a range that ends inside a request takes a request for its tail:
+                        // 100 + 300 KiB from the start of the mapping
+                        Assert.assertEquals(isLinux ? 3 : 0, Files.madviseWillNeed(address + 100, 300 * 1024));
+                        // madvise(2) rejects a start that is not page-aligned, so the requests of a
+                        // range that starts inside a page start at that page: 256 KiB from 100 bytes
+                        // into the page end 100 bytes past the second request and take a third
+                        Assert.assertEquals(isLinux ? 3 : 0, Files.madviseWillNeed(address + 100, 2 * requestSize));
+                        // a range that ends on a request boundary
+                        Assert.assertEquals(isLinux ? 2 : 0, Files.madviseWillNeed(address, 2 * requestSize));
+                        Assert.assertEquals(isLinux ? 1 : 0, Files.madviseWillNeed(address + fileSize - 1, 1));
+                        // nothing to ask for
+                        Assert.assertEquals(0, Files.madviseWillNeed(address, 0));
+                        Assert.assertEquals(0, Files.madviseWillNeed(address, -1));
+                        // the advice changes nothing the mapping reads
+                        Assert.assertEquals(0, Unsafe.getByte(address + fileSize - 1));
+                    } finally {
+                        Files.munmap(address, fileSize, MemoryTag.MMAP_DEFAULT);
+                    }
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
     }
 
     @Test
@@ -1018,6 +1671,33 @@ public class FilesTest {
     }
 
     @Test
+    public void testOpenRWExistingNeverCreates() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(new File(temporaryFolder.getRoot(), "missing").getAbsolutePath())) {
+                Assert.assertEquals(-1, Files.openRWExisting(path.$()));
+                Assert.assertTrue(Files.isErrnoFileDoesNotExist(Os.errno()));
+                Assert.assertFalse("a failed open must not create the file", Files.exists(path.$()));
+
+                final File existing = temporaryFolder.newFile();
+                TestUtils.writeStringToFile(existing, "abcde");
+                path.of(existing.getAbsolutePath());
+                final long fd = Files.openRWExisting(path.$());
+                Assert.assertTrue(fd > -1);
+                final long buf = Unsafe.malloc(1, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    Unsafe.getUnsafe().putByte(buf, (byte) 'f');
+                    Assert.assertEquals("the handle must be writable", 1, Files.write(fd, buf, 1, 5));
+                    Assert.assertEquals(0, Files.fsync(fd));
+                } finally {
+                    Unsafe.free(buf, 1, MemoryTag.NATIVE_DEFAULT);
+                    Files.close(fd);
+                }
+                Assert.assertEquals(6, Files.length(path.$()));
+            }
+        });
+    }
+
+    @Test
     public void testOpenRWFailsWhenCalledOnDir() throws Exception {
         assertMemoryLeak(() -> {
             long fd = -1;
@@ -1142,6 +1822,80 @@ public class FilesTest {
                 Assert.assertTrue(Files.exists(path.$()));
                 Assert.assertTrue(TestUtils.remove(path.$()));
                 Assert.assertFalse(Files.exists(path.$()));
+            }
+        });
+    }
+
+    @Test
+    public void testSeekDataReportsEveryWrittenByte() throws Exception {
+        // On the file systems seekData() trusts, space allocated and never written holds no data, and no byte written
+        // through a shared mapping, written back or not, lies in a hole. Elsewhere it cannot tell.
+        assertMemoryLeak(() -> {
+            final File temp = temporaryFolder.newFile();
+            try (Path path = new Path().of(temp.getAbsolutePath())) {
+                // getFileSystemStatus() writes the name of the file system over the path
+                final long fsMagic = Math.abs((long) Files.getFileSystemStatus(path.$()));
+                path.of(temp.getAbsolutePath());
+                final boolean isTrusted = Os.isLinux() && (fsMagic == 0xEF53 || fsMagic == 0x58465342 || fsMagic == Files.TMPFS_MAGIC);
+                final long len = 1024 * 1024;
+                final long fd = Files.openRW(path.$());
+                Assert.assertTrue(fd > 0);
+                try {
+                    Assert.assertTrue(Files.allocate(fd, len));
+                    if (!isTrusted) {
+                        Assert.assertEquals(-2, Files.seekData(fd, 0));
+                        Assert.assertEquals(-2, Files.seekHole(fd, 0));
+                        return;
+                    }
+                    Assert.assertEquals(-1, Files.seekData(fd, 0));
+                    final long[] written = {640_096, 800_000, len - 1};
+                    final long addr = Files.mmap(fd, len, 0, Files.MAP_RW, MemoryTag.MMAP_DEFAULT);
+                    try {
+                        for (long w : written) {
+                            Unsafe.putByte(addr + w, (byte) 1);
+                        }
+                        for (long w : written) {
+                            final long dataLo = Files.seekData(fd, w - w % Files.PAGE_SIZE);
+                            Assert.assertTrue("data at " + w + " starts at " + dataLo, dataLo >= 0 && dataLo <= w);
+                            Assert.assertEquals(w, Files.seekData(fd, w));
+                            Assert.assertTrue(Files.seekHole(fd, w) > w);
+                        }
+                        // the end of the file is a hole
+                        Assert.assertEquals(len, Files.seekHole(fd, len - 1));
+                        Assert.assertEquals(-1, Files.seekData(fd, len));
+                    } finally {
+                        Files.munmap(addr, len, MemoryTag.MMAP_DEFAULT);
+                    }
+                    // the mapping is gone, the bytes are not written back yet
+                    for (long w : written) {
+                        Assert.assertEquals(w, Files.seekData(fd, w));
+                    }
+                } finally {
+                    Files.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSeekDataUnknownToFacadesThatDoNotSay() throws Exception {
+        // FilesFacadeImpl asks the file system where a file holds data. A facade that does not implement the question
+        // cannot tell, whatever the file system knows.
+        assertMemoryLeak(() -> {
+            final File temp = temporaryFolder.newFile();
+            try (Path path = new Path().of(temp.getAbsolutePath())) {
+                final long fd = Files.openRW(path.$());
+                Assert.assertTrue(fd > 0);
+                try {
+                    Assert.assertTrue(Files.allocate(fd, 64 * 1024));
+                    final FilesFacade ff = new FailureFileFacade(FilesFacadeImpl.INSTANCE);
+                    Assert.assertEquals(-2, ff.seekData(fd, 0));
+                    Assert.assertEquals(-2, ff.seekHole(fd, 0));
+                    Assert.assertEquals(Files.seekData(fd, 0), FilesFacadeImpl.INSTANCE.seekData(fd, 0));
+                    Assert.assertEquals(Files.seekHole(fd, 0), FilesFacadeImpl.INSTANCE.seekHole(fd, 0));
+                } finally {
+                    Files.close(fd);
+                }
             }
         });
     }
@@ -1377,6 +2131,53 @@ public class FilesTest {
     }
 
     @Test
+    public void testTouchPagesLoadsEveryOsPage() throws Exception {
+        // touchPages() loads a byte of every OS page a range touches, and no page outside it.
+        // Files.PAGE_SIZE is the OS page on POSIX, but on Windows it is the 64 KiB allocation
+        // granularity, sixteen 4 KiB pages: a read that steps by it would load one page in
+        // sixteen.
+        assertMemoryLeak(() -> {
+            final long osPageSize = Os.isWindows() ? 4_096 : Files.PAGE_SIZE;
+            final int pageCount = 20;
+            // pages [0, pageCount + 2] from a page boundary, and the slack to find the boundary
+            final long allocSize = (pageCount + 4) * osPageSize;
+            final long alloc = Unsafe.malloc(allocSize, MemoryTag.NATIVE_DEFAULT);
+            try {
+                final long base = (alloc + osPageSize - 1) & -osPageSize;
+                // every byte of page p holds p + 1, so the sum of the loads names the pages they hit
+                for (int p = 0; p <= pageCount + 2; p++) {
+                    Vect.memset(base + p * osPageSize, osPageSize, p + 1);
+                }
+                // the ranges start in page 1, so a load below them would hit page 0
+                final long lo = base + osPageSize;
+                final long size = pageCount * osPageSize;
+                // pages [1, pageCount], a stride each
+                long strides = 0;
+                for (int p = 1; p <= pageCount; p++) {
+                    strides += p + 1;
+                }
+                // a range from a page boundary: the last byte loads the last page again
+                Assert.assertEquals(strides + pageCount + 1, Files.touchPages(lo, size));
+                Assert.assertEquals(strides + pageCount + 1, FilesFacadeImpl.INSTANCE.touchPages(lo, size));
+                // a range from the middle of a page: the strides load pages [1, pageCount], and the
+                // last byte page pageCount + 1, which no stride reaches
+                Assert.assertEquals(strides + pageCount + 2, Files.touchPages(lo + osPageSize / 2, size));
+                // a range that ends one byte into page pageCount + 1: a stride and the last byte load it
+                Assert.assertEquals(strides + 2L * (pageCount + 2), Files.touchPages(lo, size + 1));
+                // a range inside a page: its first byte and its last
+                Assert.assertEquals(2 * 3, Files.touchPages(lo + osPageSize + 100, 10));
+                Assert.assertEquals(2 * 2, Files.touchPages(lo, 1));
+                // nothing to load, not even from an address that maps nothing
+                Assert.assertEquals(0, Files.touchPages(lo, 0));
+                Assert.assertEquals(0, Files.touchPages(0, 0));
+                Assert.assertEquals(0, Files.touchPages(0, -1));
+            } finally {
+                Unsafe.free(alloc, allocSize, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testTruncate() throws Exception {
         assertMemoryLeak(() -> {
             File temp = temporaryFolder.newFile();
@@ -1584,6 +2385,27 @@ public class FilesTest {
         }
     }
 
+    // Open descriptors of this process whose target is dir or lies under it; 0 where /proc/self/fd does not exist.
+    private static int countOpenDescriptorsUnder(java.nio.file.Path dir) throws IOException {
+        final java.nio.file.Path fdDir = java.nio.file.Paths.get("/proc/self/fd");
+        if (!java.nio.file.Files.isDirectory(fdDir)) {
+            return 0;
+        }
+        int count = 0;
+        try (java.nio.file.DirectoryStream<java.nio.file.Path> fds = java.nio.file.Files.newDirectoryStream(fdDir)) {
+            for (java.nio.file.Path fd : fds) {
+                try {
+                    if (java.nio.file.Files.readSymbolicLink(fd).startsWith(dir)) {
+                        count++;
+                    }
+                } catch (IOException ignore) {
+                    // the descriptor closed while it was listed
+                }
+            }
+        }
+        return count;
+    }
+
     private static void createSoftLink(Path coldRoot, Path srcFilePath, Path softLinkFilePath) {
         Assert.assertEquals(0, Files.mkdirs(coldRoot, 509));
         Assert.assertEquals(0, Files.softLink(srcFilePath.$(), softLinkFilePath.$()));
@@ -1611,6 +2433,38 @@ public class FilesTest {
         } finally {
             Files.close(fd);
             Unsafe.free(buffPtr, buffSize, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    private static String realPath(File file) throws IOException {
+        return file.toPath().toRealPath().toString();
+    }
+
+    private static int runCommand(String... command) throws IOException, InterruptedException {
+        return new ProcessBuilder(command)
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .start()
+                .waitFor();
+    }
+
+    // runs the code on a thread that binds as a carrier, see CarrierIdentity, as a worker thread does
+    private static void runOnCarrier(Runnable code) throws InterruptedException {
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread carrier = new Thread(() -> {
+            CarrierIdentity.bind();
+            try {
+                code.run();
+            } catch (Throwable th) {
+                failure.set(th);
+            } finally {
+                CarrierIdentity.unbind();
+            }
+        });
+        carrier.start();
+        carrier.join();
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
         }
     }
 
@@ -1651,6 +2505,35 @@ public class FilesTest {
     private static void touch(File file) throws IOException {
         FileOutputStream fos = new FileOutputStream(file);
         fos.close();
+    }
+
+    // Creates a disk image of the file system format, mounts it, and checks the name and the status that
+    // Files.getFileSystemStatus reports for the mounted volume. Skips the check where hdiutil cannot mount an image.
+    private void assertFileSystemStatusOfImage(String format, String expectedName, boolean isExpectedSupported) throws Exception {
+        assertMemoryLeak(() -> {
+            final File dir = temporaryFolder.newFolder();
+            final File image = new File(dir, "volume.sparseimage");
+            final File mountPoint = new File(dir, "mnt");
+            Assert.assertTrue(mountPoint.mkdir());
+            Assume.assumeTrue(
+                    "hdiutil cannot create an image of " + format,
+                    runCommand("hdiutil", "create", "-quiet", "-size", "16m", "-fs", format, "-type", "SPARSE", "-volname", "qdb", image.getAbsolutePath()) == 0
+            );
+            Assume.assumeTrue(
+                    "hdiutil cannot attach an image of " + format,
+                    runCommand("hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", mountPoint.getAbsolutePath(), image.getAbsolutePath()) == 0
+            );
+            try (Path path = new Path()) {
+                path.of(mountPoint.getAbsolutePath());
+                final int status = Files.getFileSystemStatus(path.$());
+                // the file system name overwrites the path
+                path.seekZ();
+                Assert.assertEquals(expectedName, path.toString());
+                Assert.assertEquals(format + " status " + status, isExpectedSupported, status < 0);
+            } finally {
+                runCommand("hdiutil", "detach", "-quiet", "-force", mountPoint.getAbsolutePath());
+            }
+        });
     }
 
     private void assertHardLinkPreservesFileContent(String fileName) throws Exception {

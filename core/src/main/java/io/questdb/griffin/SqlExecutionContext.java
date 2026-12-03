@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.VirtualRecord;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.window.WindowContext;
@@ -61,9 +62,20 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public interface SqlExecutionContext extends Sinkable, Closeable {
 
+    // Returns true when a bare name in a top-level select list that matches no column reads as a call to the
+    // zero-argument function of that name, so `SELECT version FROM t` calls version(). A passthrough materialized
+    // view's refresh turns this off: its stored query spells each function call with parentheses, so a bare
+    // name that stops resolving means the base table lost that column.
+    default boolean allowBareNoArgFunctionCalls() {
+        return true;
+    }
+
     // Returns true when the context doesn't require all SQL functions to be deterministic.
     // Deterministic-only functions are enforced e.g. when compiling a mat view.
     boolean allowNonDeterministicFunctions();
+
+    default void awaitPageFrameSequences() {
+    }
 
     void changePageFrameSizes(int minRows, int maxRows);
 
@@ -140,6 +152,13 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     Decimal64 getDecimal64();
 
+    /**
+     * Returns the resources of the execution that runs on this context, or null when none runs.
+     */
+    default @Nullable SqlExecutionResources getExecutionResources() {
+        return null;
+    }
+
     default @Nullable ExecutionState getExecutionState() {
         return null;
     }
@@ -206,14 +225,44 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return -1;
     }
 
+    /**
+     * Returns the variables the client declared outside the text of the statement it sent, or
+     * {@code null} for none: the assignments of a DECLARE block, without the DECLARE keyword,
+     * such as {@code @from := '2026-01-01', @to := dateadd('d', 1, @from)}. A text without an
+     * assignment declares none as well: an empty one, which the HTTP endpoints pass for a request
+     * without variables, or one of blanks and comments alone. The parser reads them as a DECLARE
+     * block that opens the text {@link #getQueryVariablesSqlText()} returns, when that text is a
+     * statement that reads them: a query, or an INSERT of a query's rows. It never reads them in
+     * another text it parses with this context.
+     * <p>
+     * The parser reads them at {@link SqlParser#QUERY_VARIABLES_POSITION}, which no other text
+     * reaches, so an error in them, however late the compile or the cursor reports it, has a
+     * position at or past it, and every other error a position before it.
+     */
+    default @Nullable CharSequence getQueryVariables() {
+        return null;
+    }
+
+    /**
+     * Returns the text of the statement the client sent {@link #getQueryVariables()} with, or
+     * {@code null} when that returns {@code null}.
+     */
+    default @Nullable CharSequence getQueryVariablesSqlText() {
+        return null;
+    }
+
     Rnd getRandom();
 
     default TableReader getReader(TableToken tableToken, long version) {
-        return getCairoEngine().getReader(tableToken, version, this.getReaderPoolSupervisor());
+        final TableReader reader = getCairoEngine().getReader(tableToken, version, this.getReaderPoolSupervisor());
+        reader.setMemoryTracker(getMemoryTracker());
+        return reader;
     }
 
     default TableReader getReader(TableToken tableToken) {
-        return getCairoEngine().getReader(tableToken, this.getReaderPoolSupervisor());
+        final TableReader reader = getCairoEngine().getReader(tableToken, this.getReaderPoolSupervisor());
+        reader.setMemoryTracker(getMemoryTracker());
+        return reader;
     }
 
     /**
@@ -227,6 +276,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     long getRequestFd();
+
+    /**
+     * Returns the variables the client sent with the request this context runs, or {@code null}
+     * for none, for the log lines that show the statements it runs. Unlike
+     * {@link #getQueryVariables()}, they last for the whole request, and the parser never reads
+     * them.
+     */
+    default @Nullable CharSequence getRequestVariables() {
+        return null;
+    }
 
     @NotNull
     SecurityContext getSecurityContext();
@@ -313,6 +372,38 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return true;
     }
 
+    default CharSequence getExpiryMaterializingViewName() {
+        return null;
+    }
+
+    // The one table this compilation reads without its EXPIRE ROWS policy, while every other table follows
+    // getExpiryReadPolicy(). ALTER ... SET EXPIRE ROWS names the view while its compile probe runs, so the
+    // probe reads the view the way a read sees it once the new policy replaces the current one.
+    default @Nullable TableToken getExpiryRawReadTable() {
+        return null;
+    }
+
+    default ExpiryReadPolicy getExpiryReadPolicy() {
+        return isExpiryReadFilterEnabled() ? ExpiryReadPolicy.FILTER : ExpiryReadPolicy.RAW;
+    }
+
+    default ExpiryReadPolicy getExpiryReadPolicy(TableToken tableToken) {
+        return isExpiryReadFilterEnabled(tableToken) ? ExpiryReadPolicy.FILTER : ExpiryReadPolicy.RAW;
+    }
+
+    // Compatibility accessors for contexts that only distinguish filtered and raw reads. Materializing
+    // compilation must use getExpiryReadPolicy(TableToken), where REJECT is distinct from RAW.
+    boolean isExpiryReadFilterEnabled();
+
+    // Per-table refinement of {@link #isExpiryReadFilterEnabled()}: whether the read-time row-expiry
+    // filter applies to reads of THIS table in the current compilation. Follows the global flag by
+    // default; the mat-view refresh context overrides it to keep the filter on every table except the
+    // base, so a policied view referenced as a JOIN table is read filtered during refresh, exactly as
+    // any query reads it.
+    default boolean isExpiryReadFilterEnabled(TableToken tableToken) {
+        return isExpiryReadFilterEnabled();
+    }
+
     // Returns true when the current compile is the CREATE-time or refresh-time
     // compile of a live view's SELECT. Compile-time switch that lets window
     // function factories opt into live-view-only machinery (e.g. the
@@ -345,10 +436,10 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     /**
      * Returns true while a statement opens a cursor only to check a SELECT, not to hand anyone its
-     * rows: {@code CREATE VIEW} derives the view's column types from it, and
-     * {@code CREATE MATERIALIZED VIEW} and {@code ALTER VIEW} validate their SELECT with it. No
-     * principal is reading data through such a cursor, so view auditing skips it: an audit row for
-     * it would assert an access to rows that nobody asked for.
+     * rows: {@code CREATE MATERIALIZED VIEW} validates its SELECT with it, and a row-expiry policy of a
+     * materialized view is checked against the view with it. {@code CREATE VIEW} and {@code ALTER VIEW}
+     * open no cursor of their SELECT. No principal is reading data through such a cursor, so view
+     * auditing skips it: an audit row for it would assert an access to rows that nobody asked for.
      */
     default boolean isMetadataProbe() {
         return false;
@@ -357,6 +448,8 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     boolean isParallelFilterEnabled();
 
     boolean isParallelGroupByEnabled();
+
+    boolean isParallelHashJoinGroupByEnabled();
 
     boolean isParallelHorizonJoinEnabled();
 
@@ -426,6 +519,22 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return true;
     }
 
+    /**
+     * Returns whether a factory may keep the plan choices that its compile took from the tables'
+     * row counts after the tables change size. A context that runs a factory which no holder
+     * compiles again tolerates the change: a fused GROUP BY over a hash join then keeps its
+     * compile-time build side and key table presizing, which cost memory and never change the
+     * rows, instead of throwing {@link TableReferenceOutOfDateException} to ask for a recompile.
+     * A RIGHT join that took the fused plan while the table before it held no more rows than the
+     * table after it therefore keeps building the table before it, however large that table
+     * grows.
+     */
+    default boolean isTableRowCountChangeTolerated() {
+        return false;
+    }
+
+    boolean isStreamGroupByEnabled();
+
     boolean isTimestampRequired();
 
     default boolean isUninterruptible() {
@@ -433,6 +542,22 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     boolean isValidationOnly();
+
+    /**
+     * Whether the current compile derives an ordinary view's metadata, at CREATE, ALTER or
+     * recompilation. PIVOT IN subqueries execute now and must also work without the caller later.
+     */
+    default boolean isViewCompile() {
+        return false;
+    }
+
+    /**
+     * Whether this compile is inside a PIVOT IN subquery that derives an ordinary view's metadata.
+     * Unlike the rest of the view's SELECT, its functions execute during detached recompilation.
+     */
+    default boolean isViewMetadataSubquery() {
+        return false;
+    }
 
     boolean isWalApplication();
 
@@ -473,6 +598,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      */
     void pushWindowContext();
 
+    default void registerPageFrameSequence(PageFrameSequence<?> frameSequence) {
+    }
+
     void reset();
 
     default void restoreCancelledFlag(
@@ -492,6 +620,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     void restoreToDefaultPageFrameSizes();
 
+    default void setAllowBareNoArgFunctionCalls(boolean value) {
+    }
+
     void setAllowNonDeterministicFunction(boolean value);
 
     void setCacheHit(boolean value);
@@ -510,6 +641,20 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     void setCloneSymbolTables(boolean cloneSymbolTables);
 
+    // A context without per-table read policies ignores this and reads every table under
+    // getExpiryReadPolicy().
+    default void setExpiryRawReadTable(@Nullable TableToken tableToken) {
+    }
+
+    void setExpiryReadFilterEnabled(boolean enabled);
+
+    default void setExpiryReadPolicy(ExpiryReadPolicy policy, @Nullable CharSequence materializingViewName) {
+        if (policy == ExpiryReadPolicy.REJECT) {
+            throw new UnsupportedOperationException("this SQL execution context cannot enter expiry REJECT mode");
+        }
+        setExpiryReadFilterEnabled(policy == ExpiryReadPolicy.FILTER);
+    }
+
     void setIntervalFunctionType(int intervalType);
 
     default void setIntervalPlanGeneration(long generation) {
@@ -518,6 +663,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     void setJitMode(int jitMode);
 
     default void setLiveViewCompile(boolean value) {
+    }
+
+    default void setExecutionResources(@Nullable SqlExecutionResources resources) {
     }
 
     /**
@@ -537,6 +685,8 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     void setParallelFilterEnabled(boolean parallelFilterEnabled);
 
     void setParallelGroupByEnabled(boolean parallelGroupByEnabled);
+
+    void setParallelHashJoinGroupByEnabled(boolean isEnabled);
 
     void setParallelHorizonJoinEnabled(boolean parallelHorizonJoinEnabled);
 
@@ -584,7 +734,22 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         }
     }
 
+    void setStreamGroupByEnabled(boolean isEnabled);
+
+    // For a materialized view refresh, the compiler reports whether the SELECT it has just parsed has a wildcard
+    // in its top-level select list, before the optimiser expands it. The refresh compares the query's column
+    // names with the view's only then: without a wildcard the query text fixes what every column computes, and
+    // the names can differ only in how the alias rules in effect name unaliased columns.
+    default void setTopLevelProjectionWildcard(boolean hasTopLevelProjectionWildcard) {
+    }
+
     void setUseSimpleCircuitBreaker(boolean value);
+
+    default void setViewCompile(boolean value) {
+    }
+
+    default void setViewMetadataSubquery(boolean value) {
+    }
 
     default boolean shouldLogSql() {
         return true;
@@ -596,8 +761,19 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default void toSink(@NotNull CharSink<?> sink) {
     }
 
-    // the view definition, as of the compile, that a table-name function or SHOW statement reads through
-    record TableFunctionView(ViewDefinition definition) {
+    default void unregisterPageFrameSequence(PageFrameSequence<?> frameSequence) {
+    }
+
+    /**
+     * The view definition, as of the compile, that a table-name function, a SHOW statement or a scan reads through.
+     *
+     * @param definition       the definition the parser expanded the view from
+     * @param isReadOverridden whether a value reaches an OVERRIDABLE variable of the view, or of a view it reads, from
+     *                         the declarations in effect where the view is read, those of the statement or of a view
+     *                         whose expression reads it, or from the body of a view it reads, which the view lends
+     *                         only the columns its own plan reads, see {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}
+     */
+    record TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
 
         /**
          * Returns whether the view's definition names the object, i.e. whether CREATE VIEW or ALTER

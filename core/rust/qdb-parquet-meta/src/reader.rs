@@ -68,7 +68,7 @@ fn compute_bloom_section_size(header: &FileHeader, footer_data: &[u8]) -> Parque
 }
 
 fn validate_footer_feature_flags(feature_flags: FooterFeatureFlags) -> ParquetMetaResult<()> {
-    let unknown_required = feature_flags.unknown_required(0);
+    let unknown_required = feature_flags.unknown_required(FooterFeatureFlags::KNOWN_REQUIRED);
     if unknown_required != 0 {
         return Err(parquet_meta_err!(
             ParquetMetaErrorKind::InvalidValue,
@@ -379,6 +379,17 @@ impl<'a> ParquetMetaReader<'a> {
     /// snapshot (0 if this is the first snapshot in the chain).
     pub fn prev_parquet_meta_file_size(&self) -> u64 {
         self.footer.prev_parquet_meta_file_size()
+    }
+
+    /// Whether readers trust the header's `IS_ASCII` column flags for the row groups of this
+    /// snapshot: it is the first of the chain, whose flags nothing checks, or its footer carries
+    /// [`FooterFeatureFlags::HEADER_ASCII_VALID_BIT`]. Either way the flags can be wrong, see the
+    /// bit. An update that appends a footer cannot clear a header flag, and QuestDB 10.2.0 and
+    /// older appended footers without saying whether the flags still held, so a snapshot they left
+    /// proves nothing about its columns.
+    pub fn is_header_ascii_valid(&self) -> bool {
+        self.footer.prev_parquet_meta_file_size() == 0
+            || self.footer.feature_flags().has_header_ascii_valid()
     }
 
     /// Walks the MVCC chain starting from the latest snapshot to find the
@@ -714,7 +725,7 @@ mod tests {
         // Patch footer feature flags to set an unknown required bit (bit 32).
         let footer_offset = footer_offset_of(&bytes, parquet_meta_file_size);
         let flags_off = footer_offset as usize + FOOTER_FEATURE_FLAGS_OFF;
-        let required_bit: u64 = 1 << 32;
+        let required_bit: u64 = 1 << 33;
         bytes[flags_off..flags_off + 8].copy_from_slice(&required_bit.to_le_bytes());
 
         let err = match ParquetMetaReader::from_file_size(&bytes, parquet_meta_file_size) {
@@ -801,7 +812,7 @@ mod tests {
 
         let latest_footer_offset = footer_offset_of(&updated, updated_meta_size);
         let latest_flags_off = latest_footer_offset as usize + FOOTER_FEATURE_FLAGS_OFF;
-        let required_bit: u64 = 1 << 32;
+        let required_bit: u64 = 1 << 33;
         updated[latest_flags_off..latest_flags_off + 8]
             .copy_from_slice(&required_bit.to_le_bytes());
 
@@ -828,7 +839,7 @@ mod tests {
         assert_eq!(err.kind, ParquetMetaErrorKind::InvalidValue);
         assert_eq!(
             err.msg,
-            "unsupported required footer feature flags [flags=0x100000000]"
+            "unsupported required footer feature flags [flags=0x200000000]"
         );
     }
 
@@ -845,7 +856,7 @@ mod tests {
         let (mut bytes, parquet_meta_file_size) = w.finish().unwrap();
         let footer_offset = footer_offset_of(&bytes, parquet_meta_file_size);
         let flags_off = footer_offset as usize + FOOTER_FEATURE_FLAGS_OFF;
-        let required_bit: u64 = 1 << 32;
+        let required_bit: u64 = 1 << 33;
         bytes[flags_off..flags_off + 8].copy_from_slice(&required_bit.to_le_bytes());
 
         let err = match ParquetMetaReader::find_footer_for_parquet_size(
@@ -859,7 +870,7 @@ mod tests {
         assert_eq!(err.kind, ParquetMetaErrorKind::InvalidValue);
         assert_eq!(
             err.msg,
-            "unsupported required footer feature flags [flags=0x100000000]"
+            "unsupported required footer feature flags [flags=0x200000000]"
         );
     }
 

@@ -1736,6 +1736,14 @@ public final class Numbers {
                             }
                             val = r;
                             break EX;
+                        case 'T':
+                        case 't':
+                            r = val * 1024L * 1024L * 1024L * 1024L;
+                            if (r > val) {
+                                throw NumericException.instance().put("duration overflow");
+                            }
+                            val = r;
+                            break EX;
                         default:
                             break;
                     }
@@ -2350,6 +2358,34 @@ public final class Numbers {
         // The operands are ordered, so the subtraction can only wrap upwards: a negative result
         // means the true distance is at least 2^63.
         return diff < 0 ? Long.MAX_VALUE : diff;
+    }
+
+    /**
+     * Returns {@code a + b} for two non-negative longs, saturated at {@link Long#MAX_VALUE}
+     * instead of wrapping. A negative operand is outside the contract.
+     *
+     * @param a first non-negative term
+     * @param b second non-negative term
+     * @return {@code a + b}, or {@code Long.MAX_VALUE} when that does not fit in a long
+     */
+    public static long saturatedAddNonNegative(long a, long b) {
+        return Long.MAX_VALUE - a < b ? Long.MAX_VALUE : a + b;
+    }
+
+    /**
+     * Returns {@code a * b} saturated at {@link Long#MAX_VALUE} instead of wrapping, or 0 when
+     * either operand is zero or negative.
+     *
+     * @param a first factor
+     * @param b second factor
+     * @return {@code a * b} for two positive factors, capped at {@code Long.MAX_VALUE}; 0
+     * otherwise
+     */
+    public static long saturatedMultiplyNonNegative(long a, long b) {
+        if (a <= 0 || b <= 0) {
+            return 0;
+        }
+        return a > Long.MAX_VALUE / b ? Long.MAX_VALUE : a * b;
     }
 
     public static int sinkSizeIPv4(int value) {
