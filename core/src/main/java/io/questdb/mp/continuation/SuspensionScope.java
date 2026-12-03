@@ -34,6 +34,18 @@ import java.util.concurrent.locks.Lock;
 public final class SuspensionScope {
     private static final CarrierLocal<CarrierScope> SCOPE = CarrierLocal.withInitial(CarrierScope::new);
 
+    /**
+     * Tells the Worker of this carrier that the Fiber this carrier has just unmounted waits a while for its next
+     * grant, such as until its CPU budget refills. The Worker then naps as soon as it runs out of work, instead of
+     * spinning through its idle phase; the grant's publication wakes it. Does nothing off a carrier.
+     */
+    public static void adviseCarrierNap() {
+        final CarrierScope scope = SCOPE.getIfPresent();
+        if (scope != null) {
+            scope.isNapAdvised = true;
+        }
+    }
+
     public static @Nullable Mode enter(Mode mode) {
         final CarrierScope scope = SCOPE.get();
         final Mode previous = scope.mode;
@@ -225,6 +237,12 @@ public final class SuspensionScope {
         return SCOPE.get();
     }
 
+    public static boolean takeCarrierNapAdvice(CarrierScope scope) {
+        final boolean isNapAdvised = scope.isNapAdvised;
+        scope.isNapAdvised = false;
+        return isNapAdvised;
+    }
+
     static boolean hasAnyRoleSwitchLock(CarrierScope scope) {
         return scope.roleSwitchReadLocks.hasAny()
                 || scope.roleSwitchWriteLockDepth > 0
@@ -266,6 +284,7 @@ public final class SuspensionScope {
         int fiberDrainMountCount;
         int fiberDrainMountLimit;
         FiberRuntime fiberDrainRuntime;
+        boolean isNapAdvised;
         Mode mode;
         final RoleSwitchReadLockState roleSwitchReadLocks = new RoleSwitchReadLockState();
         int roleSwitchWriteLockDepth;
