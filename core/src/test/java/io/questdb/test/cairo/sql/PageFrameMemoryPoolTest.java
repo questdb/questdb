@@ -530,6 +530,78 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNavigateToLeadingRowsWithNonZeroRowGroupLo() throws Exception {
+        assertMemoryLeak(() -> {
+            final int rowGroupLo = 10;
+            final int rowGroupHi = 20;
+            final int totalRows = 20;
+            final long state = allocCustomFrameState(
+                    totalRows,
+                    PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT
+            );
+            final long baseBuf = Unsafe.malloc((long) totalRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final SyntheticCustomDecoder decoder = new SyntheticCustomDecoder(totalRows);
+            try {
+                for (int i = 0; i < totalRows; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 100L + i);
+                }
+                decoder.survivorsPerFrame = new int[]{5};
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+                try (PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig, Long.MAX_VALUE)) {
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(
+                            new SyntheticCustomFrame(state, rowGroupLo, rowGroupHi, 0, baseBuf, (long) totalRows * Long.BYTES)
+                    );
+                    addressCache.of(metadata, cursor);
+                    addressCache.add(0, cursor.next());
+                    pool.of(addressCache);
+
+                    // Exhaust subframe [10, 20) with maxRows=8: returns 5 survivors with consumed=10,
+                    // setting decodedRowHi = rowLo + consumed = 20 == rowGroupHi.
+                    final PageFrameMemory first = pool.navigateToLeadingRows(0, 8);
+                    Assert.assertEquals(1, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(5, first.getRowCount());
+                    for (int i = 0; i < 5; i++) {
+                        Assert.assertEquals(1010L + i, Unsafe.getUnsafe().getLong(first.getPageAddress(0) + (long) i * Long.BYTES));
+                    }
+
+                    // Repeat calls with larger maxRows and full navigateTo(0) hit cache with 0 extra decodes.
+                    Assert.assertSame(first, pool.navigateToLeadingRows(0, 9));
+                    Assert.assertSame(first, pool.navigateTo(0));
+                    Assert.assertEquals(1, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(5, first.getRowCount());
+
+                    // Cold navigateToLeadingRows(0, 10) where maxRows == rowGroupHi - rowGroupLo (10)
+                    // delegates directly to 3-arg decodeSubframe instead of 4-arg leading decode.
+                    pool.clear();
+                    pool.of(addressCache);
+                    final PageFrameMemory coldFull = pool.navigateToLeadingRows(0, 10);
+                    Assert.assertEquals(1, decoder.decodeLeadingCalls);
+                    Assert.assertEquals(1, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(5, coldFull.getRowCount());
+                    for (int i = 0; i < 5; i++) {
+                        Assert.assertEquals(1010L + i, Unsafe.getUnsafe().getLong(coldFull.getPageAddress(0) + (long) i * Long.BYTES));
+                    }
+                }
+            } finally {
+                decoder.freeData();
+                Unsafe.free(baseBuf, (long) totalRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(state, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testNullProjectionDecodesEveryColumn() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
