@@ -152,37 +152,45 @@ public final class LiveViewRefreshStats {
     // Seals declined because their boundary sits above the newest row the view's table holds,
     // which no restart can restore a root from.
     public static final int SEAL_ABOVE_DURABLE_FRONTIER_DECLINE_COUNT = 49;
+    // Seed resumes that could not resume on the base snapshot they pinned, and rebuilt the view
+    // from the applied base instead: a base commit since the snapshot the view's rows came from
+    // changed rows at or below its newest one, or the pinned snapshot no longer holds the rows
+    // the sweep had to re-read.
+    public static final int SEED_RESUME_FALLBACK_COUNT = 50;
+    // Seed resumes whose position on the pinned snapshot differs from the base cursor offset the
+    // restored root was sealed at: the base lost rows below the root since the root's snapshot.
+    public static final int SEED_RESUME_SHIFTED_COUNT = 51;
     // Base rows the change-set decomposition read one by one out of their WAL segments,
     // rather than folding their commit's span into the residual whole.
-    public static final int SEGMENT_CLASSIFY_WALKED_ROWS = 50;
+    public static final int SEGMENT_CLASSIFY_WALKED_ROWS = 52;
     // Closed anchor segments repaired over their own range whose replacement applied.
-    public static final int SEGMENT_REPAIR_COUNT = 51;
+    public static final int SEGMENT_REPAIR_COUNT = 53;
     // Segment replays parked on the refresh turn's budget.
-    public static final int SEGMENT_YIELD_COUNT = 52;
+    public static final int SEGMENT_YIELD_COUNT = 54;
     // Segment repairs and keyed resumes published as an upsert on the view's dedup keys.
-    public static final int SPARSE_PUBLICATION_COUNT = 53;
+    public static final int SPARSE_PUBLICATION_COUNT = 55;
     // Sparse publications abandoned before commit for a whole-range replacement.
-    public static final int SPARSE_PUBLICATION_FALLBACK_COUNT = 54;
+    public static final int SPARSE_PUBLICATION_FALLBACK_COUNT = 56;
     // Stored rows sparse publications left in place.
-    public static final int SPARSE_PUBLICATION_ROWS_KEPT = 55;
+    public static final int SPARSE_PUBLICATION_ROWS_KEPT = 57;
     // Anchor resumes whose output ended below the newest root their splice kept, so they
     // truncated the spliced timeline at the view's new frontier before the head seal.
-    public static final int SPLICE_FRONTIER_TRUNCATE_COUNT = 56;
+    public static final int SPLICE_FRONTIER_TRUNCATE_COUNT = 58;
     // Anchor resumes that emitted no row over a splice whose newest root sits at the view's
     // new frontier, and re-stamped the head on that root.
-    public static final int SPLICE_ZERO_ROW_KEEP_COUNT = 57;
+    public static final int SPLICE_ZERO_ROW_KEEP_COUNT = 59;
     // Attempts to take back the symbol ids a discarded pass assigned and no flush committed,
     // each one a call of LiveViewInMemoryTier.tryRewindSymbolCache.
-    public static final int SYMBOL_REWIND_ATTEMPT_COUNT = 58;
+    public static final int SYMBOL_REWIND_ATTEMPT_COUNT = 60;
     // Of those attempts, the ones a reader refused by pinning a slot whose symbol horizon
     // reaches the ids the rewind would take back.
-    public static final int SYMBOL_REWIND_REFUSAL_COUNT = 59;
+    public static final int SYMBOL_REWIND_REFUSAL_COUNT = 61;
     // Keys keyed resumes handed back to the primary runtime.
-    public static final int TRANSPLANTED_KEY_COUNT = 60;
+    public static final int TRANSPLANTED_KEY_COUNT = 62;
     // Anchor resumes holding no capture that emitted no row and put the head on a root at the
     // view's new frontier at the repair commit, instead of retiring the truncated timeline.
-    public static final int TRUNCATE_ZERO_ROW_KEEP_COUNT = 61;
-    private static final int STAT_COUNT = 62;
+    public static final int TRUNCATE_ZERO_ROW_KEEP_COUNT = 63;
+    private static final int STAT_COUNT = 64;
     // Completed repairs by route, one slot per LiveViewCheckpointRepairRoute.ROUTE_*, after the
     // counters above. A repair counts once, on the turn that publishes it.
     private final long[] values = new long[STAT_COUNT + LiveViewCheckpointRepairRoute.ROUTE_COUNT];

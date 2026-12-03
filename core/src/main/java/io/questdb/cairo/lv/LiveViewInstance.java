@@ -840,9 +840,10 @@ public class LiveViewInstance implements QuietCloseable {
     private volatile long seedCheckpointMaxTs = Numbers.LONG_NULL;
     // In-memory count of base data-cursor rows the seed sweep has consumed
     // so far - the skipRows() resume position for the next turn. Persists in
-    // memory across in-process turns (window state persists with it), and is
-    // re-seeded from the timeline's newest root on the first turn after a
-    // restart. Numbers.LONG_NULL until the first seed turn initialises it; 0
+    // memory across in-process turns (window state persists with it). After a
+    // restart, or any re-arm of the resume, the resume places it on the pinned
+    // snapshot by content, from the timeline's newest root, before the next turn
+    // feeds a row (see LiveViewSeedResumePlan). Numbers.LONG_NULL until then; 0
     // means "swept nothing yet". Mutated under the refresh latch only.
     private long seedDataOffset = Numbers.LONG_NULL;
     // Single-shot flag: the first seed turn of the process restores window
@@ -851,10 +852,15 @@ public class LiveViewInstance implements QuietCloseable {
     // checkpointRestoreAttempted for the seed path. Mutated under the refresh
     // latch only.
     private boolean seedResumeAttempted;
+    // Where the seed sweep resumes on the base snapshot it pins next, and the checks it owes
+    // that snapshot before it feeds a row. Written by the resume setup, settled by the checks.
+    // Mutated under the refresh latch only.
+    private final LiveViewSeedResumePlan seedResumePlan = new LiveViewSeedResumePlan();
     // Skip-write floor for the seed sweep: the LV table's on-disk row count
     // captured on the first turn of the process. Output rows whose position is
-    // below it are already durable (deterministic recompute), so the sweep
-    // recomputes them to advance window state but skips the WAL append. Spans
+    // below it are already durable, and the resume checks the pinned snapshot
+    // still holds them, so the sweep recomputes them to advance window state but
+    // skips the WAL append. Spans
     // however many turns the catch-up needs; persists across turns (the per-turn
     // budget can split the catch-up). Mutated under the refresh latch only.
     private long seedSkipWriteFloor;
@@ -2026,6 +2032,10 @@ public class LiveViewInstance implements QuietCloseable {
 
     public long getSeedDataOffset() {
         return seedDataOffset;
+    }
+
+    public LiveViewSeedResumePlan getSeedResumePlan() {
+        return seedResumePlan;
     }
 
     public long getSeedSkipWriteFloor() {

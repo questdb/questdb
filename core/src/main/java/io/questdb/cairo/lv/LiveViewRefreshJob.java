@@ -247,6 +247,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     // whose fault later clears (a ring that shrank back under the bound, a disk that
     // freed) recovering within the hour.
     private static final long SEAL_COOLDOWN_BASE_MICROS = Micros.MINUTE_MICROS;
+    // The causes the whole-view rebuild that ends a seed names itself by, one per reason the
+    // pinned base snapshot cannot carry the seed's resume (see endSeedThroughRebuild).
+    private static final String SEED_RESUME_BASE_CHANGED_CAUSE = "seed resume over a base commit that changed rows at or below the view's newest row";
+    private static final String SEED_RESUME_BASE_WAL_MISSING_CAUSE = "seed resume without the base WAL its check reads";
+    private static final String SEED_RESUME_BASE_WAL_UNREADABLE_CAUSE = "seed resume over base WAL its check cannot read";
+    private static final String SEED_RESUME_KEY_ROWS_LOST_CAUSE = "seed resume over a base that lost part of the rows at the root's newest timestamp";
+    private static final String SEED_RESUME_REREAD_ROWS_LOST_CAUSE = "seed resume over a base that lost rows the sweep re-reads";
     // Bounds the shift the backoff takes. Sixteen doublings of the base already run
     // to weeks, so the cap below always wins; the bound exists so an unbounded
     // failure streak cannot shift past 63 and wrap.
@@ -474,6 +481,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     // metadata, so the plan chooses between an anchor resume and a localized rebuild on
     // what each would read. One per worker, bound to the repair's reader per plan.
     private final LiveViewCheckpointScanCost scanCost = new LiveViewCheckpointScanCost();
+    // Reusable counter for the seed resume's checks, which count base rows on the pinned snapshot.
+    private final RecordCursor.Counter seedResumeCounter = new RecordCursor.Counter();
     // Reusable counter for the seed sweep's skipRows() resume positioning.
     private final RecordCursor.Counter seedSkipCounter = new RecordCursor.Counter();
     // One repair's change set decomposed into the closed anchor segments it touches, so
@@ -12691,11 +12700,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * and sweeps the whole history; START FROM NOW over a base holding only past data
      * qualifies nothing and completes in its first turn.
      * <ul>
-     *     <li>The first turn of a process resumes window state + the data-cursor
-     *     offset from the checkpoint timeline's newest root (restart mid-sweep),
-     *     or starts from offset 0 with empty state (fresh CREATE, or no usable
-     *     timeline). Later turns continue from the in-memory window state +
-     *     offset ({@code getIncrementalCursor} preserves accumulated state
+     *     <li>The first turn of a process restores window state from the checkpoint
+     *     timeline's newest root (restart mid-sweep), or starts from offset 0 with
+     *     empty state (fresh CREATE, or no usable timeline); see
+     *     {@link #prepareSeedResume}. A restored root names where the sweep stands by
+     *     content - its newest timestamp and how many of its rows sit at it - not by
+     *     the base cursor offset it was sealed at, which counts rows of the snapshot
+     *     its own sweep had pinned. Later turns continue from the in-memory window
+     *     state + offset ({@code getIncrementalCursor} preserves accumulated state
      *     across turns), so no per-turn restore is needed.</li>
      *     <li>The first turn pins ONE MVCC base snapshot (an
      *     {@link LiveViewInstance#getSeedBaseReader() instance-held reader}) at
@@ -12705,7 +12717,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      *     base commits (they reorder physical rows below the swept prefix). Each turn
      *     {@code skipRows()} past already-swept rows, feeds up to a row/duration
      *     budget, commits the batch, applies it, and seals a boundary on the
-     *     checkpoint cadence.</li>
+     *     checkpoint cadence. A resume settles what it owes the snapshot before the
+     *     first row it feeds there ({@link #settleSeedResumeChecks}): its position on
+     *     it, that it still holds the rows the sweep re-reads, and, for a snapshot
+     *     pinned after the view's rows were read, that no base commit since changed
+     *     rows at or below the view's newest one. A resume the snapshot cannot carry
+     *     ends the seed through the whole-view rebuild ({@link #endSeedThroughRebuild}).</li>
      *     <li>On cursor exhaustion the turn retires the sweep's own boundaries,
      *     seals one steady boundary from the now-complete state, flips
      *     {@code seedState} to ACTIVE and releases the pinned snapshot; the next
@@ -12720,8 +12737,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * offset 0 and skip-writes the entire stale prefix. The resume applies any
      * committed-but-unapplied block first, so that prefix - and the floor read
      * off it - covers every block the sweep has already committed.
+     *
+     * @return null, or the error the whole-view rebuild that ended the seed failed with,
+     * which the caller hands to the refresh failure handling
      */
-    private void runSeedSweep(LiveViewInstance instance) throws SqlException {
+    private Throwable runSeedSweep(LiveViewInstance instance) throws SqlException {
         final long seedTargetSeqTxn = instance.getStateReader().getSeedTargetSeqTxn();
         final String viewName = instance.getDefinition().getViewName();
         final TableToken baseToken = instance.getDefinition().getBaseTableToken();
@@ -12742,13 +12762,15 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             persistState(instance);
             LOG.info().$("live view seed sweep skipped, no base history to seed [view=")
                     .$(viewName).I$();
-            return;
+            return null;
         }
 
-        // Resume setup, once per process on the first seed turn: establish
-        // the in-memory data offset, window state, latestSeenTs, and the
-        // persistent skip-write floor. Later turns inherit all of these in
-        // memory (the per-turn budget can split the skip-write catch-up across
+        // A fault of a resume read the flush-retry budget runs out on is this turn's alone.
+        instance.getSeedResumePlan().clearDegradableFault();
+        // Resume setup, once per process on the first seed turn, and again after a recovery
+        // re-arms it: establish the window state, latestSeenTs, the persistent skip-write
+        // floor and the resume plan the pinned snapshot settles. Later turns inherit all of
+        // these in memory (the per-turn budget can split the skip-write catch-up across
         // turns, so the floor must persist - it is an instance field).
         if (!instance.isSeedResumeAttempted()) {
             // Apply any LV WAL block that committed but never applied before reading the
@@ -12781,88 +12803,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // than answer "not applied": this return reports the turn as work, so a read that
             // keeps failing would re-drive the view on every pass, never charged or paced.
             if (!isLiveViewWalFullyAppliedOrThrow(instance)) {
-                return;
+                return null;
             }
-            // The skip-write floor below is this count, so a failed read must not stand for an
-            // empty table: the floor would drop to zero, every seed root would read as ahead of
-            // the disk, and the from-zero re-sweep would append every row on disk again. Read
-            // before the flag is stamped, so a failure propagates to handleRefreshFailure, which
-            // charges it, and leaves the resume for the next turn to run again.
-            final long onDiskLvRows;
-            try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
-                onDiskLvRows = lvReader.size();
-            }
-            instance.setSeedResumeAttempted();
-            // Always start from a clean slate; restore (if any) repopulates on top.
-            clearWindowState(windowFactory, anchorWindow);
-            boolean restored = false;
-            if (restoreSeedFromTimeline(instance, windowFactory, restoredSeedState)) {
-                // A surviving seed root can be AHEAD of the on-disk LV output. A
-                // checkpoint restore no longer produces one - TableSnapshotRestore wipes
-                // the live _checkpoints/ dir and lays the snapshot's back down, so the
-                // restored timeline matches the rolled-back _txn/partitions/_lv.s - but a
-                // backup that omits the dir, or a crash between the seal and the LV
-                // commit, still can: the live-ahead root (lvRowsTotal = R_bcp) outlives
-                // the disk it describes (onDiskLvRows = R_cp < R_bcp). Resuming from it
-                // would jump the data cursor past the base rows that produced
-                // R_cp..R_bcp while lvRowsTotal starts at R_bcp, so those LV output rows
-                // would be neither on disk nor re-swept - a permanent silent gap. Reject
-                // the ahead root and fall through to the from-0 re-sweep below, where the
-                // skip-write floor keeps the R_cp on-disk prefix and re-emits everything
-                // above it.
-                if (restoredSeedState.lvRowsTotal <= onDiskLvRows) {
-                    instance.setSeedDataOffset(restoredSeedState.resumeDataOffset);
-                    instance.setLvRowsTotal(restoredSeedState.lvRowsTotal);
-                    if (restoredSeedState.maxTimestamp != Numbers.LONG_NULL) {
-                        instance.setLatestSeenTs(restoredSeedState.maxTimestamp);
-                    }
-                    instance.recordSeedCheckpointWritten(
-                            restoredSeedState.resumeDataOffset,
-                            restoredSeedState.maxTimestamp,
-                            Numbers.LONG_NULL
-                    );
-                    restored = true;
-                } else {
-                    // restoreSeedFromTimeline already wrote the ahead window state into
-                    // the functions; wipe it back to identity for the from-0 re-sweep.
-                    // The retire below takes the ahead root with it, so the re-sweep's
-                    // own boundaries do not have to climb past its maxTimestamp.
-                    clearWindowState(windowFactory, anchorWindow);
-                    LOG.info().$("live view discarding seed checkpoint ahead of restored on-disk output [view=")
-                            .$(viewName).$(", checkpointLvRows=").$(restoredSeedState.lvRowsTotal)
-                            .$(", onDiskLvRows=").$(onDiskLvRows).I$();
-                }
-            }
-            if (!restored) {
-                // Fresh CREATE, no timeline, an unreadable one, one holding no seed
-                // resume point, or one rejected as ahead of the restored disk: re-sweep
-                // from offset 0 with empty state. The on-disk prefix (if any) is a
-                // deterministic match, kept via skip-write below.
-                //
-                // Re-clear the window state unconditionally: a seed restore that threw
-                // partway has already written the anchor + some functions into the live
-                // window before failing, and getIncrementalCursor keeps accumulator state
-                // across the re-sweep, so feeding that half-restored state into a from-0
-                // sweep would double-count. The ahead-rejection branch above already
-                // re-clears; this covers the throw path. Cheap and idempotent for the
-                // fresh / no-timeline cases (nothing was restored).
-                clearWindowState(windowFactory, anchorWindow);
-                // Retire whatever the timeline holds. Every root in it describes a
-                // sweep prefix this re-sweep is about to recompute from scratch, and
-                // the append refuses a boundary at or below the current head, so
-                // leaving them would silently starve the re-sweep of resume points.
-                retireSeedCheckpointTimeline(instance);
-                instance.setSeedDataOffset(0);
-                instance.setLvRowsTotal(0);
-            }
-            // On-disk output is append-only (>= the restored row count), so the
-            // skip-write floor is simply the on-disk row count: rows re-fed
-            // below it are recomputed to advance state but not re-appended.
-            instance.setSeedSkipWriteFloor(onDiskLvRows);
+            prepareSeedResume(instance, windowFactory, anchorWindow, viewLowerBoundTimestamp);
         }
 
         final long skipWriteUntil = instance.getSeedSkipWriteFloor();
-        long dataOffset = instance.getSeedDataOffset();
 
         // Pin ONE stable base snapshot for the entire multi-turn sweep. Opened lazily
         // on the first turn (or after a fresh-snapshot re-arm) and held on the instance
@@ -12904,6 +12850,26 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
 
         final long turnMaxRows = engine.getConfiguration().getLiveViewCheckpointRows();
         final long turnMaxDurationUs = engine.getConfiguration().getLiveViewRefreshTurnMaxDurationMicros();
+
+        // A resume settles what it owes the pinned snapshot before the sweep feeds a row there.
+        final LiveViewSeedResumePlan resumePlan = instance.getSeedResumePlan();
+        if (resumePlan.getChecksOwed() != 0) {
+            final String resumeRefusal;
+            executionContext.of(reader);
+            try {
+                resumeRefusal = settleSeedResumeChecks(instance, reader, instance.getCompiledPlan(), viewLowerBoundTimestamp);
+            } finally {
+                executionContext.clearReader();
+            }
+            if (resumeRefusal != null) {
+                // Nothing was fed or written, and the reader is unbound: the rebuild pins its own.
+                return endSeedThroughRebuild(instance, resumeRefusal, reader.getSeqTxn());
+            }
+        }
+        // The resume no longer needs its degraded answers.
+        resumePlan.setDegraded(false);
+        long dataOffset = instance.getSeedDataOffset();
+        assert dataOffset >= 0 : "seed sweep has no position to resume from [dataOffset=" + dataOffset + ']';
 
         long batchMaxTs = Numbers.LONG_NULL;
         long lvRows = instance.getLvRowsTotal();
@@ -13026,7 +12992,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // More to sweep: persist a resumable checkpoint on cadence, then
             // yield. The fallback scan re-enqueues (needsSeeding stays true).
             maybeWriteSeedCheckpoint(instance, windowFactory, dataOffset, batchMaxTs, sweepSeqTxn);
-            return;
+            return null;
         }
 
         // Sweep complete. Seal the steady boundary from the now-complete window
@@ -13104,6 +13070,509 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 .$(", seedTargetSeqTxn=").$(seedTargetSeqTxn)
                 .$(", sweepSeqTxn=").$(sweepSeqTxn)
                 .$(", lvRowsTotal=").$(instance.getLvRowsTotal()).I$();
+        return null;
+    }
+
+    /**
+     * Sets the seed sweep's resume up: on its first turn in this process, and again whenever a
+     * recovery re-arms it ({@link LiveViewInstance#resetSeedResumeAttempted}). Restores the
+     * window state from the checkpoint timeline's newest root, reads where the view's table
+     * stands, and records the {@link LiveViewSeedResumePlan} that the pinned snapshot settles
+     * before the sweep feeds a row ({@link #settleSeedResumeChecks}).
+     * <p>
+     * Every read comes before every write, and the single-shot resume flag is stamped last. A
+     * read that fails therefore leaves no coordinate written and the flag unset: the fault
+     * reaches {@link #handleRefreshFailure}, which charges it, and the next turn runs the whole
+     * setup again, clearing first whatever window state a failed restore half wrote.
+     * <p>
+     * A restored root is usable when it is not ahead of the view's table and the table's row at
+     * the root's lifetime position sits at the root's newest timestamp. The sweep then resumes
+     * after the root's rows at that timestamp, and re-reads - without writing them - the rows
+     * the table holds past the root. Without a usable root it sweeps again from the view's lower
+     * bound behind the skip-write floor, and the whole table is the re-read. The position is
+     * found on the snapshot the sweep resumes on rather than taken from the root: the root's
+     * base cursor offset counts rows of the snapshot its own sweep had pinned, and the base may
+     * have dropped, TTL-evicted or truncated rows below it since.
+     * <p>
+     * A snapshot this setup's turn already holds - a recovery re-armed the resume on the pin it
+     * kept - holds what the view's table does: the table's rows came from it, or from a snapshot
+     * its checks matched them against, and nothing was fed between. A snapshot pinned after the
+     * setup may hold a base that changed since the view's rows were read, so it owes the checks
+     * of the rows the sweep re-reads and of the base commits since the snapshot the view's
+     * newest rows came from.
+     */
+    private void prepareSeedResume(
+            LiveViewInstance instance,
+            WindowRecordCursorFactory windowFactory,
+            LiveViewWindow anchorWindow,
+            long viewLowerBoundTimestamp
+    ) {
+        final String viewName = instance.getDefinition().getViewName();
+        final LiveViewSeedResumePlan plan = instance.getSeedResumePlan();
+        final boolean isKeptPin = instance.getSeedBaseReader() != null;
+        // A recovery re-arms the resume only after the sweep fed a row, which it does only once the checks
+        // settled, so a kept snapshot owes none of them.
+        assert !isKeptPin || plan.getChecksOwed() == 0 : "a kept seed snapshot still owes resume checks";
+        final long durableRows;
+        long frontierTs = Numbers.LONG_NULL;
+        long frontierTsRows = 0;
+        long newestBlockBaseSeqTxn = -1;
+        final boolean isRootRestored;
+        boolean isRootUsable = false;
+        long keyTsRows = 0;
+        long rangeLoTs = viewLowerBoundTimestamp;
+        long rangeRows = 0;
+        // Always start from a clean slate; the restore (if any) repopulates on top, and a setup
+        // that runs again after a failed one clears what that one half restored.
+        clearWindowState(windowFactory, anchorWindow);
+        try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
+            // The skip-write floor is this count, so a failed read must not stand for an empty
+            // table: the floor would drop to zero, every seed root would read as ahead of the
+            // disk, and the from-zero re-sweep would append every row on disk again.
+            durableRows = lvReader.size();
+            if (durableRows > 0) {
+                frontierTs = lvReader.getMaxTimestamp();
+                frontierTsRows = durableRows - countViewRowsBelow(lvReader, frontierTs);
+                if (!isKeptPin) {
+                    newestBlockBaseSeqTxn = readNewestBlockBaseSeqTxn(instance, lvReader.getSeqTxn());
+                }
+            }
+            isRootRestored = restoreSeedFromTimeline(instance, windowFactory, restoredSeedState);
+            final long restoredRows = restoredSeedState.lvRowsTotal;
+            // A surviving seed root can be AHEAD of the on-disk LV output. A checkpoint restore
+            // no longer produces one - TableSnapshotRestore wipes the live _checkpoints/ dir and
+            // lays the snapshot's back down, so the restored timeline matches the rolled-back
+            // _txn/partitions/_lv.s - but a backup that omits the dir, or a crash between the
+            // seal and the LV commit, still can: the live-ahead root outlives the disk it
+            // describes. Resuming from it would start lvRowsTotal past rows that are neither on
+            // disk nor re-swept - a permanent silent gap. Nor may the resume take a root whose
+            // newest row is not the table's row at the root's lifetime position, which a view's
+            // _checkpoints/ from one image beside its table from another leaves.
+            if (isRootRestored && restoredRows <= durableRows) {
+                final long keyTs = restoredSeedState.maxTimestamp;
+                assert keyTs != Numbers.LONG_NULL : "a seed root carries the timestamp of its newest row";
+                final long rowsBelowKey = countViewRowsBelow(lvReader, keyTs);
+                final long rowsThroughKey = countViewRowsBelow(lvReader, keyTs + 1);
+                if (rowsBelowKey < restoredRows && restoredRows <= rowsThroughKey) {
+                    isRootUsable = true;
+                    keyTsRows = restoredRows - rowsBelowKey;
+                    // The rows at the key's timestamp past the root's are the first re-read.
+                    rangeLoTs = rowsThroughKey > restoredRows ? keyTs : keyTs + 1;
+                }
+            }
+            if (durableRows > 0 && rangeLoTs < frontierTs) {
+                rangeRows = countViewRowsBelow(lvReader, frontierTs) - countViewRowsBelow(lvReader, rangeLoTs);
+            }
+        }
+
+        // Every read has answered; nothing below reads a file.
+        if (!isRootUsable) {
+            if (isRootRestored && restoredSeedState.lvRowsTotal > durableRows) {
+                LOG.info().$("live view discarding seed checkpoint ahead of restored on-disk output [view=")
+                        .$(viewName)
+                        .$(", checkpointLvRows=").$(restoredSeedState.lvRowsTotal)
+                        .$(", onDiskLvRows=").$(durableRows).I$();
+            } else if (isRootRestored) {
+                LOG.info().$("live view discarding seed checkpoint that does not describe its table [view=")
+                        .$(viewName)
+                        .$(", checkpointLvRows=").$(restoredSeedState.lvRowsTotal)
+                        .$(", onDiskLvRows=").$(durableRows).I$();
+            }
+            // Fresh CREATE, no timeline, a corrupt one, one holding no seed resume point, or a
+            // root rejected above: re-sweep from offset 0 with empty state, behind the
+            // skip-write floor. Re-clear the window state: the restore wrote the root's state
+            // into the live window, and getIncrementalCursor keeps accumulator state across the
+            // re-sweep, so feeding that state into a from-0 sweep would double-count. Retire
+            // whatever the timeline holds: every root in it describes a sweep prefix this
+            // re-sweep is about to recompute from scratch, and the append refuses a boundary at
+            // or below the current head, so leaving them would starve the re-sweep of resume
+            // points.
+            clearWindowState(windowFactory, anchorWindow);
+            retireSeedCheckpointTimeline(instance);
+        }
+        final long rootRows = isRootUsable ? restoredSeedState.lvRowsTotal : 0;
+        int checks = isRootUsable ? LiveViewSeedResumePlan.CHECK_POSITION : 0;
+        // A kept snapshot holds the rows the view's table holds past a root it positions on; without one,
+        // the resume re-reads every row of the table, and some of those may have come from an earlier snapshot.
+        if (durableRows > rootRows && (!isKeptPin || !isRootUsable)) {
+            checks |= LiveViewSeedResumePlan.CHECK_RANGE;
+        }
+        if (durableRows > 0 && !isKeptPin) {
+            checks |= LiveViewSeedResumePlan.CHECK_WALK;
+        }
+        // The newest base seqTxn every row of the view's table agrees with: the snapshot the
+        // root was sealed on, or the one the view's newest block was written on, whichever is
+        // newer, as every snapshot a sweep resumed on passed these checks first. Without either,
+        // the seed target, which every snapshot of this sweep holds.
+        final long walkFloorSeqTxn = Math.max(
+                isRootUsable ? restoredSeedState.baseSeqTxn : instance.getStateReader().getSeedTargetSeqTxn(),
+                newestBlockBaseSeqTxn
+        );
+        instance.setLvRowsTotal(rootRows);
+        if (isRootUsable) {
+            instance.setLatestSeenTs(restoredSeedState.maxTimestamp);
+            // Owed to the position check, which counts the pinned snapshot's rows.
+            instance.setSeedDataOffset(Numbers.LONG_NULL);
+        } else {
+            instance.setSeedDataOffset(0);
+        }
+        // The view's table holds the rows the resume re-reads, so rows fed below this count
+        // are recomputed to advance state but not re-appended.
+        instance.setSeedSkipWriteFloor(durableRows);
+        plan.of(
+                checks,
+                isRootUsable ? restoredSeedState.maxTimestamp : Numbers.LONG_NULL,
+                keyTsRows,
+                isRootUsable ? restoredSeedState.resumeDataOffset : Numbers.LONG_NULL,
+                frontierTs,
+                frontierTsRows,
+                rangeLoTs,
+                rangeRows,
+                walkFloorSeqTxn
+        );
+        instance.setSeedResumeAttempted();
+    }
+
+    /**
+     * Rows of the view's table strictly below {@code ts}, which {@link #countDurableRowsBelow}
+     * counts in full: a live view's table holds native partitions only, because ALTER TABLE
+     * refuses a live view.
+     */
+    private static long countViewRowsBelow(TableReader lvReader, long ts) {
+        final long rows = countDurableRowsBelow(lvReader, ts);
+        assert rows >= 0 : "a live view's table holds native partitions only";
+        return rows;
+    }
+
+    /**
+     * The base seqTxn the view's newest block carries in band: the snapshot the sweep that wrote
+     * it had pinned, or the one the rebuild that wrote it committed at. Every row of the view's
+     * table agrees with that snapshot, so the seed resume's walk reads the base commits above it.
+     * <p>
+     * Answers -1, which only widens that walk, when the block's WAL event file is gone: the
+     * view's applied WAL can be purged once no writer holds it, as after a restart. A fault a
+     * retry may get past, and one that names no cause, propagate to the flush-retry budget
+     * instead, and the resume reads them as -1 once
+     * the budget has run out on them ({@link LiveViewSeedResumePlan#isDegraded}): a wider walk
+     * may meet a commit the view's rows already agree with, and end the seed through the
+     * whole-view rebuild for nothing.
+     */
+    private long readNewestBlockBaseSeqTxn(LiveViewInstance instance, long lvSeqTxn) {
+        assert lvSeqTxn > 0 : "a view's table that holds rows has committed a block";
+        final TableToken lvToken = instance.getLiveViewToken();
+        final LiveViewSeedResumePlan plan = instance.getSeedResumePlan();
+        try (
+                TransactionLogCursor txnCursor = engine.getTableSequencerAPI().getCursor(lvToken, lvSeqTxn - 1);
+                // Closed with the cursor - see the note on walEventReader.
+                WalEventReader eventReader = walEventReader
+        ) {
+            // Every committed transaction of a view's table is a block of the view's WAL: ALTER TABLE refuses
+            // a live view, and ALTER LIVE VIEW commits nothing to it.
+            final boolean hasBlock = txnCursor.hasNext() && txnCursor.getWalId() > 0;
+            assert hasBlock : "the newest transaction of a view's table is not a block of its WAL";
+            walPath.of(engine.getConfiguration().getDbRoot())
+                    .concat(lvToken)
+                    .concat(WAL_NAME_BASE).put(txnCursor.getWalId()).slash().put(txnCursor.getSegmentId());
+            final WalEventCursor eventCursor =
+                    WalTxnDetails.openWalEFile(walPath, eventReader, txnCursor.getSegmentTxn(), txnCursor.getTxn());
+            final boolean isBlock = eventCursor.getType() == WalTxnType.LIVE_VIEW_DATA;
+            assert isBlock : "the newest transaction of a view's table is not a block of its WAL";
+            return isBlock ? eventCursor.getLiveViewDataInfo().getMaxBaseSeqTxnInBlock() : -1;
+        } catch (CairoException e) {
+            // No read here polls the circuit breaker, so nothing here is a cancellation.
+            if (plan.isDegraded() || (!isTransientRestoreFailure(e) && Files.isErrnoFileDoesNotExist(e.getErrno()))) {
+                LOG.info().$("live view seed resume cannot read the base seqTxn of the view's newest block, checking the base from its root [view=")
+                        .$(instance.getDefinition().getViewName())
+                        .$(", error=").$((Throwable) e).I$();
+                return -1;
+            }
+            plan.markDegradableFault();
+            throw e;
+        }
+    }
+
+    /**
+     * Settles, on the base snapshot the sweep has pinned, what the seed resume owes it
+     * ({@link LiveViewSeedResumePlan}), before the sweep feeds a row there:
+     * <ul>
+     *     <li>walk: no base commit between the snapshot the view's rows agree with and the
+     *     pinned one added, upserted or replaced a row at or below the view's newest row.
+     *     Removals - DROP PARTITION, TTL, TRUNCATE - are not data commits and do not count:
+     *     the view keeps rows the base removed after it read them, and the two checks below
+     *     ask the snapshot only for the rows the sweep still reads;</li>
+     *     <li>range: the snapshot still holds every row the view's table holds past the
+     *     restored root, which the sweep re-reads to rebuild the window state they came from;</li>
+     *     <li>position: the sweep's base cursor offset on the snapshot - its rows below the
+     *     root's newest timestamp, plus its rows at that timestamp through the root's last
+     *     one. The snapshot may hold none there, after a removal of that timestamp's partition,
+     *     but not fewer than the root read.</li>
+     * </ul>
+     * Each check settles once it completes. One that fails leaves itself and those after it
+     * owed, and its fault propagates to {@link #handleRefreshFailure}; the next turn runs it on
+     * the same snapshot.
+     *
+     * @return null when the sweep may resume on the snapshot, or the cause the whole-view
+     * rebuild that ends the seed names itself by
+     */
+    private @Nullable String settleSeedResumeChecks(
+            LiveViewInstance instance,
+            TableReader reader,
+            LiveViewCompiledPlan compiledPlan,
+            long viewLowerBoundTimestamp
+    ) throws SqlException {
+        final LiveViewSeedResumePlan plan = instance.getSeedResumePlan();
+        final String viewName = instance.getDefinition().getViewName();
+        final long frontierTs = plan.getFrontierTs();
+        if (plan.isOwed(LiveViewSeedResumePlan.CHECK_WALK)) {
+            final String change = walkSeedResumeBacklog(
+                    instance,
+                    plan.getWalkFloorSeqTxn(),
+                    reader.getSeqTxn(),
+                    frontierTs,
+                    viewLowerBoundTimestamp
+            );
+            if (change != null) {
+                return change;
+            }
+            plan.settle(LiveViewSeedResumePlan.CHECK_WALK);
+        }
+        if (plan.isOwed(LiveViewSeedResumePlan.CHECK_RANGE)) {
+            final long rangeRows = countSeedBaseRows(compiledPlan, plan.getRangeLoTs(), frontierTs - 1, true, plan.getRangeRows() + 1);
+            final long frontierTsRows = countSeedBaseRows(compiledPlan, frontierTs, frontierTs, true, plan.getFrontierTsRows());
+            if (rangeRows != plan.getRangeRows() || frontierTsRows < plan.getFrontierTsRows()) {
+                final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
+                LOG.info().$("live view seed resume cannot re-read the rows its table holds past its root [view=")
+                        .$(viewName)
+                        .$(", rangeLoTs=").$ts(driver, plan.getRangeLoTs())
+                        .$(", frontierTs=").$ts(driver, frontierTs)
+                        .$(", viewRows=").$(plan.getRangeRows())
+                        .$(", baseRows=").$(rangeRows)
+                        .$(", viewFrontierRows=").$(plan.getFrontierTsRows())
+                        .$(", baseFrontierRows=").$(frontierTsRows).I$();
+                return SEED_RESUME_REREAD_ROWS_LOST_CAUSE;
+            }
+            plan.settle(LiveViewSeedResumePlan.CHECK_RANGE);
+        }
+        if (plan.isOwed(LiveViewSeedResumePlan.CHECK_POSITION)) {
+            final long keyTs = plan.getKeyTs();
+            final long keyTsRows = plan.getKeyTsRows();
+            final long rowsBelowKey = countSeedBaseRows(compiledPlan, viewLowerBoundTimestamp, keyTs - 1, false, Long.MAX_VALUE);
+            // The base rows at the key's timestamp through the root's last one: the sweep's
+            // cursor counts every base row it consumed, the ones its filter rejected included.
+            long keyRowsConsumed = 0;
+            long keyRowsRead = 0;
+            try (RecordCursor cursor = compiledPlan.getPageFrameFactory().getCursorInTimestampRange(executionContext, keyTs, keyTs)) {
+                final Function filter = compiledPlan.getFilter();
+                if (filter != null) {
+                    filteringCursor.of(cursor, filter, executionContext);
+                    try {
+                        while (keyRowsRead < keyTsRows && filteringCursor.hasNext()) {
+                            keyRowsRead++;
+                        }
+                        keyRowsConsumed = filteringCursor.getBaseRowsConsumed();
+                    } finally {
+                        filteringCursor.close();
+                    }
+                } else {
+                    final SqlExecutionCircuitBreaker circuitBreaker = executionContext.getCircuitBreaker();
+                    while (keyRowsRead < keyTsRows && cursor.hasNext()) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        keyRowsRead++;
+                    }
+                    keyRowsConsumed = keyRowsRead;
+                }
+            }
+            if (keyRowsRead < keyTsRows && keyRowsConsumed > 0) {
+                final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
+                LOG.info().$("live view seed resume cannot find its root's rows at the root's newest timestamp [view=")
+                        .$(viewName)
+                        .$(", keyTs=").$ts(driver, keyTs)
+                        .$(", rootRows=").$(keyTsRows)
+                        .$(", baseRows=").$(keyRowsRead).I$();
+                return SEED_RESUME_KEY_ROWS_LOST_CAUSE;
+            }
+            // No row at the key's timestamp left means the base dropped its partition, and the
+            // root's state keeps what the view read there.
+            final long dataOffset = rowsBelowKey + (keyRowsRead < keyTsRows ? 0 : keyRowsConsumed);
+            if (dataOffset != plan.getRootCursorOffset()) {
+                stats.inc(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT);
+                LOG.info().$("live view seed resume found the base rows below its root moved [view=")
+                        .$(viewName)
+                        .$(", rootOffset=").$(plan.getRootCursorOffset())
+                        .$(", offset=").$(dataOffset).I$();
+            }
+            instance.setSeedDataOffset(dataOffset);
+            instance.recordSeedCheckpointWritten(dataOffset, keyTs, Numbers.LONG_NULL);
+            plan.settle(LiveViewSeedResumePlan.CHECK_POSITION);
+        }
+        return null;
+    }
+
+    /**
+     * Rows of the pinned base snapshot in {@code [lo, hi]} that the sweep's cursor yields, those
+     * its filter passes when {@code isFiltered}, counted up to {@code cap}.
+     */
+    private long countSeedBaseRows(
+            LiveViewCompiledPlan compiledPlan,
+            long lo,
+            long hi,
+            boolean isFiltered,
+            long cap
+    ) throws SqlException {
+        if (lo > hi) {
+            return 0;
+        }
+        final Function filter = isFiltered ? compiledPlan.getFilter() : null;
+        try (RecordCursor cursor = compiledPlan.getPageFrameFactory().getCursorInTimestampRange(executionContext, lo, hi)) {
+            if (filter == null) {
+                seedResumeCounter.clear();
+                cursor.calculateSize(executionContext.getCircuitBreaker(), seedResumeCounter);
+                return seedResumeCounter.get();
+            }
+            filteringCursor.of(cursor, filter, executionContext);
+            try {
+                long rows = 0;
+                while (rows < cap && filteringCursor.hasNext()) {
+                    rows++;
+                }
+                return rows;
+            } finally {
+                filteringCursor.close();
+            }
+        }
+    }
+
+    /**
+     * The seed resume's walk of the base commits in {@code (fromSeqTxn, toSeqTxn]}: the first
+     * commit that added, upserted or replaced a row at or below the view's newest row
+     * {@code frontierTs}, and at or above its lower bound, is a change. The sweep's position and
+     * re-read are counted on a snapshot that holds such a commit, while the drain after the seed
+     * starts above it, so the view would never see it. Ties count: a row at {@code frontierTs}
+     * may sit anywhere in its timestamp group. Commits that are not data commits - DROP PARTITION,
+     * TRUNCATE, UPDATE, schema changes - are not changes (see {@link #settleSeedResumeChecks}).
+     * <p>
+     * A base WAL file that does not exist is a change too: the commit it held is unknown, and
+     * will not come back. A cancellation propagates. Any other fault propagates to the flush-retry
+     * budget with the walk owed, and the resume reads it as a change once the budget has run out
+     * on it ({@link LiveViewSeedResumePlan#isDegraded}).
+     *
+     * @return null when no commit changed such a row, else the rebuild cause naming why
+     */
+    private @Nullable String walkSeedResumeBacklog(
+            LiveViewInstance instance,
+            long fromSeqTxn,
+            long toSeqTxn,
+            long frontierTs,
+            long viewLowerBoundTimestamp
+    ) {
+        if (fromSeqTxn >= toSeqTxn) {
+            return null;
+        }
+        final TableToken baseToken = instance.getDefinition().getBaseTableToken();
+        final LiveViewSeedResumePlan plan = instance.getSeedResumePlan();
+        final SqlExecutionCircuitBreaker circuitBreaker = executionContext.getCircuitBreaker();
+        try (
+                TransactionLogCursor txnCursor = engine.getTableSequencerAPI().getCursor(baseToken, fromSeqTxn);
+                // Closed with the cursor - see the note on walEventReader.
+                WalEventReader eventReader = walEventReader
+        ) {
+            while (txnCursor.hasNext()) {
+                // Unthrottled: one check per commit is cheap next to the event file each one opens.
+                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottleOrYield();
+                final long txn = txnCursor.getTxn();
+                if (txn > toSeqTxn) {
+                    break;
+                }
+                final int walId = txnCursor.getWalId();
+                if (walId <= 0) {
+                    // A structural or compacted entry, never a data commit.
+                    continue;
+                }
+                walPath.of(engine.getConfiguration().getDbRoot())
+                        .concat(baseToken)
+                        .concat(WAL_NAME_BASE).put(walId).slash().put(txnCursor.getSegmentId());
+                final WalEventCursor eventCursor =
+                        WalTxnDetails.openWalEFile(walPath, eventReader, txnCursor.getSegmentTxn(), txn);
+                if (!WalTxnType.isDataType(eventCursor.getType())) {
+                    continue;
+                }
+                final WalEventCursor.DataInfo dataInfo = eventCursor.getDataInfo();
+                final long deleteLo = effectiveReplaceRangeDeleteLo(dataInfo, viewLowerBoundTimestamp);
+                if ((deleteLo != Numbers.LONG_NULL && deleteLo <= frontierTs)
+                        || (dataInfo.getMinTimestamp() <= frontierTs && dataInfo.getMaxTimestamp() >= viewLowerBoundTimestamp)) {
+                    final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
+                    LOG.info().$("live view seed resume met a base commit that changed rows at or below the view's newest row [view=")
+                            .$(instance.getDefinition().getViewName())
+                            .$(", seqTxn=").$(txn)
+                            .$(", minTs=").$ts(driver, deleteLo != Numbers.LONG_NULL ? Math.min(deleteLo, dataInfo.getMinTimestamp()) : dataInfo.getMinTimestamp())
+                            .$(", frontierTs=").$ts(driver, frontierTs).I$();
+                    return SEED_RESUME_BASE_CHANGED_CAUSE;
+                }
+            }
+        } catch (CairoException e) {
+            if (e.isCancellation()) {
+                throw e;
+            }
+            final boolean isMissing = !isTransientRestoreFailure(e) && Files.isErrnoFileDoesNotExist(e.getErrno());
+            if (isMissing || plan.isDegraded()) {
+                LOG.info().$("live view seed resume cannot read the base commits since its rows' snapshot [view=")
+                        .$(instance.getDefinition().getViewName())
+                        .$(", fromSeqTxn=").$(fromSeqTxn)
+                        .$(", toSeqTxn=").$(toSeqTxn)
+                        .$(", error=").$((Throwable) e).I$();
+                return isMissing ? SEED_RESUME_BASE_WAL_MISSING_CAUSE : SEED_RESUME_BASE_WAL_UNREADABLE_CAUSE;
+            }
+            plan.markDegradableFault();
+            throw e;
+        }
+        return null;
+    }
+
+    /**
+     * Ends a seed whose resume the pinned base snapshot cannot carry
+     * ({@link #settleSeedResumeChecks}) through the whole-view rebuild from the applied base,
+     * as an ACTIVE view that cannot restore its runtime does: the rebuild replaces the view's
+     * output with what the base rows produce, behind {@link LiveViewRebuildRestatementGuard},
+     * which refuses it - and stops the view, keeping its rows - when the base lost rows the
+     * view holds. A seed that resumed anyway would miss the base change the checks found, or
+     * rows it re-reads, for good.
+     * <p>
+     * The view goes ACTIVE in memory, with the watermarks at the newest base seqTxn its rows
+     * agree with: the guard classifies the base commits above it, and the rebuild commits at
+     * the base's applied head and advances them there, persisting the ACTIVE state. Its
+     * window-state debt stands until then, so a rebuild that fails leaves the view to the next
+     * turn's gate, which rebuilds again: the timeline is retired, so there is no root to
+     * restore. A crash before the rebuild commits leaves the view SEEDING on disk, and the
+     * next resume meets the same evidence.
+     *
+     * @param cause     what the checks found, which the rebuild names itself by
+     * @param pinSeqTxn the pinned snapshot's seqTxn
+     * @return null when the rebuild healed the view or the guard refused it, else its error
+     */
+    private Throwable endSeedThroughRebuild(LiveViewInstance instance, String cause, long pinSeqTxn) {
+        final LiveViewSeedResumePlan plan = instance.getSeedResumePlan();
+        final long watermark = Math.min(plan.getWalkFloorSeqTxn(), pinSeqTxn);
+        LOG.info().$("live view seed cannot resume on the base snapshot it pinned, rebuilding from the applied base [view=")
+                .$(instance.getDefinition().getViewName())
+                .$(", cause=").$(cause)
+                .$(", pinSeqTxn=").$(pinSeqTxn)
+                .$(", watermark=").$(watermark).I$();
+        stats.inc(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT);
+        instance.freeSeedBaseReader();
+        retireSeedCheckpointTimeline(instance);
+        instance.setSeedState(LiveViewState.SEED_STATE_ACTIVE);
+        instance.setSeedTargetSeqTxn(Numbers.LONG_NULL);
+        instance.setLastProcessedSeqTxn(watermark);
+        instance.setAppliedWatermark(watermark);
+        instance.setRefreshedUpToSeqTxn(watermark);
+        instance.setLvRowsTotal(instance.getSeedSkipWriteFloor());
+        // Every check is owed over rows on the view's table, so there is a newest one.
+        assert plan.getFrontierTs() != Numbers.LONG_NULL : "a seed resume refused over an empty view";
+        instance.setLatestSeenTs(plan.getFrontierTs());
+        plan.clear();
+        markWindowStateDirty(instance);
+        instance.recordCheckpointRebuildAttempt();
+        return rebuildActiveWindowStateFromAppliedBase(instance, cause, false);
     }
 
     /**
@@ -15090,11 +15559,18 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * The caller decides what to do with the restored coordinates; this helper
      * restricts itself to state restore + failure cleanup.
      * <p>
-     * Failure handling: any structural error (page checksum, missing function,
-     * anchor shape mismatch) is best-effort cleaned up in
-     * {@link #handleCorruptSeedTimeline} - it logs critical, retires the
-     * unreadable timeline and returns {@code false}. The LV is not invalidated;
-     * the caller re-sweeps from the beginning.
+     * Failure handling: a failure that shows the timeline cannot be restored from
+     * ({@link #isDefinitiveRestoreFailure}: it failed its own validation, declares a
+     * format this build does not implement, or a file it needs is gone) is
+     * best-effort cleaned up in {@link #handleCorruptSeedTimeline} - it logs
+     * critical, retires the unreadable timeline and returns {@code false}. The LV is
+     * not invalidated; the caller re-sweeps from the beginning. Any other failure - a
+     * fault a retry may get past, or one that names no cause - propagates with the
+     * timeline left as it is, as a cancellation does: the root is what lets a resume
+     * absorb a base that removed rows below it, and a re-sweep without it over such a
+     * base ends the seed through a rebuild the restatement guard refuses. The
+     * flush-retry budget retries it, and once the budget has run out on it the
+     * resume retires the timeline after all ({@link LiveViewSeedResumePlan#isDegraded}).
      */
     private boolean restoreSeedFromTimeline(
             LiveViewInstance instance,
@@ -15132,6 +15608,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     return false;
                 }
                 out.resumeDataOffset = restored.seedCursorOffset;
+                out.baseSeqTxn = restored.normalizedBaseSeqTxn;
                 out.maxTimestamp = restored.maxTimestamp;
                 out.lvRowsTotal = restored.effectiveLvRowPosition;
                 out.stateBytes = restored.logicalStateBytes;
@@ -15140,7 +15617,15 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 reader.detach();
             }
         } catch (Throwable t) {
-            return handleCorruptSeedTimeline(instance, t);
+            final LiveViewSeedResumePlan plan = instance.getSeedResumePlan();
+            if (isDefinitiveRestoreFailure(t) || plan.isDegraded()) {
+                return handleCorruptSeedTimeline(instance, t);
+            }
+            plan.markDegradableFault();
+            LOG.error().$("could not restore live view from seed checkpoint, retrying [view=")
+                    .$(instance.getDefinition().getViewName())
+                    .$(", error=").$(t).I$();
+            throw t;
         }
     }
 
@@ -17583,9 +18068,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // Mid-seed: re-arm the sweep resume, which rebuilds from the surviving
             // timeline (or re-sweeps from 0 behind the skip-write floor). Idempotent.
             // Deliberately KEEP the pinned base snapshot (do not freeSeedBaseReader):
-            // a transient fault (map/staging OOM, bad read) leaves the snapshot intact,
-            // and resuming the sealed data offset against the SAME snapshot stays sound. A
-            // fresh snapshot would reintroduce the positional-resume hazard this fix closes.
+            // a transient fault (map/staging OOM, bad read) leaves the snapshot intact, so the
+            // re-armed resume owes it no check of the base commits since. It still places the
+            // sweep on it by content: the root may have been sealed on a snapshot pinned before
+            // a restart, whose row offset this one need not share.
             // A fault that outlives the retry budget takes the view invalid, and the
             // invalidation frees the snapshot with the rest of the runtime state.
             instance.resetSeedResumeAttempted();
@@ -18752,9 +19238,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         if (instance.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING) {
             // The recompiled factory expects the base's NEW metadata; the pinned base
             // snapshot is at the OLD metadata version. Drop it so the next sweep turn
-            // re-pins a fresh snapshot consistent with the recompiled factory. A
-            // metadata-only change preserves physical row order, so the sealed data
-            // offset still resumes correctly against the re-pinned snapshot.
+            // re-pins a fresh snapshot consistent with the recompiled factory. Other base
+            // commits may have landed between the two snapshots, so the re-armed resume
+            // checks the fresh one and finds its place there by content, as after a restart.
             instance.freeSeedBaseReader();
             instance.resetSeedResumeAttempted();
             LOG.info().$("live view base table metadata changed mid-seed, sweep will resume recompiled [view=")
@@ -19320,7 +19806,20 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // drain immediately after the sweep without an artificial 100ms+ stall.
                     if (instance.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING) {
                         attempted = true;
-                        runSeedSweep(instance);
+                        final Throwable seedRebuildErr = runSeedSweep(instance);
+                        if (seedRebuildErr != null) {
+                            // The resume could not run on the snapshot it pinned, and the rebuild that
+                            // ended the seed failed, leaving the view ACTIVE with its window-state debt:
+                            // the gate below rebuilds again on a later turn. Handled as the gate handles
+                            // a recovery that failed.
+                            windowStateDirty = false;
+                            invalidationReason = handleRefreshFailure(instance, seedRebuildErr);
+                            break refreshBody;
+                        }
+                        if (instance.isCheckpointRecoveryBlocked()) {
+                            // The rebuild that ended the seed was refused, and the view stops with its rows.
+                            return attempted;
+                        }
                         // Clear the flush-retry budget only when the turn proved the sweep got past
                         // whatever last faulted: it completed, or it committed output past the skip-write
                         // floor, the LV row count that was on disk when the resume derived it. A mid-seed
@@ -19624,6 +20123,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // incremental path faulted at all.
         instance.recordRefreshFault();
         hooks.onRefreshFault(t);
+        // Whether the fault is a read of the seed resume the resume can do without, which a budget
+        // that runs out on it answers below. Taken here, so it names this fault alone.
+        final boolean isSeedResumeFault = instance.getSeedResumePlan().hasDegradableFault();
+        instance.getSeedResumePlan().clearDegradableFault();
         // A turn that got here has a fault of its own, so whatever apply-lag wait it was in is
         // over: a view that reports a base commit it waits for must not keep reporting one while
         // it is really failing, and a target left behind would also make the next deferral on
@@ -19876,6 +20379,25 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // its uncommitted replacement stands over, so discard it first, as the top of this
             // method does for a repair parked before the fault.
             instance.discardSuspendedRepair();
+            if (isSeedResumeFault) {
+                // Only a seeding view's resume marks such a fault, and only before the budget ran out on one.
+                assert instance.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING;
+                assert !instance.getSeedResumePlan().isDegraded();
+                // Every retry of the seed's resume met the same fault on a read it can do without:
+                // the checkpoint timeline, the view's newest block or the base WAL it walks. The
+                // resume reads it as the safe answer from now on - no root, a walk from the root
+                // or the seed target, and an unreadable base commit counted as a change - rather
+                // than the seed invalidating a view whose rows are all there. The budget starts
+                // over for the resume that follows, so the next fault there is charged from zero.
+                LOG.critical().$("live view refresh budget exhausted on its seed resume, resuming without what it cannot read [view=")
+                        .$(instance.getDefinition().getViewName())
+                        .$(", retryCount=").$(retryCount)
+                        .$(", elapsedUs=").$(elapsedUs)
+                        .$(", error=").$(t).I$();
+                instance.getSeedResumePlan().setDegraded(true);
+                instance.recordRefreshSuccess();
+                return null;
+            }
             if (t instanceof RestoreRetryException retry && !isWindowStateRecovered) {
                 // Every retry of a restore that failed on an error naming no cause met it again,
                 // and the guard refused the rebuild behind the last one, in this turn. Stop the
@@ -20606,6 +21128,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * reads them immediately.
      */
     private static final class RestoredSeedState {
+        // The base seqTxn of the snapshot the root's sweep had pinned when it sealed the root.
+        long baseSeqTxn;
         long lvRowsTotal;
         long maxTimestamp;
         // Seed sweep's data-cursor row offset, read from the seed cursor the
@@ -20614,6 +21138,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         long stateBytes;
 
         void reset() {
+            baseSeqTxn = Numbers.LONG_NULL;
             lvRowsTotal = 0L;
             maxTimestamp = Numbers.LONG_NULL;
             resumeDataOffset = Numbers.LONG_NULL;

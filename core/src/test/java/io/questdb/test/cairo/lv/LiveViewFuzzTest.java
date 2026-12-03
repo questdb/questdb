@@ -49,6 +49,7 @@ import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
+import io.questdb.cairo.lv.LiveViewSeedResumePlan;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -453,6 +454,38 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SPARSE_DEPARTURE_KEEP = 1;
     private static final int SPARSE_DEPARTURE_SHAPES = 3;
     private static final int SPARSE_DEPARTURE_TRUNCATE = 0;
+    // The shapes runSeedResumeFuzz records, which testFuzzSeedResumeShapes pins. A DECLINED shape is a removal or a
+    // restart the generator drew and did not run.
+    private static final int SEED_RESUME_SHAPE_DECLINED_REMOVAL = 0;
+    private static final int SEED_RESUME_SHAPE_DECLINED_RESTART_OVER_TIE = 1;
+    private static final String[] SEED_RESUME_SHAPE_NAMES = {
+            "a removal declined over rows the resume's root does not cover",
+            "a restart declined after a removal and a commit that ties the newest row before CREATE",
+            "a resume that rebuilt the view from the base",
+            "a seeding view restarted",
+            "a seeding view restarted after a back-dated row",
+            "a seeding view restarted after a parquet conversion",
+            "a seeding view restarted after a removal",
+            "a filtered seeding view restarted",
+            "a resume that found rows below its root gone from the base"
+    };
+    private static final int SEED_RESUME_SHAPE_REBUILT = 2;
+    private static final int SEED_RESUME_SHAPE_RESTART = 3;
+    private static final int SEED_RESUME_SHAPE_RESTART_AFTER_BACKDATED_ROW = 4;
+    private static final int SEED_RESUME_SHAPE_RESTART_AFTER_CONVERSION = 5;
+    private static final int SEED_RESUME_SHAPE_RESTART_AFTER_REMOVAL = 6;
+    private static final int SEED_RESUME_SHAPE_RESTART_FILTERED = 7;
+    // Seed pairs for testFuzzSeedResumeShapes, with the shapes each runs.
+    private static final long[][] SEED_RESUME_SHAPE_SEEDS = {
+            // a filtered seeding view restarted after a removal and after a parquet conversion, on a base that lost
+            // rows below its root, and a removal declined over rows the root does not cover
+            {2034430160084314129L, -7220959879031033356L},
+            // a seeding view restarted after a back-dated row, whose resume rebuilt the view from the base
+            {-356908657081000576L, -2387037750133764849L},
+            // a restart declined after a removal and a commit that ties the newest row before CREATE
+            {2911813235356583669L, 8821627418422129891L}
+    };
+    private static final int SEED_RESUME_SHAPE_SHIFTED = 8;
     private static final String[] SYMBOLS = {
             "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH",
             "II", "JJ", "KK", "LL", "MM", "NN", "OO", "PP"
@@ -462,18 +495,18 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SUSPENSION_SHAPE_ADD_COLUMN = 0;
     private static final int SUSPENSION_SHAPE_DECLINED_REMOVAL_BEFORE_LATE_ROW = 1;
     private static final int SUSPENSION_SHAPE_DECLINED_REMOVAL_OVER_UNCONSUMED = 2;
-    private static final int SUSPENSION_SHAPE_DECLINED_REMOVAL_UNPINNED_SWEEP = 3;
-    private static final int SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_AFTER_REMOVAL = 4;
-    private static final int SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_AFTER_REPIN = 5;
+    private static final int SUSPENSION_SHAPE_DECLINED_REMOVAL_OVER_UNREAD_SEED_ROWS = 3;
+    private static final int SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_OVER_TIE_AFTER_REMOVAL = 4;
+    private static final int SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_OVER_UNREAD_REMOVAL = 5;
     private static final int SUSPENSION_SHAPE_LATE_ROW = 6;
     private static final int SUSPENSION_SHAPE_LIST_ACROSS_RESTART = 7;
     private static final String[] SUSPENSION_SHAPE_NAMES = {
             "a base ADD COLUMN inside an episode",
             "a removal declined before a row below the newest committed one",
             "a removal declined over commits the view had not consumed",
-            "a removal declined while a restarted seeding view held no pin",
-            "a seeding view's restart declined after a removal",
-            "a seeding view's restart declined after its sweep re-pinned",
+            "a removal declined over rows a seeding view about to pin the base again had not read",
+            "a seeding view's restart declined after a removal and a commit that ties the newest row before CREATE",
+            "a seeding view's restart declined after a removal of rows it had not read",
             "a late row inside an episode",
             "a listed view restarted inside an episode",
             "a repair parked across an episode",
@@ -484,9 +517,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a base DROP PARTITION whose first row still to come ties the newest committed row",
             "a base DROP PARTITION of an ACTIVE view inside an episode",
             "a base DROP PARTITION while the view seeds",
+            "a base DROP PARTITION while a restarted seeding view holds no pin",
             "an ACTIVE view restarted inside an episode after a removal",
+            "a seeding view restarted after a removal",
+            "a seeding view restarted again after its sweep pinned the base anew",
             "a seeding view restarted after a commit that ties the newest row before CREATE",
-            "a seeding view restarted again before it pinned"
+            "a seeding view restarted again before it pinned",
+            "a seeding view resumed on a base that lost rows below its checkpoint root"
     };
     private static final int SUSPENSION_SHAPE_PARKED_REPAIR = 8;
     private static final int SUSPENSION_SHAPE_REFUSED_ACQUIRE = 9;
@@ -496,9 +533,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SUSPENSION_SHAPE_REMOVAL_AT_TIE = 13;
     private static final int SUSPENSION_SHAPE_REMOVAL_WHILE_ACTIVE = 14;
     private static final int SUSPENSION_SHAPE_REMOVAL_WHILE_SEEDING = 15;
-    private static final int SUSPENSION_SHAPE_RESTART_AFTER_REMOVAL = 16;
-    private static final int SUSPENSION_SHAPE_SEEDING_RESTART_OVER_CREATE_TIE = 17;
-    private static final int SUSPENSION_SHAPE_SEEDING_RESTART_UNPINNED = 18;
+    private static final int SUSPENSION_SHAPE_REMOVAL_WHILE_UNPINNED_SEED = 16;
+    private static final int SUSPENSION_SHAPE_RESTART_AFTER_REMOVAL = 17;
+    private static final int SUSPENSION_SHAPE_SEEDING_RESTART_AFTER_REMOVAL = 18;
+    private static final int SUSPENSION_SHAPE_SEEDING_RESTART_AFTER_REPIN = 19;
+    private static final int SUSPENSION_SHAPE_SEEDING_RESTART_OVER_CREATE_TIE = 20;
+    private static final int SUSPENSION_SHAPE_SEEDING_RESTART_UNPINNED = 21;
+    private static final int SUSPENSION_SHAPE_SEED_RESUME_SHIFTED = 22;
     // Seed pairs for testFuzzOperatorWalSuspensionShapes, each with whether its run is anchored, and the shapes it runs.
     private static final long[][] SUSPENSION_SHAPE_SEEDS = {
             // a refused seed commit, a base ADD COLUMN and a late row inside an episode
@@ -511,19 +552,24 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             {319271087038110L, 1090664651966L, 0},
             // a repair parked across an episode
             {767450532419752L, 3528567112905L, 1},
-            // a seeding view's restart declined after its sweep re-pinned, and one restarted again before it pinned
+            // a seeding view restarted again after its sweep pinned the base anew, and one restarted again before
+            // it pinned
             {-7767991821712941816L, 2140121248093927187L, 0},
-            // a removal declined while a restarted seeding view held no pin, and a seeding view restarted after a
-            // commit that ties the newest row before CREATE
+            // a removal declined over rows a seeding view about to pin the base again had not read, and a seeding
+            // view restarted after a commit that ties the newest row before CREATE
             {3361260934785638081L, -7427283699608108082L, 0},
             // a removal declined before a row below the newest committed one, a base DROP PARTITION of an ACTIVE
             // view whose first row still to come ties the newest committed row, and an ACTIVE view restarted
             // after it
             {-4798610552515558231L, 8574762288488667622L, 0},
-            // a base DROP PARTITION while the view seeds, and a seeding view's restart declined after it
+            // a base DROP PARTITION while the view seeds, a seeding view restarted after it, and its resume on a base
+            // that lost rows below its checkpoint root
             {-4461009135643863168L, -8626514351387641566L, 0},
             // a removal declined over commits the view had not consumed
-            {-7609174030497354351L, -7952649705976386187L, 0}
+            {-7609174030497354351L, -7952649705976386187L, 0},
+            // a seeding view's restart declined after a removal of rows it had not read, and one declined after a
+            // removal and a commit that ties the newest row before CREATE
+            {4246603056868086564L, 7060182986594725391L, 0}
     };
     private static final String SUSPENSION_PAUSE_LINE = "live view refresh paused, its WAL is suspended [view=lv";
     // Fails a test during which a WAL apply suspended a table, which would leave the oracles comparing
@@ -1374,28 +1420,32 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testFuzzOperatorWalSuspensionDeclinesRemovalUnderUnpinnedSeed() throws Exception {
-        // A run of testFuzzOperatorWalSuspension that draws a removal while a restarted seeding view holds no pin
-        // of the base. The generator must decline it (see the removal guard in runOperatorSuspensionFuzz), or the
-        // view does not match its oracle.
-        final IntHashSet shapes = runOperatorSuspensionFuzzRuns(
-                TestUtils.generateRandom(LOG, -3435076620981361033L, -8809261909411677707L),
-                1
-        );
-        Assert.assertTrue(shapes.contains(SUSPENSION_SHAPE_DECLINED_REMOVAL_UNPINNED_SWEEP));
-    }
-
-    @Test
-    public void testFuzzOperatorWalSuspensionDeclinesSeedingRestartAfterRemoval() throws Exception {
+    public void testFuzzOperatorWalSuspensionDeclinesSeedingRestartOverUnreadRemoval() throws Exception {
         // Three runs of testFuzzOperatorWalSuspension whose last one removes a base partition while the view seeds,
-        // and then draws a restart of the still seeding view. The generator must decline the restart (see the
-        // restart guard in runOperatorSuspensionFuzz), or the view does not match its oracle.
+        // after the sweep read two of the partition's three rows, and then draws a restart of the still seeding
+        // view. The restarted view pins the base anew and never sees the third row, which the oracle cannot tell,
+        // so the generator must decline the restart (see the restart guard in runOperatorSuspensionFuzz).
         final IntHashSet shapes = runOperatorSuspensionFuzzRuns(
                 TestUtils.generateRandom(LOG, 8208880644355856274L, -4276384366316802244L),
                 3
         );
         Assert.assertTrue(shapes.contains(SUSPENSION_SHAPE_REMOVAL_WHILE_SEEDING));
-        Assert.assertTrue(shapes.contains(SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_AFTER_REMOVAL));
+        Assert.assertTrue(shapes.contains(SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_OVER_UNREAD_REMOVAL));
+    }
+
+    @Test
+    public void testFuzzOperatorWalSuspensionRestartsSeedAfterRemoval() throws Exception {
+        // A run of testFuzzOperatorWalSuspension that restarts a seeding view, then drops a base partition the
+        // view's checkpoint root covers while the view holds no pin of the base, and restarts it again. Each
+        // restart resumes the sweep on a fresh pin of the base, which no longer holds the dropped rows below the
+        // root, so the resume must find its place by content rather than by the row offset the root counted.
+        final IntHashSet shapes = runOperatorSuspensionFuzzRuns(
+                TestUtils.generateRandom(LOG, -3435076620981361033L, -8809261909411677707L),
+                1
+        );
+        Assert.assertTrue(shapes.contains(SUSPENSION_SHAPE_REMOVAL_WHILE_UNPINNED_SEED));
+        Assert.assertTrue(shapes.contains(SUSPENSION_SHAPE_SEEDING_RESTART_AFTER_REMOVAL));
+        Assert.assertTrue(shapes.contains(SUSPENSION_SHAPE_SEED_RESUME_SHIFTED));
     }
 
     @Test
@@ -1405,11 +1455,15 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // repair parked across an episode, a late row inside an episode, a base ADD COLUMN inside an episode, a
         // listed view restarted inside an episode, a base DROP PARTITION of an ACTIVE view, one while the view
         // seeds and one whose first row still to come ties the newest committed row, an ACTIVE view restarted
-        // after a removal, a seeding view restarted again before it pinned and one restarted after a commit that
-        // ties the newest row before CREATE. And every removal and restart the generator declines: a removal over
-        // commits the view had not consumed, one before a row below the newest committed one, one while a
-        // restarted seeding view held no pin, and a seeding view's restart after a removal or after its sweep
-        // re-pinned. A generator change that stops producing a shape fails here.
+        // after a removal, a seeding view restarted after a removal, again after its sweep pinned the base anew,
+        // again before it pinned, and after a commit that ties the newest row before CREATE, and a seeding view
+        // resumed on a base that lost rows below its checkpoint root. And every removal and restart the generator
+        // declines: a removal over commits the view had not consumed, one before a row below the newest committed
+        // one, one over rows a seeding view about to pin the base again had not read, and a seeding view's
+        // restart after a removal of rows it had not read or after a removal and a tying commit. A base DROP
+        // PARTITION while a restarted seeding view holds no pin is too rare here, and
+        // testFuzzOperatorWalSuspensionRestartsSeedAfterRemoval pins it. A generator change that stops producing
+        // a shape fails here.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 2);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 2);
         final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "sym");
@@ -1421,7 +1475,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             }
         });
         for (int shape = 0; shape < SUSPENSION_SHAPE_NAMES.length; shape++) {
-            Assert.assertTrue("the pinned seeds must run the shape: " + SUSPENSION_SHAPE_NAMES[shape], shapes.contains(shape));
+            if (shape != SUSPENSION_SHAPE_REMOVAL_WHILE_UNPINNED_SEED) {
+                Assert.assertTrue("the pinned seeds must run the shape: " + SUSPENSION_SHAPE_NAMES[shape], shapes.contains(shape));
+            }
         }
     }
 
@@ -1463,6 +1519,41 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                         rnd.nextBoolean());
             }
         });
+    }
+
+    @Test
+    public void testFuzzSeedResume() throws Exception {
+        // A seeding view restarted mid-sweep, again and again, over a base that changes between the restarts: rows
+        // committed above every row, and either rows back-dated below the rows the sweep read, or removals of days
+        // the view's checkpoint root covers together with parquet conversions of days, under an optional filter.
+        // Each restart resumes on a fresh pin of the base, and must find its place there by content, re-read the
+        // rows it holds past its root, and rebuild the view when a back-dated row reached the rows it read. The
+        // view equals its SELECT over a shadow of every insert. The questdb.fuzz.lv.seed.resume.runs property sets
+        // the number of runs, 4 by default.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final IntHashSet shapes = new IntHashSet();
+        assertMemoryLeak(() -> {
+            for (int run = 0, runs = Integer.getInteger("questdb.fuzz.lv.seed.resume.runs", 4); run < runs; run++) {
+                runSeedResumeFuzz(rnd, shapes);
+            }
+        });
+    }
+
+    @Test
+    public void testFuzzSeedResumeShapes() throws Exception {
+        // Pinned seeds whose runs, between them, restart a seeding view after a removal, a back-dated row and a
+        // parquet conversion, restart a filtered one, resume on a base that lost rows below the root, and rebuild
+        // the view from the base. And the removal and restart the generator declines. A generator change that stops
+        // producing a shape fails here.
+        final IntHashSet shapes = new IntHashSet();
+        assertMemoryLeak(() -> {
+            for (int s = 0; s < SEED_RESUME_SHAPE_SEEDS.length; s++) {
+                runSeedResumeFuzz(new Rnd(SEED_RESUME_SHAPE_SEEDS[s][0], SEED_RESUME_SHAPE_SEEDS[s][1]), shapes);
+            }
+        });
+        for (int shape = 0; shape < SEED_RESUME_SHAPE_NAMES.length; shape++) {
+            Assert.assertTrue("the pinned seeds must run the shape: " + SEED_RESUME_SHAPE_NAMES[shape], shapes.contains(shape));
+        }
     }
 
     @Test
@@ -2639,6 +2730,71 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return day;
     }
 
+    // A mask that marks the rows before CREATE committed, and the rest not.
+    private static boolean[] allCommitted(int preCount, int rowCount) {
+        final boolean[] committed = new boolean[rowCount];
+        Arrays.fill(committed, 0, preCount, true);
+        return committed;
+    }
+
+    // Whether any of the rows before CREATE falls on the day starting at dayTs.
+    private static boolean hasRowsOnDay(long[] tsv, int preCount, long dayTs) {
+        for (int k = 0; k < preCount; k++) {
+            if (tsv[k] >= dayTs && tsv[k] < dayTs + Micros.DAY_MICROS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether a committed row after CREATE - the first posted of postOrder - ties the newest row before CREATE.
+    private static boolean isCreateTieCommitted(long[] tsv, int preCount, int[] postOrder, int posted) {
+        for (int r = 0; r < posted; r++) {
+            if (tsv[postOrder[r]] == tsv[preCount - 1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Records the seed resumes the job ran that found rows below their root gone from the base, and those that
+    // rebuilt the view from the base instead of resuming, as shapes of runSeedResumeFuzz.
+    private static void recordSeedResumeFuzzShapes(LiveViewRefreshJob job, IntHashSet shapes) {
+        final LiveViewRefreshStats stats = job.getStatsForTest();
+        if (stats.get(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT) > 0) {
+            shapes.add(SEED_RESUME_SHAPE_SHIFTED);
+        }
+        if (stats.get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT) > 0) {
+            shapes.add(SEED_RESUME_SHAPE_REBUILT);
+        }
+    }
+
+    // Whether the checkpoint root a seeding view resumes from covers every row at or below ts: such rows are in
+    // the root's state and in the view's table, so the view keeps them however the base it pins next lost them.
+    private static boolean isCoveredBySeedRoot(LiveViewInstance instance, long restartedSeedRootTs, long ts) {
+        final long rootTs = seedRootTs(instance, restartedSeedRootTs);
+        return rootTs != Numbers.LONG_NULL && ts < rootTs;
+    }
+
+    // The newest timestamp of the rows of the day starting at dayTs that the mask marks committed.
+    private static long maxTsOfDay(long[] tsv, boolean[] committed, long dayTs) {
+        long maxTs = Numbers.LONG_NULL;
+        for (int k = 0; k < tsv.length && tsv[k] < dayTs + Micros.DAY_MICROS; k++) {
+            if (committed[k] && tsv[k] >= dayTs) {
+                maxTs = Math.max(maxTs, tsv[k]);
+            }
+        }
+        return maxTs;
+    }
+
+    // Records a seed resume the job ran that found rows below its root gone from the base, as a shape of
+    // runOperatorSuspensionFuzz.
+    private static void recordSeedResumeShapes(LiveViewRefreshJob job, IntHashSet shapes) {
+        if (job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT) > 0) {
+            shapes.add(SUSPENSION_SHAPE_SEED_RESUME_SHIFTED);
+        }
+    }
+
     private static void removeTimelineIfAny(LiveViewInstance instance) {
         try (
                 Path dir = new Path().of(configuration.getDbRoot())
@@ -2649,6 +2805,17 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             LiveViewCheckpointLayout.timelinePath(timelinePath, dir);
             configuration.getFilesFacade().removeQuiet(timelinePath.$());
         }
+    }
+
+    // The newest timestamp the checkpoint root a seeding view resumes from covers, or Numbers.LONG_NULL. A view
+    // restarted since has not set its resume up, and resumes from the root the caller recorded at the restart; one
+    // whose resume still owes its position resumes from the root the setup restored.
+    private static long seedRootTs(LiveViewInstance instance, long restartedSeedRootTs) {
+        if (!instance.isSeedResumeAttempted()) {
+            return restartedSeedRootTs;
+        }
+        final LiveViewSeedResumePlan plan = instance.getSeedResumePlan();
+        return plan.isOwed(LiveViewSeedResumePlan.CHECK_POSITION) ? plan.getKeyTs() : instance.getSeedCheckpointMaxTs();
     }
 
     // The INSERT into base that sink holds, made an INSERT into shadow.
@@ -9006,6 +9173,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             boolean isLateSincePause = false;
             // A restart rebuild the episode's suspension refused, which runs again after RESUME.
             boolean isRestartRebuildPending = false;
+            // The newest timestamp of the rows the run's removal dropped.
+            long removedMaxTs = Numbers.LONG_NULL;
+            // The newest timestamp a restarted seeding view's checkpoint root covers, recorded at the
+            // restart for the resume that has not run yet.
+            long restartedSeedRootTs = Numbers.LONG_NULL;
             final boolean[] committedBeforePause = new boolean[rowCount];
             for (int c = 0; c < commitCount; c++) {
                 final boolean isStarting = episode < episodes && c == episodeStart[episode];
@@ -9023,13 +9195,15 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 }
                 // A removal of the oldest day of the rows committed before the pause, after which no repair may
                 // read the base below it (freeze-and-continue). So the view must have consumed every commit before
-                // the pause - a seeding view consumes none after CREATE until its seed completes, so it removes
-                // only rows of the snapshot its sweep holds pinned to the end of the seed, which a restarted
-                // seeding view has not pinned yet - no late row may be pending since the pause, and no row still to
-                // come may sort below a committed one: the rest of the run commits in timestamp order from the
-                // first row not committed yet. Nor while a restart rebuild is pending: it runs over the base as
-                // RESUME finds it, and the restatement guard stops a rebuild that would drop rows the view
-                // retains. Checked after the draw, so a run draws as it did up to the first removal it declines.
+                // the pause - a seeding view consumes none after CREATE until its seed completes, and reads the
+                // rows before CREATE off the snapshot its sweep pinned - no late row may be pending since the pause,
+                // and no row still to come may sort below a committed one: the rest of the run commits in timestamp
+                // order from the first row not committed yet. Nor while a restart rebuild is pending: it runs over
+                // the base as RESUME finds it, and the restatement guard stops a rebuild that would drop rows the
+                // view retains. Nor, for a seeding view that has to pin the base again before it reads on, over
+                // rows its checkpoint root does not cover: its resume reads the base as it finds it then, and rows
+                // the base dropped before the sweep read them are gone from the view, which the oracle cannot
+                // tell. Checked after the draw, so a run draws as it did up to the first removal it declines.
                 if (isInside && !isAnchored && !isRemoved && !isLateSincePause && rnd.nextInt(5) == 0
                         && !isRestartRebuildPending) {
                     final long day = removableDay(tsv, committedBeforePause);
@@ -9037,12 +9211,15 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                         final LiveViewInstance current = engine.getLiveViewRegistry().getViewInstance("lv");
                         Assert.assertNotNull(current);
                         final boolean isSeedingNow = current.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING;
+                        final boolean isUnpinnedSeed = isSeedingNow && current.getSeedBaseReader() == null;
                         // Commit c is still to come and holds a row, so a row is not committed yet.
                         final long nextRowTs = tsv[committedPrefixLength(committed)];
+                        final long dayMaxTs = maxTsOfDay(tsv, committedBeforePause, day);
                         final boolean isOverUnconsumed = pausedProcessed < pauseBaseSeqTxn;
                         final boolean isBeforeLateRow = nextRowTs < maxCommittedTs;
-                        final boolean isUnpinnedSweep = isSeedingNow && current.getSeedSweepSeqTxn() == Numbers.LONG_NULL;
-                        if (isOverUnconsumed || isBeforeLateRow || isUnpinnedSweep) {
+                        final boolean isOverUnreadSeedRows = isUnpinnedSeed
+                                && !isCoveredBySeedRoot(current, restartedSeedRootTs, dayMaxTs);
+                        if (isOverUnconsumed || isBeforeLateRow || isOverUnreadSeedRows) {
                             // Recorded only where the removal does not run, so a guard that stops declining it
                             // loses its shape.
                             if (isOverUnconsumed) {
@@ -9051,15 +9228,19 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             if (isBeforeLateRow) {
                                 shapes.add(SUSPENSION_SHAPE_DECLINED_REMOVAL_BEFORE_LATE_ROW);
                             }
-                            if (isUnpinnedSweep) {
-                                shapes.add(SUSPENSION_SHAPE_DECLINED_REMOVAL_UNPINNED_SWEEP);
+                            if (isOverUnreadSeedRows) {
+                                shapes.add(SUSPENSION_SHAPE_DECLINED_REMOVAL_OVER_UNREAD_SEED_ROWS);
                             }
                         } else {
                             execute("ALTER TABLE base DROP PARTITION LIST '" + Micros.toString(day).substring(0, 10) + "'");
                             drainWalQueue();
                             Arrays.sort(order, bounds[c], order.length);
                             isRemoved = true;
+                            removedMaxTs = dayMaxTs;
                             shapes.add(isSeedingNow ? SUSPENSION_SHAPE_REMOVAL_WHILE_SEEDING : SUSPENSION_SHAPE_REMOVAL_WHILE_ACTIVE);
+                            if (isUnpinnedSeed) {
+                                shapes.add(SUSPENSION_SHAPE_REMOVAL_WHILE_UNPINNED_SEED);
+                            }
                             if (nextRowTs == maxCommittedTs) {
                                 shapes.add(SUSPENSION_SHAPE_REMOVAL_AT_TIE);
                             }
@@ -9073,27 +9254,35 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     isColumnAdded = true;
                     shapes.add(SUSPENSION_SHAPE_ADD_COLUMN);
                 }
-                // A restart of a listed view. A seeding view restarts only while its sweep still counts rows of the
-                // snapshot CREATE saw - pinned at the seed target, or not pinned since a restart earlier in the
-                // pause - and never after a removal: a pre-existing bug, tracked separately, keeps a restarted seed
-                // from resuming correctly otherwise. Checked after the draw, like the removal.
+                // A restart of a listed view. A seeding view resumes on a fresh pin of the base, so not after a
+                // removal of rows its checkpoint root does not cover, which the base dropped before the sweep read
+                // them (see the removal above). Nor after a removal and a commit that ties the newest row before
+                // CREATE: the resume finds that commit at the view's newest row, rebuilds the view from the base,
+                // and the restatement guard refuses that rebuild over the base that lost rows the view holds,
+                // stopping the view. Checked after the draw, like the removal.
                 if (isInside && !isStatement && rnd.nextInt(3) == 0) {
                     final LiveViewInstance current = engine.getLiveViewRegistry().getViewInstance("lv");
                     Assert.assertNotNull(current);
                     final boolean isSeedingNow = current.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING;
                     final long sweepSeqTxn = current.getSeedSweepSeqTxn();
-                    final boolean isSeedingAfterRemoval = isSeedingNow && isRemoved;
-                    final boolean isSeedingAfterRepin = isSeedingNow && sweepSeqTxn != Numbers.LONG_NULL
-                            && sweepSeqTxn > current.getStateReader().getSeedTargetSeqTxn();
-                    if (isSeedingAfterRemoval || isSeedingAfterRepin) {
+                    // A seeding view has rows before CREATE, and they are at most half the run's rows.
+                    final boolean isOverCreateTie = isSeedingNow && committed[preCount] && tsv[preCount] == tsv[preCount - 1];
+                    final boolean isOverUnreadRemoval = isSeedingNow && isRemoved
+                            && !isCoveredBySeedRoot(current, restartedSeedRootTs, removedMaxTs);
+                    final boolean isOverTieAfterRemoval = isRemoved && isOverCreateTie;
+                    if (isOverUnreadRemoval || isOverTieAfterRemoval) {
                         // Recorded only where the restart does not run, as for the removal.
-                        if (isSeedingAfterRemoval) {
-                            shapes.add(SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_AFTER_REMOVAL);
+                        if (isOverUnreadRemoval) {
+                            shapes.add(SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_OVER_UNREAD_REMOVAL);
                         }
-                        if (isSeedingAfterRepin) {
-                            shapes.add(SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_AFTER_REPIN);
+                        if (isOverTieAfterRemoval) {
+                            shapes.add(SUSPENSION_SHAPE_DECLINED_SEEDING_RESTART_OVER_TIE_AFTER_REMOVAL);
                         }
                     } else {
+                        if (isSeedingNow) {
+                            restartedSeedRootTs = seedRootTs(current, restartedSeedRootTs);
+                        }
+                        recordSeedResumeShapes(job, shapes);
                         job = Misc.free(job);
                         engine.getLiveViewRegistry().clear();
                         engine.buildViewGraphs();
@@ -9102,9 +9291,15 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                         if (isSeedingNow && sweepSeqTxn == Numbers.LONG_NULL) {
                             shapes.add(SUSPENSION_SHAPE_SEEDING_RESTART_UNPINNED);
                         }
-                        // A seeding view has rows before CREATE, and they are at most half the run's rows.
-                        if (isSeedingNow && committed[preCount] && tsv[preCount] == tsv[preCount - 1]) {
+                        if (isSeedingNow && sweepSeqTxn != Numbers.LONG_NULL
+                                && sweepSeqTxn > current.getStateReader().getSeedTargetSeqTxn()) {
+                            shapes.add(SUSPENSION_SHAPE_SEEDING_RESTART_AFTER_REPIN);
+                        }
+                        if (isOverCreateTie) {
                             shapes.add(SUSPENSION_SHAPE_SEEDING_RESTART_OVER_CREATE_TIE);
+                        }
+                        if (isSeedingNow && isRemoved) {
+                            shapes.add(SUSPENSION_SHAPE_SEEDING_RESTART_AFTER_REMOVAL);
                         }
                         if (!isSeedingNow && isRemoved) {
                             shapes.add(SUSPENSION_SHAPE_RESTART_AFTER_REMOVAL);
@@ -9201,6 +9396,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                         case 4 -> {
                             // A restart that finds no timeline, whose rebuild commits once SUSPEND has landed.
                             if (!isRemoved && !isSeeding && before.getSuspendedRepair() == null) {
+                                recordSeedResumeShapes(job, shapes);
                                 job = Misc.free(job);
                                 removeTimelineIfAny(before);
                                 engine.getLiveViewRegistry().clear();
@@ -9288,6 +9484,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 driveRefreshToQuiescence(job);
             }
             fault.disarmAll();
+            recordSeedResumeShapes(job, shapes);
         } finally {
             fault.disarmAll();
             CairoEngine.setRoleSwitchMintObserver(null);
@@ -9327,6 +9524,189 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             }
         });
         return shapes;
+    }
+
+    // One run of testFuzzSeedResume, which puts every shape it took into shapes.
+    private void runSeedResumeFuzz(Rnd rnd, IntHashSet shapes) throws Exception {
+        setCurrentMicros(MicrosTimestampDriver.floor("2025-12-31T00:00:00.000000Z"));
+        // A turn sweeps as many rows as a root covers, so a long seed seals many roots.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        final int rowCount = 60 + rnd.nextInt(140);
+        final int symCount = 1 + rnd.nextInt(SYMBOLS.length);
+        final int variant = FIXED_WIDTH_VARIANTS[rnd.nextInt(FIXED_WIDTH_VARIANTS.length)];
+        final int n = 1 + rnd.nextInt(MAX_FRAME);
+        final boolean withWhere = rnd.nextInt(3) == 0;
+        // A run back-dates rows, or removes and converts days, not both: a back-dated row the view meets after a
+        // removal has it rebuild from a base that lost rows the view holds, which the restatement guard refuses.
+        final boolean isBackdating = rnd.nextBoolean();
+        final LiveViewFuzzRows rows = LiveViewFuzzRows.generate(
+                rnd, rowCount, symCount, MicrosTimestampDriver.floor("2026-01-01T00:00:00.000000Z"),
+                60_000_000, 12, variant != 5 ? tiePct(rnd) : 0
+        );
+        final long[] tsv = rows.tsv;
+        // Most rows come before CREATE, so the seed spans many turns.
+        final int preCount = rowCount / 2 + rnd.nextInt(rowCount / 2);
+        final String where = whereTail(withWhere, Numbers.LONG_NULL);
+        final String viewSql = "SELECT " + projection(variant, n) + " FROM base" + where;
+
+        execute("DROP LIVE VIEW IF EXISTS lv");
+        execute("DROP TABLE IF EXISTS base");
+        execute("DROP TABLE IF EXISTS shadow");
+        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE shadow (ts TIMESTAMP, sym SYMBOL, i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        final StringSink sink = new StringSink();
+        final int[] preOrder = segmentOrder(rnd, 0, preCount, false);
+        final int[] preBounds = commitBounds(rnd, preOrder.length);
+        for (int c = 0; c + 1 < preBounds.length; c++) {
+            insertCommit(sink, preOrder, preBounds[c], preBounds[c + 1], tsv, rows.symIdx, rows.iv, rows.xv, rows.xNull, null);
+            execute(shadowInsert(sink));
+        }
+        drainWalQueue();
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + viewSql);
+        LOG.info().$("LV seed resume fuzz [rows=").$(rowCount).$(", preCount=").$(preCount)
+                .$(", backdating=").$(isBackdating).$(", sql=").$(viewSql).I$();
+
+        final int[] postOrder = segmentOrder(rnd, preCount, rowCount, false);
+        int posted = 0;
+        boolean isRemoved = false;
+        boolean isConverted = false;
+        boolean isBackdated = false;
+        long restartedSeedRootTs = Numbers.LONG_NULL;
+        final LongHashSet usedTs = new LongHashSet();
+        for (int k = 0; k < rowCount; k++) {
+            usedTs.add(tsv[k]);
+        }
+        // The days a conversion may still take, oldest first: every day but the newest one of the rows before CREATE.
+        long nextConvertibleDay = tsv[0] - tsv[0] % Micros.DAY_MICROS;
+        LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+        try {
+            for (int step = 0; step < 400; step++) {
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                Assert.assertNotNull(instance);
+                Assert.assertFalse("[reason=" + instance.getInvalidationReason() + ']', instance.isInvalid());
+                Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+                if (instance.getStateReader().getSeedState() != LiveViewState.SEED_STATE_SEEDING) {
+                    break;
+                }
+                switch (rnd.nextInt(6)) {
+                    case 0, 1 -> {
+                        for (int turn = 0, turns = 1 + rnd.nextInt(3); turn < turns; turn++) {
+                            job.run();
+                            drainWalQueue();
+                        }
+                    }
+                    case 2 -> {
+                        // A post-CREATE row that ties the newest row before CREATE is a commit at or below the
+                        // view's newest row once the sweep reaches that timestamp: the resume rebuilds, which the
+                        // guard refuses after a removal.
+                        final boolean isOverTie = isRemoved && isCreateTieCommitted(tsv, preCount, postOrder, posted);
+                        if (isOverTie) {
+                            shapes.add(SEED_RESUME_SHAPE_DECLINED_RESTART_OVER_TIE);
+                        } else {
+                            restartedSeedRootTs = seedRootTs(instance, restartedSeedRootTs);
+                            recordSeedResumeFuzzShapes(job, shapes);
+                            job = Misc.free(job);
+                            engine.getLiveViewRegistry().clear();
+                            engine.buildViewGraphs();
+                            job = new LiveViewRefreshJob(0, engine, 1);
+                            shapes.add(SEED_RESUME_SHAPE_RESTART);
+                            if (isRemoved) {
+                                shapes.add(SEED_RESUME_SHAPE_RESTART_AFTER_REMOVAL);
+                            }
+                            if (isBackdated) {
+                                shapes.add(SEED_RESUME_SHAPE_RESTART_AFTER_BACKDATED_ROW);
+                            }
+                            if (isConverted) {
+                                shapes.add(SEED_RESUME_SHAPE_RESTART_AFTER_CONVERSION);
+                            }
+                            if (withWhere) {
+                                shapes.add(SEED_RESUME_SHAPE_RESTART_FILTERED);
+                            }
+                        }
+                    }
+                    case 3 -> {
+                        // Rows above every row of the base, in timestamp order.
+                        if (posted < postOrder.length) {
+                            final int to = Math.min(postOrder.length, posted + 1 + rnd.nextInt(5));
+                            insertCommit(sink, postOrder, posted, to, tsv, rows.symIdx, rows.iv, rows.xv, rows.xNull, null);
+                            execute(shadowInsert(sink));
+                            drainWalQueue();
+                            posted = to;
+                        }
+                    }
+                    case 4 -> {
+                        if (isBackdating) {
+                            // A row between two rows before CREATE, below the newest of them.
+                            final long ts = tsv[rnd.nextInt(preCount)] + 1 + rnd.nextInt(999);
+                            if (ts < tsv[preCount - 1] && usedTs.add(ts)) {
+                                final String values = " VALUES (" + ts + "::timestamp, '" + SYMBOLS[rnd.nextInt(symCount)]
+                                        + "', " + (rnd.nextInt(2_001) - 1_000) + ", " + rnd.nextDouble() + ")";
+                                execute("INSERT INTO base (ts, sym, i, x)" + values);
+                                execute("INSERT INTO shadow (ts, sym, i, x)" + values);
+                                drainWalQueue();
+                                isBackdated = true;
+                            }
+                        } else if (!isRemoved) {
+                            // The oldest day, when the root the view resumes from covers it: the view keeps its rows,
+                            // and the resume needs none of them from the base.
+                            final long day = tsv[0] - tsv[0] % Micros.DAY_MICROS;
+                            final long dayMaxTs = maxTsOfDay(tsv, allCommitted(preCount, rowCount), day);
+                            if (dayMaxTs < tsv[preCount - 1] && isCoveredBySeedRoot(instance, restartedSeedRootTs, dayMaxTs)) {
+                                execute("ALTER TABLE base DROP PARTITION LIST '" + Micros.toString(day).substring(0, 10) + "'");
+                                drainWalQueue();
+                                isRemoved = true;
+                                if (nextConvertibleDay == day) {
+                                    nextConvertibleDay += Micros.DAY_MICROS;
+                                }
+                            } else {
+                                shapes.add(SEED_RESUME_SHAPE_DECLINED_REMOVAL);
+                            }
+                        }
+                    }
+                    default -> {
+                        // A parquet conversion of the oldest native day below the newest day before CREATE.
+                        if (!isBackdating && nextConvertibleDay < tsv[preCount - 1] - tsv[preCount - 1] % Micros.DAY_MICROS) {
+                            if (hasRowsOnDay(tsv, preCount, nextConvertibleDay)
+                                    && !(isRemoved && nextConvertibleDay == tsv[0] - tsv[0] % Micros.DAY_MICROS)) {
+                                execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '"
+                                        + Micros.toString(nextConvertibleDay).substring(0, 10) + "'");
+                                drainWalQueue();
+                                isConverted = true;
+                            }
+                            nextConvertibleDay += Micros.DAY_MICROS;
+                        }
+                    }
+                }
+            }
+            driveSeedToCompletion(job, "lv");
+            if (posted < postOrder.length) {
+                insertCommit(sink, postOrder, posted, postOrder.length, tsv, rows.symIdx, rows.iv, rows.xv, rows.xNull, null);
+                execute(shadowInsert(sink));
+                drainWalQueue();
+            }
+            driveRefreshToQuiescence(job);
+            recordSeedResumeFuzzShapes(job, shapes);
+        } finally {
+            Misc.free(job);
+        }
+
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        Assert.assertFalse("[reason=" + instance.getInvalidationReason() + ']', instance.isInvalid());
+        Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+        Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
+        assertNoRefreshFaults("lv");
+        TestUtils.assertSqlCursors(
+                engine,
+                sqlExecutionContext,
+                "(SELECT " + projection(variant, n) + " FROM shadow" + where + ") ORDER BY 1, 2",
+                "(lv) ORDER BY 1, 2",
+                LOG,
+                true
+        );
+        execute("DROP LIVE VIEW lv");
+        execute("DROP TABLE base");
+        execute("DROP TABLE shadow");
     }
 
     private void runParquetBaseFuzz(Rnd rnd, int variant, int rowCount, boolean o3, boolean inMemory) throws Exception {
