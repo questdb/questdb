@@ -1862,6 +1862,26 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         {
                                 "timestamp_ceil('m', {ts}::TIMESTAMP_NS) IN '$today'",
                                 "count\n1\n"
+                        },
+                        {
+                                "dateadd('h', 1, {ts}::TIMESTAMP_NS) IN '$today'",
+                                "count\n2\n"
+                        },
+                        {
+                                "to_timezone({ts}::TIMESTAMP_NS, '+01:00') IN '$today'",
+                                "count\n2\n"
+                        },
+                        {
+                                "to_utc({ts}::TIMESTAMP_NS, '-01:00') IN '$today'",
+                                "count\n2\n"
+                        },
+                        {
+                                "({ts}::TIMESTAMP_NS + 3_600_000_000_000L) IN '$today'",
+                                "count\n2\n"
+                        },
+                        {
+                                "({ts}::TIMESTAMP_NS - (-3_600_000_000_000L)) IN '$today'",
+                                "count\n2\n"
                         }
                 };
                 for (String[] c : safeExactCases) {
@@ -2861,13 +2881,22 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 Assert.assertEquals(Long.MAX_VALUE - 1L, io.getHi());
             }
 
-            // TimestampCeilFunction.isExactForFiniteIntervals reports true for fixed-size units
-            // and false for calendar units without a fixed bucket size.
+            // TimestampCeilFunction: double-open probe leaves [LONG_NULL, MAX_VALUE] untouched,
+            // open-upper intervals covering the wrapped top bucket decline with NONE, and
+            // isExactForFiniteIntervals reports true for fixed-size units and false for calendar units.
             final ObjList<Function> ceilFixedArgs = new ObjList<>();
-            ceilFixedArgs.add(CharConstant.newInstance('h'));
-            ceilFixedArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+            ceilFixedArgs.add(CharConstant.newInstance('m'));
+            ceilFixedArgs.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP_NANO));
             try (Function fn = new TimestampCeilFunctionFactory().newInstance(0, ceilFixedArgs, positions(2), configuration, sqlExecutionContext)) {
-                Assert.assertTrue(((MonotonicTimestampFunction) fn).isExactForFiniteIntervals(io));
+                final MonotonicTimestampFunction ceil = (MonotonicTimestampFunction) fn;
+                Assert.assertTrue(ceil.isExactForFiniteIntervals(io));
+                io.of(Numbers.LONG_NULL, Long.MAX_VALUE);
+                Assert.assertEquals(MonotonicTimestampFunction.EXACT, ceil.invertTimestampInterval(io));
+                Assert.assertEquals(Numbers.LONG_NULL, io.getLo());
+                Assert.assertEquals(Long.MAX_VALUE, io.getHi());
+                // wrapped = ((Long.MAX_VALUE / 60e9) * 60e9) + 60e9 = -9_223_371_993_709_551_616L
+                io.of(-9_223_372_019_999_999_999L, Long.MAX_VALUE);
+                Assert.assertEquals(MonotonicTimestampFunction.NONE, ceil.invertTimestampInterval(io));
             }
             final ObjList<Function> ceilMonthArgs = new ObjList<>();
             ceilMonthArgs.add(CharConstant.newInstance('M'));

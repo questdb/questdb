@@ -2663,6 +2663,69 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     -1,
                     "inconvertible value"
             );
+
+            // An open-upper predicate with lo <= wrapped must decline (NONE) instead of capping
+            // hi to topBucket - 1 and excluding the wrapping top partial bucket [topBucket, Long.MAX_VALUE].
+            execute("CREATE TABLE t_ceil_ns (price DOUBLE, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_ceil_ns VALUES
+                        (1, '2024-01-01T12:00:00.000000000Z', '2024-01-01T12:00:00.000000000Z'),
+                        (2, '2024-01-02T12:00:00.000000000Z', '2024-01-02T12:00:00.000000000Z'),
+                        (3, '2261-12-31T23:47:05.000000000Z', '2261-12-31T23:47:05.000000000Z')
+                    """);
+            final String allThreeRows = """
+                    price\tts
+                    1.0\t2024-01-01T12:00:00.000000000Z
+                    2.0\t2024-01-02T12:00:00.000000000Z
+                    3.0\t2261-12-31T23:47:05.000000000Z
+                    """;
+            for (String predicate : new String[]{
+                    "timestamp_ceil('m', {col}) >= (-9_223_372_019_999_999_999L)::TIMESTAMP_NS",
+                    "timestamp_ceil('m', {col} + 8_726_400_000_000_000L) >= (-9_223_372_019_999_999_999L)::TIMESTAMP_NS"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_ceil_ns WHERE " + predicate.replace("{col}", "ts2"),
+                        "SELECT price, ts FROM t_ceil_ns WHERE " + predicate.replace("{col}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_ceil_ns WHERE " + predicate.replace("{col}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(allThreeRows);
+            }
+
+            // Open-lower finite-upper predicate and lo == -topBucket overflow decline to residual filter.
+            assertQuery("SELECT price, ts FROM t_ceil_ns WHERE timestamp_ceil('m', ts) <= '2024-01-02T00:00:00.000000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t2024-01-01T12:00:00.000000000Z
+                            """);
+            assertQuery("SELECT count() FROM t_ceil_ns WHERE timestamp_ceil('m', ts) BETWEEN (-9_223_372_020_000_000_000L)::TIMESTAMP_NS AND (-9_223_372_000_000_000_000L)::TIMESTAMP_NS")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("filter:")
+                    .returns("count\n0\n");
+
+            // Double-open probe in TimestampCeilFunction must not clip hi and break runtime pruning
+            // of inner positive shifts on TIMESTAMP_NS.
+            setCurrentMicros(MicrosTimestampDriver.floor("2024-01-02T00:00:00.000000Z"));
+            try {
+                assertQuery("SELECT price, ts FROM t_ceil_ns WHERE timestamp_ceil('h', dateadd('h', 1, ts)) >= now()")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_ceil_ns")
+                        .returns("""
+                                price\tts
+                                2.0\t2024-01-02T12:00:00.000000000Z
+                                3.0\t2261-12-31T23:47:05.000000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
         });
     }
 

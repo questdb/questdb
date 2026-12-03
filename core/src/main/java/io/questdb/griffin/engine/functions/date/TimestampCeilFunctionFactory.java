@@ -116,23 +116,33 @@ public class TimestampCeilFunctionFactory implements FunctionFactory {
             }
             long lo = io.getLo();
             long hi = io.getHi();
-            // ceil rounds the top partial bucket [topBucket, Long.MAX_VALUE] past Long.MAX_VALUE,
-            // wrapping to wrapped = topBucket + fixedSize in [Long.MIN_VALUE, Long.MIN_VALUE + fixedSize - 1].
-            // When lo is open (LONG_NULL) or [lo, hi] brackets wrapped (lo > LONG_NULL automatically
-            // excludes wrapped == LONG_NULL), the wrapped top bucket matches the predicate and splits
-            // the preimage into two disjoint ranges.
-            final long topBucket = (Long.MAX_VALUE / fixedSize) * fixedSize;
-            final long wrapped = topBucket + fixedSize;
-            if (hi != Long.MAX_VALUE && (lo == Numbers.LONG_NULL || (lo <= wrapped && wrapped <= hi))) {
+            if (lo == Numbers.LONG_NULL && hi == Long.MAX_VALUE) {
+                // An interval open at both ends constrains nothing; leave it untouched so
+                // runtime-bound probes and isExactForFiniteIntervals() do not clip hi into a
+                // finite bound that makes inner positive shifts decline.
+                return EXACT;
+            }
+            if (lo == Numbers.LONG_NULL) {
+                // ceil rounds the top partial bucket past Long.MAX_VALUE, wrapping to a low value;
+                // with an open lower but finite upper bound that wrapped value matches and splits
+                // the preimage into two disjoint ranges.
                 return NONE;
             }
-            if (lo != Numbers.LONG_NULL) {
-                final long ql = Numbers.ceilDiv(lo, fixedSize) - 1;
-                if (mulOverflows(ql, fixedSize)) {
-                    return NONE;
-                }
-                lo = ql * fixedSize;
+            // ceil rounds the top partial bucket [topBucket, Long.MAX_VALUE] past Long.MAX_VALUE,
+            // wrapping to wrapped = topBucket + fixedSize near Long.MIN_VALUE. When wrapped falls
+            // inside [lo, hi] (including open-upper hi == Long.MAX_VALUE), the top bucket matches
+            // the predicate and either splits a finite preimage or prevents capping an open upper end.
+            final long topBucket = (Long.MAX_VALUE / fixedSize) * fixedSize;
+            final long wrapped = topBucket + fixedSize;
+            assert wrapped != Numbers.LONG_NULL;
+            if (lo <= wrapped && wrapped <= hi) {
+                return NONE;
             }
+            final long ql = Numbers.ceilDiv(lo, fixedSize) - 1;
+            if (mulOverflows(ql, fixedSize)) {
+                return NONE;
+            }
+            lo = ql * fixedSize;
             if (hi == Long.MAX_VALUE && hasOpenUpperCastOverflow()) {
                 // Keep the upper bound open when an inner widening cast can throw on overflow so
                 // the cast layer still observes Long.MAX_VALUE and preserves the error.
@@ -152,11 +162,6 @@ public class TimestampCeilFunctionFactory implements FunctionFactory {
             hi = prod - 1;
             io.of(lo, hi);
             return EXACT;
-        }
-
-        @Override
-        public boolean isExactForFiniteIntervals(Interval scratch) {
-            return fixedSize > 0;
         }
 
         @Override
