@@ -662,6 +662,21 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
     }
 
     @Override
+    public void prepareForFreeze(int key, int[] requiredCoverColumns) {
+        if (frozen) {
+            return;
+        }
+        if (requiredCoverColumns != null && coverCount > 0 && !allRequiredSidecarsOpen(requiredCoverColumns)) {
+            openRequiredSidecars(requiredCoverColumns);
+        }
+        if (key >= 0
+                && genLookup.anySparseGen()
+                && genLookup.cacheLookup(key) == PostingGenLookup.CACHE_NOT_PRESENT) {
+            populateCacheForKey(key);
+        }
+    }
+
+    @Override
     public void reloadConditionally() {
         if (frozen) {
             // Parallel decode in progress: in-flight worker cursors hold raw
@@ -2268,6 +2283,21 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         for (int c : requiredCoverColumns) {
             if (c >= 0 && c < coverCount && !coveredAvailable[c]) {
                 return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean allRequiredSidecarsOpen(int[] requiredCoverColumns) {
+        if (coveredAvailable == null) {
+            return false;
+        }
+        for (int c : requiredCoverColumns) {
+            if (c >= 0 && c < coverCount) {
+                final MemoryMR mem = c < sidecarMems.size() ? sidecarMems.getQuick(c) : null;
+                if (!coveredAvailable[c] || mem == null || mem.getFd() == -1) {
+                    return false;
+                }
             }
         }
         return true;

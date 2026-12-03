@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.ObjList;
 
 /**
  * Wraps a runtime-constant subtree of a fixed-width scalar type, evaluates it once per cursor in
@@ -53,6 +54,35 @@ import io.questdb.griffin.SqlExecutionContext;
  * Transparent in plans ({@link #toPlan(PlanSink)} delegates to the argument).
  */
 public interface RuntimeConstFunction extends UnaryFunction {
+
+    /**
+     * Folds maximal runtime-constant operands at a non-runtime-constant boundary so each
+     * evaluates once per cursor instead of per row. When every operand is constant or runtime
+     * constant (with at least one runtime constant), the enclosing operator is itself runtime
+     * constant and wrapping is deferred to the outer boundary.
+     */
+    static void foldBoundaryArgs(ObjList<Function> args, int argCount) {
+        boolean allConstOrRuntimeConst = true;
+        boolean anyRuntimeConst = false;
+        for (int i = 0; i < argCount; i++) {
+            final Function arg = args.getQuick(i);
+            final boolean argRuntimeConst = arg != null && arg.isRuntimeConstant();
+            if (arg == null || (!argRuntimeConst && !arg.isConstant())) {
+                allConstOrRuntimeConst = false;
+            } else if (argRuntimeConst) {
+                // a function is never both constant and runtime constant (see Function.isRuntimeConstant)
+                anyRuntimeConst = true;
+            }
+        }
+        if (anyRuntimeConst && !allConstOrRuntimeConst) {
+            for (int i = 0; i < argCount; i++) {
+                final Function arg = args.getQuick(i);
+                if (isFoldable(arg)) {
+                    args.setQuick(i, newInstance(arg));
+                }
+            }
+        }
+    }
 
     /**
      * True if the function is worth folding: runtime constant (but not compile-time constant), of a
@@ -145,12 +175,23 @@ public interface RuntimeConstFunction extends UnaryFunction {
     // functions (e.g. arithmetic over a column) correctly report isRuntimeConstant()==false. Trivial
     // runtime-constant leaves (bind variables, now()) are deliberately excluded by the composite check:
     // they already cache their value, so wrapping them would only add an indirection.
-    private static boolean isComposite(Function function) {
+    static boolean isComposite(Function function) {
         return function instanceof UnaryFunction
                 || function instanceof BinaryFunction
                 || function instanceof TernaryFunction
                 || function instanceof QuaternaryFunction
                 || function instanceof MultiArgFunction;
+    }
+
+    @Override
+    default int getComplexity() {
+        // Evaluated once per cursor in init() and served from a cached primitive field per row.
+        return COMPLEXITY_NONE;
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return COMPLEXITY_NONE;
     }
 
     @Override

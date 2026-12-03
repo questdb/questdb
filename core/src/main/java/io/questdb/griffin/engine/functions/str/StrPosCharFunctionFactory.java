@@ -96,6 +96,11 @@ public class StrPosCharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public int getInt(Record rec) {
             final CharSequence str = this.strFunc.getStrA(rec);
             if (str == null) {
@@ -118,6 +123,11 @@ public class StrPosCharFunctionFactory implements FunctionFactory {
         public Func(Function strFunc, Function substrFunc) {
             this.strFunc = strFunc;
             this.substrFunc = substrFunc;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

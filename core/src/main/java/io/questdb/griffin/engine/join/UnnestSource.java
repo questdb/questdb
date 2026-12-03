@@ -26,7 +26,9 @@ package io.questdb.griffin.engine.join;
 
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Record;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Abstraction between UnnestRecord and the data being unnested.
@@ -40,6 +42,21 @@ import io.questdb.std.str.Utf8Sequence;
  * Implementations override only the getters they support.
  */
 public interface UnnestSource {
+
+    /**
+     * Releases cursor-scoped runtime buffers and detaches any bound {@link MemoryTracker},
+     * leaving the source reusable for the next execution of a cached factory.
+     */
+    default void clear() {
+    }
+
+    /**
+     * Returns the number of elements (rows) this source produces for {@code baseRecord}
+     * without extracting column values when possible.
+     */
+    default int count(Record baseRecord) {
+        return init(baseRecord);
+    }
 
     /**
      * Returns the sub-array at the given element index (for 2D+ arrays).
@@ -119,4 +136,11 @@ public interface UnnestSource {
      * or 0 for NULL or empty arrays
      */
     int init(Record baseRecord);
+
+    /**
+     * Binds the per-query {@link MemoryTracker} to charge runtime allocations to,
+     * or {@code null} to detach after releasing tracked buffers.
+     */
+    default void setMemoryTracker(@Nullable MemoryTracker memoryTracker) {
+    }
 }

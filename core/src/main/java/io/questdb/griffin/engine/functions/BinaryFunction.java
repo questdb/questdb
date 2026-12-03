@@ -29,17 +29,26 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.std.Misc;
 
 /**
  * Interface for functions that take two arguments.
  */
 public interface BinaryFunction extends Function {
 
+    default int childrenComplexity() {
+        return Function.addComplexity(getLeft().getComplexity(), getRight().getComplexity());
+    }
+
     @Override
     default void close() {
-        Misc.free(getLeft());
-        Misc.free(getRight());
+        final Function left = getLeft();
+        if (left != null) {
+            left.close();
+        }
+        final Function right = getRight();
+        if (right != null) {
+            right.close();
+        }
     }
 
     @Override
@@ -50,7 +59,12 @@ public interface BinaryFunction extends Function {
 
     @Override
     default int getComplexity() {
-        return Function.addComplexity(getLeft().getComplexity(), getRight().getComplexity());
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return UnaryFunction.defaultCompositeOwnComplexity(this);
     }
 
     /**
@@ -83,7 +97,8 @@ public interface BinaryFunction extends Function {
         if (other == this) {
             return true;
         }
-        if (other instanceof BinaryFunction that) {
+        if (other != null && getClass() == other.getClass()) {
+            final BinaryFunction that = (BinaryFunction) other;
             return getLeft().isEquivalentTo(that.getLeft()) && getRight().isEquivalentTo(that.getRight());
         }
         return false;
@@ -114,9 +129,17 @@ public interface BinaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        final Function l = getLeft();
         final Function r = getRight();
-        return (l.isConstant() && r.isRuntimeConstant()) || (r.isConstant() && l.isRuntimeConstant()) || (l.isRuntimeConstant() && r.isRuntimeConstant());
+        final boolean rrc = r.isRuntimeConstant();
+        if (!rrc && !r.isConstant()) {
+            return false;
+        }
+        final Function l = getLeft();
+        final boolean lrc = l.isRuntimeConstant();
+        if (lrc) {
+            return true;
+        }
+        return rrc && l.isConstant();
     }
 
     @Override

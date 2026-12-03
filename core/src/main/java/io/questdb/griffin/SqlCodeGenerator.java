@@ -26,6 +26,7 @@ package io.questdb.griffin;
 
 import io.questdb.TelemetryEvent;
 import io.questdb.TelemetryOrigin;
+import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
@@ -69,6 +70,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
@@ -79,9 +81,16 @@ import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.RecordComparator;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
+import io.questdb.griffin.engine.functions.QuaternaryFunction;
+import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.engine.functions.TernaryFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.cast.CastByteToCharFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastByteToDecimalFunctionFactory;
@@ -241,6 +250,7 @@ import io.questdb.griffin.engine.groupby.vect.SumLongVectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.SumShortVectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunctionConstructor;
+import io.questdb.griffin.engine.join.AbstractJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.ArrayUnnestSource;
 import io.questdb.griffin.engine.join.AsOfJoinDenseRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsOfJoinDenseSingleSymbolRecordCursorFactory;
@@ -263,6 +273,7 @@ import io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFact
 import io.questdb.griffin.engine.join.HashOuterJoinFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.join.HashOuterJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.join.HashOuterJoinRecordCursorFactory;
+import io.questdb.griffin.engine.join.JoinKeyFilter;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.join.JsonUnnestSource;
 import io.questdb.griffin.engine.join.LtJoinLightRecordCursorFactory;
@@ -276,7 +287,11 @@ import io.questdb.griffin.engine.join.NestedLoopLeftJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.NestedLoopRightJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.NoopSymbolShortCircuit;
 import io.questdb.griffin.engine.join.NullRecordFactory;
+import io.questdb.griffin.engine.join.OuterJoinNullCheck;
+import io.questdb.griffin.engine.join.OuterJoinRecordSource;
 import io.questdb.griffin.engine.join.RecordAsAFieldRecordCursorFactory;
+import io.questdb.griffin.engine.join.SharedPlaces;
+import io.questdb.griffin.engine.join.SharedPrimary;
 import io.questdb.griffin.engine.join.SharedRecordCursorFactory;
 import io.questdb.griffin.engine.join.SpliceJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.join.StringToSymbolJoinKeyMapping;
@@ -284,6 +299,7 @@ import io.questdb.griffin.engine.join.SymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.SymbolKeyMappingRecordCopier;
 import io.questdb.griffin.engine.join.SymbolShortCircuit;
 import io.questdb.griffin.engine.join.SymbolToSymbolJoinKeyMapping;
+import io.questdb.griffin.engine.join.UnnestFanOut;
 import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 import io.questdb.griffin.engine.join.UnnestSource;
 import io.questdb.griffin.engine.join.VarcharToSymbolJoinKeyMapping;
@@ -302,6 +318,7 @@ import io.questdb.griffin.engine.orderby.SortedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterFanOut;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
@@ -316,6 +333,7 @@ import io.questdb.griffin.engine.table.AsyncMultiHorizonJoinNotKeyedRecordCursor
 import io.questdb.griffin.engine.table.AsyncMultiHorizonJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncTopKRecordCursorFactory;
+import io.questdb.griffin.engine.table.ConditionalScanFilterRecordCursorFactory;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.DeferredSingleSymbolFilterPageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.DeferredSymbolIndexFilteredRowCursorFactory;
@@ -330,6 +348,7 @@ import io.questdb.griffin.engine.table.HorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.HorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.HorizonJoinRecord;
 import io.questdb.griffin.engine.table.HorizonJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.HorizonJoinSharedKeyCheckTemplate;
 import io.questdb.griffin.engine.table.HorizonJoinSlaveState;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
@@ -406,6 +425,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.LongList;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -415,6 +435,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.ObjStack;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.CommonUtils;
@@ -422,6 +443,7 @@ import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.millitime.Dates;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -443,6 +465,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     public static final int GKK_NANO_HOUR_INT = 2;
     public static final int GKK_VANILLA_INT = 0;
     public static final boolean[] joinsRequiringTimestamp = new boolean[IQueryModel.JOIN_MAX + 1];
+    private static final AndFunctionFactory AND_FUNCTION_FACTORY = new AndFunctionFactory();
     // Each grouping set needs one map for the owner and one for each worker.
     private static final int ASYNC_GROUPING_SETS_MAP_BUDGET = 256;
     private static final VectorAggregateFunctionConstructor COUNT_CONSTRUCTOR = (keyKind, _, _, _) -> new CountVectorAggregateFunction(keyKind);
@@ -455,6 +478,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // lifetime and pay that cost on every subsequent clear(). Typical query nesting is one or two
     // levels, so retaining a small head covers realistic reuse while releasing pathological depth.
     private static final int MAX_RETAINED_WHERE_CLAUSE_PARSERS = 8;
+    // Caps nested speculative symbol-pattern compiles whose residual contains a sub-query and may
+    // bail out to the ordinary scan path, bounding worst-case compile work to 2^MAX instead of 2^D.
+    private static final int MAX_SPECULATIVE_SYMBOL_PATTERN_SUBQUERY_DEPTH = 4;
     private static final ModelOperator RESTORE_WHERE_CLAUSE = IQueryModel::restoreWhereClause;
     private static final SetRecordCursorFactoryConstructor SET_EXCEPT_ALL_CONSTRUCTOR = ExceptAllRecordCursorFactory::new;
     private static final SetRecordCursorFactoryConstructor SET_EXCEPT_CONSTRUCTOR = ExceptRecordCursorFactory::new;
@@ -523,6 +549,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> maxConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> minConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> nsumConstructors = new IntObjHashMap<>();
+    // Per-node own-complexity cutoff for dropping a DIRECT scan-filter copy (see
+    // ExpressionNode.SCAN_FILTER_COPY_DIRECT and isExpensiveDirectScanFilter()). Checked per node
+    // rather than as a subtree sum, so arbitrarily many cheap comparisons, arithmetic, fixed-width
+    // casts, SWAR LIKE, length, static-symbol regex, and OR branches stay on the scan, while any
+    // single allocating/copying/parsing/O(N) operator (concat, substring, trim, replace, lower/upper,
+    // date/string parsers, array ops, geo, regex, md5/sha, json_extract, subqueries) stays post-join.
+    private static final int SCAN_FILTER_COPY_MAX_COMPLEXITY = Function.COMPLEXITY_STRING_OP;
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> sumConstructors = new IntObjHashMap<>();
     public static boolean ALLOW_FUNCTION_MEMOIZATION = true;
     private final ArrayColumnTypes arrayColumnTypes = new ArrayColumnTypes();
@@ -531,6 +564,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final boolean enableJitDebug;
     private final EntityColumnFilter entityColumnFilter = new EntityColumnFilter();
     private final ObjectPool<ExpressionNode> expressionNodePool;
+    // The models whose shared primary closed because the code generator dropped every place that read it, see
+    // getSharedPrimary(). A reader of such a model builds a copy of its own, see generateQuery0().
+    private final ObjHashSet<QueryModel> freedSharedModels = new ObjHashSet<>();
     private final FunctionParser functionParser;
     private final IntList groupByFunctionPositions = new IntList();
     private final IntHashSet intHashSet = new IntHashSet();
@@ -538,6 +574,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final MemoryCARW jitIRMem;
     private final CompiledFilterIRSerializer jitIRSerializer = new CompiledFilterIRSerializer();
     private final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+    // Output AST of the most recent compilePrunedScanFilter() call, read immediately by its caller.
+    private ExpressionNode lastPrunedFilterExpr;
+    // Set by generateTableQuery0() when the WHERE clause produced a scan-level access path
+    // (empty intrinsic, interval scan, Parquet row-group pushdown, symbol index, or symbol pattern index).
+    private boolean lastTableQueryUsedAccessPath;
+    // Delegating RecordMetadata wrapper that exposes isSymbolTableStatic=false for conditional scan-filter probes.
+    private final NonStaticProbeMetadata nonStaticProbeMetadata = new NonStaticProbeMetadata();
+    // Per top-level generate() tracking of scanFilterCopyId values enforced vs pruned on table scans.
+    private final IntHashSet prunedScanFilterCopyIds = new IntHashSet();
+    private final ObjStack<Function> scanFilterComplexityStack = new ObjStack<>();
+    private final IntHashSet seenScanFilterCopyIds = new IntHashSet();
     // this list is used to generate record sinks
     private final ListColumnFilter listColumnFilterA = new ListColumnFilter();
     private final ListColumnFilter listColumnFilterB = new ListColumnFilter();
@@ -553,19 +600,29 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // Per generation depth: the caller's scratch state that a nested generate() call saves on entry
     // and restores on exit, see generateAttempt().
     private final ObjList<GenerationScratch> scratchSnapshots = new ObjList<>();
-    // Cache of factories generated for shared models (models with shared refs).
-    // Key: the delegate QueryModel; Value: the primary factory.
-    // When a QueryModelWrapper is encountered, we look up its delegate here.
     private final QueryModelGenerationState generationState = new QueryModelGenerationState();
-    private final ObjObjHashMap<QueryModel, RecordCursorFactory> sharedFactoryCache = new ObjObjHashMap<>();
+    // The shared primaries of the models with shared refs, see SharedPrimary. Key: the delegate QueryModel. When a
+    // QueryModelWrapper is encountered, we look up its delegate here.
+    private final ObjObjHashMap<QueryModel, SharedPrimary> sharedFactoryCache = new ObjObjHashMap<>();
+    // The places built so far that read a shared primary, and the runtime constant gates over them. A sub-tree that
+    // the code generator builds after taking a mark, the number of places, holds the places from the mark on.
+    private final SharedPlaces sharedPlaces = new SharedPlaces();
+    // The shared primaries that the code generator owns until it hands them to the finished tree, in build order, and
+    // the models they were built for, see generateAttempt()
+    private final ObjList<SharedPrimary> sharedPrimaries = new ObjList<>();
+    private final ObjList<QueryModel> sharedPrimaryModels = new ObjList<>();
     private final ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
     private final ArrayDeque<ExpressionNode> sqlNodeStack2 = new ArrayDeque<>();
     // creates the cursors of the SHOW statements the compiler defines, see generateShowQuery()
     private final SqlParserCallback sqlParserCallback;
     private final WhereClauseSymbolEstimator symbolEstimator = new WhereClauseSymbolEstimator();
+    // the key positions whose two columns could compare symbol ids, see hasMixedSymbolIdKeyColumn()
+    private final BitSet symbolIdKeys = new BitSet();
     private final IntList tempAggIndex = new IntList();
     private final ObjList<QueryColumn> tempColumnsList = new ObjList<>();
     private final ObjList<ExpressionNode> tempExpressionNodeList = new ObjList<>();
+    // execution position of each join model, see validateRightAndFullJoinPrefixOrder()
+    private final IntList tempJoinModelPositions = new IntList();
     private final IntList tempKeyIndex = new IntList();
     private final IntList tempKeyIndexesInBase = new IntList();
     private final IntList tempKeyKinds = new IntList();
@@ -611,6 +668,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // id: the model whose ORDER BY produces that operand's rows. generateOrderBy() keeps its sort when the rows
     // already arrive in order but only the sort can give them random access.
     private IQueryModel rowIdOrderByModel;
+    private int symbolPatternSubQueryDepth;
+    private boolean symbolPatternSubQuerySpeculated;
     private int whereClauseParserDepth;
     @Nullable
     private UnionSymbolProjectionTestHook unionSymbolProjectionTestHook;
@@ -770,6 +829,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     @Override
     public void clear() {
+        lastPrunedFilterExpr = null;
         for (int i = 0, n = whereClauseParsers.size(); i < n; i++) {
             whereClauseParsers.getQuick(i).clear();
         }
@@ -788,6 +848,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         horizonJoinSlaveModel = null;
         rowIdOrderByModel = null;
         isRowIdOrderByFrameReaderAbove = false;
+        symbolPatternSubQueryDepth = 0;
+        symbolPatternSubQuerySpeculated = false;
         whereClauseParserDepth = 0;
         symbolEstimator.clear();
         intListPool.clear();
@@ -797,7 +859,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         prefixes.clear();
         pushdownFilterExtractor.clear();
         markoutHorizonContext.clear();
-        sharedFactoryCache.clear();
+        scanFilterComplexityStack.clear();
+        if (scanFilterComplexityStack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+            scanFilterComplexityStack.resetCapacity();
+        }
+        clearSharedFactories();
         generationState.clear();
     }
 
@@ -805,7 +871,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     public void close() {
         generationState.setPreparationHook(null);
         generationState.clear();
-        sharedFactoryCache.clear();
+        clearSharedFactories();
         Throwable failure = null;
         for (int i = 0, n = whereClauseParsers.size(); i < n; i++) {
             try {
@@ -979,6 +1045,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     public RecordCursorFactory generate(@Transient IQueryModel model, @Transient SqlExecutionContext executionContext) throws SqlException {
         final boolean isOutermost = whereClauseParserDepth == 0;
+        if (isOutermost) {
+            seenScanFilterCopyIds.clear();
+            prunedScanFilterCopyIds.clear();
+        }
         try {
             return generateAttempt(model, executionContext);
         } finally {
@@ -986,7 +1056,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // The cache borrows factories from the returned tree. A retry can reuse model
                 // identities, so neither borrowed factories nor snapshots may survive an attempt.
                 generationState.clear();
-                sharedFactoryCache.clear();
+                clearSharedFactories();
+                seenScanFilterCopyIds.clear();
+                prunedScanFilterCopyIds.clear();
+                symbolPatternSubQueryDepth = 0;
+                symbolPatternSubQuerySpeculated = false;
             }
         }
     }
@@ -1002,6 +1076,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // Each generation depth uses its own parser instance, so the budget that bounds the
         // doubling compile in WhereClauseParser only survives if it is seeded from the parent.
         parser.setScalarBoundDepth(parserIndex == 0 ? 0 : whereClauseParsers.getQuick(parserIndex - 1).childScalarBoundDepth());
+        // Mirror the same sticky per-frame budget for speculative symbol-pattern sub-query compiles,
+        // so the fallback filter descent shares the depth charge instead of resetting to O(D^MAX).
+        final int prevSymbolPatternSubQueryDepth = symbolPatternSubQueryDepth;
+        final boolean prevSymbolPatternSubQuerySpeculated = symbolPatternSubQuerySpeculated;
         // A nested call generates a sub-query, such as a cursor function's, while the caller is in the
         // middle of a generation step: GROUP BY, for example, clears its key and value types, parses
         // its functions, fills the types and only then builds its map from them. The sub-query's own
@@ -1011,18 +1089,32 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         whereClauseParserDepth++;
         Throwable failure = null;
         boolean hasEntered = false;
+        // the shared primaries, their places and the gates over them that this generation builds, see
+        // handOverSharedPrimaries()
+        final int sharedPrimaryMark = sharedPrimaries.size();
+        final int sharedPlaceMark = sharedPlaces.getPlaceCount();
+        final int sharedPlaceGateMark = sharedPlaces.getGateCount();
         try {
+            symbolPatternSubQueryDepth = parserIndex == 0
+                    ? 0
+                    : (prevSymbolPatternSubQuerySpeculated ? prevSymbolPatternSubQueryDepth + 1 : prevSymbolPatternSubQueryDepth);
+            symbolPatternSubQuerySpeculated = false;
             if (parserIndex == 0) {
-                sharedFactoryCache.clear();
+                clearSharedFactories();
                 generationState.begin(model, expressionNodePool);
             } else {
                 hasEntered = generationState.enterRegion(model, expressionNodePool);
             }
-            return generateQuery(model, executionContext, true);
+            final RecordCursorFactory factory = generateQuery(model, executionContext, true);
+            handOverSharedPrimaries(sharedPrimaryMark, sharedPlaceMark, sharedPlaceGateMark);
+            return factory;
         } catch (Throwable th) {
             failure = th;
+            closeSharedPrimariesSince(sharedPrimaryMark, sharedPlaceMark, sharedPlaceGateMark, th);
             throw th;
         } finally {
+            symbolPatternSubQueryDepth = prevSymbolPatternSubQueryDepth;
+            symbolPatternSubQuerySpeculated = prevSymbolPatternSubQuerySpeculated;
             generationState.exitRegion(hasEntered);
             whereClauseParserDepth--;
             try {
@@ -1986,27 +2078,111 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return limitLo != null ? limitLo.position : model.getLimitHi().position;
     }
 
+    // Returns the peeled HORIZON JOIN slave metadata with every column under the name the query reads it by.
+    // A column that no name reads keeps its own name when no read name takes it. Otherwise, it gets a name
+    // that is not a read name. Only the projected names resolve in the join metadata, see
+    // addHorizonJoinSlaveColumns().
+    private static GenericRecordMetadata renameHorizonSlaveColumns(RecordMetadata metadata, ObjList<CharSequence> columnNames) {
+        final LowerCaseCharSequenceHashSet takenNames = new LowerCaseCharSequenceHashSet();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final CharSequence columnName = columnNames.getQuick(i);
+            if (columnName != null) {
+                takenNames.add(columnName);
+            }
+        }
+        final GenericRecordMetadata renamed = new GenericRecordMetadata();
+        final StringSink sink = new StringSink();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final TableColumnMetadata m = metadata.getColumnMetadata(i);
+            CharSequence columnName = columnNames.getQuick(i);
+            if (columnName == null) {
+                columnName = m.getColumnName();
+                if (takenNames.contains(columnName)) {
+                    sink.clear();
+                    sink.put(m.getColumnName()).put('#').put(i);
+                    while (takenNames.contains(sink) || metadata.getColumnIndexQuiet(sink) > -1) {
+                        sink.put('#');
+                    }
+                    columnName = sink.toString();
+                }
+                takenNames.add(columnName);
+            }
+            final TableColumnMetadata renamedColumn = new TableColumnMetadata(
+                    Chars.toString(columnName),
+                    m.getColumnType(),
+                    m.getIndexType(),
+                    m.getIndexValueBlockCapacity(),
+                    m.isSymbolTableStatic(),
+                    m.getMetadata()
+            );
+            renamedColumn.setParquetEncodingConfig(m.getParquetEncodingConfig());
+            renamed.add(renamedColumn);
+        }
+        renamed.setTimestampIndex(metadata.getTimestampIndex());
+        return renamed;
+    }
+
+    private static int getImpliedKeyOuterJoinColumnSplit(RecordCursorFactory factory) {
+        if (factory instanceof HashOuterJoinFilteredLightRecordCursorFactory lightOuterJoin) {
+            return lightOuterJoin.getColumnSplit();
+        }
+        return ((HashOuterJoinFilteredRecordCursorFactory) factory).getColumnSplit();
+    }
+
+    // Connects a CROSS, nested loop LEFT, or implied-key outer join to the table of an INNER hash
+    // join that reads its rows, see JoinKeyFilter.
+    private static void setJoinKeyFilter(RecordCursorFactory targetJoin, RecordCursorFactory hashJoin) {
+        setJoinKeyFilter(targetJoin, hashJoin, true);
+    }
+
+    private static void setJoinKeyFilter(RecordCursorFactory targetJoin, RecordCursorFactory hashJoin, boolean isMasterOnly) {
+        final JoinKeyFilter filter;
+        if (hashJoin instanceof HashJoinLightRecordCursorFactory lightJoin) {
+            filter = lightJoin.getJoinKeyFilter();
+        } else if (hashJoin instanceof HashJoinRecordCursorFactory fullFatJoin) {
+            filter = fullFatJoin.getJoinKeyFilter();
+        } else {
+            return;
+        }
+        if (targetJoin instanceof CrossJoinRecordCursorFactory crossJoin) {
+            crossJoin.setJoinKeyFilter(filter);
+        } else if (targetJoin instanceof NestedLoopLeftJoinRecordCursorFactory leftJoin) {
+            leftJoin.setJoinKeyFilter(filter);
+        } else if (targetJoin instanceof HashOuterJoinFilteredLightRecordCursorFactory lightOuterJoin) {
+            lightOuterJoin.addJoinKeyFilter(filter, isMasterOnly);
+        } else if (targetJoin instanceof HashOuterJoinFilteredRecordCursorFactory fullFatOuterJoin) {
+            fullFatOuterJoin.addJoinKeyFilter(filter, isMasterOnly);
+        }
+    }
+
+    // Returns the column index that the master key copiers read the master column of a symbol id key with the slave
+    // column through, see convertSymbolJoinKeysToInt(): the master column index for the first slave column that the
+    // master column keys against, and that index plus n times the master column count for the n-th other slave
+    // column, which SymbolTranslatingRecord translates the column for on its own. The lists hold the master key
+    // column indexes and the slave columns of the earlier symbol id keys of the join.
+    private static int getMasterKeyColumnIndex(
+            int masterColIndex,
+            int slaveColIndex,
+            int masterColumnCount,
+            IntList masterKeyColIndexes,
+            IntList slaveColIndexes
+    ) {
+        int translationCount = 0;
+        for (int i = 0, n = masterKeyColIndexes.size(); i < n; i++) {
+            final int masterKeyColIndex = masterKeyColIndexes.getQuick(i);
+            if (masterKeyColIndex % masterColumnCount == masterColIndex) {
+                if (slaveColIndexes.getQuick(i) == slaveColIndex) {
+                    return masterKeyColIndex;
+                }
+                translationCount = Math.max(translationCount, masterKeyColIndex / masterColumnCount + 1);
+            }
+        }
+        return masterColIndex + translationCount * masterColumnCount;
+    }
+
     private static int getOrderByDirectionOrDefault(IQueryModel model, int index) {
         final IntList direction = model.getOrderByDirectionAdvice();
         return index >= direction.size() ? IQueryModel.ORDER_DIRECTION_ASCENDING : direction.getQuick(index);
-    }
-
-    /**
-     * Returns the key type in which two join key pairs that share a column compare: the wider of
-     * their key types. Such pairs hold types of one family, SYMBOL, STRING and VARCHAR, or timestamps
-     * of either unit, so the wider type holds the keys of both.
-     */
-    private static int getSharedKeyType(int keyTypeA, int keyTypeB) {
-        if (keyTypeA == VARCHAR || keyTypeB == VARCHAR) {
-            return VARCHAR;
-        }
-        if (keyTypeA == STRING || keyTypeB == STRING) {
-            return STRING;
-        }
-        if (keyTypeA == TIMESTAMP_NANO || keyTypeB == TIMESTAMP_NANO) {
-            return TIMESTAMP_NANO;
-        }
-        return keyTypeA;
     }
 
     private static @Nullable String getViewName(ExpressionNode viewExpr) {
@@ -2030,6 +2206,167 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         for (int i = 0, n = columns.size(); i < n; i++) {
             if (columns.getQuick(i).getAst() == ast) {
                 return true;
+            }
+        }
+        return false;
+    }
+
+    // True when a hash join key of the type matches a key only of the same value, so that any function of
+    // the key gives the same result on either side of the join. FLOAT and DOUBLE fail it: the hash join
+    // compares their bits, and the move of a condition between the sides would rely on that. A SYMBOL key
+    // passes, the join matches the string, and so does every function of a SYMBOL value.
+    private static boolean hasIdenticalEqualValues(int columnType) {
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.BINARY, ColumnType.ARRAY -> false;
+            default -> true;
+        };
+    }
+
+    // For every key position whose slave column occurs at an earlier position, collects the master
+    // column of the earliest such position when isEarliestPosition is true, and the master column of
+    // the position itself otherwise. Returns null when no slave key column repeats.
+    private static @Nullable ListColumnFilter collectSharedKeyMasterColumns(
+            ListColumnFilter slaveKeyColumns,
+            ListColumnFilter masterKeyColumns,
+            boolean isEarliestPosition
+    ) {
+        ListColumnFilter filter = null;
+        for (int k = 1, n = slaveKeyColumns.getColumnCount(); k < n; k++) {
+            final int slaveColumnIndex = slaveKeyColumns.getColumnIndexFactored(k);
+            for (int j = 0; j < k; j++) {
+                if (slaveKeyColumns.getColumnIndexFactored(j) == slaveColumnIndex) {
+                    if (filter == null) {
+                        filter = new ListColumnFilter();
+                    }
+                    filter.add(masterKeyColumns.getQuick(isEarliestPosition ? j : k));
+                    break;
+                }
+            }
+        }
+        return filter;
+    }
+
+    // Returns true when a LIMIT over the joins of the level must not stop the scan of the level's first table.
+    // The first N rows that the scan returns yield the first N rows of the level, and its last N rows the last
+    // N rows of the level, only when every join of the level returns at least one row for each row that it
+    // reads, in the order that it reads them:
+    // - a LEFT join returns the matches of a row, or the row NULL-extended;
+    // - an ASOF, LT or WINDOW join returns one row for each row;
+    // - a CROSS join returns each row with every row of its table, or no row at all when its table is empty.
+    // An INNER join drops the rows that match nothing, as UNNEST drops the rows of an empty or NULL array.
+    private static @Nullable TailWindowSource findTailWindowSource(RecordCursorFactory root) {
+        RecordCursorFactory current = root;
+        boolean seenJoin = false;
+        boolean seenBlockingOp = false;
+        boolean belowFilterOrJoin = false;
+        while (current != null) {
+            if (current instanceof AbstractRecordCursorFactory arf && arf.isSharedPrimary()) {
+                return null;
+            }
+            if (current instanceof TailWindowSource source) {
+                return seenJoin && seenBlockingOp && source.supportsTailWindow() ? source : null;
+            }
+            if (current instanceof VirtualRecordCursorFactory vf && belowFilterOrJoin && !vf.areFunctionsStableWithinExecution()) {
+                return null;
+            }
+            if (current instanceof AbstractJoinRecordCursorFactory || current instanceof UnnestRecordCursorFactory) {
+                seenJoin = true;
+                belowFilterOrJoin = true;
+            } else if (current instanceof FilteredRecordCursorFactory) {
+                belowFilterOrJoin = true;
+            }
+            if (current.isTailWindowBlocking()) {
+                seenBlockingOp = true;
+            }
+            current = current.getTailWindowBase();
+        }
+        return null;
+    }
+
+    // RIGHT and FULL joins return their unmatched rows after reading every row of the scan, and a SPLICE join
+    // returns rows of its own table, with NULL in the columns of the scan. A filter after a join drops rows.
+    private static boolean hasLimitBlockingJoin(IQueryModel model) {
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        if (joinModels.size() < 2) {
+            return false;
+        }
+        // walks the models as generateJoins() runs them, so the first table counts as a join when the optimiser
+        // runs another model ahead of it
+        final IntList ordered = model.getOrderedJoinModels();
+        for (int i = 0, n = ordered.size(); i < n; i++) {
+            final IQueryModel joinModel = joinModels.getQuick(ordered.getQuick(i));
+            // generateJoins() filters the rows of the join, or of the first model, with it
+            if (joinModel.getPostJoinWhereClause() != null) {
+                return true;
+            }
+            if (i > 0 && !isRowKeepingJoin(joinModel)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when the level scans its first table, model 0, ahead of its joins, which hold one UNNEST and
+    // otherwise joins that return at least one row for each row that they read, in the order that they read
+    // them, see hasLimitBlockingJoin(), and no filter after a join. The rows that the level returns for a row of
+    // the table then number at least as many as UNNEST returns for its arrays, and none when it returns none.
+    // So a scan that counts the rows of UNNEST for its rows can stop at a negative LIMIT of the level, see
+    // getFanOutLimitLoFunction().
+    private static boolean isFanOutLimitLevel(IQueryModel model) {
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        // getFanOutLimitLoFunction() asks about a level only once hasLimitBlockingJoin() found joins in it
+        assert joinModels.size() > 1;
+        final IntList ordered = model.getOrderedJoinModels();
+        int unnestCount = 0;
+        for (int i = 0, n = ordered.size(); i < n; i++) {
+            final IQueryModel joinModel = joinModels.getQuick(ordered.getQuick(i));
+            if (joinModel.getPostJoinWhereClause() != null) {
+                return false;
+            }
+            // Model 0 holds no join type that the check below accepts, so a level that the optimiser starts
+            // with another model fails the check at model 0.
+            if (i > 0) {
+                if (joinModel.getJoinType() == JOIN_UNNEST) {
+                    unnestCount++;
+                } else if (!isRowKeepingJoin(joinModel)) {
+                    return false;
+                }
+            }
+        }
+        return unnestCount == 1;
+    }
+
+    // Returns true for a join that returns at least one row for each row that it reads, in the order that it
+    // reads them, see hasLimitBlockingJoin(). An implied-key outer join absorbed a WHERE equality into the join
+    // and drops unmatched master rows whose implied key does not match the slave NULL sentinel.
+    private static boolean isRowKeepingJoin(IQueryModel joinModel) {
+        if (joinModel.isImpliedKeyOuterJoin()) {
+            return false;
+        }
+        return switch (joinModel.getJoinType()) {
+            case IQueryModel.JOIN_LEFT_OUTER, IQueryModel.JOIN_CROSS_LEFT, IQueryModel.JOIN_ASOF,
+                 IQueryModel.JOIN_LT, IQueryModel.JOIN_WINDOW, IQueryModel.JOIN_CROSS -> true;
+            default -> false;
+        };
+    }
+
+    // A record copier writes a column in one encoding at every key position, so a column shared by a key
+    // that compares symbol ids and a key that compares strings would need two encodings. The callers keep
+    // every key a string then. symbolIdKeys holds the key positions whose columns could compare symbol ids.
+    private static boolean hasMixedSymbolIdKeyColumn(
+            ListColumnFilter slaveKeyColumns,
+            ListColumnFilter masterKeyColumns,
+            BitSet symbolIdKeys
+    ) {
+        for (int k = 1, m = slaveKeyColumns.getColumnCount(); k < m; k++) {
+            final int slaveColIndex = slaveKeyColumns.getColumnIndexFactored(k);
+            final int masterColIndex = masterKeyColumns.getColumnIndexFactored(k);
+            final boolean isSymbolIdKey = symbolIdKeys.get(k);
+            for (int j = 0; j < k; j++) {
+                if ((slaveColIndex == slaveKeyColumns.getColumnIndexFactored(j) || masterColIndex == masterKeyColumns.getColumnIndexFactored(j))
+                        && isSymbolIdKey != symbolIdKeys.get(j)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -2060,6 +2397,70 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         for (int i = 0, n = fillValues.size(); i < n; i++) {
             if (!isNoneKeyword(fillValues.getQuick(i).token)) {
                 return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasRightOrFullJoin(IQueryModel model) {
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        // join model 0 is the model itself
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            if (isRightOrFullJoin(joinModels.getQuick(i).getJoinType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // True when the WHERE clause is a copy that SqlOptimiser made of a conjunct before a master-nulling join,
+    // see ExpressionNode.scanFilterCopyKind, or ANDs one with other conjuncts.
+    private static boolean hasScanFilterCopy(@Nullable ExpressionNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
+            return true;
+        }
+        return node.type == OPERATION && isAndKeyword(node.token)
+                && (hasScanFilterCopy(node.lhs) || hasScanFilterCopy(node.rhs));
+    }
+
+    private static boolean hasScanFilterCopyOfKind(@Nullable ExpressionNode node, byte kind) {
+        if (node == null) {
+            return false;
+        }
+        if (node.scanFilterCopyKind == kind) {
+            return true;
+        }
+        return node.type == OPERATION && isAndKeyword(node.token)
+                && (hasScanFilterCopyOfKind(node.lhs, kind) || hasScanFilterCopyOfKind(node.rhs, kind));
+    }
+
+    // SymbolTranslatingRecord translates each column it reads through the symbol table of one partner column.
+    // A translated column that compares symbol ids with two different columns would be translated through
+    // the wrong symbol table for one of them, so the callers keep every key a string. HORIZON joins
+    // translate master columns. Hash joins translate slave columns, and the light hash joins translate
+    // master columns when they swap the build side at runtime. ASOF and LT joins translate master columns
+    // and read such a column through a column index for each partner, see convertSymbolJoinKeysToInt().
+    private static boolean hasSymbolIdKeyColumnWithTwoPartners(
+            ListColumnFilter slaveKeyColumns,
+            ListColumnFilter masterKeyColumns,
+            BitSet symbolIdKeys,
+            boolean isSlaveTranslated
+    ) {
+        for (int k = 1, m = slaveKeyColumns.getColumnCount(); k < m; k++) {
+            final int slaveColIndex = slaveKeyColumns.getColumnIndexFactored(k);
+            final int masterColIndex = masterKeyColumns.getColumnIndexFactored(k);
+            for (int j = 0; j < k; j++) {
+                final int otherSlaveColIndex = slaveKeyColumns.getColumnIndexFactored(j);
+                final int otherMasterColIndex = masterKeyColumns.getColumnIndexFactored(j);
+                final boolean isMasterWithTwoPartners = masterColIndex == otherMasterColIndex && slaveColIndex != otherSlaveColIndex;
+                final boolean isSlaveWithTwoPartners = slaveColIndex == otherSlaveColIndex && masterColIndex != otherMasterColIndex;
+                // hasMixedSymbolIdKeyColumn() has ruled out a shared column whose keys differ in encoding
+                if ((isMasterWithTwoPartners || (isSlaveTranslated && isSlaveWithTwoPartners)) && symbolIdKeys.get(k)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -2197,6 +2598,67 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
+    // HORIZON JOIN translates master key columns, as ASOF and LT joins do, so a pair of SYMBOL columns
+    // compares symbol ids under the rules of convertSymbolJoinKeysToInt(), except that a master column
+    // that two slave columns share has one translation only, see hasSymbolIdKeyColumnWithTwoPartners().
+    // A slave SYMBOL column that two master SYMBOL columns share keeps symbol ids: SymbolTranslatingRecord
+    // translates both into the symbol table of that one slave column. SqlOptimiser.mergeContexts() leaves
+    // one key pair of a master column that two slave columns share, but it tells column names apart by
+    // letter case, so t.s and t.S still put one master column at two key positions. Those keys compare
+    // strings when they name two slave columns, and keep symbol ids when they name the same one.
+    private static boolean isHorizonSymbolIdKeyAllowed(
+            ListColumnFilter masterKeyColumns,
+            RecordMetadata masterMetadata,
+            ListColumnFilter slaveKeyColumns,
+            RecordMetadata slaveMetadata,
+            BitSet symbolIdKeys
+    ) {
+        symbolIdKeys.clear();
+        for (int k = 0, n = slaveKeyColumns.getColumnCount(); k < n; k++) {
+            if (slaveMetadata.getColumnType(slaveKeyColumns.getColumnIndexFactored(k)) == ColumnType.SYMBOL
+                    && masterMetadata.getColumnType(masterKeyColumns.getColumnIndexFactored(k)) == ColumnType.SYMBOL) {
+                symbolIdKeys.set(k);
+            }
+        }
+        return !hasMixedSymbolIdKeyColumn(slaveKeyColumns, masterKeyColumns, symbolIdKeys)
+                && !hasSymbolIdKeyColumnWithTwoPartners(slaveKeyColumns, masterKeyColumns, symbolIdKeys, false);
+    }
+
+    // Returns true when every column the expression reads resolves, as the function parser resolves it,
+    // to the chosen side of the join metadata (master: columnIndex < columnSplit; slave: columnIndex >= columnSplit).
+    // A sub-query or an unresolved name fails it. Constants and bind variables read no column.
+    private static boolean isSideOnlyExpression(ExpressionNode node, RecordMetadata joinMetadata, int columnSplit, boolean isMasterSide) {
+        return switch (node.type) {
+            case ExpressionNode.CONSTANT, ExpressionNode.BIND_VARIABLE -> true;
+            case ExpressionNode.LITERAL -> {
+                final int columnIndex = SqlUtil.getColumnIndexQuiet(joinMetadata, node.token);
+                yield isMasterSide ? (columnIndex > -1 && columnIndex < columnSplit) : columnIndex >= columnSplit;
+            }
+            case ExpressionNode.FUNCTION, ExpressionNode.OPERATION -> {
+                if (node.paramCount < 3) {
+                    yield (node.lhs == null || isSideOnlyExpression(node.lhs, joinMetadata, columnSplit, isMasterSide))
+                            && (node.rhs == null || isSideOnlyExpression(node.rhs, joinMetadata, columnSplit, isMasterSide));
+                }
+                for (int i = 0, n = node.args.size(); i < n; i++) {
+                    if (!isSideOnlyExpression(node.args.getQuick(i), joinMetadata, columnSplit, isMasterSide)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    private static boolean isOnNestedChain(IQueryModel chain, IQueryModel model) {
+        for (IQueryModel current = chain; current != null; current = current.getNestedModel()) {
+            if (current == model) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Whether a lax copy sits between the factory and the stream GROUP BY that a rewind of its cursor reruns; a stream
     // GROUP BY reads a table, so the copy is never under it. A LIMIT or FILL that rewinds the cursor then needs no copy of
     // its own: the copy under it already spares the rerun while memory allows, which is all a second lax copy could do.
@@ -2234,6 +2696,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
         }
         return false;
+    }
+
+    // Returns true when the column at the key position occurs at another position of the key as well.
+    private static boolean isRepeatedKeyColumn(ListColumnFilter keyColumns, int position) {
+        final int columnIndex = keyColumns.getColumnIndexFactored(position);
+        for (int j = 0, n = keyColumns.getColumnCount(); j < n; j++) {
+            if (j != position && keyColumns.getColumnIndexFactored(j) == columnIndex) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isRightOrFullJoin(int joinType) {
+        return joinType == IQueryModel.JOIN_RIGHT_OUTER
+                || joinType == IQueryModel.JOIN_FULL_OUTER
+                || joinType == IQueryModel.JOIN_CROSS_RIGHT
+                || joinType == IQueryModel.JOIN_CROSS_FULL;
     }
 
     private static boolean isSingleColumnFunction(ExpressionNode ast, CharSequence name) {
@@ -2281,6 +2761,268 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // SqlParser.compileViewQuery() stamps the name of every view it expands, and only it names a view of a model
         assert viewExpr.tableFunctionView != null;
         return viewExpr.tableFunctionView.isReadOverridden();
+    }
+
+    // True when the expression names a column; one that names none, such as now() > $1, keeps its place after
+    // the join, which evaluates a runtime constant once per execution
+    private static boolean readsColumn(ExpressionNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == ExpressionNode.LITERAL) {
+            return true;
+        }
+        if (readsColumn(node.lhs) || readsColumn(node.rhs)) {
+            return true;
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            if (readsColumn(node.args.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Returns true when every column that the expression reads comes before columnCount in the metadata. It
+    // returns false for a name that resolves to no column, and for a node of another kind, such as a sub-query
+    // or an array access, whose columns it does not follow. Constants and bind variables read no column.
+    private static boolean readsOnlyLeadingColumns(ExpressionNode node, RecordMetadata metadata, int columnCount) {
+        return switch (node.type) {
+            case ExpressionNode.CONSTANT, ExpressionNode.BIND_VARIABLE -> true;
+            // -1, for a name that resolves to no column, compares above every column index
+            case ExpressionNode.LITERAL ->
+                    Integer.compareUnsigned(SqlUtil.getColumnIndexQuiet(metadata, node.token), columnCount) < 0;
+            // BETWEEN is a SET_OPERATION of three arguments
+            case ExpressionNode.FUNCTION, ExpressionNode.OPERATION, ExpressionNode.SET_OPERATION -> {
+                if (node.paramCount < 3) {
+                    yield (node.lhs == null || readsOnlyLeadingColumns(node.lhs, metadata, columnCount))
+                            && (node.rhs == null || readsOnlyLeadingColumns(node.rhs, metadata, columnCount));
+                }
+                for (int i = 0, n = node.args.size(); i < n; i++) {
+                    if (!readsOnlyLeadingColumns(node.args.getQuick(i), metadata, columnCount)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    private static void collectScanFilterCopyIds(@Nullable ExpressionNode node, IntList out) {
+        if (node == null) {
+            return;
+        }
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
+            if (node.scanFilterCopyId > 0) {
+                out.add(node.scanFilterCopyId);
+            }
+            return;
+        }
+        if (node.type == OPERATION && isAndKeyword(node.token)) {
+            collectScanFilterCopyIds(node.lhs, out);
+            collectScanFilterCopyIds(node.rhs, out);
+        }
+    }
+
+    private static boolean containsScanFilterCopyId(@Nullable ExpressionNode node, int copyId) {
+        if (node == null) {
+            return false;
+        }
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
+            return node.scanFilterCopyId == copyId;
+        }
+        return node.type == OPERATION
+                && isAndKeyword(node.token)
+                && (containsScanFilterCopyId(node.lhs, copyId) || containsScanFilterCopyId(node.rhs, copyId));
+    }
+
+    // Returns the WHERE clause without the conjuncts that ExpressionNode.scanFilterCopyKind marks, or null
+    // when it holds no other conjunct. It rewires the AND nodes of the clause, which the caller owns.
+    @Nullable
+    private static ExpressionNode removeScanFilterCopies(
+            @Nullable ExpressionNode node,
+            @Nullable IntHashSet prunedIds
+    ) {
+        if (node == null) {
+            return null;
+        }
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
+            if (prunedIds != null && node.scanFilterCopyId > 0) {
+                prunedIds.add(node.scanFilterCopyId);
+            }
+            return null;
+        }
+        if (node.type == OPERATION && isAndKeyword(node.token)) {
+            final ExpressionNode lhs = removeScanFilterCopies(node.lhs, prunedIds);
+            final ExpressionNode rhs = removeScanFilterCopies(node.rhs, prunedIds);
+            if (lhs == null) {
+                return rhs;
+            }
+            if (rhs == null) {
+                return lhs;
+            }
+            node.lhs = lhs;
+            node.rhs = rhs;
+        }
+        return node;
+    }
+
+    // Returns the WHERE clause without conjuncts carrying the given scanFilterCopyKind, or null when
+    // none remain. Rewires the AND nodes of the clause, which the caller owns.
+    @Nullable
+    private static ExpressionNode removeScanFilterCopiesOfKind(
+            @Nullable ExpressionNode node,
+            byte kind,
+            @Nullable IntHashSet prunedIds
+    ) {
+        if (node == null) {
+            return null;
+        }
+        if (node.scanFilterCopyKind == kind) {
+            if (prunedIds != null && node.scanFilterCopyId > 0) {
+                prunedIds.add(node.scanFilterCopyId);
+            }
+            return null;
+        }
+        if (node.type == OPERATION && isAndKeyword(node.token)) {
+            final ExpressionNode lhs = removeScanFilterCopiesOfKind(node.lhs, kind, prunedIds);
+            final ExpressionNode rhs = removeScanFilterCopiesOfKind(node.rhs, kind, prunedIds);
+            if (lhs == null) {
+                return rhs;
+            }
+            if (rhs == null) {
+                return lhs;
+            }
+            node.lhs = lhs;
+            node.rhs = rhs;
+        }
+        return node;
+    }
+
+    // Rewrites each master column that the expression reads into the slave key column that slaveKeyColumns
+    // gives for it, and returns true when the expression then reads slave columns only. It returns false for
+    // a master column without such a key column, a name that resolves to no column, and a node of another
+    // kind, such as a sub-query, an array access or the unit of extract(hour from ts), which may leave the
+    // expression partly rewritten. Constants and bind variables read no column.
+    private static boolean rewriteMasterKeysOntoSlave(ExpressionNode node, RecordMetadata joinMetadata, IntList slaveKeyColumns) {
+        return switch (node.type) {
+            case ExpressionNode.CONSTANT, ExpressionNode.BIND_VARIABLE -> true;
+            case ExpressionNode.LITERAL -> {
+                final int columnIndex = SqlUtil.getColumnIndexQuiet(joinMetadata, node.token);
+                if (columnIndex < 0) {
+                    // the filter after the join keeps the name and fails on it, as it did before
+                    yield false;
+                }
+                // slaveKeyColumns has an entry per master column, and the slave columns follow the master's
+                if (columnIndex >= slaveKeyColumns.size()) {
+                    yield true;
+                }
+                final int slaveColumnIndex = slaveKeyColumns.getQuick(columnIndex);
+                if (slaveColumnIndex < 0) {
+                    yield false;
+                }
+                // JoinRecordMetadata names each column alias.column, a pair that it resolves to that column only
+                final CharSequence slaveColumnName = joinMetadata.getColumnName(slaveColumnIndex);
+                assert SqlUtil.getColumnIndexQuiet(joinMetadata, slaveColumnName) == slaveColumnIndex;
+                node.token = slaveColumnName;
+                yield true;
+            }
+            // BETWEEN is a SET_OPERATION of three arguments
+            case ExpressionNode.FUNCTION, ExpressionNode.OPERATION, ExpressionNode.SET_OPERATION -> {
+                if (node.paramCount < 3) {
+                    yield (node.lhs == null || rewriteMasterKeysOntoSlave(node.lhs, joinMetadata, slaveKeyColumns))
+                            && (node.rhs == null || rewriteMasterKeysOntoSlave(node.rhs, joinMetadata, slaveKeyColumns));
+                }
+                for (int i = 0, n = node.args.size(); i < n; i++) {
+                    if (!rewriteMasterKeysOntoSlave(node.args.getQuick(i), joinMetadata, slaveKeyColumns)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    private static OuterJoinNullCheck buildCapturedOuterJoinCheck(
+            @Nullable ObjList<OuterJoinRecordSource> outerJoins,
+            @Nullable IntList outerJoinIndexes,
+            @Nullable MaterializedRecordCursorFactory materializedOuterJoins
+    ) {
+        final OuterJoinNullCheck check = new OuterJoinNullCheck(-1, materializedOuterJoins);
+        if (outerJoins != null) {
+            assert outerJoinIndexes != null && outerJoins.size() == outerJoinIndexes.size();
+            for (int j = 0, m = outerJoins.size(); j < m; j++) {
+                check.add(outerJoins.getQuick(j), outerJoinIndexes.getQuick(j));
+            }
+        }
+        return check;
+    }
+
+    private static boolean hasPendingOuterJoinCheck(
+            ObjList<IQueryModel> joinModels,
+            IntList ordered,
+            int currentPos,
+            int maxOuterJoinIndex
+    ) {
+        if (maxOuterJoinIndex < 0) {
+            return false;
+        }
+        for (int j = currentPos, m = ordered.size(); j < m; j++) {
+            final int laterIndex = ordered.getQuick(j);
+            if (laterIndex < maxOuterJoinIndex && joinModels.getQuick(laterIndex).isMovableAfterOuterJoins()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int maxOuterJoinIndex(
+            @Nullable IntList outerJoinIndexes,
+            int materializedOuterJoinMaxIndex
+    ) {
+        int maxIndex = materializedOuterJoinMaxIndex;
+        if (outerJoinIndexes != null) {
+            for (int j = 0, m = outerJoinIndexes.size(); j < m; j++) {
+                final int idx = outerJoinIndexes.getQuick(j);
+                if (idx > maxIndex) {
+                    maxIndex = idx;
+                }
+            }
+        }
+        return maxIndex;
+    }
+
+    // Gives a nested loop LEFT join the RIGHT and FULL joins with join keys that the query writes after it and
+    // that run before it, see OuterJoinNullCheck. A RIGHT or FULL join that runs after the LEFT join
+    // NULL-extends the LEFT join's columns with the rest.
+    private static void setOuterJoinCheck(
+            NestedLoopLeftJoinRecordCursorFactory leftJoin,
+            int leftJoinIndex,
+            @Nullable ObjList<OuterJoinRecordSource> outerJoins,
+            @Nullable IntList outerJoinIndexes,
+            @Nullable MaterializedRecordCursorFactory materializedOuterJoins,
+            int materializedOuterJoinMaxIndex
+    ) {
+        OuterJoinNullCheck check = materializedOuterJoins != null && materializedOuterJoinMaxIndex > leftJoinIndex
+                ? new OuterJoinNullCheck(leftJoinIndex, materializedOuterJoins)
+                : null;
+        if (outerJoins != null) {
+            assert outerJoinIndexes != null && outerJoins.size() == outerJoinIndexes.size();
+            for (int i = 0, n = outerJoins.size(); i < n; i++) {
+                final int outerJoinIndex = outerJoinIndexes.getQuick(i);
+                if (outerJoinIndex > leftJoinIndex) {
+                    if (check == null) {
+                        check = new OuterJoinNullCheck(leftJoinIndex, null);
+                    }
+                    check.add(outerJoins.getQuick(i), outerJoinIndex);
+                }
+            }
+        }
+        if (check != null) {
+            leftJoin.setOuterJoinCheck(check);
+        }
     }
 
     /**
@@ -2470,10 +3212,148 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    private static int findKeyGroup(int[] groups, int position) {
+        while (groups[position] != position) {
+            groups[position] = groups[groups[position]];
+            position = groups[position];
+        }
+        return position;
+    }
+
+    // Record copiers encode a key column once, whatever key positions it occupies. Key positions that
+    // share a slave or master column, directly or through other positions, form a group, and every
+    // position of a group takes the unified key type of the group: strings widen to VARCHAR, or to
+    // STRING when no position compares VARCHAR, and mixed timestamps encode as canonical 8-byte
+    // microsecond keys (TIMESTAMP) with disjoint sentinels for out-of-range TIMESTAMP and
+    // sub-microsecond TIMESTAMP_NS values. The unified type compares the exact same values as the
+    // key type of each pair, including NULL and out-of-range TIMESTAMP values, so the group keeps
+    // the rows of its pairs.
+    private static void unifyRepeatedKeyColumnTypes(
+            ArrayColumnTypes keyTypes,
+            ListColumnFilter slaveKeyColumns,
+            ListColumnFilter masterKeyColumns,
+            RecordMetadata slaveMetadata,
+            RecordMetadata masterMetadata,
+            BitSet writeSymbolAsStringA,
+            BitSet writeSymbolAsStringB,
+            BitSet writeStringAsVarcharA,
+            BitSet writeStringAsVarcharB,
+            BitSet writeTimestampAsNanosA,
+            BitSet writeTimestampAsNanosB
+    ) {
+        final int n = slaveKeyColumns.getColumnCount();
+        if (n < 2) {
+            return;
+        }
+        int[] groups = null;
+        for (int k = 1; k < n; k++) {
+            final int slaveColumnIndex = slaveKeyColumns.getColumnIndexFactored(k);
+            final int masterColumnIndex = masterKeyColumns.getColumnIndexFactored(k);
+            for (int j = 0; j < k; j++) {
+                if (slaveColumnIndex == slaveKeyColumns.getColumnIndexFactored(j)
+                        || masterColumnIndex == masterKeyColumns.getColumnIndexFactored(j)) {
+                    if (groups == null) {
+                        groups = new int[n];
+                        for (int g = 0; g < n; g++) {
+                            groups[g] = g;
+                        }
+                    }
+                    final int rootJ = findKeyGroup(groups, j);
+                    final int rootK = findKeyGroup(groups, k);
+                    if (rootJ != rootK) {
+                        groups[Math.max(rootJ, rootK)] = Math.min(rootJ, rootK);
+                    }
+                }
+            }
+        }
+        if (groups == null) {
+            return;
+        }
+        for (int root = 0; root < n; root++) {
+            if (findKeyGroup(groups, root) != root) {
+                continue;
+            }
+            boolean isStringGroup = true;
+            boolean isTimestampGroup = true;
+            boolean hasVarchar = false;
+            boolean hasDifferentTypes = false;
+            boolean hasTimestampMicro = false;
+            boolean hasTimestampNano = false;
+            final int rootType = keyTypes.getColumnType(root);
+            for (int k = root; k < n; k++) {
+                if (findKeyGroup(groups, k) == root) {
+                    final int type = keyTypes.getColumnType(k);
+                    final int slaveColumnType = slaveMetadata.getColumnType(slaveKeyColumns.getColumnIndexFactored(k));
+                    final int masterColumnType = masterMetadata.getColumnType(masterKeyColumns.getColumnIndexFactored(k));
+                    isStringGroup &= ColumnType.isSymbol(type) || isString(type) || isVarchar(type);
+                    isTimestampGroup &= isTimestamp(slaveColumnType) && isTimestamp(masterColumnType);
+                    hasVarchar |= isVarchar(type);
+                    hasDifferentTypes |= type != rootType;
+                    hasTimestampMicro |= isTimestampMicro(slaveColumnType) || isTimestampMicro(masterColumnType);
+                    hasTimestampNano |= isTimestampNano(slaveColumnType) || isTimestampNano(masterColumnType);
+                }
+            }
+            final boolean isMixedTimestampGroup = isTimestampGroup && hasTimestampMicro && hasTimestampNano;
+            if (!(isStringGroup && hasDifferentTypes) && !isMixedTimestampGroup) {
+                // validateRepeatedKeyColumnTypes() rejects a group it cannot widen
+                continue;
+            }
+            final int groupType = isStringGroup ? (hasVarchar ? VARCHAR : STRING) : TIMESTAMP;
+            for (int k = root; k < n; k++) {
+                if (findKeyGroup(groups, k) != root) {
+                    continue;
+                }
+                keyTypes.set(k, groupType);
+                final int slaveColumnIndex = slaveKeyColumns.getColumnIndexFactored(k);
+                final int masterColumnIndex = masterKeyColumns.getColumnIndexFactored(k);
+                final int slaveColumnType = slaveMetadata.getColumnType(slaveColumnIndex);
+                final int masterColumnType = masterMetadata.getColumnType(masterColumnIndex);
+                if (isStringGroup) {
+                    writeSymbolAsStringA.set(slaveColumnIndex);
+                    writeSymbolAsStringB.set(masterColumnIndex);
+                    if (groupType == VARCHAR) {
+                        if (!isVarchar(slaveColumnType)) {
+                            writeStringAsVarcharA.set(slaveColumnIndex);
+                        }
+                        if (!isVarchar(masterColumnType)) {
+                            writeStringAsVarcharB.set(masterColumnIndex);
+                        }
+                    }
+                } else {
+                    writeTimestampAsNanosA.set(slaveColumnIndex);
+                    writeTimestampAsNanosB.set(masterColumnIndex);
+                }
+            }
+        }
+    }
+
     private static void validateOuterJoinExpressions(IQueryModel model, CharSequence joinType) throws SqlException {
         if (model.getOuterJoinExpressionClause() != null) {
             throw SqlException.$(model.getOuterJoinExpressionClause().position, "unsupported ").put(joinType).put(" join expression ")
                     .put("[expr='").put(model.getOuterJoinExpressionClause()).put("']");
+        }
+    }
+
+    // Record copiers encode a key column once, whatever key positions it occupies. When one column
+    // is compared with columns of different key types that unifyRepeatedKeyColumnTypes() could not
+    // widen to one type, the positions need different encodings, and the join would never match.
+    private static void validateRepeatedKeyColumnTypes(
+            JoinContext jc,
+            ColumnTypes keyTypes,
+            ListColumnFilter slaveKeyColumns,
+            ListColumnFilter masterKeyColumns
+    ) throws SqlException {
+        for (int k = 1, m = slaveKeyColumns.getColumnCount(); k < m; k++) {
+            final int slaveColumnIndex = slaveKeyColumns.getColumnIndexFactored(k);
+            final int masterColumnIndex = masterKeyColumns.getColumnIndexFactored(k);
+            for (int j = 0; j < k; j++) {
+                final boolean isSharedSlave = slaveColumnIndex == slaveKeyColumns.getColumnIndexFactored(j);
+                if ((isSharedSlave || masterColumnIndex == masterKeyColumns.getColumnIndexFactored(j))
+                        && keyTypes.getColumnType(j) != keyTypes.getColumnType(k)) {
+                    final ExpressionNode sharedNode = isSharedSlave ? jc.aNodes.getQuick(k) : jc.bNodes.getQuick(k);
+                    throw SqlException.$(sharedNode.position, "join column is compared with columns of different types");
+                }
+            }
         }
     }
 
@@ -2558,6 +3438,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return result;
     }
 
+    // Makes the factory built for a shared model its shared primary, or returns null when the factory has no shared
+    // cursors, see RecordCursorFactory.supportsSharedCursors()
+    private @Nullable SharedPrimary addSharedPrimary(QueryModel model, RecordCursorFactory factory) {
+        if (!factory.supportsSharedCursors()) {
+            return null;
+        }
+        // every factory with shared cursors is an AbstractRecordCursorFactory, which SharedPrimary owns
+        assert factory instanceof AbstractRecordCursorFactory;
+        final SharedPrimary primary = new SharedPrimary((AbstractRecordCursorFactory) factory);
+        sharedFactoryCache.put(model, primary);
+        sharedPrimaries.add(primary);
+        sharedPrimaryModels.add(model);
+        return primary;
+    }
+
     private VectorAggregateFunctionConstructor assembleFunctionReference(RecordMetadata metadata, ExpressionNode ast) {
         // Vector aggregation runs over base-table page frames, so every ast.rhs.token below names a
         // physical column (unquoted). getColumnIndex's protected-alias strip-retry is defensive
@@ -2598,6 +3493,123 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return maxConstructors.get(metadata.getColumnType(columnIndex));
         }
         return null;
+    }
+
+    // Hands the UNNEST of a level to the scan of the level's first table, when the scan holds a fan-out limit,
+    // see getFanOutLimitLoFunction(). The scan counts the rows of UNNEST on its own rows, ahead of the joins
+    // between the two, so every UNNEST expression has to read columns of the scan alone, and return the same
+    // array whenever it reads the same row. A join puts the columns of its master first, in their order, so
+    // the columns of the scan keep their indexes in the rows that UNNEST reads.
+    private void attachUnnestFanOut(
+            @Nullable RecordCursorFactory levelScan,
+            RecordCursorFactory unnestMaster,
+            CharSequence unnestMasterAlias,
+            IQueryModel unnestModel,
+            UnnestRecordCursorFactory unnest,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final AsyncFilteredRecordCursorFactory javaScan = levelScan instanceof AsyncFilteredRecordCursorFactory f ? f : null;
+        final AsyncJitFilteredRecordCursorFactory jitScan = levelScan instanceof AsyncJitFilteredRecordCursorFactory f ? f : null;
+        if (!(javaScan != null && javaScan.hasFanOutLimit() || jitScan != null && jitScan.hasFanOutLimit())) {
+            return;
+        }
+        if (!unnest.isFanOutStable()) {
+            return;
+        }
+        if (unnestMaster != levelScan) {
+            final RecordMetadata scanMetadata = levelScan.getMetadata();
+            final RecordMetadata unnestMasterMetadata = unnestMaster.getMetadata();
+            final int scanColumnCount = scanMetadata.getColumnCount();
+            assert unnestMasterMetadata.getColumnCount() >= scanColumnCount;
+            for (int i = 0; i < scanColumnCount; i++) {
+                assert unnestMasterMetadata.getColumnType(i) == scanMetadata.getColumnType(i);
+            }
+            final ObjList<ExpressionNode> unnestExprs = unnestModel.getUnnestExpressions();
+            for (int i = 0, n = unnestExprs.size(); i < n; i++) {
+                if (!readsOnlyLeadingColumns(unnestExprs.getQuick(i), unnestMasterMetadata, scanColumnCount)) {
+                    return;
+                }
+            }
+        }
+        final AsyncFilterFanOut workerFanOut = compileWorkerFanOut(unnestMaster, unnestMasterAlias, unnestModel, unnest, executionContext);
+        if (jitScan != null) {
+            jitScan.setFanOut(unnest, workerFanOut);
+        } else {
+            javaScan.setFanOut(unnest, workerFanOut);
+        }
+    }
+
+    // Compiles the UNNEST expressions once more for each worker, so that the threads that filter the frames of the
+    // level scan count the rows of UNNEST in parallel, see AsyncFilterFanOut. The expressions read the columns of
+    // the scan alone, see attachUnnestFanOut(), so they read them on the record of the scan as they do on the row
+    // of the master. Returns null for an expression that holds a sub-query, which each copy would run once more:
+    // the query thread counts the rows then, as it collects the frames.
+    private @Nullable AsyncFilterFanOut compileWorkerFanOut(
+            RecordCursorFactory unnestMaster,
+            CharSequence unnestMasterAlias,
+            IQueryModel unnestModel,
+            UnnestRecordCursorFactory unnest,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ObjList<ExpressionNode> unnestExprs = unnestModel.getUnnestExpressions();
+        final int exprCount = unnestExprs.size();
+        for (int i = 0; i < exprCount; i++) {
+            if (SqlOptimiser.hasNodeOfType(unnestExprs.getQuick(i), ExpressionNode.QUERY)) {
+                return null;
+            }
+        }
+        // a parallel filter runs on shared workers only, see SqlExecutionContextImpl.isParallelFilterEnabled()
+        final int workerCount = executionContext.getSharedQueryWorkerCount();
+        final RecordMetadata unnestMasterMetadata = unnestMaster.getMetadata();
+        final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, unnest, workerCount);
+        final JoinRecordMetadata parserMetadata = new JoinRecordMetadata(configuration, unnestMasterMetadata.getColumnCount());
+        try {
+            // the metadata that generateUnnest() compiles the expressions against
+            parserMetadata.copyColumnMetadataFrom(unnestMasterAlias, unnestMasterMetadata);
+            for (int w = 0; w < workerCount; w++) {
+                final ObjList<Function> functions = new ObjList<>(exprCount);
+                final ObjList<UnnestSource> sources = new ObjList<>(exprCount);
+                try {
+                    for (int i = 0; i < exprCount; i++) {
+                        final Function function = functionParser.parseFunction(unnestExprs.getQuick(i), parserMetadata, executionContext);
+                        functions.add(function);
+                        sources.add(newCountOnlyUnnestSource(unnestModel, i, function));
+                    }
+                } catch (Throwable th) {
+                    Misc.freeObjListIfCloseableBestEffort(th, sources);
+                    Misc.freeObjList(functions, th);
+                    throw th;
+                }
+                workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+            }
+            return workerFanOut;
+        } catch (Throwable th) {
+            Misc.free(workerFanOut, th);
+            throw th;
+        } finally {
+            Misc.free(parserMetadata);
+        }
+    }
+
+    // Returns a count-only source for parallel fan-out counting ahead of UNNEST.
+    private UnnestSource newCountOnlyUnnestSource(IQueryModel unnestModel, int exprIndex, Function function) {
+        if (unnestModel.isUnnestJsonSource(exprIndex)) {
+            return JsonUnnestSource.newCountOnly(function);
+        }
+        return new ArrayUnnestSource(function);
+    }
+
+    // Returns the source that UNNEST reads the array of the expression at exprIndex through.
+    private UnnestSource newUnnestSource(IQueryModel unnestModel, int exprIndex, Function function) {
+        if (unnestModel.isUnnestJsonSource(exprIndex)) {
+            return new JsonUnnestSource(
+                    function,
+                    unnestModel.getUnnestJsonColumnNames().getQuick(exprIndex),
+                    unnestModel.getUnnestJsonColumnTypes().getQuick(exprIndex),
+                    configuration.getJsonUnnestMaxValueSize()
+            );
+        }
+        return new ArrayUnnestSource(function);
     }
 
     private boolean assembleKeysAndFunctionReferences(
@@ -2937,6 +3949,97 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    private void clearSharedFactories() {
+        // generateAttempt() hands the shared primaries to the tree it built, or closes them when the generation fails
+        assert sharedPrimaries.size() == 0;
+        sharedPrimaries.clear();
+        sharedPrimaryModels.clear();
+        sharedPlaces.clear();
+        sharedFactoryCache.clear();
+        freedSharedModels.clear();
+    }
+
+    // Closes the shared primaries built from the mark on, when the generation that built them fails, and forgets their
+    // places and the gates over them, which the failed tree frees
+    private void closeSharedPrimariesSince(int sharedPrimaryMark, int sharedPlaceMark, int sharedPlaceGateMark, Throwable failure) {
+        for (int i = sharedPrimaryMark, n = sharedPrimaries.size(); i < n; i++) {
+            Misc.free(sharedPrimaries.getQuick(i), failure);
+            sharedFactoryCache.remove(sharedPrimaryModels.getQuick(i));
+        }
+        sharedPrimaries.setPos(sharedPrimaryMark);
+        sharedPrimaryModels.setPos(sharedPrimaryMark);
+        sharedPlaces.truncate(sharedPlaceMark, sharedPlaceGateMark);
+    }
+
+    // Compiles node in a single pass while dropping SCAN_FILTER_COPY_DIRECT leaves whose complexity
+    // reaches SCAN_FILTER_COPY_MAX_COMPLEXITY. Publishes the surviving AST in lastPrunedFilterExpr
+    // (null when every conjunct was dropped, in which case this method returns null).
+    //
+    // Each conjunct is compiled at most once, so sibling SCAN_FILTER_COPY_NONE subqueries never
+    // recompile against QueryModels whose whereClause/latestBy the first pass already consumed.
+    @Nullable
+    private Function compileAndPruneDirectScanFilter(
+            ExpressionNode node,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            boolean inAnd
+    ) throws SqlException {
+        if (node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE
+                && node.paramCount == 2
+                && node.type == OPERATION
+                && isAndKeyword(node.token)) {
+            Function lhsFunc = null;
+            Function rhsFunc = null;
+            try {
+                lhsFunc = compileAndPruneDirectScanFilter(node.lhs, metadata, executionContext, true);
+                final ExpressionNode lhsExpr = lastPrunedFilterExpr;
+                rhsFunc = compileAndPruneDirectScanFilter(node.rhs, metadata, executionContext, true);
+                final ExpressionNode rhsExpr = lastPrunedFilterExpr;
+                if (lhsFunc == null) {
+                    lastPrunedFilterExpr = rhsExpr;
+                    return rhsFunc;
+                }
+                if (rhsFunc == null) {
+                    lastPrunedFilterExpr = lhsExpr;
+                    return lhsFunc;
+                }
+                final Function combined = conjoin(
+                        lhsFunc,
+                        lhsExpr.position,
+                        rhsFunc,
+                        rhsExpr.position,
+                        node.position,
+                        executionContext
+                );
+                lhsFunc = null;
+                rhsFunc = null;
+                node.lhs = lhsExpr;
+                node.rhs = rhsExpr;
+                lastPrunedFilterExpr = node;
+                return combined;
+            } catch (Throwable th) {
+                Misc.free(lhsFunc, th);
+                Misc.free(rhsFunc, th);
+                throw th;
+            }
+        }
+        final Function filter = compileScanFilterLeaf(node, metadata, executionContext, inAnd);
+        if (node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_DIRECT
+                && isExpensiveDirectScanFilter(filter, scanFilterComplexityStack)) {
+            if (node.scanFilterCopyId > 0) {
+                prunedScanFilterCopyIds.add(node.scanFilterCopyId);
+            }
+            Misc.free(filter);
+            lastPrunedFilterExpr = null;
+            return null;
+        }
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE && node.scanFilterCopyId > 0) {
+            seenScanFilterCopyIds.add(node.scanFilterCopyId);
+        }
+        lastPrunedFilterExpr = node;
+        return filter;
+    }
+
     @Nullable
     private Function compileFilter(
             IntrinsicModel intrinsicModel,
@@ -2944,9 +4047,273 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             SqlExecutionContext executionContext
     ) throws SqlException {
         if (intrinsicModel.filter != null) {
-            return compileBooleanFilter(intrinsicModel.filter, readerMeta, executionContext);
+            final Function filter = compilePrunedScanFilter(intrinsicModel.filter, readerMeta, executionContext);
+            intrinsicModel.filter = lastPrunedFilterExpr;
+            return filter;
         }
         return null;
+    }
+
+    // Compiles a scan or LATEST ON filter while dropping redundant scan-filter copies that would regress
+    // performance (the post-join filter of the downstream master-nulling join always keeps them):
+    // 1) SCAN_FILTER_COPY_RESCANNED conjuncts are dropped before compiling, because a nested-loop parent
+    //    rewinds the scan once per outer row.
+    // 2) SCAN_FILTER_COPY_DIRECT conjuncts where isExpensiveDirectScanFilter() holds (any node with
+    //    own complexity >= Function.COMPLEXITY_STRING_OP, e.g. concat, substring, trim, replace,
+    //    date/string parsers, array ops, geo, regex, md5/sha, json_extract) are dropped in a single
+    //    pass while keeping cheap sibling conjuncts (retaining JIT compilation) and compiling sibling
+    //    subqueries at most once.
+    // Non-copy conjuncts (NONE) and multiplying-prefix copies (AMPLIFIED) are kept.
+    // Publishes the surviving AST in lastPrunedFilterExpr (null when every conjunct was dropped, in which
+    // case this method returns null).
+    private Function compileProbeFilter(
+            ExpressionNode expr,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final RecordMetadata prev = nonStaticProbeMetadata.delegate;
+        nonStaticProbeMetadata.of(metadata);
+        try {
+            return compileBooleanFilter(expr, nonStaticProbeMetadata, executionContext);
+        } finally {
+            nonStaticProbeMetadata.of(prev);
+        }
+    }
+
+    @Nullable
+    private Function compilePrunedScanFilter(
+            @NotNull ExpressionNode filterExpr,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (!hasScanFilterCopy(filterExpr)) {
+            final Function filter = compileBooleanFilter(filterExpr, metadata, executionContext);
+            lastPrunedFilterExpr = filterExpr;
+            return filter;
+        }
+        if (hasScanFilterCopyOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_RESCANNED)) {
+            filterExpr = removeScanFilterCopiesOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_RESCANNED, prunedScanFilterCopyIds);
+            if (filterExpr == null) {
+                lastPrunedFilterExpr = null;
+                return null;
+            }
+        }
+        if (!hasScanFilterCopyOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_DIRECT)) {
+            final Function filter = compileBooleanFilter(filterExpr, metadata, executionContext);
+            markScanFilterCopiesSeen(filterExpr);
+            lastPrunedFilterExpr = filterExpr;
+            return filter;
+        }
+        final Function filter = compileAndPruneDirectScanFilter(filterExpr, metadata, executionContext, false);
+        if (filter != null && !isBoolean(filter.getType())) {
+            // Every sibling of a scalar boolean CURSOR leaf was pruned, so it surfaced as the root.
+            try {
+                final Function coerced = BooleanSubQueryFunction.maybeWrap(filter, lastPrunedFilterExpr.position);
+                assert coerced != null;
+                return coerced;
+            } catch (Throwable th) {
+                Misc.free(filter, th);
+                throw th;
+            }
+        }
+        return filter;
+    }
+
+    @Nullable
+    private ExpressionNode elideEnforcedPostJoinFilters(
+            @Nullable ExpressionNode node,
+            boolean downgradedThisJoin,
+            int lastNonDowngradedNullingExecPos
+    ) {
+        if (node == null) {
+            return null;
+        }
+        if (node.scanFilterOriginId == 0
+                && !node.isNullExtensionFilter
+                && node.paramCount == 2
+                && node.type == OPERATION
+                && isAndKeyword(node.token)) {
+            final ExpressionNode lhs = elideEnforcedPostJoinFilters(node.lhs, downgradedThisJoin, lastNonDowngradedNullingExecPos);
+            final ExpressionNode rhs = elideEnforcedPostJoinFilters(node.rhs, downgradedThisJoin, lastNonDowngradedNullingExecPos);
+            if (lhs == null) {
+                return rhs;
+            }
+            if (rhs == null) {
+                return lhs;
+            }
+            if (lhs == node.lhs && rhs == node.rhs) {
+                return node;
+            }
+            final ExpressionNode combined = expressionNodePool.next().of(OPERATION, node.token, node.precedence, node.position);
+            combined.paramCount = 2;
+            combined.lhs = lhs;
+            combined.rhs = rhs;
+            return combined;
+        }
+        if (node.isNullExtensionFilter) {
+            if (downgradedThisJoin && lastNonDowngradedNullingExecPos < node.scanFilterOriginExecPos) {
+                return null;
+            }
+            return node;
+        }
+        if (node.scanFilterOriginId > 0
+                && lastNonDowngradedNullingExecPos < node.scanFilterOriginExecPos
+                && isScanFilterCopyEnforced(node.scanFilterOriginId)) {
+            if (node.scanFilterCopyId > 0) {
+                seenScanFilterCopyIds.add(node.scanFilterCopyId);
+            }
+            return null;
+        }
+        return node;
+    }
+
+    private boolean isScanFilterCopyEnforced(int copyId) {
+        return copyId > 0 && seenScanFilterCopyIds.contains(copyId) && !prunedScanFilterCopyIds.contains(copyId);
+    }
+
+    /**
+     * Checks in a single iterative O(N) pass whether any non-trivial node in a
+     * {@link FunctionParser}-folded filter tree has per-node own complexity at least
+     * {@link #SCAN_FILTER_COPY_MAX_COMPLEXITY}. Uses {@link Function#getOwnComplexity()} on
+     * composite nodes instead of aggregate {@link Function#getComplexity()}, avoiding both
+     * quadratic subtree re-walks and false positives when cheap expressions saturate
+     * {@link Function#COMPLEXITY_MAX}.
+     */
+    static boolean isExpensiveDirectScanFilter(@Nullable Function f, ObjStack<Function> stack) {
+        if (isTrivialDirectScanNode(f)) {
+            return false;
+        }
+        try {
+            Function cur = f;
+            while (true) {
+                if (cur instanceof UnaryFunction u) {
+                    if (u.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                        return true;
+                    }
+                    pushIfNonTrivial(stack, u.getArg());
+                } else if (cur instanceof BinaryFunction b) {
+                    if (b.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                        return true;
+                    }
+                    pushIfNonTrivial(stack, b.getRight());
+                    pushIfNonTrivial(stack, b.getLeft());
+                } else if (cur instanceof TernaryFunction t) {
+                    if (t.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                        return true;
+                    }
+                    pushIfNonTrivial(stack, t.getRight());
+                    pushIfNonTrivial(stack, t.getCenter());
+                    pushIfNonTrivial(stack, t.getLeft());
+                } else if (cur instanceof QuaternaryFunction q) {
+                    if (q.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                        return true;
+                    }
+                    pushIfNonTrivial(stack, q.getFunc3());
+                    pushIfNonTrivial(stack, q.getFunc2());
+                    pushIfNonTrivial(stack, q.getFunc1());
+                    pushIfNonTrivial(stack, q.getFunc0());
+                } else if (cur instanceof MultiArgFunction m) {
+                    if (m.getOwnComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                        return true;
+                    }
+                    final ObjList<Function> args = m.args();
+                    if (args != null) {
+                        for (int i = args.size() - 1; i >= 0; i--) {
+                            pushIfNonTrivial(stack, args.getQuick(i));
+                        }
+                    }
+                } else if (cur.getComplexity() >= SCAN_FILTER_COPY_MAX_COMPLEXITY) {
+                    // Non-composite leaf: O(1) and stays compatible with custom/external leaf
+                    // Function implementations that override getComplexity() directly.
+                    return true;
+                }
+                cur = stack.pop();
+                if (cur == null) {
+                    return false;
+                }
+            }
+        } finally {
+            stack.clear();
+            if (stack.getCapacity() > ObjStack.DEFAULT_INITIAL_CAPACITY) {
+                stack.resetCapacity();
+            }
+        }
+    }
+
+    private static boolean isTrivialDirectScanNode(@Nullable Function f) {
+        return f == null
+                || f instanceof ConstantFunction
+                || f instanceof RuntimeConstFunction
+                || f instanceof ColumnFunction;
+    }
+
+    private static void pushIfNonTrivial(ObjStack<Function> stack, @Nullable Function f) {
+        if (!isTrivialDirectScanNode(f)) {
+            stack.push(f);
+        }
+    }
+
+    @TestOnly
+    public static boolean isExpensiveDirectScanFilter(@Nullable Function f) {
+        return isExpensiveDirectScanFilter(f, new ObjStack<>());
+    }
+
+    private void markExtractedScanFilterCopiesSeen(@Nullable IntList preExtractCopyIds, @Nullable ExpressionNode residualFilter) {
+        if (preExtractCopyIds == null) {
+            return;
+        }
+        for (int i = 0, n = preExtractCopyIds.size(); i < n; i++) {
+            final int id = preExtractCopyIds.getQuick(i);
+            if (!containsScanFilterCopyId(residualFilter, id)) {
+                seenScanFilterCopyIds.add(id);
+            }
+        }
+    }
+
+    private void markScanFilterCopiesSeen(@Nullable ExpressionNode node) {
+        if (node == null) {
+            return;
+        }
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
+            if (node.scanFilterCopyId > 0) {
+                seenScanFilterCopyIds.add(node.scanFilterCopyId);
+            }
+            return;
+        }
+        if (node.type == OPERATION && isAndKeyword(node.token)) {
+            markScanFilterCopiesSeen(node.lhs);
+            markScanFilterCopiesSeen(node.rhs);
+        }
+    }
+
+    @NotNull
+    private Function compileScanFilterLeaf(
+            ExpressionNode expr,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            boolean inAnd
+    ) throws SqlException {
+        if (!inAnd) {
+            return compileBooleanFilter(expr, metadata, executionContext);
+        }
+        final Function filter = functionParser.parseFunction(expr, metadata, executionContext);
+        try {
+            if (isUndefined(filter.getType())) {
+                // A bare untyped bind variable (e.g. PGWire PREPARE): the enclosing AND would
+                // have assigned BOOLEAN in FunctionParser (see generateJoinedTableGate).
+                filter.assignType(BOOLEAN, executionContext.getBindVariableService());
+            }
+            if (isBoolean(filter.getType()) || BooleanSubQueryFunction.isCoercible(filter)) {
+                // Leave a scalar boolean CURSOR unwrapped while inside AND so conjoin() folds
+                // runtime-constant siblings before BooleanSubQueryFunction coercion, matching
+                // FunctionParser.visit() -> createFunction().
+                return filter;
+            }
+            throw SqlException.$(expr.position, "boolean expression expected");
+        } catch (Throwable th) {
+            Misc.free(filter, th);
+            throw th;
+        }
     }
 
     /**
@@ -3333,20 +4700,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
-    private void configureParquetRowGroupPruning(
+    private boolean configureParquetRowGroupPruning(
             PartitionFrameCursorFactory partitionFrameCursorFactory,
             ExpressionNode filter,
             TableReader reader,
             SqlExecutionContext executionContext
     ) throws SqlException {
         if (filter == null || !executionContext.isParquetRowGroupPruningEnabled()) {
-            return;
+            return false;
         }
 
         final long partitionTableVersion = reader.getTxFile().getPartitionTableVersion();
         if (!reader.hasParquetPartitions()) {
             partitionFrameCursorFactory.setPushdownFilterCondition(partitionTableVersion, null);
-            return;
+            return false;
         }
 
         final ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions =
@@ -3358,8 +4725,30 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         functionParser,
                         executionContext
                 );
-        if (pushdownFilterConditions != null) {
+        if (pushdownFilterConditions != null && pushdownFilterConditions.size() > 0) {
             partitionFrameCursorFactory.setPushdownFilterCondition(partitionTableVersion, pushdownFilterConditions);
+            return true;
+        }
+        return false;
+    }
+
+    private void configureReadParquetRowGroupPruning(
+            RecordCursorFactory factory,
+            ExpressionNode filterExpr,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions =
+                pushdownFilterExtractor.extractAndCompile(
+                        sqlNodeStack,
+                        sqlNodeStack2,
+                        filterExpr,
+                        metadata,
+                        functionParser,
+                        executionContext
+                );
+        if (pushdownFilterConditions != null) {
+            factory.setPushdownFilterCondition(pushdownFilterConditions);
         }
     }
 
@@ -3367,48 +4756,73 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * Converts SYMBOL-SYMBOL join key pairs from string-based comparison to integer-based
      * comparison using SymbolTranslatingRecord. For each SYMBOL-SYMBOL pair where both
      * writeSymbolAsStringB (master) and writeSymbolAsStringA (slave) are currently set
-     * (i.e., non-self-join pairs), and no other pair holds either of its columns, this method:
+     * (i.e., non-self-join pairs), this method:
      * <ul>
      *   <li>Unsets writeSymbolAsStringB for the master column and writeSymbolAsStringA for the slave column</li>
      *   <li>Changes the keyTypes entry from STRING to INT</li>
      *   <li>Collects master/slave column indices into arrays</li>
      * </ul>
      * Must be called after createSymbolShortCircuit() and before createRecordCopierMaster/Slave().
+     * <p>
+     * ASOF and LT joins translate master key columns, see SymbolTranslatingRecord, which translates
+     * each column it reads through the symbol table of one slave column. A master column that keys
+     * against two different slave columns needs a translation for each of them, so the key positions
+     * after the first one that pairs the column with another slave column read it through a column
+     * index of their own: the column index plus a multiple of the master column count, see
+     * getMasterKeyColumnIndex(). The method writes that index into listColumnFilterB, and the master
+     * key copiers read the column through it, see createRecordCopierMaster().
      *
+     * @param isSlaveTranslated true for hash joins, which translate slave key columns; ASOF and LT
+     *                          joins translate only master key columns
      * @return null if no SYMBOL-SYMBOL pairs found, otherwise [masterIndices, slaveIndices]
      */
     private int @Nullable [][] convertSymbolJoinKeysToInt(
             RecordMetadata masterMetadata,
-            RecordMetadata slaveMetadata
+            RecordMetadata slaveMetadata,
+            boolean isSlaveTranslated
     ) {
+        symbolIdKeys.clear();
+        for (int k = 0, m = listColumnFilterA.getColumnCount(); k < m; k++) {
+            if (isSymbolJoinKeyIntConvertible(masterMetadata, listColumnFilterB.getColumnIndexFactored(k), slaveMetadata, listColumnFilterA.getColumnIndexFactored(k))) {
+                symbolIdKeys.set(k);
+            }
+        }
+        if (hasMixedSymbolIdKeyColumn(listColumnFilterA, listColumnFilterB, symbolIdKeys)
+                || (isSlaveTranslated && hasSymbolIdKeyColumnWithTwoPartners(listColumnFilterA, listColumnFilterB, symbolIdKeys, true))) {
+            return null;
+        }
+        final int masterColumnCount = masterMetadata.getColumnCount();
         IntList masterSymbolKeyCols = null;
         IntList slaveSymbolKeyCols = null;
         for (int k = 0, m = listColumnFilterA.getColumnCount(); k < m; k++) {
             final int slaveColIndex = listColumnFilterA.getColumnIndexFactored(k);
             final int masterColIndex = listColumnFilterB.getColumnIndexFactored(k);
-            if (masterMetadata.getColumnType(masterColIndex) == ColumnType.SYMBOL
-                    && slaveMetadata.getColumnType(slaveColIndex) == ColumnType.SYMBOL
-                    && masterMetadata.isSymbolTableStatic(masterColIndex)
-                    && slaveMetadata.isSymbolTableStatic(slaveColIndex)
-                    && writeSymbolAsStringB.get(masterColIndex)
-                    && writeSymbolAsStringA.get(slaveColIndex)
-                    // A column writes one encoding at every key position, and the translating
-                    // record maps a column to one partner dictionary, so a shared column keeps text
-                    && !isKeyColumnShared(listColumnFilterA, listColumnFilterB, k)) {
+            if (symbolIdKeys.get(k)) {
                 // This is a non-self-join SYMBOL-SYMBOL pair currently using string comparison
                 keyTypes.set(k, ColumnType.INT);
                 if (masterSymbolKeyCols == null) {
                     masterSymbolKeyCols = new IntList();
                     slaveSymbolKeyCols = new IntList();
                 }
-                masterSymbolKeyCols.add(masterColIndex);
+                final int masterKeyColIndex = isSlaveTranslated
+                        ? masterColIndex
+                        : getMasterKeyColumnIndex(masterColIndex, slaveColIndex, masterColumnCount, masterSymbolKeyCols, slaveSymbolKeyCols);
+                if (masterKeyColIndex != masterColIndex) {
+                    listColumnFilterB.setQuick(k, masterKeyColIndex + 1);
+                }
+                masterSymbolKeyCols.add(masterKeyColIndex);
                 slaveSymbolKeyCols.add(slaveColIndex);
             }
         }
         if (masterSymbolKeyCols != null) {
-            // No other pair holds a converted pair's columns, so their bits only serve that pair
+            // Unset the bits AFTER the loop, so that a column used by more than one
+            // key pair keeps its bit until the loop has checked every pair. The column
+            // index of a second translation of a master column has no bit.
             for (int i = 0, n = masterSymbolKeyCols.size(); i < n; i++) {
-                writeSymbolAsStringB.unset(masterSymbolKeyCols.getQuick(i));
+                final int masterKeyColIndex = masterSymbolKeyCols.getQuick(i);
+                if (masterKeyColIndex < masterColumnCount) {
+                    writeSymbolAsStringB.unset(masterKeyColIndex);
+                }
                 writeSymbolAsStringA.unset(slaveSymbolKeyCols.getQuick(i));
             }
             return new int[][]{masterSymbolKeyCols.toArray(), slaveSymbolKeyCols.toArray()};
@@ -3451,12 +4865,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         for (int i = 0, n = listColumnFilterA.getColumnCount(); i < n; i++) {
             intHashSet.add(listColumnFilterA.getColumnIndexFactored(i));
         }
-        // The key can hold a slave column more than once, e.g. for q.sym = t.sym AND q.sym = t.alt.
-        // The map key keeps every pair, but the join record exposes each slave key column once, so
-        // the pairs that repeat a slave column move to the end of the key, past the exposed ones.
-        final int distinctKeyCount = intHashSet.size();
-        if (distinctKeyCount < listColumnFilterA.getColumnCount()) {
-            moveRepeatedSlaveKeyColumnsLast();
+        // The map stores a key column in its key only, while the join reads the slave timestamp from the
+        // map value, so a key on the slave timestamp would leave the join without it.
+        if (intHashSet.contains(slaveMetadata.getTimestampIndex())) {
+            throw SqlException.$(joinPosition, "ASOF/LT JOIN cannot use designated timestamp as a join key");
+        }
+        // ASOF and LT joins keep both key pairs of a.x = b.k AND a.k = b.k, so one slave column
+        // can occupy several key positions. The map key stores every position, but the join
+        // record exposes each slave key column once, as a prefix of the map key columns.
+        final int distinctSlaveKeyCount = intHashSet.size();
+        if (distinctSlaveKeyCount < listColumnFilterA.getColumnCount()) {
+            moveRepeatedSlaveKeysLast();
         }
 
         // The map retains non-key columns as values, which excludes variable-length types
@@ -3496,10 +4915,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
             // We clear listColumnFilterB because after this loop it will
             // contain indexes of slave table columns that are not keys.
-            // The join record reads an exposed slave key column's symbol through its master
-            // column, so masterTableKeyColumns keeps only the pairs of the exposed columns.
             ListColumnFilter masterTableKeyColumns = listColumnFilterB.copy();
-            masterTableKeyColumns.setPos(distinctKeyCount);
+            masterTableKeyColumns.setPos(distinctSlaveKeyCount);
             listColumnFilterB.clear();
             valueTypes.clear();
             ArrayColumnTypes slaveTypes = new ArrayColumnTypes();
@@ -3522,8 +4939,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             assert slaveValueTimestampIndex != -1;
 
             // now add key columns to metadata
-            for (int i = 0; i < distinctKeyCount; i++) {
+            for (int i = 0, n = listColumnFilterA.getColumnCount(); i < n; i++) {
                 int index = listColumnFilterA.getColumnIndexFactored(i);
+                columnIndex.add(index);
+                if (i >= distinctSlaveKeyCount) {
+                    continue;
+                }
                 final TableColumnMetadata m = slaveMetadata.getColumnMetadata(index);
                 // Cross-type join key: slave SYMBOL paired with non-SYMBOL master. The
                 // full-fat join's SymbolWrapOverJoinRecord wraps slave-key reads over the
@@ -3536,29 +4957,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // master is VARCHAR.
                 final int masterKeyColIdx = masterTableKeyColumns.getColumnIndexFactored(i);
                 final int masterKeyColType = masterMetadata.getColumnType(masterKeyColIdx);
-                int exposedType = m.getColumnType();
-                if (ColumnType.tagOf(exposedType) == ColumnType.SYMBOL
+                if (ColumnType.tagOf(m.getColumnType()) == ColumnType.SYMBOL
                         && ColumnType.tagOf(masterKeyColType) != ColumnType.SYMBOL) {
-                    exposedType = masterKeyColType;
-                }
-                // The map key stores the column in its key type: a VARCHAR when a partner of the
-                // column is a VARCHAR, and nanos when a partner is a TIMESTAMP_NS, e.g.
-                // q.sym = t.sym AND q.sym = t.v stores q.sym as VARCHAR. The join record reads the
-                // column from the map, so it exposes that type.
-                final int keyType = keyTypes.getColumnType(i);
-                if (ColumnType.isVarchar(keyType) && !ColumnType.isVarchar(exposedType)) {
-                    exposedType = ColumnType.VARCHAR;
-                } else if (ColumnType.isTimestampNano(keyType) && !ColumnType.isTimestampNano(exposedType)) {
-                    exposedType = ColumnType.TIMESTAMP_NANO;
-                }
-                if (exposedType != m.getColumnType()) {
                     metadata.add(slaveAlias, new TableColumnMetadata(
-                            m.getColumnName(), exposedType, IndexType.NONE, 0, false, m.getMetadata()));
+                            m.getColumnName(), masterKeyColType, IndexType.NONE, 0, false, m.getMetadata()));
+                    slaveTypes.add(masterKeyColType);
                 } else {
                     metadata.add(slaveAlias, m);
+                    slaveTypes.add(m.getColumnType());
                 }
-                slaveTypes.add(exposedType);
-                columnIndex.add(index);
             }
 
             if (masterMetadata.getTimestampIndex() != -1) {
@@ -3595,7 +5002,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             RecordCursorFactory slave,
             int joinType,
             Function filter,
-            JoinContext context
+            boolean isMasterOnlyFilter,
+            boolean isSlaveOnlyFilter,
+            boolean isImpliedKey,
+            JoinContext context,
+            boolean preservesScanOrder
     ) {
         /*
          * JoinContext provides the following information:
@@ -3610,7 +5021,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
          */
         final RecordMetadata masterMetadata = master.getMetadata();
         final RecordMetadata slaveMetadata = slave.getMetadata();
-        final int[][] symbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
+        int[] masterNullKeyColIndices = null;
+        int[] masterNullKeyColTypes = null;
+        if (isImpliedKey) {
+            assert filter != null;
+            final int keyCount = listColumnFilterB.getColumnCount();
+            masterNullKeyColIndices = new int[keyCount];
+            masterNullKeyColTypes = new int[keyCount];
+            for (int k = 0; k < keyCount; k++) {
+                final int col = listColumnFilterB.getColumnIndexFactored(k);
+                masterNullKeyColIndices[k] = col;
+                masterNullKeyColTypes[k] = masterMetadata.getColumnType(col);
+            }
+        }
+        final int[][] symbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata, true);
         final RecordSink masterKeyCopier = createRecordCopierMaster(masterMetadata);
         final RecordSink slaveKeyCopier = createRecordCopierSlave(slaveMetadata);
         final int[] masterSymbolKeyCols = symbolKeyIndices != null ? symbolKeyIndices[0] : null;
@@ -3636,7 +5060,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         masterMetadata.getColumnCount(),
                         context,
                         masterSymbolKeyCols,
-                        slaveSymbolKeyCols
+                        slaveSymbolKeyCols,
+                        preservesScanOrder
                 );
             }
 
@@ -3655,10 +5080,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         slaveKeyCopier,
                         masterMetadata.getColumnCount(),
                         filter,
+                        isMasterOnlyFilter,
+                        isSlaveOnlyFilter,
+                        masterNullKeyColIndices,
+                        masterNullKeyColTypes,
                         context,
                         joinType,
                         masterSymbolKeyCols,
-                        slaveSymbolKeyCols
+                        slaveSymbolKeyCols,
+                        preservesScanOrder
                 );
             }
 
@@ -3675,7 +5105,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     context,
                     joinType,
                     masterSymbolKeyCols,
-                    slaveSymbolKeyCols
+                    slaveSymbolKeyCols,
+                    preservesScanOrder
             );
         }
 
@@ -3704,7 +5135,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     masterMetadata.getColumnCount(),
                     context,
                     masterSymbolKeyCols,
-                    slaveSymbolKeyCols
+                    slaveSymbolKeyCols,
+                    preservesScanOrder
             );
         }
 
@@ -3721,10 +5153,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     slaveSink,
                     masterMetadata.getColumnCount(),
                     filter,
+                    isMasterOnlyFilter,
+                    isSlaveOnlyFilter,
+                    masterNullKeyColIndices,
+                    masterNullKeyColTypes,
                     context,
                     joinType,
                     masterSymbolKeyCols,
-                    slaveSymbolKeyCols
+                    slaveSymbolKeyCols,
+                    preservesScanOrder
             );
         }
 
@@ -3742,7 +5179,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 context,
                 joinType,
                 masterSymbolKeyCols,
-                slaveSymbolKeyCols
+                slaveSymbolKeyCols,
+                preservesScanOrder
         );
     }
 
@@ -3832,11 +5270,35 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return RecordSinkFactory.getInstance(
                 configuration,
                 asm,
-                masterMetadata,
+                getMasterKeyColumnTypes(masterMetadata),
                 listColumnFilterB,
                 writeSymbolAsStringB,
                 writeStringAsVarcharB,
                 writeTimestampAsNanosB
+        );
+    }
+
+    // HORIZON JOIN counterpart of createSharedKeyCopier(): builds the copiers from the key filters and
+    // the encodings of the join's own master key copier, so the check compares the bytes that the key
+    // map compares. Returns null when no slave key column repeats.
+    private @Nullable HorizonJoinSharedKeyCheckTemplate createHorizonSharedKeyCheckTemplate(
+            RecordMetadata masterMetadata,
+            ListColumnFilter slaveKeyColumns,
+            ListColumnFilter masterKeyColumns,
+            BitSet writeSymbolAsString,
+            BitSet writeStringAsVarchar,
+            BitSet writeTimestampAsNanos
+    ) {
+        final ListColumnFilter earliestColumns = collectSharedKeyMasterColumns(slaveKeyColumns, masterKeyColumns, true);
+        if (earliestColumns == null) {
+            return null;
+        }
+        final ListColumnFilter laterColumns = collectSharedKeyMasterColumns(slaveKeyColumns, masterKeyColumns, false);
+        assert laterColumns != null;
+        return new HorizonJoinSharedKeyCheckTemplate(
+                configuration,
+                new RecordSinkTemplate(configuration, asm, masterMetadata, earliestColumns, writeSymbolAsString, writeStringAsVarchar, writeTimestampAsNanos),
+                new RecordSinkTemplate(configuration, asm, masterMetadata, laterColumns, writeSymbolAsString, writeStringAsVarchar, writeTimestampAsNanos)
         );
     }
 
@@ -3850,6 +5312,45 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 writeStringAsVarcharA,
                 writeTimestampAsNanosA
         );
+    }
+
+    // A slave row writes one value at every key position that compares the same slave column, so it
+    // matches only a master row whose values at those positions encode the same. For every key
+    // position whose slave column occurs at an earlier position, the copier writes the master column
+    // of the earliest such position when isEarliestPosition is true, and the master column of the
+    // position itself otherwise. The two copies are equal exactly when every group of positions
+    // agrees. Returns null when no slave key column repeats. Like createRecordCopierMaster(), call it
+    // after convertSymbolJoinKeysToInt(), so both copiers encode the master columns the same way, and
+    // before removeSharedSlaveKeyPositions(), which drops the positions that the copiers read.
+    private @Nullable RecordSink createSharedKeyCopier(RecordMetadata masterMetadata, boolean isEarliestPosition) {
+        final ListColumnFilter filter = collectSharedKeyMasterColumns(listColumnFilterA, listColumnFilterB, isEarliestPosition);
+        if (filter == null) {
+            return null;
+        }
+        return RecordSinkFactory.getInstance(
+                configuration,
+                asm,
+                getMasterKeyColumnTypes(masterMetadata),
+                filter,
+                writeSymbolAsStringB,
+                writeStringAsVarcharB,
+                writeTimestampAsNanosB
+        );
+    }
+
+    // Returns true when every master key column of the join that processJoinContext() has just resolved
+    // precedes split, so the keys read only the master side of a join whose master has split columns.
+    private boolean areMasterKeysBelow(int split) {
+        final int n = listColumnFilterB.getColumnCount();
+        if (n == 0) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            if (listColumnFilterB.getColumnIndexFactored(i) >= split) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private RecordCursorFactory createSpliceJoin(
@@ -5804,7 +7305,367 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
-    private RecordCursorFactory generateFilter(RecordCursorFactory factory, IQueryModel model, SqlExecutionContext executionContext) throws SqlException {
+    private RecordCursorFactory generateConditionalFilterOverFactory(
+            RecordCursorFactory base,
+            ExpressionNode fullCondExpr,
+            @Nullable IQueryModel model,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final RecordMetadata baseMetadata = base.getMetadata();
+        final int tsIdx = baseMetadata.getTimestampIndex();
+        WhereClauseParser.rebuildStrandedAndOffsets(
+                expressionNodePool,
+                fullCondExpr,
+                tsIdx < 0 ? null : baseMetadata.getColumnName(tsIdx)
+        );
+        final ExpressionNode unprunedProbeExpr = deepClone(expressionNodePool, fullCondExpr);
+
+        final Function filter;
+        final ExpressionNode filterExpr;
+        try {
+            filter = compilePrunedScanFilter(fullCondExpr, baseMetadata, executionContext);
+            filterExpr = lastPrunedFilterExpr;
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
+        }
+        if (filter == null) {
+            return base;
+        }
+        if (filter.isRuntimeConstant()) {
+            // The predicate folded to a column-free runtime constant (e.g. `(a.x > 0 AND false) OR now() < ...`).
+            // The kept post-join filter already gates the outer join via RuntimeConstGateRecordCursorFactory,
+            // so wrapping the scan adds no selectivity.
+            Misc.free(filter);
+            return base;
+        }
+
+        RecordCursorFactory baseToFree = base;
+        Function filterToFree = filter;
+        RecordCursorFactory asyncFactoryToFree = null;
+        Function probeFilter = null;
+        Record nullRecord = null;
+        ObjList<Function> perWorkerFilters = null;
+        try {
+            backupWhereClause(filterExpr);
+            probeFilter = compileProbeFilter(unprunedProbeExpr, baseMetadata, executionContext);
+            nullRecord = NullRecordFactory.getInstance(baseMetadata);
+            if (probeFilter.isConstant()) {
+                boolean passesNull;
+                try {
+                    passesNull = probeFilter.getBool(nullRecord);
+                } catch (ImplicitCastException ignored) {
+                    passesNull = true;
+                }
+                probeFilter = Misc.free(probeFilter);
+                if (nullRecord instanceof Closeable closeable) {
+                    Misc.free(closeable);
+                }
+                nullRecord = null;
+                if (passesNull) {
+                    filterToFree = Misc.free(filterToFree);
+                    baseToFree = null;
+                    return base;
+                }
+            }
+
+            if (filter.isConstant() && filter.getBool(null)) {
+                filterToFree = Misc.free(filterToFree);
+                probeFilter = Misc.free(probeFilter);
+                if (nullRecord instanceof Closeable closeable) {
+                    Misc.free(closeable);
+                }
+                nullRecord = null;
+                baseToFree = null;
+                return base;
+            }
+
+            final boolean enableParallelFilter = executionContext.isParallelFilterEnabled();
+            final boolean enablePreTouch = model != null && SqlHints.hasEnablePreTouchHint(model, model.getName());
+            if (enableParallelFilter
+                    && base.supportsPageFrameCursor()
+                    && !filter.isConstant()
+                    && !filter.isRuntimeConstant()) {
+                IntHashSet filterUsedColumnIndexes = new IntHashSet();
+                collectColumnIndexes(sqlNodeStack, baseMetadata, filterExpr, filterUsedColumnIndexes);
+
+                final boolean useJit = executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED
+                        && (model == null || !model.isUpdate() || executionContext.isWalApplication());
+                final boolean canCompile = base.supportsPageFrameCursor() && JitUtil.isJitSupported();
+                RecordCursorFactory asyncFactory = null;
+                if (useJit && canCompile) {
+                    CompiledFilter compiledFilter = null;
+                    CompiledCountOnlyFilter compiledCountOnlyFilter = null;
+                    final ObjList<Function> bindVarFunctions = new ObjList<>();
+                    try {
+                        int jitOptions;
+                        Throwable jitScratchFailure = null;
+                        try {
+                            try (PageFrameCursor cursor = base.getPageFrameCursor(executionContext, ORDER_ANY)) {
+                                final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
+                                jitIRSerializer.of(jitIRMem, executionContext, baseMetadata, cursor, bindVarFunctions);
+                                jitOptions = jitIRSerializer.serialize(filterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
+                            }
+
+                            compiledFilter = new CompiledFilter();
+                            compiledFilter.compile(jitIRMem, jitOptions);
+
+                            compiledCountOnlyFilter = new CompiledCountOnlyFilter();
+                            compiledCountOnlyFilter.compile(jitIRMem, jitOptions);
+                        } catch (Throwable th) {
+                            jitScratchFailure = th;
+                            throw th;
+                        } finally {
+                            clearJitScratch(jitScratchFailure);
+                        }
+
+                        perWorkerFilters = compileWorkerFiltersConditionally(
+                                executionContext,
+                                filter,
+                                executionContext.getSharedQueryWorkerCount(),
+                                filterExpr,
+                                baseMetadata
+                        );
+                        final ExpressionNode jitFilterClone = deepClone(expressionNodePool, filterExpr);
+                        final ObjList<Function> jitPerWorkerFilters = perWorkerFilters;
+                        final AsyncJitFilteredRecordCursorFactory asyncJitFilterFactory = new AsyncJitFilteredRecordCursorFactory(
+                                executionContext.getCairoEngine(),
+                                configuration,
+                                executionContext.getMessageBus(),
+                                base,
+                                bindVarFunctions,
+                                compiledFilter,
+                                compiledCountOnlyFilter,
+                                filter,
+                                filterUsedColumnIndexes,
+                                reduceTaskFactory,
+                                jitPerWorkerFilters,
+                                jitFilterClone,
+                                null,
+                                0,
+                                executionContext.getSharedQueryWorkerCount(),
+                                enablePreTouch
+                        );
+                        perWorkerFilters = null;
+                        baseToFree = null;
+                        filterToFree = null;
+                        asyncJitFilterFactory.rampUpLimitedReads();
+                        asyncFactory = asyncJitFilterFactory;
+                        asyncFactoryToFree = asyncFactory;
+                    } catch (SqlException | LimitOverflowException ex) {
+                        Misc.free(compiledFilter);
+                        Misc.free(compiledCountOnlyFilter);
+                        Misc.freeObjList(bindVarFunctions);
+                        Misc.freeObjList(perWorkerFilters);
+                        perWorkerFilters = null;
+                        LOG.debug()
+                                .$("JIT cannot be applied to conditional scan filter [ex=").$safe(ex.getFlyweightMessage())
+                                .$(", fd=").$(executionContext.getRequestFd()).I$();
+                    } catch (Throwable t) {
+                        Misc.free(compiledFilter, t);
+                        Misc.free(compiledCountOnlyFilter, t);
+                        Misc.freeObjList(bindVarFunctions, t);
+                        throw t;
+                    }
+                }
+                if (asyncFactory == null) {
+                    perWorkerFilters = compileWorkerFiltersConditionally(
+                            executionContext,
+                            filter,
+                            executionContext.getSharedQueryWorkerCount(),
+                            filterExpr,
+                            baseMetadata
+                    );
+                    final ExpressionNode javaFilterClone = deepClone(expressionNodePool, filterExpr);
+                    final ObjList<Function> javaPerWorkerFilters = perWorkerFilters;
+                    final AsyncFilteredRecordCursorFactory asyncFilterFactory = new AsyncFilteredRecordCursorFactory(
+                            executionContext.getCairoEngine(),
+                            configuration,
+                            executionContext.getMessageBus(),
+                            base,
+                            filter,
+                            filterUsedColumnIndexes,
+                            reduceTaskFactory,
+                            javaPerWorkerFilters,
+                            javaFilterClone,
+                            null,
+                            0,
+                            executionContext.getSharedQueryWorkerCount(),
+                            enablePreTouch
+                    );
+                    perWorkerFilters = null;
+                    baseToFree = null;
+                    filterToFree = null;
+                    asyncFilterFactory.rampUpLimitedReads();
+                    asyncFactory = asyncFilterFactory;
+                    asyncFactoryToFree = asyncFactory;
+                }
+
+                if (probeFilter == null) {
+                    asyncFactoryToFree = null;
+                    return asyncFactory;
+                }
+                final Function ownedProbe = probeFilter;
+                final Record ownedNullRecord = nullRecord;
+                probeFilter = null;
+                nullRecord = null;
+                asyncFactoryToFree = null;
+                return new ConditionalScanFilterRecordCursorFactory(asyncFactory, base, false, ownedProbe, ownedNullRecord);
+            }
+
+            if (probeFilter == null) {
+                baseToFree = null;
+                filterToFree = null;
+                return new FilteredRecordCursorFactory(base, filter);
+            }
+            final Function ownedProbe = probeFilter;
+            final Record ownedNullRecord = nullRecord;
+            probeFilter = null;
+            nullRecord = null;
+            baseToFree = null;
+            filterToFree = null;
+            return new ConditionalScanFilterRecordCursorFactory(base, filter, ownedProbe, ownedNullRecord);
+        } catch (Throwable th) {
+            Misc.freeObjList(perWorkerFilters, th);
+            Misc.free(asyncFactoryToFree, th);
+            Misc.free(filterToFree, th);
+            Misc.free(baseToFree, th);
+            Misc.free(probeFilter, th);
+            if (nullRecord instanceof Closeable closeable) {
+                Misc.free(closeable, th);
+            }
+            throw th;
+        }
+    }
+
+    private RecordCursorFactory generateConditionalScanFilter(
+            RecordCursorFactory factory,
+            IQueryModel model,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ExpressionNode condExpr = model.getConditionalScanFilter();
+        if (condExpr == null) {
+            return factory;
+        }
+        model.setConditionalScanFilter(null);
+        if (executionContext.isLiveViewCompile() || model.isUpdate()) {
+            return factory;
+        }
+        return generateConditionalFilterOverFactory(factory, condExpr, model, executionContext);
+    }
+
+    private RecordCursorFactory generateConditionalTableQuery(
+            IQueryModel model,
+            SqlExecutionContext executionContext,
+            ObjList<ExpressionNode> latestBy,
+            boolean supportsRandomAccess,
+            TableReader reader
+    ) throws SqlException {
+        final ExpressionNode fullCondExpr = model.getConditionalScanFilter();
+        final ExpressionNode unprunedProbeExpr = deepClone(expressionNodePool, fullCondExpr);
+        final ExpressionNode fullCondBackup = deepClone(expressionNodePool, fullCondExpr);
+        model.setConditionalScanFilter(null);
+        model.setWhereClause(fullCondExpr);
+
+        RecordCursorFactory filtered = null;
+        RecordCursorFactory unfiltered = null;
+        Function probeFilter = null;
+        Record nullRecord = null;
+        boolean pushedHasInterval = false;
+        try {
+            executionContext.pushHasInterval(1);
+            pushedHasInterval = true;
+            filtered = generateTableQuery0(model, executionContext, latestBy, supportsRandomAccess, reader, reader.getMetadata());
+            executionContext.popHasInterval();
+            pushedHasInterval = false;
+
+            if (!lastTableQueryUsedAccessPath) {
+                model.setWhereClause(null);
+                model.setBackupWhereClause(null);
+                model.setConditionalScanFilter(fullCondBackup);
+                final RecordCursorFactory plainScan = filtered;
+                filtered = null;
+                return plainScan;
+            }
+
+            if (model.getWhereClause() != null) {
+                final RecordCursorFactory filteredBase = filtered;
+                filtered = null;
+                filtered = generateFilter(filteredBase, model, sharedPlaces.getPlaceCount(), executionContext);
+                if (filtered instanceof AsyncJitFilteredRecordCursorFactory jit) {
+                    jit.rampUpLimitedReads();
+                } else if (filtered instanceof AsyncFilteredRecordCursorFactory async) {
+                    async.rampUpLimitedReads();
+                }
+            }
+            model.setWhereClause(null);
+            model.setBackupWhereClause(null);
+
+            unfiltered = generateTableQuery0(model, executionContext, latestBy, supportsRandomAccess, reader, reader.getMetadata());
+
+            final RecordMetadata probeMeta = unfiltered.getMetadata();
+            final int tsIdx = probeMeta.getTimestampIndex();
+            WhereClauseParser.rebuildStrandedAndOffsets(
+                    expressionNodePool,
+                    unprunedProbeExpr,
+                    tsIdx < 0 ? null : probeMeta.getColumnName(tsIdx)
+            );
+            probeFilter = compileProbeFilter(unprunedProbeExpr, probeMeta, executionContext);
+            nullRecord = NullRecordFactory.getInstance(probeMeta);
+            if (probeFilter.isConstant()) {
+                boolean passesNull;
+                try {
+                    passesNull = probeFilter.getBool(nullRecord);
+                } catch (ImplicitCastException ignored) {
+                    passesNull = true;
+                }
+                probeFilter = Misc.free(probeFilter);
+                if (nullRecord instanceof Closeable closeable) {
+                    Misc.free(closeable);
+                }
+                nullRecord = null;
+                if (passesNull) {
+                    filtered = Misc.free(filtered);
+                    final RecordCursorFactory result = unfiltered;
+                    unfiltered = null;
+                    return result;
+                }
+                unfiltered = Misc.free(unfiltered);
+                final RecordCursorFactory result = filtered;
+                filtered = null;
+                return result;
+            }
+
+            final RecordCursorFactory ownedFiltered = filtered;
+            final RecordCursorFactory ownedUnfiltered = unfiltered;
+            final Function ownedProbe = probeFilter;
+            final Record ownedNullRecord = nullRecord;
+            filtered = null;
+            unfiltered = null;
+            probeFilter = null;
+            nullRecord = null;
+            return new ConditionalScanFilterRecordCursorFactory(ownedFiltered, ownedUnfiltered, true, ownedProbe, ownedNullRecord);
+        } catch (Throwable th) {
+            if (pushedHasInterval) {
+                executionContext.popHasInterval();
+            }
+            Misc.free(filtered, th);
+            Misc.free(unfiltered, th);
+            Misc.free(probeFilter, th);
+            if (nullRecord instanceof Closeable closeable) {
+                Misc.free(closeable, th);
+            }
+            throw th;
+        }
+    }
+
+    // The factory holds the places that read a shared primary built from the mark on, see SharedPlaces.
+    private RecordCursorFactory generateFilter(
+            RecordCursorFactory factory,
+            IQueryModel model,
+            int sharedPlaceMark,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final ExpressionNode where = model.getWhereClause();
         if (where == null) {
             return factory;
@@ -5816,7 +7677,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (tryFuseKeepFlagFilter(factory, where, model)) {
             return factory;
         }
-        return generateFilter0(factory, model, executionContext);
+        return generateFilter0(factory, model, sharedPlaceMark, executionContext);
     }
 
     // Conservative pattern match for the single-keep-flag fusion. Fuses ONLY when:
@@ -5861,9 +7722,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private RecordCursorFactory generateFilter0(
             RecordCursorFactory factory,
             IQueryModel model,
+            int sharedPlaceMark,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final ExpressionNode filterExpr = model.getWhereClause();
+        ExpressionNode filterExpr = model.getWhereClause();
 
         // An and_offset wrapper left in the filter would reach the function compiler, which fails
         // with "unknown function name: and_offset". Rebuild it into its dateadd residual here,
@@ -5884,18 +7746,44 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 filterTimestampIndex < 0 ? null : filterMetadata.getColumnName(filterTimestampIndex)
         );
 
-        // back up in case if the above factory steals the filter
-        model.setBackupWhereClause(deepClone(expressionNodePool, filterExpr));
-        // back up in case filters need to be compiled again
-        backupWhereClause(filterExpr);
-        model.setWhereClause(null);
+        // For read_parquet() under a RESCANNED join, preserve Parquet row-group pruning before
+        // stripping the per-row RESCANNED filter copies.
+        boolean parquetPushdownApplied = false;
+        if (hasScanFilterCopyOfKind(filterExpr, ExpressionNode.SCAN_FILTER_COPY_RESCANNED)
+                && factory.mayHaveParquetPartitions(executionContext)
+                && executionContext.isParquetRowGroupPruningEnabled()) {
+            try {
+                configureReadParquetRowGroupPruning(factory, filterExpr, filterMetadata, executionContext);
+                parquetPushdownApplied = true;
+            } catch (Throwable e) {
+                Misc.free(factory, e);
+                throw e;
+            }
+        }
 
         final RecordMetadata filterCompileMetadata = factory.getMetadata();
         final Function filter;
         try {
-            filter = compileBooleanFilter(filterExpr, filterCompileMetadata, executionContext);
+            filter = compilePrunedScanFilter(filterExpr, filterCompileMetadata, executionContext);
+            filterExpr = lastPrunedFilterExpr;
         } catch (Throwable e) {
-            Misc.free(factory);
+            Misc.free(factory, e);
+            throw e;
+        }
+        if (filter == null) {
+            model.setWhereClause(null);
+            return factory;
+        }
+
+        try {
+            // back up in case if the above factory steals the filter
+            model.setBackupWhereClause(deepClone(expressionNodePool, filterExpr));
+            // back up in case filters need to be compiled again
+            backupWhereClause(filterExpr);
+            model.setWhereClause(null);
+        } catch (Throwable e) {
+            Misc.free(filter, e);
+            Misc.free(factory, e);
             throw e;
         }
 
@@ -5941,6 +7829,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // construction steps, and the outer catch alike. One variable, one owner - two of them
         // left the Java branch's copy invisible to the only catch that could free it.
         Function limitLoFunction = null;
+        // The fan-out limit of a filter ahead of UNNEST, see getFanOutLimitLoFunction(), owned the same
+        // way as limitLoFunction until a factory takes it over right after its constructor returns.
+        Function fanOutLimitLoFunction = null;
         try {
             if (filter.isRuntimeConstant()) {
                 // The whole predicate is a runtime constant (e.g. a scalar boolean sub-query used
@@ -5949,14 +7840,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // cursor without opening the base, true delegates straight to the base. The
                 // retained expression clone backs the gate's filter-stealing contract, which the
                 // ASOF/LT join fast paths use to unwrap the gate over a time-frame-capable base.
-                return new RuntimeConstGateRecordCursorFactory(factory, filter, deepClone(expressionNodePool, filterExpr));
+                return sharedPlaces.addGate(
+                        new RuntimeConstGateRecordCursorFactory(factory, filter, deepClone(expressionNodePool, filterExpr)),
+                        sharedPlaceMark
+                );
             }
 
             // This path applies only to the read_parquet() table function.
             // For native tables, generateTableQuery0() handles pushdown separately.
-            if (factory.mayHaveParquetPartitions(executionContext) && executionContext.isParquetRowGroupPruningEnabled()) {
-                factory.setPushdownFilterCondition(pushdownFilterExtractor.extractAndCompile(
-                        sqlNodeStack, sqlNodeStack2, filterExpr, factory.getMetadata(), functionParser, executionContext));
+            if (!parquetPushdownApplied && factory.mayHaveParquetPartitions(executionContext) && executionContext.isParquetRowGroupPruningEnabled()) {
+                configureReadParquetRowGroupPruning(factory, filterExpr, factory.getMetadata(), executionContext);
             }
 
             final boolean enableParallelFilter = executionContext.isParallelFilterEnabled();
@@ -5999,6 +7892,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                         limitLoFunction = getLimitLoFunctionOnly(model, executionContext);
                         final int limitLoPos = model.getLimitAdviceLo() != null ? model.getLimitAdviceLo().position : 0;
+                        if (limitLoFunction == null) {
+                            fanOutLimitLoFunction = getFanOutLimitLoFunction(model, executionContext);
+                        }
 
                         LOG.debug()
                                 .$("JIT enabled for (sub)query [tableName=").$safe(model.getName())
@@ -6036,6 +7932,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 enablePreTouch
                         );
                         perWorkerFilters = null;
+                        asyncJitFilterFactory.setFanOutLimit(fanOutLimitLoFunction);
+                        fanOutLimitLoFunction = null;
+                        if (hasRightOrFullJoin(model)) {
+                            // The scan ahead of a RIGHT or FULL join takes no LIMIT, see getLimitLoFunctionOnly(),
+                            // so a LIMIT above the join reads it until the join has its rows. Its page frames
+                            // start small and ramp up, so that the join returns its first rows without waiting
+                            // for the filter to scan a whole page frame of up to cairo.sql.page.frame.max.rows rows.
+                            asyncJitFilterFactory.rampUpLimitedReads();
+                        }
                         return asyncJitFilterFactory;
                     } catch (SqlException | LimitOverflowException ex) {
                         // for these errors we are intentionally **not** rethrowing the exception
@@ -6046,6 +7951,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         // Nulling form: the Java branch below reassigns it, and on the rethrowing
                         // twin the outer catch would otherwise free it a second time.
                         limitLoFunction = Misc.free(limitLoFunction);
+                        fanOutLimitLoFunction = Misc.free(fanOutLimitLoFunction);
                         LOG.debug()
                                 .$("JIT cannot be applied to (sub)query [tableName=").$safe(model.getName())
                                 .$(", ex=").$safe(ex.getFlyweightMessage())
@@ -6058,6 +7964,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         final Function limitLoFunctionToFree = limitLoFunction;
                         limitLoFunction = null;
                         Misc.free(limitLoFunctionToFree, t);
+                        final Function fanOutLimitLoFunctionToFree = fanOutLimitLoFunction;
+                        fanOutLimitLoFunction = null;
+                        Misc.free(fanOutLimitLoFunctionToFree, t);
                         throw t;
                     }
                 }
@@ -6065,6 +7974,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // Use Java filter.
                 limitLoFunction = getLimitLoFunctionOnly(model, executionContext);
                 final int limitLoPos = model.getLimitAdviceLo() != null ? model.getLimitAdviceLo().position : 0;
+                if (limitLoFunction == null) {
+                    fanOutLimitLoFunction = getFanOutLimitLoFunction(model, executionContext);
+                }
                 perWorkerFilters = compileWorkerFiltersConditionally(
                         executionContext,
                         filter,
@@ -6090,6 +8002,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         enablePreTouch
                 );
                 perWorkerFilters = null;
+                asyncFilterFactory.setFanOutLimit(fanOutLimitLoFunction);
+                fanOutLimitLoFunction = null;
+                if (hasRightOrFullJoin(model)) {
+                    // ramps up the page frames, as the JIT filter above does
+                    asyncFilterFactory.rampUpLimitedReads();
+                }
                 return asyncFilterFactory;
             }
             return new FilteredRecordCursorFactory(factory, filter);
@@ -6100,6 +8018,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.freeObjList(perWorkerFilters, e);
             // Null on every path that transferred it; non-null when a construction step threw.
             Misc.free(limitLoFunction, e);
+            Misc.free(fanOutLimitLoFunction, e);
             Misc.free(filter, e);
             Misc.free(factory, e);
             throw e;
@@ -6236,9 +8155,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         ObjList<IQueryModel> inputModels = new ObjList<>();
         ObjList<ExpressionNode> whereClauses = new ObjList<>();
         ObjList<ExpressionNode> backups = new ObjList<>();
+        ObjList<ExpressionNode> conditionalScanFilters = new ObjList<>();
         // Child compilation can overwrite the models' usual backup fields. Preserve
         // separate snapshots so a rejected candidate leaves the ordinary plan intact.
-        snapshotHashJoinFilters(model, inputModels, whereClauses, backups);
+        snapshotHashJoinFilters(model, inputModels, whereClauses, backups, conditionalScanFilters);
+        final IntHashSet savedSeenScanFilterCopyIds = new IntHashSet(seenScanFilterCopyIds.size());
+        savedSeenScanFilterCopyIds.addAll(seenScanFilterCopyIds);
+        final IntHashSet savedPrunedScanFilterCopyIds = new IntHashSet(prunedScanFilterCopyIds.size());
+        savedPrunedScanFilterCopyIds.addAll(prunedScanFilterCopyIds);
+        boolean fusedSucceeded = false;
         executionContext.pushTimestampRequiredFlag(false);
         // A join input compiled while hasInterval() is 0 publishes its interval to the enclosing
         // join level, and a WINDOW JOIN slave of that level narrows its scan to it. The fused inputs
@@ -6267,18 +8192,48 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             // The build walks page frames too: it keeps row ids, and probes read payload columns at
             // those rows of the same frames.
-            final IntList buildColumns = hashJoinGroupByFrameColumns(build, candidate, true);
-            final RecordCursorFactory buildInput = hashJoinGroupByFrameInput(build);
+            IntList buildColumns = hashJoinGroupByFrameColumns(build, candidate, true);
+            RecordCursorFactory buildInput = hashJoinGroupByFrameInput(build);
             if (!HashJoinGroupByCandidate.isSupportedFramedInput(buildInput)) {
-                return null;
+                // SqlOptimiser copies a WHERE conjunct of the table before a RIGHT join into the
+                // table's scan, and the join's post-join filter keeps the conjunct itself. A copy on an
+                // indexed SYMBOL turns the scan into an index scan, and with the parallel filter off a
+                // copy puts a serial filter over it, so this plan cannot walk the build's page frames.
+                // Compile the build again without the copies: it then scans what the build scans when
+                // the optimiser makes no copy. The finally block gives the copies back to the ordinary
+                // plan, which keeps them when this plan does not qualify.
+                if (!restoreHashJoinBuildWithoutScanFilterCopies(candidate.getBuildModel(), inputModels, whereClauses, backups, conditionalScanFilters)) {
+                    return null;
+                }
+                build = Misc.free(build);
+                build = generateQuery(candidate.getBuildModel(), executionContext, false);
+                buildColumns = hashJoinGroupByFrameColumns(build, candidate, true);
+                buildInput = hashJoinGroupByFrameInput(build);
+                if (!HashJoinGroupByCandidate.isSupportedFramedInput(buildInput)) {
+                    return null;
+                }
             }
             // The build keeps its rows' own SYMBOL keys, so its dictionary must hold each text once.
             if (candidate.getKeys().hasTranslatedSymbol() && !HashJoinGroupByCandidate.isSupportedTranslatedSymbolBuild(buildInput)) {
                 return null;
             }
             final int workerCount = executionContext.getSharedQueryWorkerCount();
+            final boolean isMasterNullRejected = candidate.isMasterNullRejected();
+            IntHashSet elidedOriginIds = null;
+            if (isMasterNullRejected) {
+                final ObjList<ExpressionNode> resolvedPost = candidate.getResolvedPostJoinFilters();
+                for (int i = 0, n = resolvedPost.size(); i < n; i++) {
+                    final ExpressionNode f = resolvedPost.getQuick(i);
+                    if (isScanFilterCopyEnforced(f.scanFilterOriginId)) {
+                        if (elidedOriginIds == null) {
+                            elidedOriginIds = new IntHashSet();
+                        }
+                        elidedOriginIds.add(f.scanFilterOriginId);
+                    }
+                }
+            }
             try (HashJoinGroupByMetadata metadata = new HashJoinGroupByMetadata(configuration, asm, candidate,
-                    probeInput.getMetadata(), probeColumns, buildInput.getMetadata(), buildColumns)) {
+                    probeInput.getMetadata(), probeColumns, buildInput.getMetadata(), buildColumns, elidedOriginIds)) {
                 if (!metadata.hasStaticSymbolTables()) {
                     return null;
                 }
@@ -6357,18 +8312,37 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 workerBuildOnFilters = null;
                 functions = null;
                 filterContext = null;
-                return new AsyncHashJoinGroupByRecordCursorFactory(executionContext.getCairoEngine(),
+                final boolean isOuterJoin = candidate.getPhysicalJoinType() == IQueryModel.JOIN_LEFT_OUTER && !isMasterNullRejected;
+                final AsyncHashJoinGroupByRecordCursorFactory result = new AsyncHashJoinGroupByRecordCursorFactory(
+                        executionContext.getCairoEngine(),
                         probeOwned, buildOwned, buildFiltersOwned, buildOnFilterOwned, workerBuildOnFiltersOwned,
                         metadata, functionsOwned, filtersOwned,
-                        candidate.getPhysicalJoinType() == IQueryModel.JOIN_LEFT_OUTER, workerCount,
-                        candidate.getLogicalJoinType(), candidate.isInputSwapped());
+                        isOuterJoin, workerCount,
+                        candidate.getLogicalJoinType(), candidate.isInputSwapped()
+                );
+                final ObjList<ExpressionNode> resolvedPost = candidate.getResolvedPostJoinFilters();
+                for (int i = 0, n = resolvedPost.size(); i < n; i++) {
+                    final ExpressionNode f = resolvedPost.getQuick(i);
+                    if (f.scanFilterCopyId > 0) {
+                        seenScanFilterCopyIds.add(f.scanFilterCopyId);
+                    }
+                }
+                fusedSucceeded = true;
+                return result;
             }
         } finally {
             executionContext.popHasInterval();
             executionContext.popTimestampRequiredFlag();
+            if (!fusedSucceeded) {
+                seenScanFilterCopyIds.clear();
+                seenScanFilterCopyIds.addAll(savedSeenScanFilterCopyIds);
+                prunedScanFilterCopyIds.clear();
+                prunedScanFilterCopyIds.addAll(savedPrunedScanFilterCopyIds);
+            }
             for (int i = 0; i < inputModels.size(); i++) {
                 inputModels.getQuick(i).setWhereClause(whereClauses.getQuick(i));
                 inputModels.getQuick(i).setBackupWhereClause(backups.getQuick(i));
+                inputModels.getQuick(i).setConditionalScanFilter(conditionalScanFilters.getQuick(i));
             }
             Throwable failure = Misc.freeBestEffort(null, filterContext);
             failure = Misc.freeBestEffort(failure, filter);
@@ -6656,6 +8630,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             ArrayColumnTypes asOfJoinKeyTypes = null;
             RecordSinkTemplate masterAsOfJoinMapSinkTemplate = null;
             RecordSinkTemplate slaveAsOfJoinMapSinkTemplate = null;
+            HorizonJoinSharedKeyCheckTemplate sharedKeyCheckTemplate = null;
             int[] masterSymbolKeyColumnIndices = null;
             int[] slaveSymbolKeyColumnIndices = null;
 
@@ -6678,6 +8653,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final BitSet asOfWriteTimestampAsNanosB = new BitSet();
                 IntList masterSymbolKeyCols = null;
                 IntList slaveSymbolKeyCols = null;
+                final boolean isSymbolIdKeyAllowed = isHorizonSymbolIdKeyAllowed(masterKeyColumnFilter, masterMetadata, slaveKeyColumnFilter, slaveMetadata, symbolIdKeys);
 
                 for (int k = 0, m = slaveKeyColumnFilter.getColumnCount(); k < m; k++) {
                     final int columnIndexA = slaveKeyColumnFilter.getColumnIndexFactored(k);
@@ -6701,10 +8677,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
                         asOfWriteSymbolAsStringA.set(columnIndexA);
                         asOfWriteSymbolAsStringB.set(columnIndexB);
-                    } else if (columnTypeA == ColumnType.SYMBOL && columnTypeB == ColumnType.SYMBOL) {
+                    } else if (columnTypeA == ColumnType.SYMBOL && columnTypeB == ColumnType.SYMBOL && isSymbolIdKeyAllowed) {
                         // Both sides are SYMBOL: use integer comparison with translation cache
                         asOfJoinKeyTypes.add(ColumnType.SYMBOL);
                         // Do NOT set asOfWriteSymbolAsStringA/B — copiers will use getInt/putInt
+                        if (masterSymbolKeyCols == null) {
+                            masterSymbolKeyCols = new IntList();
+                            slaveSymbolKeyCols = new IntList();
+                        }
+                        masterSymbolKeyCols.add(columnIndexB);
+                        slaveSymbolKeyCols.add(columnIndexA);
                     } else if (columnTypeB == ColumnType.SYMBOL || columnTypeA == ColumnType.SYMBOL) {
                         // Mixed SYMBOL + non-SYMBOL: write as STRING
                         asOfJoinKeyTypes.add(ColumnType.STRING);
@@ -6715,23 +8697,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         asOfWriteSymbolAsStringA.set(columnIndexA);
                         asOfWriteSymbolAsStringB.set(columnIndexB);
                     } else if (columnTypeA != columnTypeB && isTimestamp(columnTypeA) && isTimestamp(columnTypeB)) {
-                        asOfJoinKeyTypes.add(TIMESTAMP_NANO);
-                        if (!isTimestampNano(columnTypeA)) {
-                            asOfWriteTimestampAsNanosA.set(columnIndexA);
-                        }
-                        if (!isTimestampNano(columnTypeB)) {
-                            asOfWriteTimestampAsNanosB.set(columnIndexB);
-                        }
+                        asOfJoinKeyTypes.add(ColumnType.TIMESTAMP);
+                        asOfWriteTimestampAsNanosA.set(columnIndexA);
+                        asOfWriteTimestampAsNanosB.set(columnIndexB);
                     } else {
                         asOfJoinKeyTypes.add(columnTypeA);
                     }
                 }
-                unifyRepeatedKeyColumnEncodings(
+
+                unifyRepeatedKeyColumnTypes(
                         asOfJoinKeyTypes,
                         slaveKeyColumnFilter,
                         masterKeyColumnFilter,
-                        masterMetadata,
                         slaveMetadata,
+                        masterMetadata,
                         asOfWriteSymbolAsStringA,
                         asOfWriteSymbolAsStringB,
                         asOfWriteStringAsVarcharA,
@@ -6739,18 +8718,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         asOfWriteTimestampAsNanosA,
                         asOfWriteTimestampAsNanosB
                 );
-                // the SYMBOL pairs that stay SYMBOL translate the master's symbol keys
-                for (int k = 0, m = slaveKeyColumnFilter.getColumnCount(); k < m; k++) {
-                    if (asOfJoinKeyTypes.getColumnType(k) == ColumnType.SYMBOL) {
-                        if (masterSymbolKeyCols == null) {
-                            masterSymbolKeyCols = new IntList();
-                            slaveSymbolKeyCols = new IntList();
-                        }
-                        masterSymbolKeyCols.add(masterKeyColumnFilter.getColumnIndexFactored(k));
-                        slaveSymbolKeyCols.add(slaveKeyColumnFilter.getColumnIndexFactored(k));
-                    }
-                }
-
+                validateRepeatedKeyColumnTypes(asOfJoinContext, asOfJoinKeyTypes, slaveKeyColumnFilter, masterKeyColumnFilter);
                 if (masterSymbolKeyCols != null) {
                     masterSymbolKeyColumnIndices = masterSymbolKeyCols.toArray();
                     slaveSymbolKeyColumnIndices = slaveSymbolKeyCols.toArray();
@@ -6776,6 +8744,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         asOfWriteSymbolAsStringA,
                         asOfWriteStringAsVarcharA,
                         asOfWriteTimestampAsNanosA
+                );
+                sharedKeyCheckTemplate = createHorizonSharedKeyCheckTemplate(
+                        masterMetadata,
+                        slaveKeyColumnFilter,
+                        masterKeyColumnFilter,
+                        asOfWriteSymbolAsStringB,
+                        asOfWriteStringAsVarcharB,
+                        asOfWriteTimestampAsNanosB
                 );
             }
 
@@ -6836,6 +8812,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             masterMetadata.getColumnCount(),
                             masterSymbolKeyColumnIndices,
                             slaveSymbolKeyColumnIndices,
+                            sharedKeyCheckTemplate,
                             columnSources,
                             columnIndices
                     );
@@ -6863,6 +8840,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         masterMetadata.getColumnCount(),
                         masterSymbolKeyColumnIndices,
                         slaveSymbolKeyColumnIndices,
+                        sharedKeyCheckTemplate,
                         groupByColumnFilter,
                         columnSources,
                         columnIndices
@@ -6938,6 +8916,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         masterMetadata.getColumnCount(),
                         masterSymbolKeyColumnIndices,
                         slaveSymbolKeyColumnIndices,
+                        sharedKeyCheckTemplate,
                         columnSources,
                         columnIndices,
                         resources,
@@ -6970,6 +8949,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     masterMetadata.getColumnCount(),
                     masterSymbolKeyColumnIndices,
                     slaveSymbolKeyColumnIndices,
+                    sharedKeyCheckTemplate,
                     groupByColumnFilter,
                     columnSources,
                     columnIndices,
@@ -7142,7 +9122,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         toleranceInterval
                                 );
                             }
-                            int[][] denseSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
+                            int[][] denseSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata, false);
                             return new AsOfJoinDenseRecordCursorFactory(
                                     configuration,
                                     joinMetadata,
@@ -7208,10 +9188,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     slaveContext,
                                     toleranceInterval,
                                     null,
+                                    null,
+                                    null,
                                     null
                             );
                         } else {
-                            int[][] fastSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
+                            int[][] fastSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata, false);
+                            final RecordSink earliestSharedKeySink = createSharedKeyCopier(masterMetadata, true);
+                            final RecordSink laterSharedKeySink = createSharedKeyCopier(masterMetadata, false);
+                            removeSharedSlaveKeyPositions();
                             return new AsOfJoinFastRecordCursorFactory(
                                     configuration,
                                     joinMetadata,
@@ -7224,7 +9209,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     slaveContext,
                                     toleranceInterval,
                                     fastSymbolKeyIndices != null ? fastSymbolKeyIndices[0] : null,
-                                    fastSymbolKeyIndices != null ? fastSymbolKeyIndices[1] : null
+                                    fastSymbolKeyIndices != null ? fastSymbolKeyIndices[1] : null,
+                                    earliestSharedKeySink,
+                                    laterSharedKeySink
                             );
                         }
                     } else if (slave.supportsFilterStealing() && slave.getBaseFactory().supportsTimeFrameCursor()) {
@@ -7239,7 +9226,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         Misc.freeObjList(slave.getBindVarFunctions());
                         slave.halfClose();
 
-                        int[][] filteredSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
+                        int[][] filteredSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata, false);
+                        final RecordSink earliestSharedKeySink = createSharedKeyCopier(masterMetadata, true);
+                        final RecordSink laterSharedKeySink = createSharedKeyCopier(masterMetadata, false);
+                        removeSharedSlaveKeyPositions();
                         return new FilteredAsOfJoinFastRecordCursorFactory(
                                 configuration,
                                 joinMetadata,
@@ -7254,7 +9244,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 slaveTimestampIndex,
                                 toleranceInterval,
                                 filteredSymbolKeyIndices != null ? filteredSymbolKeyIndices[0] : null,
-                                filteredSymbolKeyIndices != null ? filteredSymbolKeyIndices[1] : null
+                                filteredSymbolKeyIndices != null ? filteredSymbolKeyIndices[1] : null,
+                                earliestSharedKeySink,
+                                laterSharedKeySink
                         );
                     } else if (slave.isProjection()) {
                         RecordCursorFactory projectionBase = slave.getBaseFactory();
@@ -7281,7 +9273,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 Misc.freeObjList(projectionBase.getBindVarFunctions());
                                 projectionBase.halfClose();
 
-                                int[][] projFilteredSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
+                                int[][] projFilteredSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata, false);
+                                final RecordSink earliestSharedKeySink = createSharedKeyCopier(masterMetadata, true);
+                                final RecordSink laterSharedKeySink = createSharedKeyCopier(masterMetadata, false);
+                                removeSharedSlaveKeyPositions();
                                 return new FilteredAsOfJoinFastRecordCursorFactory(
                                         configuration,
                                         joinMetadata,
@@ -7296,7 +9291,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         slaveTimestampIndex,
                                         toleranceInterval,
                                         projFilteredSymbolKeyIndices != null ? projFilteredSymbolKeyIndices[0] : null,
-                                        projFilteredSymbolKeyIndices != null ? projFilteredSymbolKeyIndices[1] : null
+                                        projFilteredSymbolKeyIndices != null ? projFilteredSymbolKeyIndices[1] : null,
+                                        earliestSharedKeySink,
+                                        laterSharedKeySink
                                 );
                             }
                         }
@@ -7329,7 +9326,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             null
                     );
                 } else {
-                    int[][] lightSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
+                    int[][] lightSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata, false);
                     return new AsOfJoinLightRecordCursorFactory(
                             configuration,
                             joinMetadata,
@@ -7473,7 +9470,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         JoinRecordMetadata joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveAlias, slaveMetadata);
         try {
             if (isKeyedTemporalJoin(masterMetadata, slaveMetadata)) {
-                int[][] ltSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
+                int[][] ltSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata, false);
                 RecordSink masterKeyCopier = createRecordCopierMaster(masterMetadata);
                 RecordSink slaveKeyCopier = createRecordCopierSlave(slaveMetadata);
                 int columnSplit = masterMetadata.getColumnCount();
@@ -7522,16 +9519,81 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    // Gates the table of an INNER join with the conjuncts of its ON clause that read no table and have one value per
+    // execution, such as a bind variable or now(), see SqlOptimiser.processJoinConditions(). The gate tests them once
+    // per execution, so the filter of the table keeps its JIT form, and while they are false the gate returns no
+    // rows without opening the table. The factory holds the places that read a shared primary built from the mark on,
+    // see SharedPlaces.
+    private RecordCursorFactory generateJoinedTableGate(
+            RecordCursorFactory factory,
+            ExpressionNode gateExpr,
+            int sharedPlaceMark,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final Function gate = functionParser.parseFunction(gateExpr, factory.getMetadata(), executionContext);
+        try {
+            if (isUndefined(gate.getType())) {
+                // A bare bind variable whose type the client left to the compiler. In the filter of the table, the
+                // AND with the other conjuncts gave it BOOLEAN.
+                gate.assignType(BOOLEAN, executionContext.getBindVariableService());
+            }
+            if (!isBoolean(gate.getType())) {
+                throw SqlException.$(gateExpr.position, "boolean expression expected");
+            }
+            if (gate.isConstant()) {
+                if (gate.getBool(null)) {
+                    Misc.free(gate);
+                    return factory;
+                }
+            } else if (!gate.isRuntimeConstant()) {
+                // SqlOptimiser gives the gate only constants, bind variables and runtime constant functions. Should
+                // a function of them still vary, the filter tests it on every row.
+                return new FilteredRecordCursorFactory(factory, gate);
+            }
+            return sharedPlaces.addGate(
+                    new RuntimeConstGateRecordCursorFactory(factory, gate, deepClone(expressionNodePool, gateExpr)),
+                    sharedPlaceMark
+            );
+        } catch (Throwable th) {
+            Misc.free(gate, th);
+            throw th;
+        }
+    }
+
     private RecordCursorFactory generateJoins(IQueryModel model, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<IQueryModel> joinModels = model.getJoinModels();
         IntList ordered = model.getOrderedJoinModels();
         JoinRecordMetadata joinMetadata = null;
         RecordCursorFactory master = null;
         CharSequence masterAlias = null;
+        // the last CROSS or nested loop LEFT join built, and the column count of its master, see JoinKeyFilter
+        RecordCursorFactory keylessJoin = null;
+        int keylessJoinColumnSplit = 0;
+        // Correlated implied-key outer joins whose output columns survive unchanged in `master`, plus
+        // their column counts, so a later INNER hash join whose keys all lie within those columns can
+        // attach its JoinKeyFilter to skip per-row opposite-side scans for dropped NULL-extended rows.
+        // Valid only while impliedKeyJoinsMaster == master (fail-closed on any other join or wrapper).
+        ObjList<RecordCursorFactory> impliedKeyJoins = null;
+        IntList impliedKeyJoinColCounts = null;
+        RecordCursorFactory impliedKeyJoinsMaster = null;
+        // the RIGHT and FULL joins with join keys built so far, and their join model indexes, see
+        // OuterJoinNullCheck. Like keylessJoin, they are part of master: a branch that frees master and
+        // goes on joining must reset both. When master is wrapped in MaterializedRecordCursorFactory while
+        // a later movable LEFT join will still query them, they fold into materializedOuterJoins.
+        ObjList<OuterJoinRecordSource> outerJoins = null;
+        IntList outerJoinIndexes = null;
+        MaterializedRecordCursorFactory materializedOuterJoins = null;
+        int materializedOuterJoinMaxIndex = -1;
         ObjList<RecordCursorFactory> pendingHorizonSlaves = null;
         ObjList<IQueryModel> pendingHorizonSlaveModels = null;
         ObjList<RecordMetadata> pendingHorizonSlaveProjectionMetadatas = null;
+        ObjList<RecordMetadata> pendingHorizonSlaveMetadatas = null;
         boolean isHorizonJoinCompleted = false;
+        // the scan of the first model of the level, which takes the UNNEST of the level for its fan-out limit, see
+        // attachUnnestFanOut(); part of master, like keylessJoin
+        RecordCursorFactory levelScan = null;
+        // master holds the places that read a shared primary from this mark on, see SharedPlaces
+        final int levelSharedPlaceMark = sharedPlaces.getPlaceCount();
         // The loop below pushes the timestamp requirement of each join operand. Capture the
         // requirement of the enclosing query first: it applies to the output of the joins.
         final boolean isOutputTimestampRequired = executionContext.isTimestampRequired();
@@ -7545,6 +9607,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final boolean isHorizonJoinLevel = IQueryModel.isHorizonJoin(model);
             final boolean isMasterReadByRowId = isHorizonJoinLevel
                     || joinModels.getQuick(ordered.getQuick(1)).getJoinType() == IQueryModel.JOIN_SPLICE;
+            int lastNonDowngradedNullingExecPos = -1;
             for (int i = 0; i < n; i++) {
                 int index = ordered.getQuick(i);
                 IQueryModel slaveModel = joinModels.getQuick(index);
@@ -7579,6 +9642,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 ObjList<Function> perWorkerWindowHiFuncs = null;
                 ObjList<GroupByFunction> groupByFunctions = null;
                 boolean closeSlaveOnFailure = true;
+                boolean downgradedThisJoin = false;
+                // the INNER hash join of this slave and its slave key columns, see moveSlaveConditionsIntoHashJoin()
+                HashJoinLightRecordCursorFactory innerHashJoin = null;
+                IntList slaveKeyColumns = null;
                 try {
                     // Skip synthetic horizon offset model - it's handled as part of HORIZON JOIN
                     if (isHorizonOffsetModel(slaveModel)) {
@@ -7588,9 +9655,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     // UNNEST join - no slave query to compile
                     if (slaveModel.getJoinType() == JOIN_UNNEST) {
                         assert master != null : "UNNEST requires a master factory";
-                        master = generateUnnest(master, masterAlias, slaveModel, executionContext);
+                        final RecordCursorFactory unnestMaster = master;
+                        final CharSequence unnestMasterAlias = masterAlias;
+                        final UnnestRecordCursorFactory unnest = generateUnnest(master, masterAlias, slaveModel, executionContext);
+                        master = unnest;
                         closeSlaveOnFailure = false;
                         masterAlias = null;
+                        attachUnnestFanOut(levelScan, unnestMaster, unnestMasterAlias, slaveModel, unnest, executionContext);
                         // Apply post-UNNEST filter (e.g., WHERE u.val > 3.0)
                         ExpressionNode unnestFilter = slaveModel.getPostJoinWhereClause();
                         if (unnestFilter != null) {
@@ -7604,7 +9675,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                     // compile
                     RecordMetadata horizonSlaveProjectionMetadata = null;
+                    // the peeled slave's metadata under the names the query reads, set when a peeled
+                    // projection renames a column
+                    RecordMetadata horizonSlaveMetadata = null;
                     final IQueryModel previousHorizonSlaveModel = horizonJoinSlaveModel;
+                    // the slave holds the places that read a shared primary from this mark on, see SharedPlaces
+                    final int slaveSharedPlaceMark = sharedPlaces.getPlaceCount();
                     final IQueryModel previousRowIdOrderByModel = rowIdOrderByModel;
                     final boolean previousRowIdOrderByFrameReaderAbove = isRowIdOrderByFrameReaderAbove;
                     if (slaveModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
@@ -7628,49 +9704,83 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
                         slaveToFree = generateQuery(slaveModel, executionContext, index > 0);
                         if (slaveModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
-                            // A filtered subquery may project away filter-only columns. Keep
-                            // those columns available to the borrowed filter, and resolve the
-                            // join against the expanded metadata before compiling its mappings.
+                            // A filtered subquery may project away filter-only columns, or rename
+                            // columns. Keep those columns available to the borrowed filter, and resolve
+                            // the join against the expanded metadata, under the names the query reads,
+                            // before compiling its mappings.
+                            // The name the query reads each column of slaveToFree by, null for a column
+                            // that no projection above exposes. The list stays null until a peeled
+                            // projection renames a column, and the names are those of slaveToFree.
+                            ObjList<CharSequence> columnNames = null;
                             while (!slaveToFree.supportsTimeFrameCursor() && slaveToFree.isProjection()) {
                                 final RecordCursorFactory base = slaveToFree.getBaseFactory();
                                 final IntList crossIndex = slaveToFree.getColumnCrossIndex();
-                                final int timestampIndex = slaveToFree.getMetadata().getTimestampIndex();
+                                final RecordMetadata projectionMetadata = slaveToFree.getMetadata();
+                                final RecordMetadata baseMetadata = base.getMetadata();
+                                final int timestampIndex = projectionMetadata.getTimestampIndex();
                                 if (crossIndex == null || timestampIndex < 0
-                                        || crossIndex.getQuick(timestampIndex) != base.getMetadata().getTimestampIndex()) {
+                                        || crossIndex.getQuick(timestampIndex) != baseMetadata.getTimestampIndex()) {
                                     break;
                                 }
-                                boolean hasRenamedColumn = false;
+                                // Each base column takes the name of the projected column that exposes it,
+                                // so a projection that changes a column type, or exposes one base column
+                                // under two names, cannot be peeled.
+                                final int baseColumnCount = baseMetadata.getColumnCount();
+                                final ObjList<CharSequence> baseColumnNames = new ObjList<>(baseColumnCount);
+                                baseColumnNames.setPos(baseColumnCount);
+                                boolean isPeelable = true;
+                                boolean isRenamed = columnNames != null;
                                 for (int c = 0, count = crossIndex.size(); c < count; c++) {
-                                    final CharSequence columnName = slaveToFree.getMetadata().getColumnName(c);
-                                    // Projection pruning leaves an unnamed designated timestamp.
-                                    final boolean isHiddenTimestamp = columnName.length() == 0
-                                            && c == slaveToFree.getMetadata().getTimestampIndex()
-                                            && crossIndex.getQuick(c) == base.getMetadata().getTimestampIndex();
-                                    if ((!isHiddenTimestamp && !Chars.equals(columnName,
-                                            base.getMetadata().getColumnName(crossIndex.getQuick(c))))
-                                            || slaveToFree.getMetadata().getColumnType(c)
-                                            != base.getMetadata().getColumnType(crossIndex.getQuick(c))) {
-                                        hasRenamedColumn = true;
+                                    final int baseIndex = crossIndex.getQuick(c);
+                                    if (projectionMetadata.getColumnType(c) != baseMetadata.getColumnType(baseIndex)) {
+                                        isPeelable = false;
                                         break;
                                     }
+                                    final CharSequence columnName = columnNames != null ? columnNames.getQuick(c) : projectionMetadata.getColumnName(c);
+                                    // Projection pruning leaves an unnamed designated timestamp, which no
+                                    // name reads.
+                                    if (columnName == null || (columnName.length() == 0 && c == timestampIndex)) {
+                                        continue;
+                                    }
+                                    if (baseColumnNames.getQuick(baseIndex) != null) {
+                                        isPeelable = false;
+                                        break;
+                                    }
+                                    baseColumnNames.setQuick(baseIndex, columnName);
+                                    isRenamed |= !Chars.equals(columnName, baseMetadata.getColumnName(baseIndex));
                                 }
-                                if (hasRenamedColumn) {
+                                if (!isPeelable) {
                                     break;
                                 }
                                 if (horizonSlaveProjectionMetadata == null) {
-                                    // Peeling preserves names, so the outermost projection
-                                    // names every column the query may reference.
-                                    horizonSlaveProjectionMetadata = slaveToFree.getMetadata();
+                                    // The outermost projection names every column the query may
+                                    // reference.
+                                    horizonSlaveProjectionMetadata = projectionMetadata;
                                 }
+                                columnNames = isRenamed ? baseColumnNames : null;
                                 // Projection cursors have not been opened and own no native
                                 // resources; the base remains the sole rollback owner.
                                 slaveToFree = base;
+                            }
+                            if (columnNames != null) {
+                                horizonSlaveMetadata = renameHorizonSlaveColumns(slaveToFree.getMetadata(), columnNames);
                             }
                         }
                     } finally {
                         horizonJoinSlaveModel = previousHorizonSlaveModel;
                         rowIdOrderByModel = previousRowIdOrderByModel;
                         isRowIdOrderByFrameReaderAbove = previousRowIdOrderByFrameReaderAbove;
+                    }
+
+                    // The const where clause of the first model filters the whole level, see below. That of a later
+                    // model gates the model, see SqlOptimiser.processJoinConditions().
+                    if (index > 0 && slaveModel.getConstWhereClause() != null) {
+                        slaveToFree = generateJoinedTableGate(
+                                slaveToFree,
+                                slaveModel.getConstWhereClause(),
+                                slaveSharedPlaceMark,
+                                executionContext
+                        );
                     }
 
                     // check if this is the root of joins
@@ -7683,13 +9793,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         master = slaveToFree;
                         closeSlaveOnFailure = false;
                         masterAlias = slaveModel.getName();
+                        levelScan = master;
                     } else {
                         // not the root, join to "master"
                         final int joinType = slaveModel.getJoinType();
                         if (isLatestByInput && isRandomAccessLostToStream(master)) {
                             final RecordCursorFactory masterToMaterialize = master;
                             master = null;
-                            master = materialize(masterToMaterialize, true);
+                            final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                            final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                    masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                            );
+                            master = materialized;
+                            if (materialized.hasCapturedOuterJoinCheck()) {
+                                materializedOuterJoins = materialized;
+                                materializedOuterJoinMaxIndex = maxOuterIdx;
+                            }
                         }
                         final RecordMetadata masterMetadata = master.getMetadata();
                         final RecordMetadata slaveMetadata = slaveToFree.getMetadata();
@@ -7699,6 +9818,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             case IQueryModel.JOIN_CROSS_RIGHT:
                             case IQueryModel.JOIN_CROSS_FULL:
                                 assert slaveModel.getOuterJoinExpressionClause() != null;
+                                final int physicalCrossJoinType = joinType == IQueryModel.JOIN_CROSS_FULL && slaveModel.isMasterNullRejected()
+                                        ? IQueryModel.JOIN_CROSS_LEFT
+                                        : joinType;
+                                downgradedThisJoin = physicalCrossJoinType != joinType;
                                 joinMetadata = createJoinMetadata(
                                         masterAlias,
                                         masterMetadata,
@@ -7708,27 +9831,42 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 );
                                 joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);
                                 // The nested loop rewinds its inner side, the master of a right join, per outer row.
-                                if (joinType == IQueryModel.JOIN_CROSS_RIGHT) {
+                                if (physicalCrossJoinType == IQueryModel.JOIN_CROSS_RIGHT) {
                                     if (master.isRewindRecomputing()) {
                                         final RecordCursorFactory masterToMaterialize = master;
                                         master = null;
-                                        master = materialize(masterToMaterialize, true);
+                                        final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                        final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                                masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                        );
+                                        master = materialized;
+                                        if (materialized.hasCapturedOuterJoinCheck()) {
+                                            materializedOuterJoins = materialized;
+                                            materializedOuterJoinMaxIndex = maxOuterIdx;
+                                        }
                                     }
-                                } else if (joinType == IQueryModel.JOIN_CROSS_FULL
+                                } else if (physicalCrossJoinType == IQueryModel.JOIN_CROSS_FULL
                                         ? !slaveToFree.recordCursorSupportsRandomAccess()
                                         : slaveToFree.isRewindRecomputing()) {
                                     final RecordCursorFactory slaveToMaterialize = slaveToFree;
                                     slaveToFree = null;
                                     slaveToFree = materialize(slaveToMaterialize, true);
                                 }
-                                master = switch (joinType) {
+                                final boolean advanceImpliedKeyJoinsOnCrossLeft = joinType == IQueryModel.JOIN_CROSS_LEFT
+                                        && impliedKeyJoins != null
+                                        && impliedKeyJoinsMaster == master
+                                        && !joinFilter.isRandom()
+                                        && !joinFilter.isNonDeterministic()
+                                        && joinFilter.isStableWithinExecution();
+                                master = switch (physicalCrossJoinType) {
                                     case IQueryModel.JOIN_CROSS_LEFT -> new NestedLoopLeftJoinRecordCursorFactory(
                                             joinMetadata,
                                             master,
                                             slaveToFree,
                                             masterMetadata.getColumnCount(),
                                             joinFilter,
-                                            NullRecordFactory.getInstance(slaveMetadata)
+                                            NullRecordFactory.getInstance(slaveMetadata),
+                                            !downgradedThisJoin
                                     );
                                     case IQueryModel.JOIN_CROSS_RIGHT -> new NestedLoopRightJoinRecordCursorFactory(
                                             joinMetadata,
@@ -7750,6 +9888,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     );
                                     default -> throw new AssertionError("unreachable");
                                 };
+                                if (joinType == IQueryModel.JOIN_CROSS_LEFT) {
+                                    keylessJoin = master;
+                                    keylessJoinColumnSplit = masterMetadata.getColumnCount();
+                                    if (advanceImpliedKeyJoinsOnCrossLeft) {
+                                        impliedKeyJoinsMaster = master;
+                                    }
+                                    if (slaveModel.isMovableAfterOuterJoins() && (outerJoins != null || materializedOuterJoins != null)) {
+                                        setOuterJoinCheck(
+                                                (NestedLoopLeftJoinRecordCursorFactory) master,
+                                                index,
+                                                outerJoins,
+                                                outerJoinIndexes,
+                                                materializedOuterJoins,
+                                                materializedOuterJoinMaxIndex
+                                        );
+                                    }
+                                }
                                 masterAlias = null;
                                 break;
                             case IQueryModel.JOIN_CROSS:
@@ -7770,7 +9925,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     if (!master.recordCursorSupportsRandomAccess()) {
                                         final RecordCursorFactory masterToMaterialize = master;
                                         master = null;
-                                        master = materialize(masterToMaterialize, true);
+                                        final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                        final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                                masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                        );
+                                        master = materialized;
+                                        if (materialized.hasCapturedOuterJoinCheck()) {
+                                            materializedOuterJoins = materialized;
+                                            materializedOuterJoinMaxIndex = maxOuterIdx;
+                                        }
                                     }
                                     // Create RecordSink for materializing slave records
                                     entityColumnFilter.of(slaveMetadata.getColumnCount());
@@ -7799,14 +9962,29 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     if (!isCopySupported(slaveMetadata) && isRandomAccessLostToStream(master)) {
                                         final RecordCursorFactory masterToMaterialize = master;
                                         master = null;
-                                        master = materialize(masterToMaterialize, true);
+                                        final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                        final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                                masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                        );
+                                        master = materialized;
+                                        if (materialized.hasCapturedOuterJoinCheck()) {
+                                            materializedOuterJoins = materialized;
+                                            materializedOuterJoinMaxIndex = maxOuterIdx;
+                                        }
                                     }
+                                    final boolean advanceImpliedKeyJoinsOnCross = impliedKeyJoins != null
+                                            && impliedKeyJoinsMaster == master;
                                     master = new CrossJoinRecordCursorFactory(
                                             createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata),
                                             master,
                                             slaveToFree,
                                             masterMetadata.getColumnCount()
                                     );
+                                    keylessJoin = master;
+                                    keylessJoinColumnSplit = masterMetadata.getColumnCount();
+                                    if (advanceImpliedKeyJoinsOnCross) {
+                                        impliedKeyJoinsMaster = master;
+                                    }
                                 }
                                 masterAlias = null;
                                 break;
@@ -7819,7 +9997,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 //  - if `true`, the join is a self-join for sure
                                 //  - if `false`, the join may or may not be self-join
                                 boolean isSelfJoin = isSameTable(master, slaveToFree);
-                                processJoinContext(index == 1, isSelfJoin, slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
+                                processJoinContext(masterAlias != null, isSelfJoin, slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
                                 validateTimestampNotInJoinKeys(slaveModel, masterMetadata, slaveMetadata);
                                 final boolean isFullFatUnsupported = !fullFatJoins
                                         && !slaveToFree.recordCursorSupportsRandomAccess()
@@ -7845,11 +10023,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 validateBothTimestamps(slaveModel, masterMetadata, slaveMetadata);
                                 validateBothTimestampOrders(master, slaveToFree, slaveModel.getJoinKeywordPosition());
                                 validateOuterJoinExpressions(slaveModel, "SPLICE");
-                                processJoinContext(index == 1, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
+                                processJoinContext(masterAlias != null, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
                                 if (isRandomAccessLostToStream(master)) {
                                     final RecordCursorFactory masterToMaterialize = master;
                                     master = null;
-                                    master = materialize(masterToMaterialize, true);
+                                    final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                    final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                            masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                    );
+                                    master = materialized;
+                                    if (materialized.hasCapturedOuterJoinCheck()) {
+                                        materializedOuterJoins = materialized;
+                                        materializedOuterJoinMaxIndex = maxOuterIdx;
+                                    }
                                 }
                                 if (isRandomAccessLostToStream(slaveToFree)) {
                                     final RecordCursorFactory slaveToMaterialize = slaveToFree;
@@ -7928,7 +10114,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 // - Intermediate window joins return metadata combining master metadata + aggregated columns from current slave model
                                 // - The last window join returns metadata mapped according to the final projection
                                 final boolean isLastWindowJoin = i + 1 == n;
-                                processJoinContext(index == 1, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
+                                processJoinContext(masterAlias != null, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
                                 joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata, masterMetadata.getTimestampIndex());
                                 masterAlias = null;
                                 ObjList<QueryColumn> aggregateCols = new ObjList<>();
@@ -8572,15 +10758,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     validateHorizonJoinFilter(sqlNodeStack, model, index, slaveModel);
                                     validateBothTimestamps(slaveModel, masterMetadata, slaveMetadata);
                                     validateBothTimestampOrders(master, slaveToFree, slaveModel.getJoinKeywordPosition());
-                                    processJoinContext(index == 1, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
                                     if (pendingHorizonSlaves == null) {
                                         pendingHorizonSlaves = new ObjList<>();
                                         pendingHorizonSlaveModels = new ObjList<>();
                                         pendingHorizonSlaveProjectionMetadatas = new ObjList<>();
+                                        pendingHorizonSlaveMetadatas = new ObjList<>();
                                     }
                                     pendingHorizonSlaves.add(slaveToFree);
                                     pendingHorizonSlaveModels.add(slaveModel);
                                     pendingHorizonSlaveProjectionMetadatas.add(horizonSlaveProjectionMetadata);
+                                    pendingHorizonSlaveMetadatas.add(horizonSlaveMetadata);
                                     closeSlaveOnFailure = false;
                                     break;
                                 }
@@ -8604,15 +10791,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 validateBothTimestamps(slaveModel, masterMetadata, slaveMetadata);
                                 validateBothTimestampOrders(master, slaveToFree, slaveModel.getJoinKeywordPosition());
 
-                                // Process join context for key-based matching (similar to ASOF JOIN)
-                                processJoinContext(index == 1, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
-
                                 if (horizonContext.isProjection() || pendingHorizonSlaves != null && pendingHorizonSlaves.size() > 0) {
                                     // The streaming projection uses the same cursor for one or many slaves.
                                     if (pendingHorizonSlaves == null) {
                                         pendingHorizonSlaves = new ObjList<>();
                                         pendingHorizonSlaveModels = new ObjList<>();
                                         pendingHorizonSlaveProjectionMetadatas = new ObjList<>();
+                                        pendingHorizonSlaveMetadatas = new ObjList<>();
                                     }
                                     // Multi-slave HORIZON JOIN: collect all slaves.
                                     // Ownership of all slave factories transfers to generateMultiHorizonJoinFactory,
@@ -8621,13 +10806,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     pendingHorizonSlaves.add(slaveToFree);
                                     pendingHorizonSlaveModels.add(slaveModel);
                                     pendingHorizonSlaveProjectionMetadatas.add(horizonSlaveProjectionMetadata);
+                                    pendingHorizonSlaveMetadatas.add(horizonSlaveMetadata);
                                     closeSlaveOnFailure = false;
                                     ObjList<RecordCursorFactory> slaves = pendingHorizonSlaves;
                                     ObjList<IQueryModel> slaveModels = pendingHorizonSlaveModels;
                                     ObjList<RecordMetadata> slaveProjectionMetadatas = pendingHorizonSlaveProjectionMetadatas;
+                                    ObjList<RecordMetadata> renamedSlaveMetadatas = pendingHorizonSlaveMetadatas;
                                     pendingHorizonSlaves = null;
                                     pendingHorizonSlaveModels = null;
                                     pendingHorizonSlaveProjectionMetadatas = null;
+                                    pendingHorizonSlaveMetadatas = null;
                                     final RecordCursorFactory masterToTransfer = master;
                                     master = null;
                                     slaveToFree = null;
@@ -8640,6 +10828,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             slaves,
                                             slaveModels,
                                             slaveProjectionMetadatas,
+                                            renamedSlaveMetadatas,
                                             executionContext,
                                             isOutputTimestampRequired
                                     );
@@ -8658,7 +10847,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             masterMetadata,
                                             slaveToTransfer,
                                             slaveModel,
-                                            slaveMetadata,
+                                            horizonSlaveMetadata != null ? horizonSlaveMetadata : slaveMetadata,
                                             horizonSlaveProjectionMetadata,
                                             executionContext
                                     );
@@ -8668,24 +10857,81 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 isHorizonJoinCompleted = true;
                                 break;
                             default:
-                                processJoinContext(index == 1, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
+                                processJoinContext(masterAlias != null, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
                                 joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata, joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER ? -1 : masterMetadata.getTimestampIndex());
+                                final boolean isImpliedKeyOuterJoin = slaveModel.isImpliedKeyOuterJoin();
+                                final boolean isMasterNullRejected = slaveModel.isMasterNullRejected();
+                                final int physicalJoinType = joinType == IQueryModel.JOIN_RIGHT_OUTER && isMasterNullRejected
+                                        ? IQueryModel.JOIN_INNER
+                                        : joinType == IQueryModel.JOIN_FULL_OUTER && isMasterNullRejected
+                                          ? IQueryModel.JOIN_LEFT_OUTER
+                                          : joinType;
+                                downgradedThisJoin = physicalJoinType != joinType;
+                                final boolean physicalImpliedKey = physicalJoinType != IQueryModel.JOIN_INNER && isImpliedKeyOuterJoin;
+                                boolean isMasterOnlyJoinFilter = false;
+                                boolean isSlaveOnlyJoinFilter = false;
                                 if (slaveModel.getOuterJoinExpressionClause() != null) {
+                                    // A LEFT JOIN filter (or implied-key outer join filter) that reads no slave column
+                                    // has one value per master row, so the cursor evaluates it once per master row
+                                    // instead of once per entry of the row's hash chain. Likewise, a slave-only filter
+                                    // on an implied-key outer join lets the cursor check slave existence once during
+                                    // build. A random or non-deterministic filter must run per entry.
+                                    isMasterOnlyJoinFilter = (physicalJoinType == IQueryModel.JOIN_LEFT_OUTER || physicalImpliedKey)
+                                            && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), true);
+                                    isSlaveOnlyJoinFilter = physicalImpliedKey
+                                            && !isMasterOnlyJoinFilter
+                                            && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), false);
                                     joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);
+                                    final boolean isDeterministic = !joinFilter.isRandom()
+                                            && !joinFilter.isNonDeterministic()
+                                            && joinFilter.isStableWithinExecution();
+                                    isMasterOnlyJoinFilter &= isDeterministic;
+                                    isSlaveOnlyJoinFilter &= isDeterministic;
                                 }
 
                                 if (joinFilter != null && joinFilter.isConstant() && !joinFilter.getBool(null)) {
-                                    if (joinType == IQueryModel.JOIN_LEFT_OUTER) {
+                                    if (physicalJoinType == IQueryModel.JOIN_LEFT_OUTER) {
                                         Misc.free(slaveToFree);
                                         slaveToFree = new EmptyTableRecordCursorFactory(slaveMetadata);
                                     } else if (joinType == IQueryModel.JOIN_INNER) {
+                                        Misc.free(joinFilter);
+                                        joinFilter = null;
                                         Misc.free(master);
                                         Misc.free(slaveToFree);
                                         return new EmptyTableRecordCursorFactory(joinMetadata);
                                     } else if (joinType == IQueryModel.JOIN_RIGHT_OUTER) {
+                                        if (downgradedThisJoin) {
+                                            Misc.free(joinFilter);
+                                            joinFilter = null;
+                                        }
                                         Misc.free(master);
                                         master = new EmptyTableRecordCursorFactory(masterMetadata);
+                                        // master took the joins built so far with it, so drop what points into it:
+                                        // a freed outer join never opens a cursor, see OuterJoinNullCheck. This
+                                        // join NULL-extends every table they joined, so a LEFT join written before
+                                        // it needs no check of them.
+                                        keylessJoin = null;
+                                        keylessJoinColumnSplit = 0;
+                                        impliedKeyJoinsMaster = null;
+                                        if (impliedKeyJoins != null) {
+                                            impliedKeyJoins.clear();
+                                            impliedKeyJoinColCounts.clear();
+                                        }
+                                        levelScan = null;
+                                        if (outerJoins != null) {
+                                            outerJoins.clear();
+                                            outerJoinIndexes.clear();
+                                        }
+                                        materializedOuterJoins = null;
+                                        materializedOuterJoinMaxIndex = -1;
                                     }
+                                } else if (downgradedThisJoin
+                                        && physicalJoinType == IQueryModel.JOIN_INNER
+                                        && joinFilter != null
+                                        && joinFilter.isConstant()) {
+                                    // Constant-true ON filter on a RIGHT JOIN downgraded to INNER needs no wrapper.
+                                    Misc.free(joinFilter);
+                                    joinFilter = null;
                                 }
 
                                 if (joinType == IQueryModel.JOIN_INNER) {
@@ -8698,14 +10944,136 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     slaveToFree = materialize(slaveToMaterialize, true, true);
                                 }
 
+                                // A correlated ON clause on an implied-key RIGHT/FULL join may rewind master
+                                // during Phase 3 if the NULL-key slave bucket has an unmatched row.
+                                if (physicalImpliedKey
+                                        && !isMasterOnlyJoinFilter
+                                        && !isSlaveOnlyJoinFilter
+                                        && (physicalJoinType == IQueryModel.JOIN_RIGHT_OUTER || physicalJoinType == IQueryModel.JOIN_FULL_OUTER)
+                                        && master.isRewindRecomputing()) {
+                                    final RecordCursorFactory masterToMaterialize = master;
+                                    master = null;
+                                    final int maxOuterIdx = maxOuterJoinIndex(outerJoinIndexes, materializedOuterJoinMaxIndex);
+                                    final MaterializedRecordCursorFactory materialized = materializeJoinMaster(
+                                            masterToMaterialize, joinModels, ordered, i, outerJoins, outerJoinIndexes, materializedOuterJoins, maxOuterIdx
+                                    );
+                                    master = materialized;
+                                    if (materialized.hasCapturedOuterJoinCheck()) {
+                                        materializedOuterJoins = materialized;
+                                        materializedOuterJoinMaxIndex = maxOuterIdx;
+                                    }
+                                }
+
+                                // An INNER join right after a CROSS or nested loop LEFT join, whose keys all read
+                                // that join's master side, drops every row of a master row whose key it cannot
+                                // match. The CROSS or LEFT join then skips such a master row instead of joining it
+                                // with every row of its own slave. Likewise, an INNER join after a correlated
+                                // implied-key outer join whose keys all lie within that outer join's output columns
+                                // lets it skip per-row opposite-side scans for dropped NULL-extended rows. Read the
+                                // keys now: the full-fat hash join reuses listColumnFilterB.
+                                final RecordCursorFactory keyFilteredJoin = joinType == IQueryModel.JOIN_INNER
+                                        && master == keylessJoin
+                                        && areMasterKeysBelow(keylessJoinColumnSplit) ? keylessJoin : null;
+                                final boolean keepImpliedKeyJoins = impliedKeyJoins != null && impliedKeyJoinsMaster == master;
+                                ObjList<RecordCursorFactory> matchedImpliedKeyJoins = null;
+                                IntList matchedImpliedKeyMasterOnly = null;
+                                if (joinType == IQueryModel.JOIN_INNER && keepImpliedKeyJoins) {
+                                    for (int k = 0, kn = impliedKeyJoins.size(); k < kn; k++) {
+                                        if (areMasterKeysBelow(impliedKeyJoinColCounts.getQuick(k))) {
+                                            if (matchedImpliedKeyJoins == null) {
+                                                matchedImpliedKeyJoins = new ObjList<>();
+                                                matchedImpliedKeyMasterOnly = new IntList();
+                                            }
+                                            final RecordCursorFactory outerJoin = impliedKeyJoins.getQuick(k);
+                                            matchedImpliedKeyJoins.add(outerJoin);
+                                            matchedImpliedKeyMasterOnly.add(areMasterKeysBelow(getImpliedKeyOuterJoinColumnSplit(outerJoin)) ? 1 : 0);
+                                        }
+                                    }
+                                }
+                                final int joinColumnCount = joinMetadata.getColumnCount();
+                                final Function hashJoinFilter = physicalJoinType == IQueryModel.JOIN_INNER ? null : joinFilter;
                                 master = createHashJoin(
                                         joinMetadata,
                                         master,
                                         slaveToFree,
-                                        joinType,
-                                        joinFilter,
-                                        slaveModel.getJoinContext()
+                                        physicalJoinType,
+                                        hashJoinFilter,
+                                        isMasterOnlyJoinFilter,
+                                        isSlaveOnlyJoinFilter,
+                                        physicalImpliedKey,
+                                        slaveModel.getJoinContext(),
+                                        !downgradedThisJoin
                                 );
+                                closeSlaveOnFailure = false;
+                                joinMetadata = null;
+                                if (hashJoinFilter != null) {
+                                    joinFilter = null;
+                                } else if (joinFilter != null) {
+                                    // Non-equi ON predicate of a RIGHT JOIN downgraded to INNER runs after the hash join.
+                                    if (joinFilter.isRuntimeConstant()) {
+                                        master = sharedPlaces.addGate(
+                                                new RuntimeConstGateRecordCursorFactory(
+                                                        master,
+                                                        joinFilter,
+                                                        deepClone(expressionNodePool, slaveModel.getOuterJoinExpressionClause())
+                                                ),
+                                                levelSharedPlaceMark
+                                        );
+                                    } else {
+                                        master = new FilteredRecordCursorFactory(master, joinFilter);
+                                    }
+                                    joinFilter = null;
+                                }
+                                if (keyFilteredJoin != null) {
+                                    setJoinKeyFilter(keyFilteredJoin, master);
+                                }
+                                if (matchedImpliedKeyJoins != null) {
+                                    for (int k = 0, kn = matchedImpliedKeyJoins.size(); k < kn; k++) {
+                                        setJoinKeyFilter(matchedImpliedKeyJoins.getQuick(k), master, matchedImpliedKeyMasterOnly.getQuick(k) != 0);
+                                    }
+                                }
+                                if (physicalImpliedKey
+                                        && (master instanceof HashOuterJoinFilteredLightRecordCursorFactory
+                                        || master instanceof HashOuterJoinFilteredRecordCursorFactory)) {
+                                    if (physicalJoinType != IQueryModel.JOIN_LEFT_OUTER || !keepImpliedKeyJoins) {
+                                        if (impliedKeyJoins != null) {
+                                            impliedKeyJoins.clear();
+                                            impliedKeyJoinColCounts.clear();
+                                        }
+                                    }
+                                    if (impliedKeyJoins == null) {
+                                        impliedKeyJoins = new ObjList<>();
+                                        impliedKeyJoinColCounts = new IntList();
+                                    }
+                                    impliedKeyJoins.add(master);
+                                    impliedKeyJoinColCounts.add(joinColumnCount);
+                                    impliedKeyJoinsMaster = master;
+                                } else if (keepImpliedKeyJoins
+                                        && !downgradedThisJoin
+                                        && (physicalJoinType == IQueryModel.JOIN_INNER || physicalJoinType == IQueryModel.JOIN_LEFT_OUTER)
+                                        && (hashJoinFilter == null || (!hashJoinFilter.isRandom() && !hashJoinFilter.isNonDeterministic() && hashJoinFilter.isStableWithinExecution()))) {
+                                    impliedKeyJoinsMaster = master;
+                                }
+                                if (joinType == IQueryModel.JOIN_INNER
+                                        && slaveModel.getPostJoinWhereClause() != null
+                                        && master instanceof HashJoinLightRecordCursorFactory hashJoin) {
+                                    // read the key columns now: the filter after the join can hold a sub-query,
+                                    // whose compilation reuses listColumnFilterA and listColumnFilterB
+                                    innerHashJoin = hashJoin;
+                                    slaveKeyColumns = collectSlaveKeyColumns(masterMetadata, slaveMetadata);
+                                }
+                                if (physicalJoinType == IQueryModel.JOIN_RIGHT_OUTER || physicalJoinType == IQueryModel.JOIN_FULL_OUTER) {
+                                    // a LEFT join written before this join may run after it, see OuterJoinNullCheck
+                                    if (!(master instanceof OuterJoinRecordSource outerJoin)) {
+                                        throw new AssertionError("RIGHT or FULL join factory does not expose its record");
+                                    }
+                                    if (outerJoins == null) {
+                                        outerJoins = new ObjList<>();
+                                        outerJoinIndexes = new IntList();
+                                    }
+                                    outerJoins.add(outerJoin);
+                                    outerJoinIndexes.add(index);
+                                }
                                 masterAlias = null;
                                 break;
                         }
@@ -8730,72 +11098,118 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     executionContext.popTimestampRequiredFlag();
                 }
 
+                if (i > 0
+                        && (isRightOrFullJoin(slaveModel.getJoinType()) || slaveModel.getJoinType() == IQueryModel.JOIN_SPLICE)
+                        && !downgradedThisJoin) {
+                    lastNonDowngradedNullingExecPos = i;
+                }
+
                 // check if there are post-filters
                 ExpressionNode filterExpr = slaveModel.getPostJoinWhereClause();
+                if (innerHashJoin != null) {
+                    assert filterExpr != null && master == innerHashJoin;
+                    filterExpr = moveSlaveConditionsIntoHashJoin(innerHashJoin, filterExpr, slaveKeyColumns, executionContext);
+                }
+                if (filterExpr != null && i > 0) {
+                    filterExpr = elideEnforcedPostJoinFilters(filterExpr, downgradedThisJoin, lastNonDowngradedNullingExecPos);
+                }
                 if (filterExpr != null) {
                     final RecordMetadata postJoinFilterMetadata = master.getMetadata();
                     // Compile the post-join filter ONCE, then branch on its runtime-constant-ness.
+                    // A LATEST ON table's scan-filter copy lands here carrying a non-zero scanFilterCopyKind
+                    // (real post-join filters carry SCAN_FILTER_COPY_NONE), so prune expensive/rescanned copies.
                     // From here on `filter` must be freed on every path that does not hand it to a
                     // retained factory. The enclosing join-loop catch frees `joinFilter`/`master`,
                     // not this filter, so a throw from any pre-adoption step below (argument
                     // evaluation or a factory constructor) would otherwise leak it. Adoption is the
                     // terminal statement of each branch, so on success the catch is never reached
                     // and cannot double-free an already-owned filter.
-                    final Function filter = compileJoinFilter(filterExpr, postJoinFilterMetadata, executionContext);
-                    // deepClone() runs after compileWorkerFiltersConditionally() (which restores the
-                    // filter models) and can throw a node-pool OOM before the constructor adopts the
-                    // filter and per-worker filters. Keep the list catch-visible until construction
-                    // succeeds; constructor cleanup nulls every released slot, so the catch safely
-                    // closes only the remaining entries on failure.
-                    ObjList<Function> postFilterPerWorkerFilters = null;
-                    try {
-                        if (filter.isRuntimeConstant()) {
-                            // The whole post-join filter is a runtime constant (e.g. a scalar
-                            // boolean sub-query used directly, now(), or a bind variable). Gate the
-                            // join output behind a single per-execution evaluation instead of an
-                            // async/serial per-row filter: false returns an empty cursor without
-                            // scanning the join output, true delegates straight to it with the
-                            // join's page-frame capability preserved. The gate retains `master` as
-                            // its base and frees it once on close, so - unlike the const-false
-                            // branch that builds EmptyTableRecordCursorFactory over the freed
-                            // master's JoinRecordMetadata - no incrementRefCount is needed here.
-                            master = new RuntimeConstGateRecordCursorFactory(master, filter, deepClone(expressionNodePool, filterExpr));
-                        } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor()) {
-                            IntHashSet filterUsedColumnIndexes = new IntHashSet();
-                            collectColumnIndexes(sqlNodeStack, postJoinFilterMetadata, filterExpr, filterUsedColumnIndexes);
+                    final Function filter;
+                    if (hasScanFilterCopy(filterExpr)) {
+                        filter = compilePrunedScanFilter(filterExpr, postJoinFilterMetadata, executionContext);
+                        filterExpr = lastPrunedFilterExpr;
+                    } else {
+                        filter = compileJoinFilter(filterExpr, postJoinFilterMetadata, executionContext);
+                    }
+                    if (filter != null) {
+                        // deepClone() runs after compileWorkerFiltersConditionally() (which restores the
+                        // filter models) and can throw a node-pool OOM before the constructor adopts the
+                        // filter and per-worker filters. Keep the list catch-visible until construction
+                        // succeeds; constructor cleanup nulls every released slot, so the catch safely
+                        // closes only the remaining entries on failure.
+                        ObjList<Function> postFilterPerWorkerFilters = null;
+                        try {
+                            final boolean advanceImpliedKeyJoinsOnPostFilter = impliedKeyJoins != null
+                                    && impliedKeyJoinsMaster == master;
+                            if (filter.isRuntimeConstant()) {
+                                // The whole post-join filter is a runtime constant (e.g. a scalar
+                                // boolean sub-query used directly, now(), or a bind variable). Gate the
+                                // join output behind a single per-execution evaluation instead of an
+                                // async/serial per-row filter: false returns an empty cursor without
+                                // scanning the join output, true delegates straight to it with the
+                                // join's page-frame capability preserved. The gate retains `master` as
+                                // its base and frees it once on close, so - unlike the const-false
+                                // branch that builds EmptyTableRecordCursorFactory over the freed
+                                // master's JoinRecordMetadata - no incrementRefCount is needed here.
+                                master = sharedPlaces.addGate(
+                                        new RuntimeConstGateRecordCursorFactory(master, filter, deepClone(expressionNodePool, filterExpr)),
+                                        levelSharedPlaceMark
+                                );
+                                if (advanceImpliedKeyJoinsOnPostFilter) {
+                                    impliedKeyJoinsMaster = master;
+                                }
+                            } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor()) {
+                                IntHashSet filterUsedColumnIndexes = new IntHashSet();
+                                collectColumnIndexes(sqlNodeStack, postJoinFilterMetadata, filterExpr, filterUsedColumnIndexes);
 
-                            postFilterPerWorkerFilters = compileWorkerFiltersConditionally(
-                                    executionContext,
-                                    filter,
-                                    executionContext.getSharedQueryWorkerCount(),
-                                    filterExpr,
-                                    postJoinFilterMetadata
-                            );
-                            final ExpressionNode postFilterClone = deepClone(expressionNodePool, filterExpr);
-                            final ObjList<Function> postFilterPerWorkerFilters0 = postFilterPerWorkerFilters;
-                            master = new AsyncFilteredRecordCursorFactory(
-                                    executionContext.getCairoEngine(),
-                                    configuration,
-                                    executionContext.getMessageBus(),
-                                    master,
-                                    filter,
-                                    filterUsedColumnIndexes,
-                                    reduceTaskFactory,
-                                    postFilterPerWorkerFilters0,
-                                    postFilterClone,
-                                    null,
-                                    0,
-                                    executionContext.getSharedQueryWorkerCount(),
-                                    SqlHints.hasEnablePreTouchHint(model, masterAlias)
-                            );
-                            postFilterPerWorkerFilters = null;
-                        } else {
-                            master = new FilteredRecordCursorFactory(master, filter);
+                                postFilterPerWorkerFilters = compileWorkerFiltersConditionally(
+                                        executionContext,
+                                        filter,
+                                        executionContext.getSharedQueryWorkerCount(),
+                                        filterExpr,
+                                        postJoinFilterMetadata
+                                );
+                                final ExpressionNode postFilterClone = deepClone(expressionNodePool, filterExpr);
+                                final ObjList<Function> postFilterPerWorkerFilters0 = postFilterPerWorkerFilters;
+                                master = new AsyncFilteredRecordCursorFactory(
+                                        executionContext.getCairoEngine(),
+                                        configuration,
+                                        executionContext.getMessageBus(),
+                                        master,
+                                        filter,
+                                        filterUsedColumnIndexes,
+                                        reduceTaskFactory,
+                                        postFilterPerWorkerFilters0,
+                                        postFilterClone,
+                                        null,
+                                        0,
+                                        executionContext.getSharedQueryWorkerCount(),
+                                        SqlHints.hasEnablePreTouchHint(model, masterAlias)
+                                );
+                                postFilterPerWorkerFilters = null;
+                            } else {
+                                master = new FilteredRecordCursorFactory(master, filter);
+                                if (advanceImpliedKeyJoinsOnPostFilter
+                                        && !filter.isRandom()
+                                        && !filter.isNonDeterministic()) {
+                                    impliedKeyJoinsMaster = master;
+                                }
+                            }
+                        } catch (Throwable th) {
+                            Misc.freeObjList(postFilterPerWorkerFilters, th);
+                            Misc.free(filter, th);
+                            throw th;
                         }
-                    } catch (Throwable th) {
-                        Misc.freeObjList(postFilterPerWorkerFilters, th);
-                        Misc.free(filter, th);
-                        throw th;
+                    }
+                }
+
+                final ExpressionNode condPostJoinExpr = slaveModel.getConditionalPostJoinFilter();
+                if (condPostJoinExpr != null) {
+                    slaveModel.setConditionalPostJoinFilter(null);
+                    if (!executionContext.isLiveViewCompile() && !model.isUpdate()) {
+                        final RecordCursorFactory masterBase = master;
+                        master = null;
+                        master = generateConditionalFilterOverFactory(masterBase, condPostJoinExpr, null, executionContext);
                     }
                 }
             }
@@ -8896,6 +11310,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     throw th;
                 }
             }
+            validateRightAndFullJoinPrefixOrder(model);
             return master;
         } catch (Throwable e) {
             Misc.free(master, e);
@@ -9386,19 +11801,28 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         try {
             loFunc = getLoFunction(model, executionContext);
             hiFunc = getHiFunction(model, executionContext);
+            final boolean mayBeNegativeLo = mayBeNegativeLimit(loFunc, executionContext);
             // A negative bound makes the limit count the base rows and then rewind the base, which reruns
             // a stream GROUP BY.
             if (factory.isRewindRecomputing() && !isOverLaxCopy(factory)
-                    && (mayBeNegativeLimit(loFunc, executionContext) || (hiFunc != null && mayBeNegativeLimit(hiFunc, executionContext)))) {
+                    && (mayBeNegativeLo || (hiFunc != null && mayBeNegativeLimit(hiFunc, executionContext)))) {
                 final RecordCursorFactory base = factory;
                 factory = null;
                 factory = materialize(base, false);
             }
+            final TailWindowSource tailWindowSource = mayBeNegativeLo ? findTailWindowSource(factory) : null;
             final Function adoptedLoFunc = loFunc;
             final Function adoptedHiFunc = hiFunc;
             loFunc = null;
             hiFunc = null;
-            return new LimitRecordCursorFactory(factory, adoptedLoFunc, adoptedHiFunc, getLimitPosition(model));
+            return new LimitRecordCursorFactory(
+                    factory,
+                    adoptedLoFunc,
+                    adoptedHiFunc,
+                    getLimitPosition(model),
+                    tailWindowSource,
+                    configuration.getSqlMaxNegativeLimit()
+            );
         } catch (Throwable e) {
             Misc.free(loFunc, e);
             Misc.free(hiFunc, e);
@@ -9453,6 +11877,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             ObjList<RecordCursorFactory> slaveFactories,
             ObjList<IQueryModel> slaveModels,
             ObjList<RecordMetadata> slaveProjectionMetadatas,
+            ObjList<RecordMetadata> renamedSlaveMetadatas,
             SqlExecutionContext executionContext,
             boolean isOutputTimestampRequired
     ) throws SqlException {
@@ -9560,7 +11985,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             for (int s = 0; s < slaveCount; s++) {
                 IQueryModel sm = slaveModels.getQuick(s);
                 slaveAliases[s] = sm.getAlias() != null ? sm.getAlias().token : sm.getName();
-                slaveMetadatas[s] = slaveFactories.getQuick(s).getMetadata();
+                final RecordMetadata renamedSlaveMetadata = renamedSlaveMetadatas.getQuick(s);
+                slaveMetadatas[s] = renamedSlaveMetadata != null ? renamedSlaveMetadata : slaveFactories.getQuick(s).getMetadata();
             }
 
             int totalSlaveColumns = 0;
@@ -9709,6 +12135,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 ArrayColumnTypes asOfJoinKeyTypes = null;
                 RecordSinkTemplate masterAsOfJoinMapSinkTemplate = null;
                 RecordSinkTemplate slaveAsOfJoinMapSinkTemplate = null;
+                HorizonJoinSharedKeyCheckTemplate sharedKeyCheckTemplate = null;
                 int[] masterSymbolKeyColumnIndices = null;
                 int[] slaveSymbolKeyColumnIndices = null;
 
@@ -9730,6 +12157,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     final BitSet asOfWriteTimestampAsNanosB = new BitSet();
                     IntList masterSymbolKeyCols = null;
                     IntList slaveSymbolKeyCols = null;
+                    final boolean isSymbolIdKeyAllowed = isHorizonSymbolIdKeyAllowed(masterKeyColumnFilter, masterMetadata, slaveKeyColumnFilter, slaveMeta, symbolIdKeys);
 
                     for (int k = 0, m = slaveKeyColumnFilter.getColumnCount(); k < m; k++) {
                         final int columnIndexA = slaveKeyColumnFilter.getColumnIndexFactored(k);
@@ -9752,8 +12180,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             }
                             asOfWriteSymbolAsStringA.set(columnIndexA);
                             asOfWriteSymbolAsStringB.set(columnIndexB);
-                        } else if (columnTypeA == ColumnType.SYMBOL && columnTypeB == ColumnType.SYMBOL) {
+                        } else if (columnTypeA == ColumnType.SYMBOL && columnTypeB == ColumnType.SYMBOL && isSymbolIdKeyAllowed) {
                             asOfJoinKeyTypes.add(ColumnType.SYMBOL);
+                            if (masterSymbolKeyCols == null) {
+                                masterSymbolKeyCols = new IntList();
+                                slaveSymbolKeyCols = new IntList();
+                            }
+                            masterSymbolKeyCols.add(columnIndexB);
+                            slaveSymbolKeyCols.add(columnIndexA);
                         } else if (columnTypeB == ColumnType.SYMBOL || columnTypeA == ColumnType.SYMBOL) {
                             asOfJoinKeyTypes.add(ColumnType.STRING);
                             asOfWriteSymbolAsStringA.set(columnIndexA);
@@ -9763,23 +12197,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             asOfWriteSymbolAsStringA.set(columnIndexA);
                             asOfWriteSymbolAsStringB.set(columnIndexB);
                         } else if (columnTypeA != columnTypeB && isTimestamp(columnTypeA) && isTimestamp(columnTypeB)) {
-                            asOfJoinKeyTypes.add(TIMESTAMP_NANO);
-                            if (!isTimestampNano(columnTypeA)) {
-                                asOfWriteTimestampAsNanosA.set(columnIndexA);
-                            }
-                            if (!isTimestampNano(columnTypeB)) {
-                                asOfWriteTimestampAsNanosB.set(columnIndexB);
-                            }
+                            asOfJoinKeyTypes.add(ColumnType.TIMESTAMP);
+                            asOfWriteTimestampAsNanosA.set(columnIndexA);
+                            asOfWriteTimestampAsNanosB.set(columnIndexB);
                         } else {
                             asOfJoinKeyTypes.add(columnTypeA);
                         }
                     }
-                    unifyRepeatedKeyColumnEncodings(
+
+                    unifyRepeatedKeyColumnTypes(
                             asOfJoinKeyTypes,
                             slaveKeyColumnFilter,
                             masterKeyColumnFilter,
-                            masterMetadata,
                             slaveMeta,
+                            masterMetadata,
                             asOfWriteSymbolAsStringA,
                             asOfWriteSymbolAsStringB,
                             asOfWriteStringAsVarcharA,
@@ -9787,18 +12218,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             asOfWriteTimestampAsNanosA,
                             asOfWriteTimestampAsNanosB
                     );
-                    // the SYMBOL pairs that stay SYMBOL translate the master's symbol keys
-                    for (int k = 0, m = slaveKeyColumnFilter.getColumnCount(); k < m; k++) {
-                        if (asOfJoinKeyTypes.getColumnType(k) == ColumnType.SYMBOL) {
-                            if (masterSymbolKeyCols == null) {
-                                masterSymbolKeyCols = new IntList();
-                                slaveSymbolKeyCols = new IntList();
-                            }
-                            masterSymbolKeyCols.add(masterKeyColumnFilter.getColumnIndexFactored(k));
-                            slaveSymbolKeyCols.add(slaveKeyColumnFilter.getColumnIndexFactored(k));
-                        }
-                    }
-
+                    validateRepeatedKeyColumnTypes(asOfJoinContext, asOfJoinKeyTypes, slaveKeyColumnFilter, masterKeyColumnFilter);
                     if (masterSymbolKeyCols != null) {
                         masterSymbolKeyColumnIndices = masterSymbolKeyCols.toArray();
                         slaveSymbolKeyColumnIndices = slaveSymbolKeyCols.toArray();
@@ -9818,6 +12238,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             configuration, asm, slaveMeta, slaveKeyColumnFilter,
                             asOfWriteSymbolAsStringA, asOfWriteStringAsVarcharA, asOfWriteTimestampAsNanosA
                     );
+                    sharedKeyCheckTemplate = createHorizonSharedKeyCheckTemplate(
+                            masterMetadata,
+                            slaveKeyColumnFilter,
+                            masterKeyColumnFilter,
+                            asOfWriteSymbolAsStringB,
+                            asOfWriteStringAsVarcharB,
+                            asOfWriteTimestampAsNanosB
+                    );
                 }
                 perSlaveAsOfJoinKeyTypes[s] = asOfJoinKeyTypes;
 
@@ -9830,18 +12258,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         slaveAsOfJoinMapSinkTemplate,
                         masterMetadata.getColumnCount(),
                         masterSymbolKeyColumnIndices,
-                        slaveSymbolKeyColumnIndices
+                        slaveSymbolKeyColumnIndices,
+                        sharedKeyCheckTemplate
                 ));
                 final HorizonJoinSlaveState state = slaveStates.getQuick(s);
                 state.setFilter(slaveFilters.getQuick(s));
                 slaveFilters.setQuick(s, null);
                 if (supportsParallelism) {
+                    // the borrowed filter reads the slave factory's own column names, which a
+                    // renamed slave metadata does not carry
                     state.setPerWorkerFilters(compileWorkerFiltersConditionally(
                             executionContext,
                             state.getFilter(),
                             workerCount,
                             slaveFilterExprs.getQuick(s),
-                            slaveMeta
+                            slaveFactory.getMetadata()
                     ));
                 }
             }
@@ -10530,29 +12961,42 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return factory;
     }
 
+    // Builds a place that reads a shared model: a QueryModelWrapper, or the model itself, which holds the primary as
+    // its home. The first place that the code generator reaches builds the shared primary, whichever kind of place it
+    // is: the join planner orders the places after LateralJoinRewriter chose the place that holds the model itself,
+    // see SharedPrimary.
     private RecordCursorFactory generateQuery0(IQueryModel model, SqlExecutionContext executionContext, boolean processJoins) throws SqlException {
         if (model instanceof QueryModelWrapper wrapper) {
-            QueryModel delegate = wrapper.getDelegate();
-            int sid = wrapper.getShareId();
-            RecordCursorFactory primaryFactory = sharedFactoryCache.get(delegate);
-            boolean cached = true;
-            if (primaryFactory == null) {
-                primaryFactory = generateSharedSource(delegate, executionContext, processJoins);
-                cached = false;
+            final QueryModel delegate = wrapper.getDelegate();
+            SharedPrimary primary = getSharedPrimary(delegate);
+            if (primary == null) {
+                if (freedSharedModels.contains(delegate)) {
+                    return generateSharedSource(delegate, executionContext, processJoins);
+                }
+                final RecordCursorFactory factory = generateSharedSource(delegate, executionContext, processJoins);
+                primary = addSharedPrimary(delegate, factory);
+                if (primary == null) {
+                    // a factory without shared cursors: every place builds a copy of its own
+                    return factory;
+                }
             }
-            if (primaryFactory.supportsSharedCursors()) {
-                sharedFactoryCache.put(delegate, primaryFactory);
-                return new SharedRecordCursorFactory(primaryFactory, sid);
-            }
-            return cached ? generateSharedSource(delegate, executionContext, processJoins) : primaryFactory;
+            final SharedRecordCursorFactory reader = new SharedRecordCursorFactory(primary, wrapper.getShareId());
+            sharedPlaces.addReader(primary, reader);
+            return reader;
         }
 
         if (model instanceof QueryModel qm && qm.hasSharedRefs()) {
-            RecordCursorFactory factory = generateSharedSource(model, executionContext, processJoins);
-            if (factory.supportsSharedCursors()) {
-                sharedFactoryCache.put(qm, factory);
+            SharedPrimary primary = getSharedPrimary(qm);
+            if (primary == null) {
+                final RecordCursorFactory factory = generateSharedSource(model, executionContext, processJoins);
+                primary = addSharedPrimary(qm, factory);
+                if (primary == null) {
+                    return factory;
+                }
+                freedSharedModels.remove(qm);
             }
-            return factory;
+            sharedPlaces.addHome(primary);
+            return primary.addHome();
         }
 
         return generateQuery0Inner(model, executionContext, processJoins);
@@ -10591,11 +13035,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             RecordCursorFactory factory;
 
+            final int sharedPlaceMark = sharedPlaces.getPlaceCount();
             isLatestByInput = wasLatestByInput || model.getLatestBy().size() > 0;
             factory = generateSelect(model, executionContext, processJoins);
             isLatestByInput = wasLatestByInput;
-            factory = generateFilter(factory, model, executionContext);
+            factory = generateFilter(factory, model, sharedPlaceMark, executionContext);
             factory = generateLatestBy(factory, model);
+            factory = generateConditionalScanFilter(factory, model, executionContext);
             factory = generateOrderBy(factory, model, executionContext);
             factory = generateLimit(factory, model, executionContext);
 
@@ -11643,7 +14089,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     private RecordCursorFactory generateSelectChoose(IQueryModel model, SqlExecutionContext executionContext) throws SqlException {
         boolean overrideTimestampRequired = model.hasExplicitTimestamp() && executionContext.isTimestampRequired();
-        final RecordCursorFactory factory;
+        RecordCursorFactory factory;
         try {
             // if model uses explicit timestamp (e.g. select * from X timestamp(ts))
             // then we shouldn't expect the inner models to produce one
@@ -11663,86 +14109,89 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
         }
 
-        final RecordMetadata metadata = factory.getMetadata();
-        final ObjList<QueryColumn> columns = model.getColumns();
-        final int selectColumnCount = columns.size();
-        final ExpressionNode timestamp = model.getTimestamp();
+        // From here on this method owns the factory: the projection lookups below can fail on a
+        // model that names a column the factory does not produce.
+        try {
+            final RecordMetadata metadata = factory.getMetadata();
+            final ObjList<QueryColumn> columns = model.getColumns();
+            final int selectColumnCount = columns.size();
+            final ExpressionNode timestamp = model.getTimestamp();
 
-        // If this is update query and column types don't match exactly
-        // to the column type of table to be updated we have to fall back to
-        // select-virtual
-        if (model.isUpdate()) {
-            boolean columnTypeMismatch = false;
-            ObjList<CharSequence> updateColumnNames = model.getUpdateTableColumnNames();
-            IntList updateColumnTypes = model.getUpdateTableColumnTypes();
+            // If this is update query and column types don't match exactly
+            // to the column type of table to be updated we have to fall back to
+            // select-virtual
+            if (model.isUpdate()) {
+                boolean columnTypeMismatch = false;
+                ObjList<CharSequence> updateColumnNames = model.getUpdateTableColumnNames();
+                IntList updateColumnTypes = model.getUpdateTableColumnTypes();
 
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                QueryColumn queryColumn = columns.getQuick(i);
-                CharSequence columnName = queryColumn.getAlias();
-                int index = SqlUtil.getColumnIndexQuiet(metadata, queryColumn.getAst().token);
-                assert index > -1 : "wtf? " + queryColumn.getAst().token;
+                for (int i = 0, n = columns.size(); i < n; i++) {
+                    QueryColumn queryColumn = columns.getQuick(i);
+                    CharSequence columnName = queryColumn.getAlias();
+                    int index = SqlUtil.getColumnIndexQuiet(metadata, queryColumn.getAst().token);
+                    assert index > -1 : "wtf? " + queryColumn.getAst().token;
 
-                int updateColumnIndex = updateColumnNames.indexOf(columnName);
-                int updateColumnType = updateColumnTypes.get(updateColumnIndex);
+                    int updateColumnIndex = updateColumnNames.indexOf(columnName);
+                    int updateColumnType = updateColumnTypes.get(updateColumnIndex);
 
-                if (updateColumnType != metadata.getColumnType(index)) {
-                    columnTypeMismatch = true;
-                    break;
+                    if (updateColumnType != metadata.getColumnType(index)) {
+                        columnTypeMismatch = true;
+                        break;
+                    }
+                }
+
+                if (columnTypeMismatch) {
+                    // generateSelectVirtualWithSubQuery() frees the factory on failure
+                    final RecordCursorFactory base = factory;
+                    factory = null;
+                    return generateSelectVirtualWithSubQuery(model, executionContext, base, false);
                 }
             }
 
-            if (columnTypeMismatch) {
-                return generateSelectVirtualWithSubQuery(model, executionContext, factory, false);
-            }
-        }
-
-        boolean entity;
-        // the model is considered entity when it doesn't add any value to its nested model
-        boolean hasRename = false;
-        for (int i = 0; i < selectColumnCount; i++) {
-            QueryColumn qc = columns.getQuick(i);
-            if (qc.getAlias() != null && !Chars.equals(qc.getAlias(), qc.getAst().token)) {
-                // user projection renames a column (e.g. `timestamp AS ts`); the wrapper
-                // carries real semantics and must not be elided.
-                hasRename = true;
-                break;
-            }
-        }
-        if (hasRename) {
-            entity = false;
-        } else if (timestamp == null && metadata.getColumnCount() == selectColumnCount) {
-            entity = true;
+            boolean entity;
+            // the model is considered entity when it doesn't add any value to its nested model
+            boolean hasRename = false;
             for (int i = 0; i < selectColumnCount; i++) {
                 QueryColumn qc = columns.getQuick(i);
-                if (
-                        !Chars.equals(metadata.getColumnName(i), qc.getAst().token) ||
-                                (qc.getAlias() != null && !Chars.equals(qc.getAlias(), qc.getAst().token))
-                ) {
-                    entity = false;
+                if (qc.getAlias() != null && !Chars.equals(qc.getAlias(), qc.getAst().token)) {
+                    // user projection renames a column (e.g. `timestamp AS ts`); the wrapper
+                    // carries real semantics and must not be elided.
+                    hasRename = true;
                     break;
                 }
             }
-        } else {
-            final int tsIndex = metadata.getTimestampIndex();
-            entity = timestamp != null && tsIndex != -1
-                    && Chars.equalsIgnoreCase(timestamp.token, metadata.getColumnName(tsIndex))
-                    // Matching the designated timestamp alone does not make the wrapper
-                    // redundant: the nested metadata is handed straight back to the caller, so
-                    // it must also carry the projection's column count and names. A
-                    // JoinRecordMetadata names columns `<alias>.<column>`, which would
-                    // otherwise reach the wire and change the result's shape.
-                    && metadata.getColumnCount() == selectColumnCount
-                    && projectsNestedColumnNames(columns, selectColumnCount, metadata);
-        }
+            if (hasRename) {
+                entity = false;
+            } else if (timestamp == null && metadata.getColumnCount() == selectColumnCount) {
+                entity = true;
+                for (int i = 0; i < selectColumnCount; i++) {
+                    QueryColumn qc = columns.getQuick(i);
+                    if (
+                            !Chars.equals(metadata.getColumnName(i), qc.getAst().token) ||
+                                    (qc.getAlias() != null && !Chars.equals(qc.getAlias(), qc.getAst().token))
+                    ) {
+                        entity = false;
+                        break;
+                    }
+                }
+            } else {
+                final int tsIndex = metadata.getTimestampIndex();
+                entity = timestamp != null && tsIndex != -1
+                        && Chars.equalsIgnoreCase(timestamp.token, metadata.getColumnName(tsIndex))
+                        // Matching the designated timestamp alone does not make the wrapper
+                        // redundant: the nested metadata is handed straight back to the caller, so
+                        // it must also carry the projection's column count and names. A
+                        // JoinRecordMetadata names columns `<alias>.<column>`, which would
+                        // otherwise reach the wire and change the result's shape.
+                        && metadata.getColumnCount() == selectColumnCount
+                        && projectsNestedColumnNames(columns, selectColumnCount, metadata);
+            }
 
-        if (entity) {
-            model.setSkipped(true);
-            return factory;
-        }
+            if (entity) {
+                model.setSkipped(true);
+                return factory;
+            }
 
-        // The wrapper takes ownership of the factory only once it is built, so free the factory
-        // if anything on the way there throws.
-        try {
             // We require timestamp with asc order.
             final int timestampIndex = getTimestampIndex(model, factory);
             if (executionContext.isTimestampRequired()) {
@@ -11822,9 +14271,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
 
             return new SelectedRecordCursorFactory(queryMetadata, columnCrossIndex, factory);
-        } catch (Throwable e) {
+        } catch (Throwable th) {
             Misc.free(factory);
-            throw e;
+            throw th;
         }
     }
 
@@ -14276,7 +16725,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // this is server side execution of the update. It executes against the reader metadata, which by now
             // has to be fully up-to-date due to WAL apply execution order.
             try (TableReader reader = executionContext.getReader(tableToken, model.getMetadataVersion())) {
-                result = generateTableQuery0(model, executionContext, latestBy, supportsRandomAccess, reader, reader.getMetadata());
+                if (!tableToken.isLiveView()
+                        && !model.isUpdate()
+                        && !executionContext.isLiveViewCompile()
+                        && latestBy.size() == 0
+                        && model.getWhereClause() == null
+                        && model.getConditionalScanFilter() != null) {
+                    result = generateConditionalTableQuery(model, executionContext, latestBy, supportsRandomAccess, reader);
+                } else {
+                    result = generateTableQuery0(model, executionContext, latestBy, supportsRandomAccess, reader, reader.getMetadata());
+                }
             }
         }
         if (tableToken.isLiveView() && !model.isUpdate()) {
@@ -14306,6 +16764,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             @Transient TableRecordMetadata metadata
     ) throws SqlException {
         // create metadata based on top-down columns that are required
+        lastTableQueryUsedAccessPath = false;
         final IntList columnIndexes = new IntList();
         final IntList columnSizeShifts = new IntList();
         int readerTimestampIndex = getTimestampIndex(model, metadata);
@@ -14385,6 +16844,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
         ExpressionNode viewExpr = model.getViewNameExpr();
         ExpressionNode whereClause = model.getWhereClause();
+        IntList preExtractCopyIds = null;
+        if (hasScanFilterCopy(whereClause)) {
+            preExtractCopyIds = new IntList();
+            collectScanFilterCopyIds(whereClause, preExtractCopyIds);
+        }
         if (whereClause != null || executionContext.isOverriddenIntrinsics(reader.getTableToken()) || pushedIntervalModel != null) {
             final IntrinsicModel intrinsicModel;
             if (whereClause != null) {
@@ -14484,6 +16948,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
 
             if (intrinsicModel.intrinsicValue == IntrinsicModel.FALSE) {
+                lastTableQueryUsedAccessPath = true;
                 // the WHERE clause is unsatisfiable, so the result is empty; clear the latest-by nodes
                 // so the later generateLatestBy() becomes a no-op
                 model.getLatestBy().clear();
@@ -14491,10 +16956,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // ownership of any interval-bound functions (e.g. a runtime timestamp bound) out of the
                 // builder; free them here so they are not orphaned
                 intrinsicModel.clearIntervalFilters();
+                markExtractedScanFilterCopiesSeen(preExtractCopyIds, null);
                 return new EmptyTableRecordCursorFactory(queryMeta);
             }
 
             if (latestByColumnCount > 0) {
+                markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
                 Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                 if (filter != null && filter.isConstant() && !filter.getBool(null)) {
                     // the residual filter is a constant false, so the result is empty; clear the latest-by
@@ -14536,6 +17003,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             PartitionFrameCursorFactory dfcFactory;
 
             if (intrinsicModel.hasIntervalFilters()) {
+                lastTableQueryUsedAccessPath = true;
                 RuntimeIntrinsicIntervalModel intervalModel = intrinsicModel.buildIntervalModel();
                 if (hasInterval == 0) {
                     executionContext.popIntervalModel();
@@ -14569,7 +17037,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
 
             try {
-                configureParquetRowGroupPruning(dfcFactory, intrinsicModel.filter, reader, executionContext);
+                if (configureParquetRowGroupPruning(dfcFactory, intrinsicModel.filter, reader, executionContext)) {
+                    lastTableQueryUsedAccessPath = true;
+                }
 
                 if (intrinsicModel.keyColumn != null) {
                     // existence of column would have been already validated
@@ -14584,6 +17054,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         try {
                             rcf = generate(intrinsicModel.keySubQuery, executionContext);
                             func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
+                            markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
                             filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                         } catch (Throwable th) {
                             Misc.free(rcf);
@@ -14591,9 +17062,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
 
                         if (filter != null && filter.isConstant() && !filter.getBool(null)) {
+                            lastTableQueryUsedAccessPath = true;
                             Misc.free(dfcFactory);
                             return new EmptyTableRecordCursorFactory(queryMeta);
                         }
+                        lastTableQueryUsedAccessPath = true;
                         return new FilterOnSubQueryRecordCursorFactory(
                                 configuration,
                                 queryMeta,
@@ -14654,6 +17127,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
 
                     if (nKeyExcludedValues == 0) {
+                        lastTableQueryUsedAccessPath = true;
+                        markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
                         Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                         if (filter != null && filter.isConstant()) {
                             try {
@@ -14865,6 +17340,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         );
                     } else if (nKeyExcludedValues > 0) {
                         if (reader.getSymbolMapReader(columnIndexes.getQuick(keyColumnIndex)).getSymbolCount() < configuration.getMaxSymbolNotEqualsCount()) {
+                            lastTableQueryUsedAccessPath = true;
+                            markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
                             Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                             if (filter != null && filter.isConstant()) {
                                 try {
@@ -14947,6 +17424,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         && !SqlHints.hasNoIndexHint(model)
                         && !model.isUpdate()
                         && !executionContext.isLiveViewCompile()) {
+                    final ExpressionNode preSymbolPatternFilter = intrinsicModel.filter;
                     final RecordCursorFactory f;
                     try {
                         f = tryGenerateSymbolPatternIndex(
@@ -14960,6 +17438,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         throw th;
                     }
                     if (f != null) {
+                        lastTableQueryUsedAccessPath = true;
+                        markExtractedScanFilterCopiesSeen(preExtractCopyIds, preSymbolPatternFilter);
                         dfcFactory = null; // ownership transferred to f
                         return f;
                     }
@@ -15026,6 +17506,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                 final RowCursorFactory rowFactory = new PageFrameRowCursorFactory(model.isForceBackwardScan() ? ORDER_DESC : ORDER_ASC);
 
+                markExtractedScanFilterCopiesSeen(preExtractCopyIds, intrinsicModel.filter);
                 model.setWhereClause(intrinsicModel.filter);
                 return new PageFrameRecordCursorFactory(
                         configuration,
@@ -15381,7 +17862,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         Function wrapFunction(Function function, int functionKind);
     }
 
-    private RecordCursorFactory generateUnnest(
+    private UnnestRecordCursorFactory generateUnnest(
             RecordCursorFactory masterFactory,
             CharSequence masterAlias,
             IQueryModel unnestModel,
@@ -15470,7 +17951,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     unnestModel
                                             .getUnnestJsonColumnTypes()
                                             .getQuick(i);
-                            sources.add(new JsonUnnestSource(f, jsonColNames, jsonColTypes, configuration.getJsonUnnestMaxValueSize()));
+                            sources.add(newUnnestSource(unnestModel, i, f));
                             for (int j = 0, jn = jsonColNames.size();
                                  j < jn; j++) {
                                 CharSequence colName;
@@ -15500,7 +17981,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         .put(", got ")
                                         .put(ColumnType.nameOf(fType));
                             }
-                            sources.add(new ArrayUnnestSource(f));
+                            sources.add(newUnnestSource(unnestModel, i, f));
                             CharSequence colName;
                             if (aliasIdx < columnAliases.size()) {
                                 colName = columnAliases
@@ -15560,7 +18041,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         );
                     }
 
-                    RecordCursorFactory factory =
+                    UnnestRecordCursorFactory factory =
                             new UnnestRecordCursorFactory(
                                     outputMetadata,
                                     masterFactory,
@@ -15590,6 +18071,37 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    // Returns the LIMIT advice of a level whose first table a filter scans ahead of the UNNEST of its rows,
+    // see isFanOutLimitLevel(), for the filter to take as a fan-out limit, see
+    // AsyncFilteredRecordCursorFactory.setFanOutLimit(). The filter cannot stop at the LIMIT rows of the
+    // table, since UNNEST returns no row for an empty or NULL array, but it can stop at a negative LIMIT once
+    // the rows it read unnest into the LIMIT rows. generateJoins() hands UNNEST over to the filter, see
+    // attachUnnestFanOut(). Returns null for any other level, for a constant non-negative or NULL LIMIT
+    // (which never activates negative-LIMIT fan-out counting), and for a LIMIT that does not compile, which
+    // generateLimit() reports where it would without the fan-out limit.
+    @Nullable
+    private Function getFanOutLimitLoFunction(IQueryModel model, SqlExecutionContext executionContext) {
+        if (model.getLatestBy().size() > 0
+                || model.getLimitAdviceLo() == null
+                || model.getLimitAdviceHi() != null
+                || !isFanOutLimitLevel(model)) {
+            return null;
+        }
+        try {
+            final Function limitFunc = toLimitFunction(executionContext, model.getLimitAdviceLo(), null);
+            if (limitFunc != null && limitFunc.isConstant()) {
+                final long limit = limitFunc.getLong(null);
+                if (limit >= 0 || limit == Numbers.LONG_NULL) {
+                    Misc.free(limitFunc);
+                    return null;
+                }
+            }
+            return limitFunc;
+        } catch (SqlException e) {
+            return null;
+        }
+    }
+
     @Nullable
     private Function getHiFunction(IQueryModel model, SqlExecutionContext executionContext) throws SqlException {
         return toLimitFunction(executionContext, model.getLimitHi(), null);
@@ -15602,6 +18114,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // Pushing the limit advice into it would feed LATEST ON only the first N rows and return
         // the earliest row per key instead of the latest.
         if (model.getLatestBy().size() > 0) {
+            return null;
+        }
+        // The LIMIT advice of a join level counts the rows that the level returns, but this filter
+        // reads only the table of join model 0. A filter that stops at the LIMIT returns the rows of
+        // the LIMIT only when the joins of the level keep every row that it returns, in its order, see
+        // hasLimitBlockingJoin(). Otherwise it loses rows: an INNER join or a filter after a join drops
+        // the rows that it read, and RIGHT and FULL joins return their unmatched rows after reading
+        // every row of the table, or NULL-extend rows that have a match. LimitRecordCursorFactory
+        // applies the LIMIT above the level instead, and its RecordCursor.expectLimitedIteration()
+        // call still caps the page frame tasks that the filter dispatches ahead of the join. Ahead of
+        // UNNEST, the filter can still stop at a negative LIMIT, see getFanOutLimitLoFunction().
+        if (hasLimitBlockingJoin(model)) {
             return null;
         }
         if (model.getLimitAdviceLo() != null && model.getLimitAdviceHi() == null) {
@@ -15633,6 +18157,38 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
 
         return -1;
+    }
+
+    // Returns the types of the master columns that listColumnFilterB reads. A column index past the master column
+    // count reads the master column of that index modulo the count through a symbol id translation of its own, see
+    // convertSymbolJoinKeysToInt().
+    private ColumnTypes getMasterKeyColumnTypes(RecordMetadata masterMetadata) {
+        final int columnCount = masterMetadata.getColumnCount();
+        int columnIndexBound = columnCount;
+        for (int k = 0, n = listColumnFilterB.getColumnCount(); k < n; k++) {
+            columnIndexBound = Math.max(columnIndexBound, listColumnFilterB.getColumnIndexFactored(k) + 1);
+        }
+        if (columnIndexBound == columnCount) {
+            return masterMetadata;
+        }
+        final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
+        for (int i = 0; i < columnIndexBound; i++) {
+            columnTypes.add(masterMetadata.getColumnType(i % columnCount));
+        }
+        return columnTypes;
+    }
+
+    // Returns the shared primary of the model, or null when the code generator has not built one, or when the primary
+    // closed because the code generator dropped every place that read it, such as the sub-tree of a constant false
+    // join. A reader of such a model then builds a copy of its own, and the model itself builds a new primary.
+    private @Nullable SharedPrimary getSharedPrimary(QueryModel model) {
+        final SharedPrimary primary = sharedFactoryCache.get(model);
+        if (primary != null && primary.isClosed()) {
+            sharedFactoryCache.remove(model);
+            freedSharedModels.add(model);
+            return null;
+        }
+        return primary;
     }
 
     private int getTimestampIndex(IQueryModel model, RecordCursorFactory factory) throws SqlException {
@@ -15685,11 +18241,55 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    // Gives the shared primaries built from the mark on to the tree that the generation built, see
+    // SharedPrimary.handOver(), and then tells each runtime constant gate built from the mark on over places that read
+    // a shared primary whether it opens its base while false, see SharedPlaces. A nested generation, such as that of
+    // the cursor of a scalar sub-query, builds a tree of its own, which holds every place that reads its shared
+    // primaries, so the code generator also drops them from the cache, and their places and gates from its list.
+    private void handOverSharedPrimaries(int sharedPrimaryMark, int sharedPlaceMark, int sharedPlaceGateMark) {
+        for (int i = sharedPrimaryMark, n = sharedPrimaries.size(); i < n; i++) {
+            sharedPrimaries.getQuick(i).handOver();
+            sharedFactoryCache.remove(sharedPrimaryModels.getQuick(i));
+        }
+        sharedPrimaries.setPos(sharedPrimaryMark);
+        sharedPrimaryModels.setPos(sharedPrimaryMark);
+        sharedPlaces.resolveGates(sharedPlaceMark, sharedPlaceGateMark);
+        sharedPlaces.truncate(sharedPlaceMark, sharedPlaceGateMark);
+    }
+
     private boolean hasMixedJoinKeyTypes(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
         for (int i = 0, n = listColumnFilterA.getColumnCount(); i < n; i++) {
             if (slaveMetadata.getColumnType(listColumnFilterA.getColumnIndexFactored(i))
                     != masterMetadata.getColumnType(listColumnFilterB.getColumnIndexFactored(i))) {
                 return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasSubQuery(@Nullable ExpressionNode root) {
+        if (root == null) {
+            return false;
+        }
+        sqlNodeStack.clear();
+        sqlNodeStack.push(root);
+        while (!sqlNodeStack.isEmpty()) {
+            final ExpressionNode node = sqlNodeStack.poll();
+            if (node.queryModel != null) {
+                sqlNodeStack.clear();
+                return true;
+            }
+            if (node.lhs != null) {
+                sqlNodeStack.push(node.lhs);
+            }
+            if (node.rhs != null) {
+                sqlNodeStack.push(node.rhs);
+            }
+            for (int i = 0, n = node.args.size(); i < n; i++) {
+                final ExpressionNode arg = node.args.getQuick(i);
+                if (arg != null) {
+                    sqlNodeStack.push(arg);
+                }
             }
         }
         return false;
@@ -15769,6 +18369,100 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         } else {
             out.add(node);
         }
+    }
+
+    // For each master column of the hash join that processJoinContext() has just resolved, the index in the join
+    // metadata of a slave key column that the join equates it with, or -1. A key column pair of two types, or of
+    // a type that hasIdenticalEqualValues() rejects, gives -1. The slave columns follow the master's in the join
+    // metadata. Every slave column that the join equates with a master column holds its value, so a master
+    // column of two key pairs can take either.
+    private IntList collectSlaveKeyColumns(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
+        final int masterColumnCount = masterMetadata.getColumnCount();
+        final IntList slaveKeyColumns = new IntList(masterColumnCount);
+        slaveKeyColumns.setAll(masterColumnCount, -1);
+        for (int k = 0, n = listColumnFilterA.getColumnCount(); k < n; k++) {
+            final int masterColumnIndex = listColumnFilterB.getColumnIndexFactored(k);
+            final int slaveColumnIndex = listColumnFilterA.getColumnIndexFactored(k);
+            final int columnType = masterMetadata.getColumnType(masterColumnIndex);
+            if (columnType == slaveMetadata.getColumnType(slaveColumnIndex) && hasIdenticalEqualValues(columnType)) {
+                slaveKeyColumns.setQuick(masterColumnIndex, masterColumnCount + slaveColumnIndex);
+            }
+        }
+        return slaveKeyColumns;
+    }
+
+    // Compiles the condition, and returns it when it has the same value however often it runs for one row: it reads
+    // no random value, nor one that changes during the execution, such as systimestamp(). Checks both stability and
+    // !isRandom() defensively so a custom function overriding isStableWithinExecution() cannot bypass the random
+    // guard. Frees the condition and returns null otherwise.
+    private @Nullable Function compileStableJoinCondition(
+            ExpressionNode condition,
+            RecordMetadata joinMetadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final Function function = compileJoinFilter(condition, joinMetadata, executionContext);
+        if (function.isStableWithinExecution() && !function.isRandom()) {
+            return function;
+        }
+        Misc.free(function);
+        return null;
+    }
+
+    // The AND of two compiled conditions, which owns both once it returns: AndFunctionFactory makes the function that
+    // FunctionParser compiles for lhs AND rhs, folding constants and runtime-constant boundaries identically.
+    // Returns rhs when lhs is null.
+    private Function conjoin(
+            @Nullable Function lhs,
+            Function rhs,
+            int position,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return conjoin(lhs, position, rhs, position, position, executionContext);
+    }
+
+    private Function conjoin(
+            @Nullable Function lhs,
+            int lhsPosition,
+            Function rhs,
+            int rhsPosition,
+            int position,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (lhs == null) {
+            return rhs;
+        }
+        final ObjList<Function> args = new ObjList<>(2);
+        args.add(lhs);
+        args.add(rhs);
+        // Fold runtime-constant boundaries before CURSOR -> BooleanSubQueryFunction coercion,
+        // matching FunctionParser.visit() -> createFunction() so main and per-worker filters
+        // always share the exact same Function tree shape.
+        RuntimeConstFunction.foldBoundaryArgs(args, 2);
+        for (int i = 0; i < 2; i++) {
+            final Function arg = args.getQuick(i);
+            if (!isBoolean(arg.getType())) {
+                final Function coerced = BooleanSubQueryFunction.maybeWrap(arg, i == 0 ? lhsPosition : rhsPosition);
+                assert coerced != null;
+                args.setQuick(i, coerced);
+            }
+        }
+        final IntList argPositions = new IntList(2);
+        argPositions.add(lhsPosition);
+        argPositions.add(rhsPosition);
+        return AND_FUNCTION_FACTORY.newInstance(position, args, argPositions, configuration, executionContext);
+    }
+
+    private ExpressionNode conjoin(@Nullable ExpressionNode lhs, ExpressionNode rhs) {
+        if (lhs == null) {
+            return rhs;
+        }
+        final OperatorExpression andOp = OperatorExpression.chooseRegistry(
+                configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and");
+        final ExpressionNode node = expressionNodePool.next().of(OPERATION, andOp.operator.token, andOp.precedence, rhs.position);
+        node.paramCount = 2;
+        node.lhs = lhs;
+        node.rhs = rhs;
+        return node;
     }
 
     /**
@@ -15978,9 +18672,49 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     residualRoot = newRoot;
                 }
             }
+            final int keyReaderColIdx = columnIndexes.getQuick(keyColumnIndex);
+            int[] coveringMapping = null;
+            if (!isNegated && !SqlHints.hasNoCoveringHint(model) && executionContext.isCoveringIndexEnabled()) {
+                coveringMapping = buildCoveringIndexMapping(reader, keyReaderColIdx, columnIndexes, queryMeta);
+            }
+            final boolean mayBailOutOnThreadSafety = coveringMapping == null && executionContext.isParallelFilterEnabled();
+
+            IntHashSet savedSeenCopyIds = null;
+            IntHashSet savedPrunedCopyIds = null;
+            QueryModelGenerationState.Snapshot subQuerySnapshot = null;
             if (residualRoot != null) {
-                residualExpression = deepClone(expressionNodePool, residualRoot);
-                residualFilter = compileBooleanFilter(residualRoot, queryMeta, executionContext);
+                final boolean residualHasSubQuery = mayBailOutOnThreadSafety && hasSubQuery(residualRoot);
+                if (residualHasSubQuery && symbolPatternSubQueryDepth >= MAX_SPECULATIVE_SYMBOL_PATTERN_SUBQUERY_DEPTH) {
+                    providerFunction = Misc.free(providerFunction);
+                    return null;
+                }
+                if (mayBailOutOnThreadSafety && (hasScanFilterCopy(residualRoot) || residualHasSubQuery)) {
+                    savedSeenCopyIds = new IntHashSet(seenScanFilterCopyIds.size());
+                    savedSeenCopyIds.addAll(seenScanFilterCopyIds);
+                    savedPrunedCopyIds = new IntHashSet(prunedScanFilterCopyIds.size());
+                    savedPrunedCopyIds.addAll(prunedScanFilterCopyIds);
+                }
+                if (residualHasSubQuery && !generationState.isReady()) {
+                    subQuerySnapshot = QueryModelGenerationState.Snapshot.captureSubQueries(residualRoot);
+                }
+                if (residualHasSubQuery) {
+                    symbolPatternSubQuerySpeculated = true;
+                }
+                residualFilter = compilePrunedScanFilter(residualRoot, queryMeta, executionContext);
+                residualRoot = lastPrunedFilterExpr;
+                if (residualRoot != null) {
+                    residualExpression = deepClone(expressionNodePool, residualRoot);
+                }
+            }
+            ExpressionNode effectiveFilterExpr = conjuncts.getQuick(patternIdx);
+            if (residualRoot != null) {
+                final OperatorExpression andOp = OperatorExpression.chooseRegistry(
+                        configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and");
+                final ExpressionNode combined = expressionNodePool.next().of(OPERATION, andOp.operator.token, andOp.precedence, 0);
+                combined.paramCount = 2;
+                combined.lhs = effectiveFilterExpr;
+                combined.rhs = residualRoot;
+                effectiveFilterExpr = combined;
             }
 
             // The adaptive owner is the sole owner of dfcFactory. Its delegates receive close-no-op
@@ -16021,31 +18755,36 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     columnSizeShifts
             );
 
-            if (!isNegated && !SqlHints.hasNoCoveringHint(model) && executionContext.isCoveringIndexEnabled()) {
-                final int keyReaderColIdx = columnIndexes.getQuick(keyColumnIndex);
-                final int[] coveringMapping = buildCoveringIndexMapping(reader, keyReaderColIdx, columnIndexes, queryMeta);
-                if (coveringMapping != null) {
-                    coveringDelegate = new CoveringIndexRecordCursorFactory(
-                            queryMeta,
-                            sharedFrameFactory,
-                            keyReaderColIdx,
-                            null,
-                            columnIndexes,
-                            coveringMapping,
-                            null,
-                            false,
-                            null,
-                            effectiveKeys,
-                            null,
-                            false
-                    );
-                }
+            if (coveringMapping != null) {
+                coveringDelegate = new CoveringIndexRecordCursorFactory(
+                        queryMeta,
+                        sharedFrameFactory,
+                        keyReaderColIdx,
+                        null,
+                        columnIndexes,
+                        coveringMapping,
+                        null,
+                        false,
+                        null,
+                        effectiveKeys,
+                        null,
+                        false
+                );
             }
 
             // A non-thread-safe residual needs per-worker filter clones. Without a covering delegate
             // the adaptive factory cannot expose page frames, so an outer filter would run serially.
             // Return to the ordinary scan path, which already compiles and owns those worker clones.
             if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && !preparedFilter.isThreadSafe()) {
+                if (savedSeenCopyIds != null) {
+                    seenScanFilterCopyIds.clear();
+                    seenScanFilterCopyIds.addAll(savedSeenCopyIds);
+                    prunedScanFilterCopyIds.clear();
+                    prunedScanFilterCopyIds.addAll(savedPrunedCopyIds);
+                }
+                if (subQuerySnapshot != null) {
+                    subQuerySnapshot.restore(expressionNodePool);
+                }
                 Misc.free(indexDelegate);
                 Misc.free(patternFilter);
                 return null;
@@ -16077,7 +18816,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             boolean isSelfFiltering = false;
             if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && preparedFilter.isThreadSafe()) {
                 final IntHashSet filterUsedColumnIndexes = new IntHashSet();
-                collectColumnIndexes(sqlNodeStack, queryMeta, intrinsicModel.filter, filterUsedColumnIndexes);
+                collectColumnIndexes(sqlNodeStack, queryMeta, effectiveFilterExpr, filterUsedColumnIndexes);
                 // Until this constructor returns, patternFilter and the unwrapped scanDelegate are both
                 // still held by this method's catch, so a throw strands neither and double-frees neither.
                 scanDelegate = new AsyncFilteredRecordCursorFactory(
@@ -16089,7 +18828,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         filterUsedColumnIndexes,
                         reduceTaskFactory,
                         null,
-                        deepClone(expressionNodePool, intrinsicModel.filter),
+                        deepClone(expressionNodePool, effectiveFilterExpr),
                         null,
                         0,
                         executionContext.getSharedQueryWorkerCount(),
@@ -16119,6 +18858,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             indexDelegate = null;
             coveringDelegate = null;
             scanDelegate = null;
+            markScanFilterCopiesSeen(conjuncts.getQuick(patternIdx));
             if (isSelfFiltering) {
                 // Both delegates already filter, so the factory is the top-level operator.
                 return adaptiveFactory;
@@ -16127,7 +18867,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return wrapAdaptiveSymbolPatternWithFilter(
                     adaptiveFactory,
                     preparedFilter,
-                    intrinsicModel.filter,
+                    effectiveFilterExpr,
                     queryMeta,
                     model,
                     executionContext
@@ -16147,23 +18887,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(residualFilter);
             throw th;
         }
-    }
-
-    /**
-     * Returns true when another pair of the join key in listColumnFilterA and listColumnFilterB holds
-     * the slave or the master column of the given pair.
-     */
-    private boolean isKeyColumnShared(ListColumnFilter slaveKeyColumns, ListColumnFilter masterKeyColumns, int pairIndex) {
-        final int slaveColumn = slaveKeyColumns.getColumnIndexFactored(pairIndex);
-        final int masterColumn = masterKeyColumns.getColumnIndexFactored(pairIndex);
-        for (int i = 0, n = slaveKeyColumns.getColumnCount(); i < n; i++) {
-            if (i != pairIndex
-                    && (slaveKeyColumns.getColumnIndexFactored(i) == slaveColumn
-                    || masterKeyColumns.getColumnIndexFactored(i) == masterColumn)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private boolean isOrderByDesignatedTimestampOnly(IQueryModel model) {
@@ -16189,6 +18912,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     private boolean isSameTable(RecordCursorFactory masterFactory, RecordCursorFactory slaveFactory) {
         return masterFactory.getTableToken() != null && masterFactory.getTableToken().equals(slaveFactory.getTableToken());
+    }
+
+    // convertSymbolJoinKeysToInt() switches the keys that pass this check from symbol strings to symbol ids
+    private boolean isSymbolJoinKeyIntConvertible(
+            RecordMetadata masterMetadata,
+            int masterColIndex,
+            RecordMetadata slaveMetadata,
+            int slaveColIndex
+    ) {
+        return masterMetadata.getColumnType(masterColIndex) == ColumnType.SYMBOL
+                && slaveMetadata.getColumnType(slaveColIndex) == ColumnType.SYMBOL
+                && masterMetadata.isSymbolTableStatic(masterColIndex)
+                && slaveMetadata.isSymbolTableStatic(slaveColIndex)
+                && writeSymbolAsStringB.get(masterColIndex)
+                && writeSymbolAsStringA.get(slaveColIndex);
     }
 
     private void lookupColumnIndexes(
@@ -16239,10 +18977,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * Consumes the base on entry, including on failure.
      */
     private RecordCursorFactory materialize(RecordCursorFactory base, boolean isStrict) {
-        return materialize(base, isStrict, false);
+        return materialize(base, isStrict, false, null);
     }
 
     private RecordCursorFactory materialize(RecordCursorFactory base, boolean isStrict, boolean isCopiedInBatches) {
+        return materialize(base, isStrict, isCopiedInBatches, null);
+    }
+
+    private MaterializedRecordCursorFactory materialize(
+            RecordCursorFactory base,
+            boolean isStrict,
+            boolean isCopiedInBatches,
+            @Nullable OuterJoinNullCheck capturedOuterJoinCheck
+    ) {
         final RecordSink recordSink;
         try {
             entityColumnFilter.of(base.getMetadata().getColumnCount());
@@ -16251,7 +18998,42 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(base, th);
             throw th;
         }
-        return new MaterializedRecordCursorFactory(configuration, base, recordSink, isStrict, !isRandomAccessLostToStream(base), isCopiedInBatches);
+        return new MaterializedRecordCursorFactory(
+                configuration,
+                base,
+                recordSink,
+                isStrict,
+                !isRandomAccessLostToStream(base),
+                isCopiedInBatches,
+                capturedOuterJoinCheck
+        );
+    }
+
+    /**
+     * Materializes the join master strictly, capturing per-row outer-join NULL-extension watermarks
+     * when any moved key-less LEFT join later in {@code ordered} will still query tracked outer joins.
+     * Consumes {@code masterToMaterialize} on entry, including on failure.
+     */
+    private MaterializedRecordCursorFactory materializeJoinMaster(
+            RecordCursorFactory masterToMaterialize,
+            ObjList<IQueryModel> joinModels,
+            IntList ordered,
+            int currentPos,
+            @Nullable ObjList<OuterJoinRecordSource> outerJoins,
+            @Nullable IntList outerJoinIndexes,
+            @Nullable MaterializedRecordCursorFactory materializedOuterJoins,
+            int maxOuterJoinIndex
+    ) {
+        final OuterJoinNullCheck capturedCheck = hasPendingOuterJoinCheck(joinModels, ordered, currentPos, maxOuterJoinIndex)
+                ? buildCapturedOuterJoinCheck(outerJoins, outerJoinIndexes, materializedOuterJoins)
+                : null;
+        final MaterializedRecordCursorFactory materialized = materialize(masterToMaterialize, true, false, capturedCheck);
+        if (capturedCheck != null && outerJoins != null) {
+            assert outerJoinIndexes != null;
+            outerJoins.clear();
+            outerJoinIndexes.clear();
+        }
+        return materialized;
     }
 
     // A copy of stream GROUP BY rows stands in for the map of a hash GROUP BY, which only the query memory limit bounds.
@@ -16273,38 +19055,92 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return limit != Numbers.LONG_NULL && limit < 0;
     }
 
-    /**
-     * Moves each join key pair whose slave column an earlier pair already holds to the end of the
-     * key, so the first pair of every slave column comes before all repeats. Both groups keep their
-     * relative order. listColumnFilterA, listColumnFilterB and keyTypes move together.
-     */
-    private void moveRepeatedSlaveKeyColumnsLast() {
-        int distinctCount = 0;
-        for (int k = 0, n = listColumnFilterA.getColumnCount(); k < n; k++) {
-            final int slaveColumn = listColumnFilterA.getColumnIndexFactored(k);
-            boolean isRepeated = false;
-            for (int j = 0; j < distinctCount; j++) {
-                if (listColumnFilterA.getColumnIndexFactored(j) == slaveColumn) {
-                    isRepeated = true;
-                    break;
+    // Stable partition of the join key positions: first occurrences of each slave column, then repeats.
+    private void moveRepeatedSlaveKeysLast() {
+        final int n = listColumnFilterA.getColumnCount();
+        final IntList order = new IntList(n);
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < n; i++) {
+                boolean isRepeat = false;
+                for (int j = 0; j < i; j++) {
+                    if (listColumnFilterA.getQuick(j) == listColumnFilterA.getQuick(i)) {
+                        isRepeat = true;
+                        break;
+                    }
                 }
-            }
-            if (!isRepeated) {
-                // the pairs between distinctCount and k are all repeats, so they shift by one
-                final int slaveEntry = listColumnFilterA.getQuick(k);
-                final int masterEntry = listColumnFilterB.getQuick(k);
-                final int keyType = keyTypes.getColumnType(k);
-                for (int j = k; j > distinctCount; j--) {
-                    listColumnFilterA.setQuick(j, listColumnFilterA.getQuick(j - 1));
-                    listColumnFilterB.setQuick(j, listColumnFilterB.getQuick(j - 1));
-                    keyTypes.set(j, keyTypes.getColumnType(j - 1));
+                if (isRepeat == (pass == 1)) {
+                    order.add(i);
                 }
-                listColumnFilterA.setQuick(distinctCount, slaveEntry);
-                listColumnFilterB.setQuick(distinctCount, masterEntry);
-                keyTypes.set(distinctCount, keyType);
-                distinctCount++;
             }
         }
+        final ListColumnFilter slaveKeys = listColumnFilterA.copy();
+        final ListColumnFilter masterKeys = listColumnFilterB.copy();
+        final IntList types = new IntList(n);
+        for (int i = 0; i < n; i++) {
+            types.add(keyTypes.getColumnType(i));
+        }
+        for (int i = 0; i < n; i++) {
+            final int position = order.getQuick(i);
+            listColumnFilterA.setQuick(i, slaveKeys.getQuick(position));
+            listColumnFilterB.setQuick(i, masterKeys.getQuick(position));
+            keyTypes.set(i, types.getQuick(position));
+        }
+    }
+
+    // An INNER hash join that hashes its master reads its slave row by row, so a condition after the join that
+    // reads slave columns only has one value per slave row, which decides every row of the join that the slave
+    // row makes. A master key column holds the value of the slave key column that the join equates it with, so
+    // a condition that reads such master columns as well reads them from the slave instead, when the two
+    // columns have one type whose equal values are the same, see collectSlaveKeyColumns(). Moves each conjunct of
+    // the filter after the join that reads no other master column, and has one value per row however often it
+    // runs, into the join, see HashJoinLightRecordCursorFactory.setSlaveFilter(), until one stays. The join
+    // evaluates the conjuncts that it takes before the filter after the join evaluates the rest, and AND stops at
+    // its first false conjunct, so a conjunct that stays may guard a later one that fails on the rows it drops,
+    // such as a cast to DECIMAL: the conjuncts after it stay too, in their order. A conjunct that reads no column
+    // stays, as the filter after the join evaluates a runtime constant once per execution. Returns the rest of the
+    // filter, or null when no conjunct stays. The join keeps the function that decided that a conjunct moves, so
+    // such a conjunct compiles once; the first one that this check keeps compiles again, in the filter after the
+    // join.
+    private @Nullable ExpressionNode moveSlaveConditionsIntoHashJoin(
+            HashJoinLightRecordCursorFactory hashJoin,
+            ExpressionNode filterExpr,
+            IntList slaveKeyColumns,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final RecordMetadata joinMetadata = hashJoin.getMetadata();
+        final ObjList<ExpressionNode> conjuncts = new ObjList<>();
+        collectAndConjuncts(filterExpr, conjuncts);
+        ExpressionNode keptFilterExpr = null;
+        // the AND of the conjuncts that moved so far, and the next one until that AND owns it
+        Function slaveFilter = null;
+        Function condition = null;
+        try {
+            for (int i = 0, n = conjuncts.size(); i < n; i++) {
+                final ExpressionNode conjunct = conjuncts.getQuick(i);
+                // a conjunct after one that stays stays too, see above
+                if (keptFilterExpr == null) {
+                    final ExpressionNode rewritten = deepClone(expressionNodePool, conjunct);
+                    condition = readsColumn(conjunct) && rewriteMasterKeysOntoSlave(rewritten, joinMetadata, slaveKeyColumns)
+                            ? compileStableJoinCondition(rewritten, joinMetadata, executionContext)
+                            : null;
+                    if (condition != null) {
+                        slaveFilter = conjoin(slaveFilter, condition, rewritten.position, executionContext);
+                        condition = null;
+                        continue;
+                    }
+                }
+                keptFilterExpr = conjoin(keptFilterExpr, conjunct);
+            }
+        } catch (Throwable th) {
+            Misc.free(condition, th);
+            Misc.free(slaveFilter, th);
+            throw th;
+        }
+        if (slaveFilter == null) {
+            return filterExpr;
+        }
+        hashJoin.setSlaveFilter(slaveFilter);
+        return keptFilterExpr;
     }
 
     private void normaliseLatestByKeyOr(ExpressionNode root, RecordMetadata metadata, int keyIndex) {
@@ -16391,6 +19227,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return latestByColumnCount;
     }
 
+    // generateJoins() passes vanillaMaster = true while the master is still the first table's own
+    // factory. Its metadata names columns without a table alias, so plain names resolve the master key
+    // columns. A join metadata can hold the same plain name for several tables, so later joins resolve
+    // the master key columns through the alias-qualified key nodes.
     private void processJoinContext(
             boolean vanillaMaster,
             boolean isSelfJoin,
@@ -16453,24 +19293,36 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             } else if (columnTypeA != columnTypeB &&
                     isTimestamp(columnTypeA) && isTimestamp(columnTypeB)
             ) {
-                keyTypes.add(TIMESTAMP_NANO);
-                // Mark columns that need conversion to nanoseconds
-                if (!isTimestampNano(columnTypeA)) {
-                    writeTimestampAsNanosA.set(columnIndexA);
-                }
-                if (!isTimestampNano(columnTypeB)) {
-                    writeTimestampAsNanosB.set(columnIndexB);
-                }
+                keyTypes.add(ColumnType.TIMESTAMP);
+                // Mark both columns for canonical 8-byte microsecond encoding with disjoint sentinels
+                writeTimestampAsNanosA.set(columnIndexA);
+                writeTimestampAsNanosB.set(columnIndexB);
             } else {
                 keyTypes.add(columnTypeB);
             }
         }
-        unifyRepeatedKeyColumnEncodings(
+
+        // A self-join SYMBOL key compares symbol ids. When another key already writes one of its
+        // columns as a string, the copier writes that column as a string at every position, so this
+        // key compares strings too.
+        for (int k = 0, m = listColumnFilterA.getColumnCount(); k < m; k++) {
+            if (keyTypes.getColumnType(k) == ColumnType.SYMBOL) {
+                final int columnIndexA = listColumnFilterA.getColumnIndexFactored(k);
+                final int columnIndexB = listColumnFilterB.getColumnIndexFactored(k);
+                if (writeSymbolAsStringA.get(columnIndexA) || writeSymbolAsStringB.get(columnIndexB)) {
+                    keyTypes.set(k, STRING);
+                    writeSymbolAsStringA.set(columnIndexA);
+                    writeSymbolAsStringB.set(columnIndexB);
+                }
+            }
+        }
+
+        unifyRepeatedKeyColumnTypes(
                 keyTypes,
                 listColumnFilterA,
                 listColumnFilterB,
-                masterMetadata,
                 slaveMetadata,
+                masterMetadata,
                 writeSymbolAsStringA,
                 writeSymbolAsStringB,
                 writeStringAsVarcharA,
@@ -16478,6 +19330,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 writeTimestampAsNanosA,
                 writeTimestampAsNanosB
         );
+        validateRepeatedKeyColumnTypes(jc, keyTypes, listColumnFilterA, listColumnFilterB);
     }
 
     private void processNodeQueryModels(ExpressionNode node, ModelOperator operator) {
@@ -16501,6 +19354,61 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
         }
+    }
+
+    // Keeps the earliest key position of every slave key column and drops the others. The join then writes a slave
+    // column once into the key that it looks up: a slave row writes the same value at every position of its column,
+    // so it matches exactly the master rows whose values at those positions equal one another, which the copiers of
+    // createSharedKeyCopier() check before the lookup, and whose earliest position matches it. Call it after those
+    // copiers are built, as they read the dropped positions, and before the key copiers.
+    private void removeSharedSlaveKeyPositions() {
+        int keptCount = 0;
+        for (int k = 0, n = listColumnFilterA.getColumnCount(); k < n; k++) {
+            final int slaveColumnIndex = listColumnFilterA.getColumnIndexFactored(k);
+            boolean isShared = false;
+            for (int j = 0; j < keptCount; j++) {
+                if (listColumnFilterA.getColumnIndexFactored(j) == slaveColumnIndex) {
+                    isShared = true;
+                    break;
+                }
+            }
+            if (!isShared) {
+                listColumnFilterA.setQuick(keptCount, listColumnFilterA.getQuick(k));
+                listColumnFilterB.setQuick(keptCount, listColumnFilterB.getQuick(k));
+                keptCount++;
+            }
+        }
+        listColumnFilterA.setPos(keptCount);
+        listColumnFilterB.setPos(keptCount);
+    }
+
+    // Gives each model on the build input's chain the WHERE clause that snapshotHashJoinFilters() took before
+    // the build's compile consumed it, without its scan filter copies, see ExpressionNode.scanFilterCopyKind,
+    // and the backup it took. Returns false, and changes no model, when no such WHERE clause holds a copy.
+    private boolean restoreHashJoinBuildWithoutScanFilterCopies(
+            IQueryModel buildModel,
+            ObjList<IQueryModel> inputModels,
+            ObjList<ExpressionNode> whereClauses,
+            ObjList<ExpressionNode> backups,
+            ObjList<ExpressionNode> conditionalScanFilters
+    ) {
+        boolean hasCopy = false;
+        for (int i = 0, n = inputModels.size(); i < n && !hasCopy; i++) {
+            hasCopy = isOnNestedChain(buildModel, inputModels.getQuick(i))
+                    && (hasScanFilterCopy(whereClauses.getQuick(i)) || conditionalScanFilters.getQuick(i) != null);
+        }
+        if (!hasCopy) {
+            return false;
+        }
+        for (int i = 0, n = inputModels.size(); i < n; i++) {
+            final IQueryModel model = inputModels.getQuick(i);
+            if (isOnNestedChain(buildModel, model)) {
+                model.setWhereClause(removeScanFilterCopies(deepClone(expressionNodePool, whereClauses.getQuick(i)), prunedScanFilterCopyIds));
+                model.setBackupWhereClause(deepClone(expressionNodePool, backups.getQuick(i)));
+                model.setConditionalScanFilter(null);
+            }
+        }
+        return true;
     }
 
     private void restoreScratch(GenerationScratch scratch) {
@@ -16566,14 +19474,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return scratch;
     }
 
-    private void snapshotHashJoinFilters(IQueryModel model, ObjList<IQueryModel> models,
-                                         ObjList<ExpressionNode> whereClauses, ObjList<ExpressionNode> backups) {
+    private void snapshotHashJoinFilters(
+            IQueryModel model,
+            ObjList<IQueryModel> models,
+            ObjList<ExpressionNode> whereClauses,
+            ObjList<ExpressionNode> backups,
+            ObjList<ExpressionNode> conditionalScanFilters
+    ) {
         while (model != null) {
             models.add(model);
             whereClauses.add(deepClone(expressionNodePool, model.getWhereClause()));
             backups.add(deepClone(expressionNodePool, model.getBackupWhereClause()));
+            conditionalScanFilters.add(deepClone(expressionNodePool, model.getConditionalScanFilter()));
             for (int i = 1; i < model.getJoinModels().size(); i++) {
-                snapshotHashJoinFilters(model.getJoinModels().getQuick(i), models, whereClauses, backups);
+                snapshotHashJoinFilters(model.getJoinModels().getQuick(i), models, whereClauses, backups, conditionalScanFilters);
             }
             model = model.getNestedModel();
         }
@@ -16611,77 +19525,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return limitFunc;
     }
 
-    /**
-     * Gives one key encoding to the join key pairs that share a column, e.g. both pairs of
-     * q.sym = t.sym AND q.sym = t.v. The key type of each pair follows from its own two columns, but a
-     * record sink writes a column in the same encoding at every key position, so pairs that share a
-     * column and pick different key types never match. Each such pair takes the widest key type of the
-     * pairs that it shares a column with, directly or through other pairs, and both of its columns
-     * write that type. Keys without a shared column stay as they are.
-     */
-    private void unifyRepeatedKeyColumnEncodings(
-            ArrayColumnTypes keyTypes,
-            ListColumnFilter slaveKeyColumns,
-            ListColumnFilter masterKeyColumns,
-            RecordMetadata masterMetadata,
-            RecordMetadata slaveMetadata,
-            BitSet symbolAsStringA,
-            BitSet symbolAsStringB,
-            BitSet stringAsVarcharA,
-            BitSet stringAsVarcharB,
-            BitSet timestampAsNanosA,
-            BitSet timestampAsNanosB
-    ) {
-        final int keyCount = slaveKeyColumns.getColumnCount();
-        boolean isChanged;
-        do {
-            isChanged = false;
-            for (int k = 0; k < keyCount; k++) {
-                for (int j = k + 1; j < keyCount; j++) {
-                    if (slaveKeyColumns.getColumnIndexFactored(j) == slaveKeyColumns.getColumnIndexFactored(k)
-                            || masterKeyColumns.getColumnIndexFactored(j) == masterKeyColumns.getColumnIndexFactored(k)) {
-                        final int keyTypeK = keyTypes.getColumnType(k);
-                        final int keyTypeJ = keyTypes.getColumnType(j);
-                        final int keyType = getSharedKeyType(keyTypeK, keyTypeJ);
-                        if (keyType != keyTypeK || keyType != keyTypeJ) {
-                            keyTypes.set(k, keyType);
-                            keyTypes.set(j, keyType);
-                            isChanged = true;
-                        }
-                    }
-                }
-            }
-        } while (isChanged);
-
-        for (int k = 0; k < keyCount; k++) {
-            if (!isKeyColumnShared(slaveKeyColumns, masterKeyColumns, k)) {
-                continue;
-            }
-            final int columnIndexA = slaveKeyColumns.getColumnIndexFactored(k);
-            final int columnIndexB = masterKeyColumns.getColumnIndexFactored(k);
-            final int keyType = keyTypes.getColumnType(k);
-            if (keyType == VARCHAR || keyType == STRING) {
-                symbolAsStringA.set(columnIndexA);
-                symbolAsStringB.set(columnIndexB);
-                if (keyType == VARCHAR) {
-                    if (!isVarchar(slaveMetadata.getColumnType(columnIndexA))) {
-                        stringAsVarcharA.set(columnIndexA);
-                    }
-                    if (!isVarchar(masterMetadata.getColumnType(columnIndexB))) {
-                        stringAsVarcharB.set(columnIndexB);
-                    }
-                }
-            } else if (keyType == TIMESTAMP_NANO) {
-                if (!isTimestampNano(slaveMetadata.getColumnType(columnIndexA))) {
-                    timestampAsNanosA.set(columnIndexA);
-                }
-                if (!isTimestampNano(masterMetadata.getColumnType(columnIndexB))) {
-                    timestampAsNanosB.set(columnIndexB);
-                }
-            }
-        }
-    }
-
     private void validateBothTimestampOrders(RecordCursorFactory masterFactory, RecordCursorFactory slaveFactory, int position) throws SqlException {
         if (masterFactory.getScanDirection() != RecordCursorFactory.SCAN_DIRECTION_FORWARD) {
             throw SqlException.$(position, "left side of time series join doesn't have ASC timestamp order");
@@ -16697,6 +19540,50 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         if (slaveMetadata.getTimestampIndex() == -1) {
             throw SqlException.$(slaveModel.getJoinKeywordPosition(), "right side of time series join has no timestamp");
+        }
+    }
+
+    // A RIGHT/FULL join returns each unmatched row of its table once, with NULL in every column of the
+    // tables written before it, so those tables must execute before the join. SqlOptimiser pins them,
+    // except where an ON clause reads a later table or a name that several tables in scope share. A
+    // table that then executes after the join repeats the unmatched rows or fills in their columns, so
+    // the query fails instead. generateJoins() calls this last: when the execution order leaves an ON
+    // clause with a column it cannot resolve, the query reports that column.
+    private void validateRightAndFullJoinPrefixOrder(IQueryModel model) throws SqlException {
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        final IntList ordered = model.getOrderedJoinModels();
+        final int n = joinModels.size();
+        if (ordered.size() != n) {
+            return;
+        }
+        if (!hasRightOrFullJoin(model)) {
+            return;
+        }
+        final IntList positions = tempJoinModelPositions;
+        positions.setAll(n, -1);
+        for (int i = 0; i < n; i++) {
+            positions.setQuick(ordered.getQuick(i), i);
+        }
+        // the latest execution position of the tables written before table i, and of those among them that
+        // must run before a RIGHT or FULL join with join keys: a LEFT join without join keys may run after
+        // such a join, see IQueryModel.isMovableAfterOuterJoins()
+        int lastPrefixPosition = positions.getQuick(0);
+        int lastKeyedPrefixPosition = lastPrefixPosition;
+        for (int i = 1; i < n; i++) {
+            final IQueryModel joinModel = joinModels.getQuick(i);
+            final int joinType = joinModel.getJoinType();
+            final int position = positions.getQuick(i);
+            if (isRightOrFullJoin(joinType)) {
+                final boolean isKeyed = joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER;
+                if ((isKeyed ? lastKeyedPrefixPosition : lastPrefixPosition) > position) {
+                    final ExpressionNode name = joinModel.getTableNameExpr() != null ? joinModel.getTableNameExpr() : joinModel.getAlias();
+                    throw SqlException.$(name != null ? name.position : joinModel.getModelPosition(), "could not determine join order for this table");
+                }
+            }
+            lastPrefixPosition = Math.max(lastPrefixPosition, position);
+            if (!joinModel.isMovableAfterOuterJoins()) {
+                lastKeyedPrefixPosition = Math.max(lastKeyedPrefixPosition, position);
+            }
         }
     }
 
@@ -16725,6 +19612,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // When timestamp is the ONLY join key, isKeyedTemporalJoin() will return false and simplify
         // "ASOF JOIN ON (ts)" to a non-keyed join, which is harmless. But when timestamp is combined
         // with other keys like "ON (sym, ts)", it causes problems in the join implementation.
+        // The master timestamp may still pair with a slave column that another master column pairs
+        // with too, as in a.n = b.t AND b.t = a.ts, where SqlOptimiser keeps both key pairs. The join
+        // compares the master columns of such a slave column with one another, and reads the
+        // timestamp there like any other key column.
         int keyCount = listColumnFilterA.getColumnCount();
         if (keyCount <= 1) {
             return; // Single key (or no key) is fine - handled by isKeyedTemporalJoin()
@@ -16733,8 +19624,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         int slaveTimestampIndex = slaveMetadata.getTimestampIndex();
         int masterTimestampIndex = masterMetadata.getTimestampIndex();
         for (int i = 0; i < keyCount; i++) {
-            if (listColumnFilterA.getColumnIndexFactored(i) == slaveTimestampIndex ||
-                    listColumnFilterB.getColumnIndexFactored(i) == masterTimestampIndex) {
+            final boolean isSlaveTimestamp = listColumnFilterA.getColumnIndexFactored(i) == slaveTimestampIndex;
+            final boolean isUnsharedMasterTimestamp = listColumnFilterB.getColumnIndexFactored(i) == masterTimestampIndex
+                    && !isRepeatedKeyColumn(listColumnFilterA, i);
+            if (isSlaveTimestamp || isUnsharedMasterTimestamp) {
                 throw SqlException.$(slaveModel.getJoinKeywordPosition(),
                         "ASOF/LT JOIN cannot use designated timestamp as a join key");
             }
@@ -17058,6 +19951,99 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             this.masterTimestampColumnIndex = timestampColumnIndex;
             this.slaveSequenceColumnIndex = slaveColumnIndex;
             return this;
+        }
+    }
+
+    private static final class NonStaticProbeMetadata implements RecordMetadata {
+        private RecordMetadata delegate;
+
+        @Override
+        public int getColumnCount() {
+            return delegate.getColumnCount();
+        }
+
+        @Override
+        public int getColumnIndexQuiet(CharSequence columnName) {
+            return delegate.getColumnIndexQuiet(columnName);
+        }
+
+        @Override
+        public int getColumnIndexQuiet(CharSequence columnName, int lo, int hi) {
+            return delegate.getColumnIndexQuiet(columnName, lo, hi);
+        }
+
+        @Override
+        public byte getColumnIndexType(int columnIndex) {
+            return delegate.getColumnIndexType(columnIndex);
+        }
+
+        @Override
+        public TableColumnMetadata getColumnMetadata(int columnIndex) {
+            return delegate.getColumnMetadata(columnIndex);
+        }
+
+        @Override
+        public String getColumnName(int columnIndex) {
+            return delegate.getColumnName(columnIndex);
+        }
+
+        @Override
+        public int getColumnType(int columnIndex) {
+            return delegate.getColumnType(columnIndex);
+        }
+
+        @Override
+        public int getIndexValueBlockCapacity(int columnIndex) {
+            return delegate.getIndexValueBlockCapacity(columnIndex);
+        }
+
+        @Override
+        public RecordMetadata getMetadata(int columnIndex) {
+            return delegate.getMetadata(columnIndex);
+        }
+
+        @Override
+        public int getTimestampIndex() {
+            return delegate.getTimestampIndex();
+        }
+
+        @Override
+        public int getWriterIndex(int columnIndex) {
+            return delegate.getWriterIndex(columnIndex);
+        }
+
+        @Override
+        public boolean hasColumn(int columnIndex) {
+            return delegate.hasColumn(columnIndex);
+        }
+
+        @Override
+        public boolean isDedupKey(int columnIndex) {
+            return delegate.isDedupKey(columnIndex);
+        }
+
+        @Override
+        public boolean isSymbolTableStatic(int columnIndex) {
+            return false;
+        }
+
+        @Override
+        public boolean isSymbolTableStatic(CharSequence columnName) {
+            return false;
+        }
+
+        @Override
+        public boolean isWalEnabled() {
+            return delegate.isWalEnabled();
+        }
+
+        @Override
+        public boolean splitsOnDot() {
+            return delegate.splitsOnDot();
+        }
+
+        private void of(RecordMetadata delegate) {
+            this.delegate = delegate;
         }
     }
 

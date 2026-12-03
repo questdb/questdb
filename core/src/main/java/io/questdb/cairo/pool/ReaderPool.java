@@ -32,6 +32,7 @@ import io.questdb.cairo.SymbolMapCachePool;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TxnScoreboardPool;
+import io.questdb.std.Misc;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -236,9 +237,9 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
                         goPassive();
                     } catch (Throwable th) {
                         try {
-                            super.close();
+                            closeWithoutGoPassive();
                         } catch (Throwable closeFailure) {
-                            th.addSuppressed(closeFailure);
+                            Misc.foldCleanupFailure(th, closeFailure);
                         } finally {
                             if (pool != null) {
                                 pool.expelFromPool(this);
@@ -248,7 +249,7 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
                         throw th;
                     }
                     if (pool == null || entry == null || !pool.returnToPool(this)) {
-                        super.close();
+                        closeWithoutGoPassive();
                     }
                 } else {
                     try {
@@ -256,6 +257,34 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
                     } finally {
                         detachedRefCount--;
                     }
+                }
+            }
+        }
+
+        /**
+         * Closes this reader permanently and expels it from its pool slot instead of returning it
+         * for reuse. QueryProgress calls this when reclaiming a leaked reader so a stale reference
+         * still held by the leaking cursor cannot later close another query's active reader or
+         * trigger a pool double-close error.
+         */
+        public void closeAndExpel() {
+            if (isOpen()) {
+                if (!detached) {
+                    if (supervisor != null) {
+                        supervisor.onResourceReturned(this);
+                        supervisor = null;
+                    }
+                    final AbstractMultiTenantPool<R> pool = this.pool;
+                    try {
+                        super.close();
+                    } finally {
+                        if (pool != null) {
+                            pool.expelFromPool(this);
+                        }
+                        goodbye();
+                    }
+                } else {
+                    close();
                 }
             }
         }

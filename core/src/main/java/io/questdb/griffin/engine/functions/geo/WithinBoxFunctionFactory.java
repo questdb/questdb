@@ -27,15 +27,14 @@ package io.questdb.griffin.engine.functions.geo;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -140,7 +139,7 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
      * Optimized function for the common case where bounding box is constant.
      * Pre-validates box at construction and stores bounds as primitives.
      */
-    private static class ConstBoxGeoWithinBoxFunction extends BooleanFunction {
+    private static class ConstBoxGeoWithinBoxFunction extends BooleanFunction implements BinaryFunction {
         private final double maxX;
         private final double maxY;
         private final double minX;
@@ -165,31 +164,23 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void close() {
-            Misc.free(xFunc);
-            Misc.free(yFunc);
-        }
-
-        @Override
-        public void cursorClosed() {
-            xFunc.cursorClosed();
-            yFunc.cursorClosed();
-        }
-
-        @Override
         public boolean getBool(Record rec) {
             return isWithinBox(xFunc.getDouble(rec), yFunc.getDouble(rec), minX, minY, maxX, maxY);
         }
 
         @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            xFunc.init(symbolTableSource, executionContext);
-            yFunc.init(symbolTableSource, executionContext);
+        public Function getLeft() {
+            return xFunc;
         }
 
         @Override
-        public boolean isConstant() {
-            return xFunc.isConstant() && yFunc.isConstant();
+        public String getName() {
+            return "within_box";
+        }
+
+        @Override
+        public Function getRight() {
+            return yFunc;
         }
 
         @Override
@@ -209,42 +200,6 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return xFunc.isNonDeterministic() || yFunc.isNonDeterministic();
-        }
-
-        @Override
-        public boolean isRandom() {
-            return xFunc.isRandom() || yFunc.isRandom();
-        }
-
-        @Override
-        public boolean isRuntimeConstant() {
-            return (xFunc.isConstant() || xFunc.isRuntimeConstant())
-                    && (yFunc.isConstant() || yFunc.isRuntimeConstant());
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return xFunc.isThreadSafe() && yFunc.isThreadSafe();
-        }
-
-        @Override
-        public boolean shouldMemoize() {
-            return xFunc.shouldMemoize() || yFunc.shouldMemoize();
-        }
-
-        @Override
-        public boolean supportsParallelism() {
-            return xFunc.supportsParallelism() && yFunc.supportsParallelism();
-        }
-
-        @Override
-        public boolean supportsRandomAccess() {
-            return xFunc.supportsRandomAccess() && yFunc.supportsRandomAccess();
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("within_box(")
                     .val(xFunc).val(',')
@@ -254,21 +209,16 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
                     .val(maxX).val(',')
                     .val(maxY).val(')');
         }
-
-        @Override
-        public void toTop() {
-            xFunc.toTop();
-            yFunc.toTop();
-        }
     }
 
-    private static class GeoWithinBoxFunction extends BooleanFunction {
-        private final Function xFunc;
-        private final Function yFunc;
+    private static class GeoWithinBoxFunction extends BooleanFunction implements MultiArgFunction {
+        private final ObjList<Function> args;
         private final Function maxXFunc;
         private final Function maxYFunc;
         private final Function minXFunc;
         private final Function minYFunc;
+        private final Function xFunc;
+        private final Function yFunc;
 
         public GeoWithinBoxFunction(
                 Function xFunc,
@@ -284,26 +234,18 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
             this.minYFunc = minYFunc;
             this.maxXFunc = maxXFunc;
             this.maxYFunc = maxYFunc;
+            this.args = new ObjList<>(6);
+            this.args.add(xFunc);
+            this.args.add(yFunc);
+            this.args.add(minXFunc);
+            this.args.add(minYFunc);
+            this.args.add(maxXFunc);
+            this.args.add(maxYFunc);
         }
 
         @Override
-        public void close() {
-            Misc.free(xFunc);
-            Misc.free(yFunc);
-            Misc.free(minXFunc);
-            Misc.free(minYFunc);
-            Misc.free(maxXFunc);
-            Misc.free(maxYFunc);
-        }
-
-        @Override
-        public void cursorClosed() {
-            xFunc.cursorClosed();
-            yFunc.cursorClosed();
-            minXFunc.cursorClosed();
-            minYFunc.cursorClosed();
-            maxXFunc.cursorClosed();
-            maxYFunc.cursorClosed();
+        public ObjList<Function> args() {
+            return args;
         }
 
         @Override
@@ -319,23 +261,8 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            xFunc.init(symbolTableSource, executionContext);
-            yFunc.init(symbolTableSource, executionContext);
-            minXFunc.init(symbolTableSource, executionContext);
-            minYFunc.init(symbolTableSource, executionContext);
-            maxXFunc.init(symbolTableSource, executionContext);
-            maxYFunc.init(symbolTableSource, executionContext);
-        }
-
-        @Override
-        public boolean isConstant() {
-            return xFunc.isConstant()
-                    && yFunc.isConstant()
-                    && minXFunc.isConstant()
-                    && minYFunc.isConstant()
-                    && maxXFunc.isConstant()
-                    && maxYFunc.isConstant();
+        public String getName() {
+            return "within_box";
         }
 
         @Override
@@ -355,76 +282,6 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return xFunc.isNonDeterministic()
-                    || yFunc.isNonDeterministic()
-                    || minXFunc.isNonDeterministic()
-                    || minYFunc.isNonDeterministic()
-                    || maxXFunc.isNonDeterministic()
-                    || maxYFunc.isNonDeterministic();
-        }
-
-        @Override
-        public boolean isRandom() {
-            return xFunc.isRandom()
-                    || yFunc.isRandom()
-                    || minXFunc.isRandom()
-                    || minYFunc.isRandom()
-                    || maxXFunc.isRandom()
-                    || maxYFunc.isRandom();
-        }
-
-        @Override
-        public boolean isRuntimeConstant() {
-            return (xFunc.isConstant() || xFunc.isRuntimeConstant())
-                    && (yFunc.isConstant() || yFunc.isRuntimeConstant())
-                    && (minXFunc.isConstant() || minXFunc.isRuntimeConstant())
-                    && (minYFunc.isConstant() || minYFunc.isRuntimeConstant())
-                    && (maxXFunc.isConstant() || maxXFunc.isRuntimeConstant())
-                    && (maxYFunc.isConstant() || maxYFunc.isRuntimeConstant());
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return xFunc.isThreadSafe()
-                    && yFunc.isThreadSafe()
-                    && minXFunc.isThreadSafe()
-                    && minYFunc.isThreadSafe()
-                    && maxXFunc.isThreadSafe()
-                    && maxYFunc.isThreadSafe();
-        }
-
-        @Override
-        public boolean shouldMemoize() {
-            return xFunc.shouldMemoize()
-                    || yFunc.shouldMemoize()
-                    || minXFunc.shouldMemoize()
-                    || minYFunc.shouldMemoize()
-                    || maxXFunc.shouldMemoize()
-                    || maxYFunc.shouldMemoize();
-        }
-
-        @Override
-        public boolean supportsParallelism() {
-            return xFunc.supportsParallelism()
-                    && yFunc.supportsParallelism()
-                    && minXFunc.supportsParallelism()
-                    && minYFunc.supportsParallelism()
-                    && maxXFunc.supportsParallelism()
-                    && maxYFunc.supportsParallelism();
-        }
-
-        @Override
-        public boolean supportsRandomAccess() {
-            return xFunc.supportsRandomAccess()
-                    && yFunc.supportsRandomAccess()
-                    && minXFunc.supportsRandomAccess()
-                    && minYFunc.supportsRandomAccess()
-                    && maxXFunc.supportsRandomAccess()
-                    && maxYFunc.supportsRandomAccess();
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("within_box(")
                     .val(xFunc).val(',')
@@ -433,16 +290,6 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
                     .val(minYFunc).val(',')
                     .val(maxXFunc).val(',')
                     .val(maxYFunc).val(')');
-        }
-
-        @Override
-        public void toTop() {
-            xFunc.toTop();
-            yFunc.toTop();
-            minXFunc.toTop();
-            minYFunc.toTop();
-            maxXFunc.toTop();
-            maxYFunc.toTop();
         }
     }
 }

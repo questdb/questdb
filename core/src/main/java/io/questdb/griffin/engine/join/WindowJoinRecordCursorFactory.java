@@ -421,10 +421,15 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
         public void close() {
             if (isOpen) {
                 isOpen = false;
-                Misc.free(allocator);
-                Misc.clearObjList(groupByFunctions);
-                masterCursor = Misc.free(masterCursor);
-                slaveCursor = Misc.free(slaveCursor);
+                final RecordCursor master = masterCursor;
+                masterCursor = null;
+                final TimeFrameCursor slave = slaveCursor;
+                slaveCursor = null;
+                Throwable failure = Misc.freeBestEffort(null, allocator);
+                failure = Misc.clearObjListBestEffort(failure, groupByFunctions);
+                failure = Misc.freeBestEffort(failure, master);
+                failure = Misc.freeBestEffort(failure, slave);
+                CairoException.rethrowCleanupFailure(failure);
             }
         }
 

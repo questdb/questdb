@@ -192,7 +192,7 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
+        public int getOwnComplexity() {
             return COMPLEXITY_GEO;
         }
 
@@ -320,7 +320,7 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
+        public int getOwnComplexity() {
             return COMPLEXITY_GEO;
         }
 

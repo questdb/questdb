@@ -34,15 +34,21 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.arr.ArrayView;
+import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.PageFrameMemoryRecord;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordFanOut;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
+import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.PageFrameReduceJob;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
@@ -53,9 +59,16 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.columns.ArrayColumn;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
+import io.questdb.griffin.engine.join.ArrayUnnestSource;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
+import io.questdb.griffin.engine.join.UnnestFanOut;
+import io.questdb.griffin.engine.join.UnnestSource;
+import io.questdb.griffin.engine.table.AsyncFilterFanOut;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
@@ -168,6 +181,225 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             """,
                     AsyncWindowJoinFastRecordCursorFactory.class
             );
+        });
+    }
+
+    @Test
+    public void testFanOutDeferredErrorOverBackwardScan() throws Exception {
+        // Descending scan with a negative fan-out LIMIT counts rows from the start of each frame
+        // (hasDescendingOrder = true). Frame 0 (rows 1..4) yields 3 elements; frame 1 has row 5
+        // (3 elements -> brings cumulative count to 6 >= 5) followed by failing row 6; frame 2 has
+        // failing row 7. LIMIT -5 must ignore both out-of-window errors (both partial-frame and
+        // later-frame), while LIMIT -7 reaches row 6 and must throw.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (id INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ta VALUES
+                    (1, ARRAY[]::DOUBLE[], '2024-01-05T01:00:00.000000Z'),
+                    (2, NULL, '2024-01-05T02:00:00.000000Z'),
+                    (3, ARRAY[3.0], '2024-01-05T03:00:00.000000Z'),
+                    (4, ARRAY[4.0, 4.5], '2024-01-05T04:00:00.000000Z'),
+                    (5, ARRAY[5.0, 5.5, 5.75], '2024-01-06T01:00:00.000000Z'),
+                    (6, ARRAY[6.0], '2024-01-06T02:00:00.000000Z'),
+                    (7, ARRAY[7.0], '2024-01-07T01:00:00.000000Z')
+                    """);
+            for (int dispatchLimit : new int[]{1, 4}) {
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, dispatchLimit);
+                try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter()) {
+                    final int idIndex = factory.getMetadata().getColumnIndex("id");
+                    final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                    final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                    factory.setFanOutLimit(LongConstant.newInstance(-5));
+                    final ArrayFunction failingArrayFunc = new ArrayFunction() {
+                        private final ArrayColumn delegate = ArrayColumn.newInstance(arrIndex, arrType);
+
+                        @Override
+                        public ArrayView getArray(Record rec) {
+                            final int id = rec.getInt(idIndex);
+                            if (id == 6) {
+                                throw CairoException.nonCritical().put("partial-frame row outside window");
+                            }
+                            if (id == 7) {
+                                throw CairoException.nonCritical().put("later-frame row outside window");
+                            }
+                            return delegate.getArray(rec);
+                        }
+
+                        @Override
+                        public int getType() {
+                            return arrType;
+                        }
+                    };
+                    final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                    functions.add(failingArrayFunc);
+                    final ObjList<UnnestSource> sources = new ObjList<>();
+                    sources.add(new ArrayUnnestSource(failingArrayFunc));
+                    final RecordFanOut fanOut = record -> {
+                        final ArrayView array = failingArrayFunc.getArray(record);
+                        return array.isNull() || array.isEmpty() ? 0 : array.getDimLen(0);
+                    };
+                    final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, fanOut, 1);
+                    workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                    factory.setFanOut(fanOut, workerFanOut);
+                    assertBackwardScanIds(factory, "5,4,3");
+                }
+            }
+
+            try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter()) {
+                final int idIndex = factory.getMetadata().getColumnIndex("id");
+                final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                factory.setFanOutLimit(LongConstant.newInstance(-7));
+                final ArrayFunction failingArrayFunc = new ArrayFunction() {
+                    private final ArrayColumn delegate = ArrayColumn.newInstance(arrIndex, arrType);
+
+                    @Override
+                    public ArrayView getArray(Record rec) {
+                        if (rec.getInt(idIndex) == 6) {
+                            throw CairoException.nonCritical().put("partial-frame row inside window");
+                        }
+                        return delegate.getArray(rec);
+                    }
+
+                    @Override
+                    public int getType() {
+                        return arrType;
+                    }
+                };
+                final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                functions.add(failingArrayFunc);
+                final ObjList<UnnestSource> sources = new ObjList<>();
+                sources.add(new ArrayUnnestSource(failingArrayFunc));
+                final RecordFanOut fanOut = record -> {
+                    final ArrayView array = failingArrayFunc.getArray(record);
+                    return array.isNull() || array.isEmpty() ? 0 : array.getDimLen(0);
+                };
+                final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, fanOut, 1);
+                workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                factory.setFanOut(fanOut, workerFanOut);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                    }
+                    Assert.fail("expected in-window deferred error to throw");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "partial-frame row inside window");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFanOutLimitOverBackwardScan() throws Exception {
+        // A scan in descending timestamp order collects the last rows of a negative LIMIT from its earliest
+        // rows, in ascending order, and returns them in its own order. The fan-out counts the elements of the
+        // array of each row, so the scan skips rows 1 and 2, keeps rows 3 and 4 for 3 elements and stops at
+        // row 5, which brings them to 6; a plain LIMIT keeps the last 3 rows. No SQL that the code generator
+        // compiles takes a fan-out limit over a backward scan, so the test builds the factory itself.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (id INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ta VALUES
+                    (1, ARRAY[]::DOUBLE[], '2024-01-05T01:00:00.000000Z'),
+                    (2, NULL, '2024-01-05T02:00:00.000000Z'),
+                    (3, ARRAY[3.0], '2024-01-05T03:00:00.000000Z'),
+                    (4, ARRAY[4.0, 4.5], '2024-01-05T04:00:00.000000Z'),
+                    (5, ARRAY[5.0, 5.5, 5.75], '2024-01-06T01:00:00.000000Z'),
+                    (6, ARRAY[]::DOUBLE[], '2024-01-06T02:00:00.000000Z'),
+                    (7, ARRAY[7.0], '2024-01-07T01:00:00.000000Z')
+                    """);
+            try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter()) {
+                final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                factory.setFanOutLimit(LongConstant.newInstance(-5));
+                factory.setFanOut(record -> {
+                    final ArrayView array = record.getArray(arrIndex, arrType);
+                    return array.isNull() || array.isEmpty() ? 0 : array.getDimLen(0);
+                }, null);
+                assertBackwardScanIds(factory, "5,4,3");
+            }
+            // The thread that filters a frame counts its rows from the first row of the frame, the end of a
+            // descending scan, as the cursor collects them, with a copy of UNNEST that counts the elements of
+            // the array, or the fan-out itself for the owner of the query. For LIMIT -5, every frame ends short
+            // of the LIMIT: rows 1 to 4 return 3 rows, and the next frame starts at row 5. For LIMIT -2, the
+            // first frame reaches it at row 4.
+            for (int limit : new int[]{5, 2}) {
+                try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter()) {
+                    final int arrIndex = factory.getMetadata().getColumnIndex("arr");
+                    final int arrType = factory.getMetadata().getColumnType(arrIndex);
+                    factory.setFanOutLimit(LongConstant.newInstance(-limit));
+                    final ObjList<io.questdb.cairo.sql.Function> functions = new ObjList<>();
+                    functions.add(ArrayColumn.newInstance(arrIndex, arrType));
+                    final ObjList<UnnestSource> sources = new ObjList<>();
+                    sources.add(new ArrayUnnestSource(functions.getQuick(0)));
+                    final RecordFanOut fanOut = record -> {
+                        final ArrayView array = record.getArray(arrIndex, arrType);
+                        return array.isNull() || array.isEmpty() ? 0 : array.getDimLen(0);
+                    };
+                    final AsyncFilterFanOut workerFanOut = new AsyncFilterFanOut(configuration, fanOut, 1);
+                    workerFanOut.addWorkerFanOut(new UnnestFanOut(functions, sources));
+                    factory.setFanOut(fanOut, workerFanOut);
+                    assertBackwardScanIds(factory, limit == 5 ? "5,4,3" : "4,3");
+                    final AsyncFilterFanOut counter = factory.getAtom().getFanOut();
+                    Assert.assertNotNull(counter);
+                    // at least the rows that the read needed: rows 1 to 5, or rows 1 to 4
+                    Assert.assertTrue(counter.getOwnerCountedRowCount() + counter.getWorkerCountedRowCount() >= (limit == 5 ? 5 : 4));
+                }
+            }
+            try (AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter(LongConstant.newInstance(-3))) {
+                assertBackwardScanIds(factory, "3,2,1");
+                Assert.assertEquals(configuration.getSqlParallelFilterDispatchLimit(), factory.getNegativeLimitDispatchLimit());
+            }
+        });
+    }
+
+    @Test
+    public void testFanOutLimitThrowsWhenReducerCancels() throws Exception {
+        // The filter under UNNEST scans for the last rows of the negative LIMIT, and the reducer of its first
+        // frame finds the query cancelled. The scan reports the cancellation, and the table answers after it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (x LONG, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ta SELECT x, ARRAY[x::DOUBLE], timestamp_sequence(0, 3_600_000_000) FROM long_sequence(7)");
+            final String sql = "SELECT t.x, u.v FROM ta t, UNNEST(t.arr) u(v) WHERE t.x > 0 LIMIT -2";
+            final SqlExecutionCircuitBreaker circuitBreaker = new AtomicBooleanCircuitBreaker(engine) {
+                @Override
+                public int getStateOrYield(long millis, long fd) {
+                    return SqlExecutionCircuitBreaker.STATE_CANCELLED;
+                }
+            };
+            final SqlExecutionContext context = new DelegatingSqlExecutionContext() {
+                @Override
+                public @NotNull SqlExecutionCircuitBreaker getCircuitBreaker() {
+                    return circuitBreaker;
+                }
+
+                @Override
+                public int getSharedQueryWorkerCount() {
+                    return 1;
+                }
+            };
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+                try (
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                        RecordCursor cursor = factory.getCursor(context)
+                ) {
+                    try {
+                        cursor.hasNext();
+                        Assert.fail("a cancelled scan must not return rows");
+                    } catch (CairoException e) {
+                        Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                    }
+                }
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlanContaining("fan-out limit: 2")
+                        .returns("x\tv\n6\t6.0\n7\t7.0\n");
+            }
         });
     }
 
@@ -1005,6 +1237,112 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRunReduceDeferredErrorIsolatesSubFrames() throws Exception {
+        // A multi-sub-frame task (e.g. a split Parquet row-group run) stops reducing after a
+        // sub-frame records a deferred error, keeps earlier sub-frames error-free, keeps the
+        // failing sub-frame's valid prefix rows with hasDeferredFrameError() == true, and
+        // presents skipped trailing sub-frames as empty without an error.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tsub (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tsub VALUES
+                    (1, '2024-01-01T01:00:00.000000Z'),
+                    (2, '2024-01-02T01:00:00.000000Z'),
+                    (3, '2024-01-03T01:00:00.000000Z')
+                    """);
+            final AtomicInteger reducedSubFrames = new AtomicInteger();
+            final SCSequence collectSubSeq = new SCSequence();
+            final PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+            final PageFrameReduceTask task = new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD);
+            final PageFrameSequence<StatefulAtom> frameSequence = new PageFrameSequence<>(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    new StatefulAtom() {
+                    },
+                    (workerId, rec, reduceTask, cb, stealing) -> {
+                        final int frameIdx = reduceTask.getFrameIndex();
+                        reducedSubFrames.incrementAndGet();
+                        if (frameIdx == 0) {
+                            reduceTask.getFilteredRows().add(10);
+                            reduceTask.getFilteredRows().add(2);
+                            reduceTask.getFilteredRows().add(11);
+                            reduceTask.getFilteredRows().add(2);
+                            reduceTask.setFilteredRowCount(4);
+                        } else if (frameIdx == 1) {
+                            reduceTask.getFilteredRows().add(20);
+                            reduceTask.getFilteredRows().add(1);
+                            reduceTask.setFilteredRowCount(2);
+                            reduceTask.setDeferredError(CairoException.nonCritical().put("sub-frame 1 bad row"));
+                        } else {
+                            Assert.fail("sub-frame past deferred error must not be reduced: " + frameIdx);
+                        }
+                    },
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    1,
+                    PageFrameReduceTask.TYPE_FILTER
+            ) {
+                @Override
+                public int getTaskFirstFrame(int taskIndex) {
+                    return 0;
+                }
+
+                @Override
+                public int getTaskFrameCount(int taskIndex) {
+                    return 3;
+                }
+            };
+            try (RecordCursorFactory base = select("tsub")) {
+                frameSequence.of(base, sqlExecutionContext, collectSubSeq, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                task.of(frameSequence, 0, false);
+                task.runReduce(-1, record, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, frameSequence);
+
+                Assert.assertEquals(2, reducedSubFrames.get());
+                Assert.assertTrue(frameSequence.isActive());
+
+                task.positionAtSubFrame(0);
+                Assert.assertEquals(0, task.getFrameIndex());
+                Assert.assertFalse(task.hasImmediateError());
+                Assert.assertFalse(task.hasDeferredFrameError());
+                Assert.assertEquals(4, task.getFilteredRowCount());
+                Assert.assertEquals(4, task.getFilteredRows().size());
+                Assert.assertEquals(10, task.getFilteredRows().get(0));
+                Assert.assertEquals(2, task.getFilteredRows().get(1));
+                Assert.assertEquals(11, task.getFilteredRows().get(2));
+                Assert.assertEquals(2, task.getFilteredRows().get(3));
+
+                task.positionAtSubFrame(1);
+                Assert.assertEquals(1, task.getFrameIndex());
+                Assert.assertFalse(task.hasImmediateError());
+                Assert.assertTrue(task.hasDeferredFrameError());
+                Assert.assertEquals(2, task.getFilteredRowCount());
+                Assert.assertEquals(2, task.getFilteredRows().size());
+                Assert.assertEquals(20, task.getFilteredRows().get(0));
+                Assert.assertEquals(1, task.getFilteredRows().get(1));
+                TestUtils.assertContains(task.buildError().getMessage(), "sub-frame 1 bad row");
+
+                task.positionAtSubFrame(2);
+                Assert.assertEquals(2, task.getFrameIndex());
+                Assert.assertFalse(task.hasImmediateError());
+                Assert.assertFalse(task.hasDeferredFrameError());
+                Assert.assertEquals(0, task.getFilteredRowCount());
+                Assert.assertEquals(0, task.getFilteredRows().size());
+
+                // Rebinding the task for another run clears deferred error state.
+                task.of(frameSequence, 0, false);
+                Assert.assertFalse(task.hasError());
+                Assert.assertFalse(task.hasImmediateError());
+                Assert.assertFalse(task.hasDeferredFrameError());
+            } finally {
+                Misc.free(task);
+                Misc.free(record);
+                Misc.free(frameSequence);
+            }
+        });
+    }
+
+    @Test
     public void testSymbolEqualsBindVariableFilter() throws Exception {
         testSymbolEqualsBindVariableFilter(SqlJitMode.JIT_MODE_DISABLED, AsyncFilteredRecordCursorFactory.class);
     }
@@ -1081,6 +1419,24 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertBackwardScanIds(AsyncFilteredRecordCursorFactory factory, String expectedIds) throws Exception {
+        Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, factory.getScanDirection());
+        final int idIndex = factory.getMetadata().getColumnIndex("id");
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            for (int pass = 0; pass < 2; pass++) {
+                final StringBuilder ids = new StringBuilder();
+                while (cursor.hasNext()) {
+                    if (ids.length() > 0) {
+                        ids.append(',');
+                    }
+                    ids.append(cursor.getRecord().getInt(idIndex));
+                }
+                Assert.assertEquals(expectedIds, ids.toString());
+                cursor.toTop();
+            }
+        }
+    }
+
     private static boolean containsFactory(RecordCursorFactory factory, Class<?> factoryClass) {
         while (factory != null) {
             if (factoryClass.isInstance(factory)) {
@@ -1089,6 +1445,36 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             factory = factory.getBaseFactory();
         }
         return false;
+    }
+
+    private static AsyncFilteredRecordCursorFactory newBackwardScanFilter() throws Exception {
+        return newBackwardScanFilter(null);
+    }
+
+    // the Java filter of the code generator, which passes every row, over a scan of ta in descending
+    // timestamp order
+    private static AsyncFilteredRecordCursorFactory newBackwardScanFilter(@Nullable io.questdb.cairo.sql.Function limitLoFunction) throws Exception {
+        final RecordCursorFactory base = select("SELECT * FROM ta ORDER BY ts DESC");
+        try {
+            return new AsyncFilteredRecordCursorFactory(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    base,
+                    BooleanConstant.TRUE,
+                    new IntHashSet(),
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER),
+                    null,
+                    ExpressionNode.FACTORY.newInstance().of(ExpressionNode.CONSTANT, "true", 0, 0),
+                    limitLoFunction,
+                    0,
+                    1,
+                    false
+            );
+        } catch (Throwable th) {
+            Misc.free(base);
+            throw th;
+        }
     }
 
     private static Class<?> getClass(SqlExecutionCircuitBreaker circuitBreaker) {

@@ -136,12 +136,12 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                         assertLifecycleFactory(factory, isLight);
                         MemoryTracker tracker;
                         long live;
-                        // No hasNext: init alone inflates both output sinks. Double close must be safe.
+                        // No hasNext: init alone allocates the JSON path pointer sink. Double close must be safe.
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             tracker = sqlExecutionContext.getMemoryTracker();
                             live = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                             cursor.close();
-                            Assert.assertEquals(2L * JSON_BUFFER_SIZE, live - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                            assertJsonOutputReleased(live, 1);
                             assertLifecycleClosed(baseline);
                             cursor.close();
                         }
@@ -162,7 +162,7 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                                     Assert.assertTrue(e.isCancellation());
                                 }
                             }
-                            Assert.assertEquals(2L * JSON_BUFFER_SIZE, live - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                            assertJsonOutputReleased(live, 1);
                             assertLifecycleClosed(baseline);
                             Assert.assertEquals(0, tracker.getUsed());
                         } finally {
@@ -286,7 +286,7 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                                     Assert.assertTrue("error must follow SDT partition-key evaluation", hasSdtPass1);
                                 }
                             }
-                            Assert.assertEquals(2L * JSON_BUFFER_SIZE, live - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                            assertJsonOutputReleased(live, 1);
                             assertLifecycleClosed(baseline);
                             Assert.assertEquals(0, tracker.getUsed());
                         } finally {
@@ -343,6 +343,14 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertJsonOutputReleased(long live, int jsonFunctions) {
+        long released = live - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+        // Each json_extract() allocates at least its 32-byte JSON pointer sink on init(), plus any
+        // lazily grown output sink during evaluation; cursorClosed() must release all of them.
+        long expectedMin = 32L * jsonFunctions;
+        Assert.assertTrue("JSON cursor-scoped sinks released=" + released + ", expected>=" + expectedMin, released >= expectedMin);
+    }
+
     private static void assertLifecycleFactory(RecordCursorFactory factory, boolean isLight) {
         RecordCursorFactory current = factory;
         Class<?> expected = isLight ? CachedWindowLightRecordCursorFactory.class : CachedWindowRecordCursorFactory.class;
@@ -364,8 +372,7 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                 assertCursorTwoPass(expected, cursor, factory.getMetadata());
                 live = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
             }
-            long closed = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
-            Assert.assertEquals("JSON output backing released", 2L * JSON_BUFFER_SIZE * jsonFunctions, live - closed);
+            assertJsonOutputReleased(live, jsonFunctions);
             assertLifecycleClosed(baseline);
             Assert.assertEquals(0, tracker.getUsed());
         }
@@ -385,7 +392,7 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
 
     private static void assertLifecycleClosed(long baseline) {
         long retained = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - baseline;
-        // JSON keeps its small parser/input/path state, not its max-size output backing.
+        // Cursor-scoped JSON buffers (including the max-size output backing) are deflated on cursor close.
         Assert.assertTrue("cursor-scoped JSON buffers retained=" + retained, retained >= 0 && retained < 65_536);
         Assert.assertEquals("busy readers after cursor close", 0, engine.getBusyReaderCount());
     }
@@ -428,8 +435,8 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                         + (isSorted ? "id" : "ts") + ") keep FROM lifecycle";
                 maxRetained = Math.max(maxRetained, assertLifecycleQuery(query, isLight, LIFECYCLE_EXPECTED, 5, 1));
             }
-            // JSON retains its small path/input/parser state until factory disposal, but not
-            // the two max-size output buffers. Check while factories survive each cursor close.
+            // Cursor-scoped JSON buffers (including the two max-size output buffers) are
+            // released on cursor close while factories survive for reuse.
             Assert.assertTrue("cursor-scoped JSON buffers retained=" + maxRetained, maxRetained < 65_536);
         });
     }

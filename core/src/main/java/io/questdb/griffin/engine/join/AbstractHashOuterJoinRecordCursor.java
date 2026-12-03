@@ -97,7 +97,7 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
         }
     }
 
-    protected static void populateRecordHashMap(
+    protected static long populateRecordHashMap(
             SqlExecutionCircuitBreaker circuitBreaker,
             RecordCursor cursor,
             Map map,
@@ -106,6 +106,7 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
             Record keyRecord
     ) {
         final Record record = cursor.getRecord();
+        long rowCount = 0;
         // Consult the breaker before the build loop, so an empty build side still observes cancellation.
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         while (cursor.hasNext()) {
@@ -123,7 +124,9 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
                 value.putLong(1, chain.put(record, value.getLong(1)));
                 value.addLong(2, 1);
             }
+            rowCount++;
         }
+        return rowCount;
     }
 
     protected static void populateRecordHashMapWithMatchFlag(

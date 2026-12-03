@@ -72,6 +72,11 @@ public class QueryModel implements IQueryModel {
     private final ObjList<LowerCaseCharSequenceIntHashMap> correlatedColumns = new ObjList<>();
     private final IntIntHashMap correlatedDepths = new IntIntHashMap();
     private final LowerCaseCharSequenceObjHashMap<ExpressionNode> decls = new LowerCaseCharSequenceObjHashMap<>();
+    // The join models that SqlOptimiser orders after this one. The pins of RIGHT/FULL OUTER join prefixes,
+    // the edges from non-equi RIGHT/FULL joins to the joins that consume their rows, and the edges from
+    // master-nulling joins to later implied-key LEFT joins are not here: SqlOptimiser keeps them in
+    // OuterJoinOrderingEdges and reads the ordering graph through hasOrderingDependents() and the other
+    // ordering-graph readers.
     private final IntHashSet dependencies = new IntHashSet();
     private final ObjList<ExpressionNode> expiryWindowPartitionBy = new ObjList<>();
     private final ObjList<ExpressionNode> expressionModels = new ObjList<>();
@@ -136,7 +141,14 @@ public class QueryModel implements IQueryModel {
     // since whereClause can be changed during optimization/generation stage.
     private ExpressionNode backupWhereClause;
     private boolean cacheable = true;
-    // where clause expressions that do not reference any tables, not necessarily constants
+    // Runtime-guarded scan-filter copy placed on a join model that sits before a master-nulling
+    // join when its WHERE conjuncts contain bind variables or runtime constants. Codegen wraps
+    // the scan in ConditionalScanFilterRecordCursorFactory instead of merging into whereClause.
+    private ExpressionNode conditionalPostJoinFilter;
+    private ExpressionNode conditionalScanFilter;
+    // where clause expressions that do not reference any tables, not necessarily constants. On a join model
+    // other than the first, the conjuncts of its INNER join ON clause that read no table and have one value
+    // per execution, which gate the rows of that model, see SqlOptimiser.processJoinConditions()
     private ExpressionNode constWhereClause;
     private JoinContext context;
     private boolean distinct = false;
@@ -161,7 +173,10 @@ public class QueryModel implements IQueryModel {
     private boolean isExpiryKeepFilter;
     private boolean isExpiryStructuralPolicy;
     private boolean isExpiryWindowBarrier;
+    private boolean isImpliedKeyOuterJoin;
     private boolean isLateralCountCoalesceRequired;
+    // see IQueryModel.isOuterRefJoinChecked()
+    private boolean isOuterRefJoinChecked;
     // LateralJoinRewriter marks the final lateral output so SqlOptimiser can hide
     // synthesized alignment columns after wildcard expansion assigns final aliases.
     private boolean isOuterRefWildcardExcluded;
@@ -181,9 +196,11 @@ public class QueryModel implements IQueryModel {
     private ExpressionNode limitLo;
     // position of the limit clause token
     private int limitPosition;
+    private boolean masterNullRejected;
     private long metadataVersion = -1;
     private int modelPosition = 0;
     private int modelType = ExecutionModel.QUERY;
+    private boolean movableAfterOuterJoins;
     private IQueryModel nestedModel;
     private boolean nestedModelIsSubQuery = false;
     private int orderByAdviceMnemonic = OrderByMnemonic.ORDER_BY_UNKNOWN;
@@ -438,6 +455,8 @@ public class QueryModel implements IQueryModel {
         parsedWhere.clear();
         whereClause = null;
         backupWhereClause = null;
+        conditionalScanFilter = null;
+        conditionalPostJoinFilter = null;
         constWhereClause = null;
         nestedModel = null;
         tableNameExpr = null;
@@ -483,6 +502,8 @@ public class QueryModel implements IQueryModel {
         expressionModels.clear();
         distinct = false;
         nestedModelIsSubQuery = false;
+        masterNullRejected = false;
+        movableAfterOuterJoins = false;
         unionModel = null;
         orderHash.clear();
         modelPosition = 0;
@@ -497,9 +518,11 @@ public class QueryModel implements IQueryModel {
         isExpiryKeepFilter = false;
         isExpiryStructuralPolicy = false;
         isExpiryWindowBarrier = false;
+        isImpliedKeyOuterJoin = false;
         expiryViewNameExpr = null;
         isLateralCountCoalesceRequired = false;
         lateralCountCoalesceGuard = null;
+        isOuterRefJoinChecked = false;
         isOuterRefWildcardExcluded = false;
         lateralCountTemplates.clear();
         modelType = ExecutionModel.QUERY;
@@ -778,6 +801,16 @@ public class QueryModel implements IQueryModel {
     @Override
     public ObjList<QueryColumn> getColumns() {
         return topDownColumns.size() > 0 ? topDownColumns : bottomUpColumns;
+    }
+
+    @Override
+    public ExpressionNode getConditionalPostJoinFilter() {
+        return conditionalPostJoinFilter;
+    }
+
+    @Override
+    public ExpressionNode getConditionalScanFilter() {
+        return conditionalScanFilter;
     }
 
     @Override
@@ -1437,6 +1470,11 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public boolean isImpliedKeyOuterJoin() {
+        return isImpliedKeyOuterJoin;
+    }
+
+    @Override
     public ExpressionNode getLateralCountCoalesceGuard() {
         return lateralCountCoalesceGuard;
     }
@@ -1444,6 +1482,16 @@ public class QueryModel implements IQueryModel {
     @Override
     public boolean isLateralCountCoalesceRequired() {
         return isLateralCountCoalesceRequired;
+    }
+
+    @Override
+    public boolean isMasterNullRejected() {
+        return masterNullRejected;
+    }
+
+    @Override
+    public boolean isMovableAfterOuterJoins() {
+        return movableAfterOuterJoins;
     }
 
     @Override
@@ -1459,6 +1507,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public boolean isOrderDescendingByDesignatedTimestampOnly() {
         return orderDescendingByDesignatedTimestampOnly;
+    }
+
+    @Override
+    public boolean isOuterRefJoinChecked() {
+        return isOuterRefJoinChecked;
     }
 
     @Override
@@ -1825,6 +1878,16 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public void setConditionalPostJoinFilter(ExpressionNode conditionalPostJoinFilter) {
+        this.conditionalPostJoinFilter = conditionalPostJoinFilter;
+    }
+
+    @Override
+    public void setConditionalScanFilter(ExpressionNode conditionalScanFilter) {
+        this.conditionalScanFilter = conditionalScanFilter;
+    }
+
+    @Override
     public void setConstWhereClause(ExpressionNode constWhereClause) {
         this.constWhereClause = constWhereClause;
     }
@@ -1915,6 +1978,11 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public void setImpliedKeyOuterJoin(boolean impliedKeyOuterJoin) {
+        this.isImpliedKeyOuterJoin = impliedKeyOuterJoin;
+    }
+
+    @Override
     public void setIsUpdate(boolean isUpdate) {
         this.isUpdateModel = isUpdate;
     }
@@ -1982,6 +2050,16 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public void setMasterNullRejected(boolean masterNullRejected) {
+        this.masterNullRejected = masterNullRejected;
+    }
+
+    @Override
+    public void setMovableAfterOuterJoins(boolean movableAfterOuterJoins) {
+        this.movableAfterOuterJoins = movableAfterOuterJoins;
+    }
+
+    @Override
     public void setNestedModel(IQueryModel nestedModel) {
         this.nestedModel = nestedModel;
         if (nestedModel != null && viewNameExpr != null) {
@@ -2023,6 +2101,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setOuterJoinExpressionClause(ExpressionNode outerJoinExpressionClause) {
         this.outerJoinExpressionClause = outerJoinExpressionClause;
+    }
+
+    @Override
+    public void setOuterRefJoinChecked(boolean isOuterRefJoinChecked) {
+        this.isOuterRefJoinChecked = isOuterRefJoinChecked;
     }
 
     @Override

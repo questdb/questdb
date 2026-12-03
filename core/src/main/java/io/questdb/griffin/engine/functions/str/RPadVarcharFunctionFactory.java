@@ -76,6 +76,11 @@ public class RPadVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public Function getLeft() {
             return strFunc;
         }

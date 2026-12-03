@@ -71,6 +71,11 @@ public class DoubleArrayAvgFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public double getDouble(Record rec) {
             ArrayView arr = arrayArg.getArray(rec);
             boolean vanilla = arr.isVanilla();

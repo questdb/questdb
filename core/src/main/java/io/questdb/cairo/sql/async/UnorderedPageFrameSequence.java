@@ -136,6 +136,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         }
     }
 
+    @Override
     public void await() {
         // Nothing to do if no frames were queued.
         if (queuedCount == 0) {
@@ -504,11 +505,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             errorState.clear();
 
             atom.init(frameCursor, executionContext);
+            registerExecutionResources(executionContext);
         } catch (TableReferenceOutOfDateException e) {
+            unregisterExecutionResources();
             frameCursor = Misc.freeIfCloseable(frameCursor);
             throw e;
         } catch (Throwable th) {
             LOG.error().$("could not initialize unordered page frame sequence [error=").$(th).I$();
+            unregisterExecutionResources();
             frameCursor = Misc.free(frameCursor);
             throw th;
         }
@@ -525,6 +529,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     public void reset() {
         // reset() must be called only if there are no tasks in progress for this page frame sequence
         assert queuedCount == 0 || doneLatch.done(queuedCount);
+        unregisterExecutionResources();
 
         frameCount = 0;
         queuedCount = 0;

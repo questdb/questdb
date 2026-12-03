@@ -83,6 +83,11 @@ public class DoubleArrayInsertionPointFunctionFactory implements FunctionFactory
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public int getInt(Record rec) {
             ArrayView arr = arrayArg.getArray(rec);
             if (arr.isNull()) {

@@ -67,6 +67,11 @@ public class ToTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public String getName() {
             return name;
         }

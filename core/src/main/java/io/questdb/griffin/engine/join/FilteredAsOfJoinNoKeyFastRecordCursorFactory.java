@@ -135,6 +135,11 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
     }
 
     @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return slaveRecordFilter.isStableWithinExecution() ? masterFactory : null;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

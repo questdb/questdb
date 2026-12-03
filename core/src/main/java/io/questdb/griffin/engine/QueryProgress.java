@@ -32,6 +32,7 @@ import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.pool.ReaderPool;
 import io.questdb.cairo.pool.ResourcePoolSupervisor;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
@@ -50,6 +51,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor;
 import io.questdb.log.Log;
@@ -82,6 +84,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     private NanosecondClock clock;
     private RegisteredRecordCursor cursor;
     private SqlExecutionContext executionContext;
+    private SqlExecutionResources executionResources;
     private long firstRowNanos;
     private final boolean jit;
     private RegisteredPageFrameCursor pageFrameCursor;
@@ -515,6 +518,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         this.executionContext = executionContext;
         final CharSequence sqlText = queryTrace.queryText;
         sqlId = registry.register(sqlText, executionContext);
+        this.executionResources = executionContext.getExecutionResources();
         clock = executionContext.getCairoEngine().getConfiguration().getNanosecondClock();
         beginNanos = clock.getTicks();
         clientWaitAccumNanos = 0;
@@ -565,25 +569,63 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             } finally {
                 // Unregister must follow the base cursor close call to avoid concurrent access
                 // to cleaned up circuit breaker.
-                registry.unregister(sqlId, executionContext);
-                if (executionContext.getCairoEngine().getConfiguration().freeLeakedReaders()) {
+                final SqlExecutionContext ctx = executionContext;
+                final SqlExecutionResources resources = executionResources;
+                // make sure we never double-unregister queries
+                executionContext = null;
+                executionResources = null;
+                // Drain any leaked parallel page-frame sequences before releasing execution
+                // resources (e.g. per-worker C++ JSON state) and before expelling leaked readers
+                // (which unmaps column pages underneath workers).
+                Throwable cleanupFailure = resources != null
+                        ? resources.cancelAndAwaitPageFrameSequences(null)
+                        : null;
+                try {
+                    registry.unregister(sqlId, ctx);
+                } catch (Throwable unregisterFailure) {
+                    cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, unregisterFailure);
+                }
+                if (ctx.getCairoEngine().getConfiguration().freeLeakedReaders()) {
                     // Each leaked reader still references this QueryProgress as its pool supervisor,
                     // so closing it re-enters onResourceReturned() -> readers.remove(). A fixed-index
                     // walk (Misc.freeObjListAndClear) would resize the list mid-iteration and skip
-                    // every other reader. Detach each entry from the list BEFORE freeing it, so the
+                    // every other reader. Detach each entry from the list BEFORE closing it, so the
                     // re-entrant remove() is a harmless no-op and no leaked reader is missed.
+                    // Expel pooled readers permanently instead of returning them alive to ReaderPool:
+                    // the leaking cursor still holds a reference to the reader and would otherwise
+                    // double-close another query's active reader once the pool reuses that instance.
                     while (readers.size() > 0) {
                         int last = readers.size() - 1;
                         TableReader reader = readers.getQuick(last);
                         readers.remove(last);
-                        Misc.free(reader);
+                        if (reader instanceof ReaderPool.R pooled) {
+                            try {
+                                pooled.closeAndExpel();
+                            } catch (Throwable closeFailure) {
+                                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, closeFailure);
+                            }
+                        } else {
+                            cleanupFailure = Misc.freeBestEffort(cleanupFailure, reader);
+                        }
                     }
                 } else {
                     // just clearing readers should fail leak test
                     readers.clear();
                 }
-                // make sure we never double-unregister queries
-                executionContext = null;
+                if (cleanupFailure != null) {
+                    if (th != null) {
+                        // Do not attach cleanupFailure to th via addSuppressed(): callers pass reused
+                        // FiberLocal/singleton exceptions (e.g. SqlTimeoutException, EntryLockedException).
+                        LOG.critical()
+                                .$("could not complete query cleanup")
+                                .$(" [id=").$(sqlId)
+                                .$(", sql=`").$safe(queryTrace.queryText)
+                                .$(", error=").$(cleanupFailure)
+                                .I$();
+                    } else {
+                        CairoException.rethrowCleanupFailure(cleanupFailure);
+                    }
+                }
             }
         }
     }
@@ -672,6 +714,16 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         public void of(PageFrameCursor baseCursor) {
             this.baseCursor = baseCursor;
             this.isOpen = true;
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount);
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
         }
 
         @Override

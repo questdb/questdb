@@ -141,6 +141,11 @@ public class DeferredSingleSymbolFilterPageFrameRecordCursorFactory extends Page
     }
 
     @Override
+    public boolean supportsReversePageFrameCursor() {
+        return false;
+    }
+
+    @Override
     public void toPlan(PlanSink sink) {
         sink.type("DeferredSingleSymbolFilterPageFrame");
         super.toPlanInner(sink);

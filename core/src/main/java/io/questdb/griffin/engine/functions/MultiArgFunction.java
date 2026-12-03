@@ -30,26 +30,48 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public interface MultiArgFunction extends Function {
 
     ObjList<Function> args();
 
-    @Override
-    default void close() {
-        Misc.freeObjList(args());
-    }
-
-    @Override
-    default int getComplexity() {
+    default int childrenComplexity() {
         final ObjList<Function> args = args();
         int total = 0;
         for (int i = 0, n = args.size(); i < n; i++) {
             total = Function.addComplexity(total, args.getQuick(i).getComplexity());
         }
         return total;
+    }
+
+    @Override
+    default void close() {
+        final ObjList<Function> args = args();
+        if (args != null) {
+            for (int i = 0, n = args.size(); i < n; i++) {
+                final Function arg = args.getQuick(i);
+                if (arg != null) {
+                    arg.close();
+                    args.setQuick(i, null);
+                }
+            }
+        }
+    }
+
+    @Override
+    default void cursorClosed() {
+        Function.cursorClosed(args());
+    }
+
+    @Override
+    default int getComplexity() {
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return UnaryFunction.defaultCompositeOwnComplexity(this);
     }
 
     @Override
@@ -73,10 +95,11 @@ public interface MultiArgFunction extends Function {
         if (other == this) {
             return true;
         }
-        if (other instanceof MultiArgFunction that) {
+        if (other != null && getClass() == other.getClass()) {
+            final MultiArgFunction that = (MultiArgFunction) other;
             ObjList<Function> thatArgs = that.args();
             ObjList<Function> thisArgs = args();
-            if (thatArgs.size() == thisArgs.size()) {
+            if (thisArgs != null && thatArgs != null && thatArgs.size() == thisArgs.size()) {
                 for (int i = 0, n = thisArgs.size(); i < n; i++) {
                     if (!thisArgs.getQuick(i).isEquivalentTo(thatArgs.getQuick(i))) {
                         return false;
@@ -129,9 +152,10 @@ public interface MultiArgFunction extends Function {
     @Override
     default boolean isRuntimeConstant() {
         // never both constant and runtime constant, see Function#isRuntimeConstant()
+        // walk right-to-left so left-deep chains short-circuit before visiting the left subtree
         final ObjList<Function> args = args();
         boolean hasRuntimeConstant = false;
-        for (int i = 0, n = args.size(); i < n; i++) {
+        for (int i = args.size() - 1; i >= 0; i--) {
             final Function function = args.getQuick(i);
             if (function.isRuntimeConstant()) {
                 hasRuntimeConstant = true;
@@ -185,6 +209,17 @@ public interface MultiArgFunction extends Function {
         for (int i = 0, n = args.size(); i < n; i++) {
             final Function function = args.getQuick(i);
             if (!function.supportsParallelism()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    default boolean supportsRandomAccess() {
+        final ObjList<Function> args = args();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            if (!args.getQuick(i).supportsRandomAccess()) {
                 return false;
             }
         }

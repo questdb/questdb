@@ -147,6 +147,11 @@ public class SplitPartVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public final Function getLeft() {
             return varcharFunc;
         }

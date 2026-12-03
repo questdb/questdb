@@ -115,6 +115,16 @@ public class FilteredRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return filter.isStableWithinExecution() ? base : null;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return true;
+    }
+
+    @Override
     public boolean hasTableScanTimestamp() {
         return base.hasTableScanTimestamp();
     }

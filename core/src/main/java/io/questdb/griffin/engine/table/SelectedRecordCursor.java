@@ -91,6 +91,11 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isKnownEmpty() {
+        return baseCursor.isKnownEmpty();
+    }
+
+    @Override
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         baseCursor.longTopK(list, columnCrossIndex.getQuick(columnIndex));
     }
@@ -135,6 +140,16 @@ class SelectedRecordCursor implements RecordCursor {
     @Override
     public void setRecordAtRows(@Nullable RowIdSource source) {
         baseCursor.setRecordAtRows(source);
+    }
+
+    @Override
+    public void cancelTailWindow() {
+        baseCursor.cancelTailWindow();
+    }
+
+    @Override
+    public long getTailWindowOriginalSize() {
+        return baseCursor.getTailWindowOriginalSize();
     }
 
     @Override

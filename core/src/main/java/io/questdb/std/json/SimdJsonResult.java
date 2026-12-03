@@ -24,26 +24,32 @@
 
 package io.questdb.std.json;
 
+import io.questdb.cairo.Reopenable;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 
-public class SimdJsonResult implements QuietCloseable {
+public class SimdJsonResult implements QuietCloseable, Reopenable {
     private static final int JSON_RESULT_STRUCT_NUMBER_TYPE_OFFSET = 8;
     private static final int JSON_RESULT_STRUCT_SIZE = 16;
     private static final int JSON_RESULT_STRUCT_TYPE_OFFSET = 4;
     private long impl;
 
     public SimdJsonResult() {
-        this.impl = Unsafe.calloc(JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
+        this(false);
+    }
+
+    public SimdJsonResult(boolean keepClosed) {
+        if (!keepClosed) {
+            this.impl = Unsafe.calloc(JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     @Override
     public void close() {
         if (impl != 0) {
-            Unsafe.free(impl, JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
+            impl = Unsafe.free(impl, JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
         }
-        impl = 0;
     }
 
     // See constants in `SimdJsonError` for possible values.
@@ -74,5 +80,12 @@ public class SimdJsonResult implements QuietCloseable {
 
     public long ptr() {
         return impl;
+    }
+
+    @Override
+    public void reopen() {
+        if (impl == 0) {
+            impl = Unsafe.calloc(JSON_RESULT_STRUCT_SIZE, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 }

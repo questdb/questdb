@@ -864,6 +864,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return engine;
     }
 
+    @TestOnly
+    public int getForwardRefOuterJoinCacheCapacityForTesting() {
+        return optimiser.getForwardRefOuterJoinCacheCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getForwardRefOuterJoinChecksForTesting() {
+        return optimiser.getForwardRefOuterJoinChecksForTesting();
+    }
+
+    @TestOnly
+    public long getFromModelLinkReadsForTesting() {
+        return optimiser.getFromModelLinkReadsForTesting();
+    }
+
     public FunctionFactoryCache getFunctionFactoryCache() {
         return functionParser.getFunctionFactoryCache();
     }
@@ -877,6 +892,96 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public long getViewDependencyVisitCountForTesting() {
         return viewWildcardSources.getVisitCount();
+    }
+
+    @TestOnly
+    public int getIntHashSetPoolPosForTesting() {
+        return optimiser.getIntHashSetPoolPosForTesting();
+    }
+
+    @TestOnly
+    public long getJoinModelNameIndexBuildsForTesting() {
+        return optimiser.getJoinModelNameIndexBuildsForTesting();
+    }
+
+    @TestOnly
+    public int getJoinModelNameIndexCapacityForTesting() {
+        return optimiser.getJoinModelNameIndexCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getJoinModelNameScansForTesting() {
+        return optimiser.getJoinModelNameScansForTesting();
+    }
+
+    @TestOnly
+    public long getKeyMoveEdgeReadsForTesting() {
+        return optimiser.getKeyMoveEdgeReadsForTesting();
+    }
+
+    @TestOnly
+    public long getNullProbeAstVisitsForTesting() {
+        return optimiser.getNullProbeAstVisitsForTesting();
+    }
+
+    @TestOnly
+    public int getNullProbeColumnIndexCapacityForTesting() {
+        return optimiser.getNullProbeColumnIndexCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getNullProbeFunctionParsesForTesting() {
+        return optimiser.getNullProbeFunctionParsesForTesting();
+    }
+
+    @TestOnly
+    public long getNullRejectionChecksForTesting() {
+        return optimiser.getNullRejectionChecksForTesting();
+    }
+
+    @TestOnly
+    public long getOrderingEdgeApplicationsForTesting() {
+        return optimiser.getOrderingEdgeApplicationsForTesting();
+    }
+
+    @TestOnly
+    public int getOrderingEdgeCapacityForTesting() {
+        return optimiser.getOrderingEdgeCapacityForTesting();
+    }
+
+    @TestOnly
+    public int getOrderingEdgeListSizeForTesting() {
+        return optimiser.getOrderingEdgeListSizeForTesting();
+    }
+
+    @TestOnly
+    public long getOuterJoinExpressionConstraintStepsForTesting() {
+        return optimiser.getOuterJoinExpressionConstraintStepsForTesting();
+    }
+
+    @TestOnly
+    public int getOuterJoinExpressionScratchCapacityForTesting() {
+        return optimiser.getOuterJoinExpressionScratchCapacityForTesting();
+    }
+
+    @TestOnly
+    public long getOuterJoinPinCountForTesting() {
+        return optimiser.getOuterJoinPinCountForTesting();
+    }
+
+    @TestOnly
+    public int getOuterJoinPinWordCountForTesting() {
+        return optimiser.getOuterJoinPinWordCountForTesting();
+    }
+
+    @TestOnly
+    public int getScratchReferenceCountForTesting() {
+        return optimiser.getScratchReferenceCountForTesting();
+    }
+
+    @TestOnly
+    public long getSwapJoinOrderCallsForTesting() {
+        return optimiser.getSwapJoinOrderCallsForTesting();
     }
 
     @TestOnly

@@ -514,10 +514,15 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                             boolean isFused = !join.equals(" right join ") || !on.equals("r.s=p.s")
                                     || !(predicate.equals("r.s='shared'") || predicate.equals("r.s='absent'"));
                             if (isFused) {
-                                // An INNER join pushes the predicate into the build input; outer joins filter joined pairs.
+                                // INNER pushes predicates into the build; LEFT keeps them post-join;
+                                // RIGHT downgrades NULL-rejecting predicates onto buildFilter and elides postJoinFilter.
+                                final boolean isRightNullRejecting = join.equals(" right join ")
+                                        && !predicate.endsWith(" is null")
+                                        && !predicate.contains("!=")
+                                        && !predicate.contains(" not in ");
                                 try (RecordCursorFactory factory = engine.select("select count(*)" + from, context)) {
                                     String plan = plan(factory, context);
-                                    Assert.assertEquals(plan, !join.equals(JOINS[0]), plan.contains("postJoinFilter:"));
+                                    Assert.assertEquals(plan, !join.equals(JOINS[0]) && !isRightNullRejecting, plan.contains("postJoinFilter:"));
                                 }
                             }
                             assertDifferential("select " + aggregates(3, true) + from, context, isFused);

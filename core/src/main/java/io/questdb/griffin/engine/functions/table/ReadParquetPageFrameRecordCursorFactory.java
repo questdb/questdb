@@ -117,6 +117,7 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
 
     @Override
     public void setPushdownFilterCondition(ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions) {
+        assert pageFrameCursor == null && this.pushdownFilterConditions == null;
         this.pushdownFilterConditions = pushdownFilterConditions;
     }
 

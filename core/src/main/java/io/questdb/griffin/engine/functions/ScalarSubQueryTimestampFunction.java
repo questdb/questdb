@@ -75,7 +75,7 @@ public final class ScalarSubQueryTimestampFunction extends TimestampFunction {
     }
 
     @Override
-    public int getComplexity() {
+    public int getOwnComplexity() {
         return cursorFunction.getComplexity();
     }
 

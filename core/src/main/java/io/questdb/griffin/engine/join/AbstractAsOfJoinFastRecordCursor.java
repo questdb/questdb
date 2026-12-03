@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.join;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
@@ -139,8 +140,19 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
 
     @Override
     public void close() {
-        masterCursor = Misc.free(masterCursor);
-        slaveTimeFrameCursor = Misc.free(slaveTimeFrameCursor);
+        final RecordCursor master = masterCursor;
+        masterCursor = null;
+        final TimeFrameCursor slave = slaveTimeFrameCursor;
+        slaveTimeFrameCursor = null;
+        Throwable failure = Misc.freeBestEffort(null, master);
+        failure = Misc.freeBestEffort(failure, slave);
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    @Override
+    public void expectLimitedIteration() {
+        // the join returns one row per master row, so a limited read of the join is a limited read of the master
+        masterCursor.expectLimitedIteration();
     }
 
     @Override

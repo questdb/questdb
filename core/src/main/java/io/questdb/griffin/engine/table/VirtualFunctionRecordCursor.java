@@ -137,6 +137,11 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isKnownEmpty() {
+        return baseCursor.isKnownEmpty();
+    }
+
+    @Override
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         final int baseColumnIndex = getLongTopKColumnIndex(columnIndex);
         assert baseColumnIndex != -1;
@@ -185,6 +190,18 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
         if (baseCursor != null) {
             baseCursor.setRecordAtRows(source);
         }
+    }
+
+    @Override
+    public void cancelTailWindow() {
+        if (baseCursor != null) {
+            baseCursor.cancelTailWindow();
+        }
+    }
+
+    @Override
+    public long getTailWindowOriginalSize() {
+        return baseCursor != null ? baseCursor.getTailWindowOriginalSize() : -1;
     }
 
     @Override

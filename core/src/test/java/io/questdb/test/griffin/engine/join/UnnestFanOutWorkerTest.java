@@ -1,0 +1,1494 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.engine.join;
+
+import io.questdb.DefaultFactoryProvider;
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.StatefulAtom;
+import io.questdb.cairo.sql.async.WorkStealingStrategy;
+import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
+import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncFilterAtom;
+import io.questdb.griffin.engine.table.AsyncFilterFanOut;
+import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Numbers;
+import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8String;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * The workers of a parallel filter count the rows that UNNEST returns for the rows of their page frames, for a
+ * negative LIMIT over UNNEST, each with a copy of the UNNEST expressions of its own, see AsyncFilterFanOut. The
+ * query thread only collects the counts. Every test runs on a pool of workers, and the owner of a query that a
+ * test gates waits until a worker took a copy, see FanOutGatedStrategy, so that a worker counts at least one
+ * page frame. Tables of 2_000 rows span 20 page frames of 100 rows.
+ */
+public class UnnestFanOutWorkerTest extends AbstractCairoTest {
+    private static final String JSON_HEADER = "id\tv\n";
+    // every row passes the filter, x runs from 1
+    private static final String JSON_SQL = "SELECT t.id, u.v FROM tw t, UNNEST(t.j COLUMNS(v INT)) u WHERE t.x > 0";
+    private static final int WORKER_COUNT = 4;
+    // counts down when the owner of a gated query starts to wait for a worker to take a copy, see FanOutGatedStrategy
+    private static volatile CountDownLatch ownerWaiting;
+
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        // one reduce queue, which the query threads of parallel queries steal the tasks of each other from
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        AbstractCairoTest.setUpStatic();
+    }
+
+    @Override
+    @Before
+    public void setUp() {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        // test_fault() is a constant outside dev mode
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                    @NotNull CairoConfiguration configuration,
+                    int workerCount,
+                    @NotNull StatefulAtom atom
+            ) {
+                return new FanOutGatedStrategy(WorkStealingStrategyFactory.getInstance(configuration, workerCount), atom);
+            }
+        };
+        super.setUp();
+        TestFaultFunctionFactory.disarm();
+    }
+
+    @Test
+    public void testArrayRows() throws Exception {
+        // two arrays run to the longer one, and WITH ORDINALITY numbers the elements; the copies count the
+        // arrays alone. Rows 0 to 4 hold elements in one array or the other, the rest none.
+        withPool(context -> {
+            execute("""
+                    CREATE TABLE tz AS (
+                        SELECT x::INT id, (x % 7)::INT x,
+                            CASE WHEN x < 3 THEN ARRAY[x::DOUBLE, x + 0.5] ELSE ARRAY[]::DOUBLE[] END a,
+                            CASE WHEN x BETWEEN 3 AND 4 THEN ARRAY[x::DOUBLE] END b,
+                            timestamp_sequence('2024-01-01', 3_600_000_000L) ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String sql = "SELECT t.id, u.a, u.b, u.n FROM tz t, UNNEST(t.a, t.b) WITH ORDINALITY u(a, b, n) WHERE t.x <> 0";
+            assertGatedRows(context, sql + " LIMIT -3", """
+                    id\ta\tb\tn
+                    2\t2.5\tnull\t2
+                    3\tnull\t3.0\t1
+                    4\tnull\t4.0\t1
+                    """);
+            assertGatedRows(context, sql + " LIMIT -6", """
+                    id\ta\tb\tn
+                    1\t1.0\tnull\t1
+                    1\t1.5\tnull\t2
+                    2\t2.0\tnull\t1
+                    2\t2.5\tnull\t2
+                    3\tnull\t3.0\t1
+                    4\tnull\t4.0\t1
+                    """);
+        });
+    }
+
+    @Test
+    public void testBindVariableLimit() throws Exception {
+        // One factory reads with negative, positive and NULL limits, and with a negative one beyond
+        // cairo.sql.max.negative.limit: only a negative LIMIT within it counts the rows above the scan, and a
+        // read that counts none returns the rows of the filter, not the pairs of a counting read.
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 50);
+        withPool(context -> {
+            createJsonTable();
+            bindVariableService.clear();
+            bindVariableService.setLong(0, -3);
+            try (RecordCursorFactory factory = select(JSON_SQL + " LIMIT $1", context)) {
+                for (int i = 0; i < 2; i++) {
+                    assertBoundRows(factory, context, -3, JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
+                    assertBoundRows(factory, context, 2, JSON_HEADER + "1\t1\n2\t2\n");
+                    assertBoundRows(factory, context, Numbers.LONG_NULL, JSON_HEADER + "1\t1\n2\t2\n3\t3\n4\t4\n5\t5\n");
+                    assertBoundRows(factory, context, -100, JSON_HEADER + "1\t1\n2\t2\n3\t3\n4\t4\n5\t5\n");
+                    assertBoundRows(factory, context, -1, JSON_HEADER + "5\t5\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testConstantNonNegativeLimitSkipsFanOutCompilation() throws Exception {
+        // Constant positive, zero, and NULL LIMITs never activate negative-LIMIT fan-out counting, so
+        // SqlCodeGenerator must not compile AsyncFilterFanOut or per-worker UnnestFanOut copies for them,
+        // while constant negative and bind-variable LIMITs still compile worker copies.
+        withPool(context -> {
+            createJsonTable();
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                for (String limit : new String[]{"LIMIT 2", "LIMIT 0", "LIMIT NULL::LONG"}) {
+                    try (RecordCursorFactory factory = select(JSON_SQL + " " + limit, context)) {
+                        Assert.assertNull("expected no fan-out for " + limit, findScanAtom(factory).getFanOut());
+                    }
+                }
+                assertRows(context, JSON_SQL + " LIMIT 2", JSON_HEADER + "1\t1\n2\t2\n");
+                assertRows(context, JSON_SQL + " LIMIT 0", JSON_HEADER);
+                assertRows(context, JSON_SQL + " LIMIT NULL::LONG", JSON_HEADER + "1\t1\n2\t2\n3\t3\n4\t4\n5\t5\n");
+
+                try (RecordCursorFactory factory = select(JSON_SQL + " LIMIT -3", context)) {
+                    Assert.assertNotNull(findScanAtom(factory).getFanOut());
+                }
+                bindVariableService.clear();
+                bindVariableService.setLong(0, -3);
+                try (RecordCursorFactory factory = select(JSON_SQL + " LIMIT $1", context)) {
+                    Assert.assertNotNull(findScanAtom(factory).getFanOut());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCopyFailsToCompile() throws Exception {
+        // The code generator compiles the UNNEST expression for UNNEST itself and once more for each worker. A
+        // copy that fails to compile fails the query, and the copies compiled before it free their functions.
+        withPool(context -> {
+            createJsonTable();
+            final String sql = "SELECT t.id, u.v FROM tw t, UNNEST(CASE WHEN test_fault() THEN t.j END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3";
+            TestFaultFunctionFactory.armCloseFailures();
+            TestFaultFunctionFactory.disarm();
+            try (RecordCursorFactory ignored = select(sql, context)) {
+                Assert.assertEquals(1 + WORKER_COUNT, TestFaultFunctionFactory.created());
+            }
+            for (int failingCopy = 0; failingCopy < WORKER_COUNT; failingCopy++) {
+                TestFaultFunctionFactory.armCloseFailures();
+                TestFaultFunctionFactory.disarm();
+                TestFaultFunctionFactory.armToFailAfterCompiles(1 + failingCopy);
+                try {
+                    select(sql, context).close();
+                    Assert.fail("expected the copy " + failingCopy + " to fail");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "test_fault: injected compile failure");
+                    Assert.assertEquals(sql.indexOf("test_fault()"), e.getPosition());
+                } finally {
+                    TestFaultFunctionFactory.disarm();
+                }
+                // the function of UNNEST and of every copy compiled before the failure are closed
+                Assert.assertEquals(1 + failingCopy, TestFaultFunctionFactory.created());
+                Assert.assertEquals(1 + failingCopy, TestFaultFunctionFactory.closeCalls());
+            }
+            TestFaultFunctionFactory.disarm();
+            assertGatedRows(context, sql, JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
+        });
+    }
+
+    @Test
+    public void testCopyFailsToCount() throws Exception {
+        // A copy that fails while it counts the rows of a frame fails the query, releases its slot, and leaves
+        // the factory ready for the next read.
+        withPool(context -> {
+            createJsonTable();
+            final String sql = "SELECT t.id, u.v FROM tw t, UNNEST(CASE WHEN test_fault() THEN t.j END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3";
+            try (RecordCursorFactory factory = select(sql, context)) {
+                final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                Assert.assertNotNull(fanOut);
+                for (int calls : new int[]{0, 150, 1_000}) {
+                    fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                    TestFaultFunctionFactory.armToFailAfter(calls);
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected the count to fail after " + calls + " rows");
+                    } catch (Throwable e) {
+                        TestUtils.assertContains(e.getMessage(), "test_fault: injected failure");
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                        fanOut.getLocks().setTestAcquireLatch(null);
+                    }
+                    Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                    assertGatedFactoryRows(factory, context, JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCopyFailsToInit() throws Exception {
+        // The read initializes the copies ahead of the function of UNNEST. A copy that fails to initialize fails
+        // the read, and the factory reads again once it does not.
+        withPool(context -> {
+            createJsonTable();
+            final String sql = "SELECT t.id, u.v FROM tw t, UNNEST(CASE WHEN test_fault() THEN t.j END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3";
+            try (RecordCursorFactory factory = select(sql, context)) {
+                for (int failingCopy = 0; failingCopy < WORKER_COUNT; failingCopy++) {
+                    TestFaultFunctionFactory.armToFailAfterInits(failingCopy);
+                    try (RecordCursor ignored = factory.getCursor(context)) {
+                        Assert.fail("expected the copy " + failingCopy + " to fail to initialize");
+                    } catch (Throwable e) {
+                        TestUtils.assertContains(e.getMessage(), "test_fault: injected init failure");
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    assertGatedFactoryRows(factory, context, JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testErrorOutsideLimitWindowMultiFrame() throws Exception {
+        // Older rows in an earlier partition (dispatched concurrently behind the newest partition)
+        // have incompatible array/matrix shapes for t.a * t.b, ARRAY[t.a, t.b], and matmul().
+        // LIMIT -10 is satisfied by the newer partition alone, so out-of-window worker errors must
+        // never fail the query or poison the newer frame; widening the LIMIT past the newer rows
+        // must still report the exact error.
+        withPool(context -> {
+            createErrorMultiFrameTables();
+            final String mulSql = "SELECT t.id, u.v FROM te t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+            final String arraySql = "SELECT t.id, u.v FROM te t, UNNEST(ARRAY[t.a, t.b]) u(v) WHERE t.x > 10";
+            final String matmulSql = "SELECT t.id, u.v FROM tm t, UNNEST(matmul(t.m, t.n)) u(v) WHERE t.x > 10";
+
+            final String expectedMul = """
+                    id\tv
+                    10\t16.0
+                    10\t27.0
+                    11\t18.0
+                    11\t30.0
+                    12\t20.0
+                    12\t33.0
+                    13\t22.0
+                    13\t36.0
+                    14\t24.0
+                    14\t39.0
+                    """;
+            final String expectedArray = """
+                    id\tv
+                    10\t[8.0,9.0]
+                    10\t[2.0,3.0]
+                    11\t[9.0,10.0]
+                    11\t[2.0,3.0]
+                    12\t[10.0,11.0]
+                    12\t[2.0,3.0]
+                    13\t[11.0,12.0]
+                    13\t[2.0,3.0]
+                    14\t[12.0,13.0]
+                    14\t[2.0,3.0]
+                    """;
+            final String expectedMatmul = """
+                    id\tv
+                    5\t[7.0]
+                    6\t[9.0]
+                    7\t[11.0]
+                    8\t[13.0]
+                    9\t[15.0]
+                    10\t[17.0]
+                    11\t[19.0]
+                    12\t[21.0]
+                    13\t[23.0]
+                    14\t[25.0]
+                    """;
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                context.setJitMode(jitMode);
+                assertGatedRows(context, mulSql + " LIMIT -10", expectedMul);
+                assertGatedRows(context, arraySql + " LIMIT -10", expectedArray);
+                assertGatedRows(context, matmulSql + " LIMIT -10", expectedMatmul);
+                for (int i = 0; i < 30; i++) {
+                    assertRows(context, mulSql + " LIMIT -10", expectedMul);
+                }
+                for (int i = 0; i < 20; i++) {
+                    assertRows(context, arraySql + " LIMIT -10", expectedArray);
+                    assertRows(context, matmulSql + " LIMIT -10", expectedMatmul);
+                }
+                assertFails(context, mulSql + " LIMIT -25", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+                assertFails(context, arraySql + " LIMIT -25", "array shapes don't match");
+                assertFails(context, matmulSql + " LIMIT -13", "left array row length doesn't match right array column length");
+            }
+        });
+    }
+
+    @Test
+    public void testErrorOutsideLimitWindowParquetPartitions() throws Exception {
+        // Both multi-frame and partial-frame out-of-window UNNEST errors over Parquet partitions
+        // must succeed when LIMIT -10 is met before the bad rows, and still throw when widened.
+        withPool(context -> {
+            createErrorMultiFrameTables();
+            createErrorPartialFrameTable();
+            execute("ALTER TABLE te CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'");
+            execute("ALTER TABLE tp CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'");
+
+            final String mulSql = "SELECT t.id, u.v FROM te t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+            final String partialSql = "SELECT t.id, u.v FROM tp t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+            final String expectedMul = """
+                    id\tv
+                    10\t16.0
+                    10\t27.0
+                    11\t18.0
+                    11\t30.0
+                    12\t20.0
+                    12\t33.0
+                    13\t22.0
+                    13\t36.0
+                    14\t24.0
+                    14\t39.0
+                    """;
+            final String expectedPartial = """
+                    id\tv
+                    7\t14.0
+                    8\t16.0
+                    9\t18.0
+                    10\t20.0
+                    11\t22.0
+                    12\t24.0
+                    13\t26.0
+                    14\t28.0
+                    15\t30.0
+                    16\t32.0
+                    """;
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                context.setJitMode(jitMode);
+                assertGatedRows(context, mulSql + " LIMIT -10", expectedMul);
+                assertGatedRows(context, partialSql + " LIMIT -10", expectedPartial);
+                for (int i = 0; i < 10; i++) {
+                    assertRows(context, mulSql + " LIMIT -10", expectedMul);
+                    assertRows(context, partialSql + " LIMIT -10", expectedPartial);
+                }
+                assertFails(context, mulSql + " LIMIT -25", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+                assertFails(context, partialSql + " LIMIT -13", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+            }
+        });
+    }
+
+    @Test
+    public void testErrorOutsideLimitWindowPartialFrame() throws Exception {
+        // Frame 0 (Day 2) has 6 compatible 1-element rows; Frame 1 (Day 1) has 2 older failing
+        // rows, empty/NULL rows, and 6 newer compatible rows. Counting Frame 1 independently up to
+        // rowLimit=10 reaches the failing older rows, but Frame 0 + the 4 newest rows of Frame 1
+        // already satisfy LIMIT -10. Must succeed on 4 workers, and still fail when widened to
+        // LIMIT -13.
+        final String partialSql = "SELECT t.id, u.v FROM tp t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+        final String expectedPartial = """
+                id\tv
+                7\t14.0
+                8\t16.0
+                9\t18.0
+                10\t20.0
+                11\t22.0
+                12\t24.0
+                13\t26.0
+                14\t28.0
+                15\t30.0
+                16\t32.0
+                """;
+        withPool(context -> {
+            createErrorPartialFrameTable();
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                context.setJitMode(jitMode);
+                assertGatedRows(context, partialSql + " LIMIT -10", expectedPartial);
+                for (int i = 0; i < 20; i++) {
+                    assertRows(context, partialSql + " LIMIT -10", expectedPartial);
+                }
+                assertFails(context, partialSql + " LIMIT -13", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+            }
+        });
+    }
+
+    @Test
+    public void testErrorOutsideLimitWindowPartialFrameSingleWorker() throws Exception {
+        // Zero speculative dispatch (1 worker, dispatchLimit = 1): exercises local reduction of
+        // Frame 1 after Frame 0 already yielded 6 rows.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+        final String partialSql = "SELECT t.id, u.v FROM tp t, UNNEST(t.a * t.b) u(v) WHERE t.x > 10";
+        final String expectedPartial = """
+                id\tv
+                7\t14.0
+                8\t16.0
+                9\t18.0
+                10\t20.0
+                11\t22.0
+                12\t24.0
+                13\t26.0
+                14\t28.0
+                15\t30.0
+                16\t32.0
+                """;
+        assertMemoryLeak(() -> {
+            createErrorPartialFrameTable();
+            try (SqlExecutionContextImpl singleContext = new SqlExecutionContextImpl(engine, 1)
+                    .with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null)) {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    singleContext.setJitMode(jitMode);
+                    assertRows(singleContext, partialSql + " LIMIT -10", expectedPartial);
+                    assertFails(singleContext, partialSql + " LIMIT -13", "arrays have incompatible shapes [leftShape=[3], rightShape=[2]]");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testForeignQueryThreadCounts() throws Exception {
+        // No worker runs, and the owner of query A waits until a thread takes a copy of A, so the frames of A wait
+        // in the reduce queue until the query thread of query B steals them, as it waits for its own frames: B
+        // counts the rows of A with a copy of A, not with the fan-out of A, which only the owner of A reads.
+        assertMemoryLeak(() -> {
+            createJsonTable();
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                try (
+                        SqlExecutionContextImpl contextA = newContext();
+                        SqlExecutionContextImpl contextB = newContext()
+                ) {
+                    contextA.setJitMode(jitMode);
+                    contextB.setJitMode(jitMode);
+                    try (
+                            RecordCursorFactory factoryA = select(JSON_SQL + " LIMIT -3", contextA);
+                            RecordCursorFactory factoryB = select(JSON_SQL + " LIMIT -2", contextB)
+                    ) {
+                        final AsyncFilterFanOut fanOutA = findScanAtom(factoryA).getFanOut();
+                        Assert.assertNotNull(fanOutA);
+                        ownerWaiting = new CountDownLatch(1);
+                        fanOutA.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                        final AtomicReference<Throwable> failure = new AtomicReference<>();
+                        final StringBuilder idsA = new StringBuilder();
+                        final Thread threadA = new Thread(() -> {
+                            try (RecordCursor cursor = factoryA.getCursor(contextA)) {
+                                while (cursor.hasNext()) {
+                                    idsA.append(cursor.getRecord().getInt(0)).append(',');
+                                }
+                            } catch (Throwable th) {
+                                failure.set(th);
+                            } finally {
+                                Path.clearThreadLocals();
+                            }
+                        });
+                        try {
+                            threadA.start();
+                            Assert.assertTrue(ownerWaiting.await(30, TimeUnit.SECONDS));
+                            try (RecordCursor cursor = factoryB.getCursor(contextB)) {
+                                assertCursorTwoPass(JSON_HEADER + "4\t4\n5\t5\n", cursor, factoryB.getMetadata());
+                            }
+                            threadA.join();
+                        } finally {
+                            fanOutA.getLocks().setTestAcquireLatch(null);
+                            ownerWaiting = null;
+                            threadA.join();
+                        }
+                        if (failure.get() != null) {
+                            throw new AssertionError(failure.get());
+                        }
+                        Assert.assertEquals("3,4,5,", idsA.toString());
+                        Assert.assertTrue(fanOutA.getWorkerCountedRowCount() > 0);
+                        Assert.assertEquals(0, fanOutA.getLocks().getAcquiredSlotCount());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFuzzAgainstModel() throws Exception {
+        // JSON documents and arrays of zero to three elements, NULL in one row of five, empty arrays written as
+        // [] and [ ], a NULL x in one row of ten; a model of the table gives the rows of every LIMIT, through the
+        // JIT and the Java filter, over page frames of random size
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1 + rnd.nextInt(8));
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 8 + rnd.nextInt(120));
+        withPool(context -> {
+            for (int iteration = 0; iteration < 10; iteration++) {
+                context.setJitMode(rnd.nextBoolean() ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
+                execute("DROP TABLE IF EXISTS tf");
+                execute("CREATE TABLE tf (x INT, arr DOUBLE[], j VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                final int rowCount = 1 + rnd.nextInt(1_000);
+                final int threshold = rnd.nextInt(10);
+                final StringBuilder insert = new StringBuilder("INSERT INTO tf VALUES ");
+                final StringBuilder expectedArray = new StringBuilder();
+                final StringBuilder expectedJson = new StringBuilder();
+                final int[] expectedRowStarts = new int[rowCount * 3 + 1];
+                final int[] expectedJsonRowStarts = new int[rowCount * 3 + 1];
+                int expectedRowCount = 0;
+                for (int r = 0; r < rowCount; r++) {
+                    final boolean isNullX = rnd.nextInt(10) == 0;
+                    final int x = rnd.nextInt(15);
+                    final boolean isNull = rnd.nextInt(5) == 0;
+                    final int len = rnd.nextInt(4);
+                    if (r > 0) {
+                        insert.append(',');
+                    }
+                    insert.append('(').append(isNullX ? "NULL" : Integer.toString(x)).append(',');
+                    final StringBuilder json = new StringBuilder();
+                    if (isNull) {
+                        insert.append("NULL,NULL");
+                    } else {
+                        insert.append("ARRAY[");
+                        json.append(len == 0 && rnd.nextBoolean() ? "[ " : "[");
+                        for (int e = 0; e < len; e++) {
+                            if (e > 0) {
+                                insert.append(',');
+                                json.append(',');
+                            }
+                            insert.append(r).append(".5");
+                            json.append(r);
+                        }
+                        insert.append(']');
+                        if (len == 0) {
+                            insert.append("::DOUBLE[]");
+                        }
+                        json.append(']');
+                        insert.append(",'").append(json).append('\'');
+                    }
+                    // one row an hour, so the table spans several DAY partitions
+                    insert.append(',').append((long) r * 3_600_000_000L).append("::TIMESTAMP)");
+                    if (!isNullX && x > threshold && !isNull) {
+                        for (int e = 0; e < len; e++) {
+                            expectedRowStarts[expectedRowCount] = expectedArray.length();
+                            expectedJsonRowStarts[expectedRowCount] = expectedJson.length();
+                            expectedRowCount++;
+                            expectedArray.append(x).append('\t').append(r).append(".5\n");
+                            expectedJson.append(x).append('\t').append(r).append('\n');
+                        }
+                    }
+                }
+                expectedRowStarts[expectedRowCount] = expectedArray.length();
+                expectedJsonRowStarts[expectedRowCount] = expectedJson.length();
+                execute(insert);
+                final String arraySql = "SELECT t.x, u.val FROM tf t, UNNEST(t.arr) u(val) WHERE t.x > " + threshold;
+                final String jsonSql = "SELECT t.x, u.v FROM tf t, UNNEST(t.j COLUMNS(v INT)) u WHERE t.x > " + threshold;
+                for (int k = 0; k < 4; k++) {
+                    final int n = 1 + rnd.nextInt(expectedRowCount + 3);
+                    final int from = Math.max(0, expectedRowCount - n);
+                    assertRows(context, arraySql + " LIMIT -" + n, "x\tval\n" + expectedArray.substring(expectedRowStarts[from], expectedRowStarts[expectedRowCount]));
+                    assertRows(context, jsonSql + " LIMIT -" + n, "x\tv\n" + expectedJson.substring(expectedJsonRowStarts[from], expectedJsonRowStarts[expectedRowCount]));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJsonExtractNegativeLimitAllocatesLazilyAndBounded() throws Exception {
+        // Per-worker VARCHAR json_extract() copies must not allocate 1 MiB / 2 MiB output sinks
+        // at compile time or getCursor() time, must size stateA lazily to the input document
+        // without ever opening unused stateB, and must deflate back to 0 on cursor close.
+        withPool(context -> {
+            execute("""
+                    CREATE TABLE tj AS (
+                        SELECT x::INT id, x::INT x,
+                            CASE WHEN x <= 5 THEN '{"items":[' || x || ']}' ELSE '{"items":[]}' END::VARCHAR j,
+                            timestamp_sequence('2024-01-01', 864_000_000L) ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String sql = "SELECT t.id, u.v FROM tj t CROSS JOIN UNNEST(json_extract(t.j, '$.items') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3";
+            final String expected = JSON_HEADER + "3\t3\n4\t4\n5\t5\n";
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                final long sinkBeforeCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                    Assert.assertNotNull(fanOut);
+                    // Only JsonUnnestSource's column name sink (32 B) is allocated at compile time;
+                    // JsonExtractFunction copies allocate 0 bytes of output sink memory.
+                    Assert.assertTrue(
+                            "unexpected compile-time UTF8 sink bytes=" + (Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeCompile),
+                            Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeCompile <= 64
+                    );
+
+                    final long defAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                    final long sinkAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+
+                    for (int run = 0; run < 2; run++) {
+                        fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            // Before reading any row, only the tiny JSON pointer sinks (1 + WORKER_COUNT) exist,
+                            // never (1 + WORKER_COUNT) * 2 MiB of pre-allocated output sinks.
+                            final long sinkAtOpen = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkAfterCompile;
+                            Assert.assertTrue("expected small sink delta at open, got=" + sinkAtOpen, sinkAtOpen > 0 && sinkAtOpen < 4 * 1024);
+
+                            assertCursorTwoPass(expected, cursor, factory.getMetadata());
+
+                            // Even after workers scanned 2,000 rows, live sinks stay sized to the small JSON docs.
+                            final long sinkAtScanEnd = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkAfterCompile;
+                            Assert.assertTrue("expected bounded live sink bytes, got=" + sinkAtScanEnd, sinkAtScanEnd > 0 && sinkAtScanEnd < 64 * 1024);
+                        } finally {
+                            fanOut.getLocks().setTestAcquireLatch(null);
+                        }
+                        Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                        Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defAfterCompile);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkAfterCompile);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJsonExtractNegativeLimitChargesMemoryTracker() throws Exception {
+        // Per-worker and owner JsonExtractFunction buffers (SimdJsonParser, jsonSink, destUtf8Sink)
+        // must charge the active per-query MemoryTracker so cairo.query.memory.limit.bytes bounds
+        // large JSON documents even when the extracted array handed to JsonUnnestSource is tiny.
+        withPool(context -> {
+            final int docSize = 4 * 1024 * 1024;
+            final StringBuilder sb = new StringBuilder(docSize + 64);
+            sb.append("{\"rows\":[");
+            final String item = "{\"k\":1,\"v\":\"ab\"}";
+            for (int i = 0; sb.length() + item.length() + 30 < docSize; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append(item);
+            }
+            sb.append("],\"a\":[1,2,3]}");
+            final Utf8String largeDoc = new Utf8String(sb.toString());
+
+            execute("CREATE TABLE tj_mem (x INT, d VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken token = engine.verifyTableName("tj_mem");
+            final long baseDay = 1_704_067_200_000_000L;
+            try (TableWriter writer = engine.getWriter(token, "test-json-extract-memory-tracker")) {
+                for (int p = 0; p < 16; p++) {
+                    final long dayTs = baseDay + p * 86_400_000_000L;
+                    for (int r = 0; r < 2; r++) {
+                        final TableWriter.Row row = writer.newRow(dayTs + r * 1_000L);
+                        row.putInt(0, p * 10 + r + 1);
+                        row.putVarchar(1, largeDoc);
+                        row.append();
+                    }
+                }
+                writer.commit();
+            }
+
+            final String expected = """
+                    x\tv
+                    152\t1
+                    152\t2
+                    152\t3
+                    """;
+            final String[] queries = {
+                    "SELECT t.x, u.v FROM tj_mem t, UNNEST(json_extract(t.d, '$.a') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3",
+                    "SELECT t.x, u.v FROM tj_mem t, UNNEST(CASE WHEN t.x > 0 THEN json_extract(t.d, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3"
+            };
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                final String filterName = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
+                for (String sql : queries) {
+                    assertQuery(sql)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(
+                                    "Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3\n"
+                                            + "    SelectedRecord\n"
+                                            + "        Unnest\n"
+                                            + "          columns: [v]\n"
+                                            + "            " + filterName + " workers: 4\n"
+                                            + "              fan-out limit: 3\n"
+                                            + "              filter: 0<x\n"
+                                            + "                PageFrame\n"
+                                            + "                    Row backward scan\n"
+                                            + "                    Frame backward scan on: tj_mem\n"
+                            )
+                            .returns(expected);
+
+                    try (RecordCursorFactory factory = select(sql, context)) {
+                        final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                        Assert.assertNotNull(fanOut);
+                        final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                        final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+
+                        // Unlimited run charges per-worker and owner JsonExtractFunction buffers to MemoryTracker
+                        // and deflates cleanly to 0 on cursor close.
+                        fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                        long usedWhileOpen;
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            assertCursorTwoPass(expected, cursor, factory.getMetadata());
+                            final MemoryTracker tracker = context.getMemoryTracker();
+                            Assert.assertNotNull(tracker);
+                            usedWhileOpen = tracker.getUsed();
+                        } finally {
+                            fanOut.getLocks().setTestAcquireLatch(null);
+                        }
+                        Assert.assertTrue("expected JsonExtractFunction buffers charged to MemoryTracker, used=" + usedWhileOpen, usedWhileOpen > 20L * 1024 * 1024);
+                        Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                        Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+
+                        // A 1 MiB per-query memory limit must reject the 4 MiB JSON extraction cleanly,
+                        // release worker locks, deflate buffers, and leave the cached factory reusable.
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_048_576L);
+                        fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            //noinspection StatementWithEmptyBody
+                            while (cursor.hasNext()) {
+                            }
+                            Assert.fail("expected query memory limit exceeded");
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        } finally {
+                            fanOut.getLocks().setTestAcquireLatch(null);
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                        }
+                        Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+
+                        // Lifting the limit lets the same cached factory succeed and recycles the tracker at used == 0.
+                        assertGatedFactoryRows(factory, context, expected);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJsonExtractNegativeLimitDeflatesAfterCursorClose() throws Exception {
+        withPool(context -> {
+            final int elements = 20_000;
+            final StringBuilder sb = new StringBuilder(600_000);
+            sb.append("{\"items\":[");
+            for (int i = 0; i < elements; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append("{\"a\":").append(i).append(",\"s\":\"abcde\"}");
+            }
+            sb.append("]}");
+            createLargeJsonTable(new Utf8String(sb.toString()));
+
+            final String sql = "SELECT t.x, u.a, u.s FROM tl t CROSS JOIN UNNEST(json_extract(t.j, '$.items') COLUMNS(a INT, s VARCHAR)) u WHERE t.x > 0 LIMIT -5";
+            final String expected = """
+                    x\ta\ts
+                    1600\t19995\tabcde
+                    1600\t19996\tabcde
+                    1600\t19997\tabcde
+                    1600\t19998\tabcde
+                    1600\t19999\tabcde
+                    """;
+            try (RecordCursorFactory factory = select(sql, context)) {
+                final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                for (int run = 0; run < 2; run++) {
+                    assertGatedFactoryRows(factory, context, expected);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJsonExtractWrappedInMultiArgFunctionDeflatesAfterCursorClose() throws Exception {
+        // MultiArgFunction wrappers (CASE, 3-arg coalesce, ARRAY[...]) must forward cursorClosed()
+        // to nested JsonExtractFunction instances on both the owner and per-worker fan-out copies so
+        // no cursor-scoped JSON sinks remain pinned across executions of a cached factory.
+        withPool(context -> {
+            execute("""
+                    CREATE TABLE tmw AS (
+                        SELECT x::INT id, x::INT x,
+                            CASE WHEN x <= 5 THEN '{"items":[' || x || '],"ts":"2024-01-01T00:00:0' || x || '.000000Z"}'
+                                 ELSE '{"items":[],"ts":"2024-01-01T00:00:00.000000Z"}' END::VARCHAR j,
+                            timestamp_sequence('2024-01-01', 864_000_000L) ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String[] jsonQueries = {
+                    "SELECT t.id, u.v FROM tmw t CROSS JOIN UNNEST(CASE WHEN t.x > 0 THEN json_extract(t.j, '$.items') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3",
+                    "SELECT t.id, u.v FROM tmw t CROSS JOIN UNNEST(coalesce(json_extract(t.j, '$.missing'), json_extract(t.j, '$.items'), '[]') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3"
+            };
+            final String expectedJson = JSON_HEADER + "3\t3\n4\t4\n5\t5\n";
+
+            for (String sql : jsonQueries) {
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                    Assert.assertNotNull(fanOut);
+                    final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                    final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                    for (int run = 0; run < 2; run++) {
+                        assertGatedFactoryRows(factory, context, expectedJson);
+                        Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                    }
+                }
+            }
+
+            // Typed TIMESTAMP json_extract() inside ARRAY[...] (FunctionArrayFunction implements MultiArgFunction).
+            final String arraySql = "SELECT t.id, u.v FROM tmw t CROSS JOIN UNNEST(CASE WHEN t.id <= 5 THEN ARRAY[json_extract(t.j, '$.ts')::timestamp::double] ELSE ARRAY[]::DOUBLE[] END) u(v) WHERE t.x > 0 LIMIT -2";
+            final String expectedArray = """
+                    id\tv
+                    4\t1.704067204E15
+                    5\t1.704067205E15
+                    """;
+            try (RecordCursorFactory factory = select(arraySql, context)) {
+                final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                Assert.assertNotNull(fanOut);
+                final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                for (int run = 0; run < 2; run++) {
+                    assertGatedFactoryRows(factory, context, expectedArray);
+                    Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJsonNegativeLimitDeflatesBuffersAndChargesMemoryTracker() throws Exception {
+        withPool(context -> {
+            final int elements = 50_000;
+            final StringBuilder sb = new StringBuilder(1_300_000);
+            sb.append('[');
+            for (int i = 0; i < elements; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append("{\"a\":").append(i).append(",\"s\":\"abcde\"}");
+            }
+            sb.append(']');
+            createLargeJsonTable(new Utf8String(sb.toString()));
+
+            final String sql = "SELECT t.x, u.a, u.s FROM tl t CROSS JOIN UNNEST(t.j COLUMNS(a INT, s VARCHAR)) u WHERE t.x > 0 LIMIT -5";
+            final String expected = """
+                    x\ta\ts
+                    1600\t49995\tabcde
+                    1600\t49996\tabcde
+                    1600\t49997\tabcde
+                    1600\t49998\tabcde
+                    1600\t49999\tabcde
+                    """;
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                    Assert.assertNotNull(fanOut);
+                    final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                    final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+
+                    for (int run = 0; run < 2; run++) {
+                        assertGatedFactoryRows(factory, context, expected);
+                        Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                        Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        // Held factory releases all grown JSON buffers back to 0 on cursor close.
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                        Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                    }
+
+                    // Tight per-query memory limit blocks worker/owner JSON allocations cleanly and recovers.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+                    fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected query memory limit exceeded");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    } finally {
+                        fanOut.getLocks().setTestAcquireLatch(null);
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    }
+                    Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+
+                    // Lifting the limit lets the same cached factory execute cleanly and verifies
+                    // the recycled PerQueryMemoryTracker returns with used == 0.
+                    assertGatedFactoryRows(factory, context, expected);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJsonNonArrayLargeObjectsUnderMemoryLimit() throws Exception {
+        withPool(context -> {
+            final Utf8String obj128KiB = new Utf8String(makeJsonObjectOfSize(128 * 1024));
+            final Utf8String obj1MiB = new Utf8String(makeJsonObjectOfSize(1024 * 1024));
+
+            execute("CREATE TABLE tobj (x INT, j VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken token = engine.verifyTableName("tobj");
+            final long baseDay = 1_704_067_200_000_000L;
+            try (TableWriter writer = engine.getWriter(token, "test-large-json-obj")) {
+                final TableWriter.Row r1 = writer.newRow(baseDay);
+                r1.putInt(0, 1);
+                r1.putVarchar(1, new Utf8String("[42]"));
+                r1.append();
+
+                final TableWriter.Row r2 = writer.newRow(baseDay + 1_000L);
+                r2.putInt(0, 2);
+                r2.putVarchar(1, new Utf8String("\uFEFF[99]"));
+                r2.append();
+
+                // Partitions 1..15 hold 128 KiB objects (4 workers * 5 * 128 KiB > 2 MiB if parsed);
+                // partition 15 also holds a 1 MiB object (5 * 1 MiB > 2 MiB even on 1 worker if parsed).
+                // Keeping 2 rows per partition ensures Parquet frame decode stays well under the 2 MiB limit.
+                for (int p = 1; p < 16; p++) {
+                    final long dayTs = baseDay + p * 86_400_000_000L;
+                    for (int r = 0; r < 2; r++) {
+                        final TableWriter.Row row = writer.newRow(dayTs + r * 1_000L);
+                        row.putInt(0, p * 10 + r + 1);
+                        row.putVarchar(1, obj128KiB);
+                        row.append();
+                    }
+                    if (p == 15) {
+                        final TableWriter.Row bigRow = writer.newRow(dayTs + 100_000L);
+                        bigRow.putInt(0, 1_000);
+                        bigRow.putVarchar(1, obj1MiB);
+                        bigRow.append();
+                    }
+                }
+                writer.commit();
+            }
+
+            // Control table with a 1 MiB valid JSON array that must still trip the 2 MiB query memory limit.
+            final StringBuilder arr1MiB = new StringBuilder(1024 * 1024 + 64);
+            arr1MiB.append('[');
+            while (arr1MiB.length() < 1024 * 1024) {
+                if (arr1MiB.length() > 1) {
+                    arr1MiB.append(',');
+                }
+                arr1MiB.append('1');
+            }
+            arr1MiB.append(']');
+            execute("CREATE TABLE tarr (x INT, j VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            try (TableWriter writer = engine.getWriter(engine.verifyTableName("tarr"), "test-large-json-arr")) {
+                final TableWriter.Row row = writer.newRow(baseDay);
+                row.putInt(0, 1);
+                row.putVarchar(1, new Utf8String(arr1MiB.toString()));
+                row.append();
+                writer.commit();
+            }
+
+            final String plainSql = "SELECT t.x, u.v FROM tobj t, UNNEST(t.j COLUMNS(v INT)) u";
+            final String allObjPlainSql = plainSql + " WHERE t.x > 10";
+            final String negLimitSql = plainSql + " WHERE t.x > 0 LIMIT -10";
+            final String allObjNegLimitSql = plainSql + " WHERE t.x > 10 LIMIT -10";
+            final String expectedHeader = "x\tv\n";
+            final String expectedRows = expectedHeader + "1\t42\n2\t99\n";
+
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L * 1024 * 1024);
+            try {
+                // Positive control: a 1 MiB JSON array trips the active 2 MiB per-query limit.
+                try (
+                        RecordCursorFactory factory = select("SELECT t.x, u.v FROM tarr t, UNNEST(t.j COLUMNS(v INT)) u", context);
+                        RecordCursor cursor = factory.getCursor(context)
+                ) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                    }
+                    Assert.fail("expected query memory limit exceeded for 1 MiB JSON array");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    context.setJitMode(jitMode);
+                    assertRows(context, plainSql, expectedRows);
+                    assertRows(context, allObjPlainSql, expectedHeader);
+
+                    for (String[] tc : new String[][]{{negLimitSql, expectedRows}, {allObjNegLimitSql, expectedHeader}}) {
+                        try (RecordCursorFactory factory = select(tc[0], context)) {
+                            final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                            Assert.assertNotNull(fanOut);
+                            assertGatedFactoryRows(factory, context, tc[1]);
+                            Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                            Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                        }
+                    }
+                }
+
+                // Also verify Parquet partitions (VarcharSlice with tailPadding == 0): converting
+                // 4 partitions keeps total Parquet row-group decode memory (<= 768 KiB) well below
+                // the 2 MiB limit regardless of how many frames workers cache concurrently.
+                execute("ALTER TABLE tobj CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-05'");
+                context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                assertRows(context, plainSql, expectedRows);
+                assertGatedRows(context, negLimitSql, expectedRows);
+                assertGatedRows(context, allObjNegLimitSql, expectedHeader);
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+        });
+    }
+
+    @Test
+    public void testJsonRows() throws Exception {
+        // Rows 1 to 5 hold an element each, and the rest of the 2_000 rows empty arrays, which the read reads
+        // back through: the read counts the rows of each frame from its last row, every row of the 19 frames
+        // that hold empty arrays alone, and the last 98 rows of the first frame, which reach the 3 rows of the
+        // LIMIT at row 3. A worker counts at least the frame that it took a copy for.
+        withPool(context -> {
+            createJsonTable();
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                try (RecordCursorFactory factory = select(JSON_SQL + " LIMIT -3", context)) {
+                    final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                    Assert.assertNotNull(fanOut);
+                    assertGatedFactoryRows(factory, context, JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
+                    Assert.assertEquals(1_900 + 98, fanOut.getOwnerCountedRowCount() + fanOut.getWorkerCountedRowCount());
+                    Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                    Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParallelQueries() throws Exception {
+        // Two queries read at the same time on the pool, so a query thread that waits for its own frames can
+        // count a frame of the other query, with a copy of the other query.
+        withPool(context -> {
+            createJsonTable();
+            final int threadCount = 2;
+            final CyclicBarrier start = new CyclicBarrier(threadCount);
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final AtomicInteger readCount = new AtomicInteger();
+            final Thread[] threads = new Thread[threadCount];
+            for (int t = 0; t < threadCount; t++) {
+                threads[t] = new Thread(() -> {
+                    try (
+                            SqlExecutionContextImpl threadContext = newContext();
+                            RecordCursorFactory factory = select(JSON_SQL + " LIMIT -4", threadContext)
+                    ) {
+                        start.await();
+                        for (int i = 0; i < 20; i++) {
+                            try (RecordCursor cursor = factory.getCursor(threadContext)) {
+                                final StringBuilder ids = new StringBuilder();
+                                while (cursor.hasNext()) {
+                                    ids.append(cursor.getRecord().getInt(0)).append(',');
+                                }
+                                Assert.assertEquals("2,3,4,5,", ids.toString());
+                            }
+                            readCount.incrementAndGet();
+                        }
+                    } catch (Throwable th) {
+                        failure.compareAndSet(null, th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                threads[t].start();
+            }
+            for (Thread thread : threads) {
+                thread.join();
+            }
+            if (failure.get() != null) {
+                throw new AssertionError(failure.get());
+            }
+            Assert.assertEquals(threadCount * 20, readCount.get());
+        });
+    }
+
+    @Test
+    public void testParquetPartitions() throws Exception {
+        // a worker decodes the Parquet row group of its frame, and counts the rows of UNNEST on the decoded columns
+        withPool(context -> {
+            createJsonTable();
+            execute("ALTER TABLE tw CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-20'");
+            assertGatedRows(context, JSON_SQL + " LIMIT -3", JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
+            execute("ALTER TABLE tw CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-20'");
+            assertGatedRows(context, JSON_SQL + " LIMIT -3", JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
+        });
+    }
+
+    @Test
+    public void testReadAfterFailedOpen() throws Exception {
+        // A read that fails to open clears none of its state, so the next read of the factory sets its own: a
+        // positive LIMIT after a negative one that failed counts no rows above the scan, and returns the rows of
+        // the filter.
+        withPool(context -> {
+            createJsonTable();
+            bindVariableService.clear();
+            bindVariableService.setLong(0, -3);
+            final String sql = "SELECT t.id, u.v FROM tw t, UNNEST(CASE WHEN test_fault() THEN t.j END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT $1";
+            try (RecordCursorFactory factory = select(sql, context)) {
+                TestFaultFunctionFactory.armToFailAfterInits(0);
+                try (RecordCursor ignored = factory.getCursor(context)) {
+                    Assert.fail("expected the read to fail to open");
+                } catch (Throwable e) {
+                    TestUtils.assertContains(e.getMessage(), "test_fault: injected init failure");
+                } finally {
+                    TestFaultFunctionFactory.disarm();
+                }
+                assertBoundRows(factory, context, 2, JSON_HEADER + "1\t1\n2\t2\n");
+                assertBoundRows(factory, context, -2, JSON_HEADER + "4\t4\n5\t5\n");
+            }
+        });
+    }
+
+    @Test
+    public void testSubQueryCountsOnQueryThread() throws Exception {
+        // A copy of an UNNEST expression with a sub-query would run the sub-query once more, so the scan holds no
+        // copies, and the query thread counts the rows of the frames that it collects; the sub-query sits on
+        // either side of an operator, and among the arguments of a function
+        withPool(context -> {
+            createJsonTable();
+            final String[] expressions = {
+                    "CASE WHEN (SELECT max(id) FROM tw) > 0 THEN t.j END",
+                    "CASE WHEN 0 < (SELECT max(id) FROM tw) THEN t.j END",
+                    "CASE WHEN (SELECT max(id) FROM tw) > 0 THEN t.j ELSE t.j END"
+            };
+            for (String expression : expressions) {
+                final String sql = "SELECT t.id, u.v FROM tw t, UNNEST(" + expression + " COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3";
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    Assert.assertNull(findScanAtom(factory).getFanOut());
+                }
+                assertQuery(sql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlanContaining("fan-out limit: 3")
+                        .returns(JSON_HEADER + "3\t3\n4\t4\n5\t5\n");
+            }
+        });
+    }
+
+    @Test
+    public void testUnstableRndIntervalSkipsFanOut() throws Exception {
+        // rnd_interval() is random and unstable within execution, so UNNEST expressions calling it must not
+        // attach per-worker AsyncFilterFanOut copies that would race on executionContext.getRandom().
+        withPool(context -> {
+            createJsonTable();
+            execute("""
+                    CREATE TABLE ta AS (
+                        SELECT x::INT id, (x % 7 + 1)::INT x,
+                            ARRAY[x::DOUBLE, x + 0.5] arr,
+                            timestamp_sequence('1995-01-01T00:00:00.000000Z', 1_728_000_000L) ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String[] queries = {
+                    "SELECT t.id, u.v FROM tw t, UNNEST(CASE WHEN t.ts < interval_start(rnd_interval()) THEN t.j ELSE '[]'::VARCHAR END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -3",
+                    "SELECT t.id, u.v FROM ta t, UNNEST(CASE WHEN t.ts < interval_start(rnd_interval()) THEN t.arr ELSE ARRAY[]::DOUBLE[] END) u(v) WHERE t.x > 0 LIMIT -4"
+            };
+            try {
+                for (String sql : queries) {
+                    try (RecordCursorFactory factory = select(sql, context)) {
+                        Assert.assertNull(sql, findScanAtom(factory).getFanOut());
+                        planSink.of(factory, context);
+                        Assert.assertFalse(planSink.getSink().toString(), planSink.getSink().toString().contains("fan-out limit:"));
+
+                        String expected = null;
+                        for (int rep = 0; rep < 10; rep++) {
+                            context.setRandom(new Rnd(123456789L, 987654321L));
+                            sink.clear();
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                println(factory, cursor);
+                            }
+                            final String actual = sink.toString();
+                            if (expected == null) {
+                                expected = actual;
+                            } else {
+                                Assert.assertEquals("non-deterministic output across fixed-seed repeats: " + sql, expected, actual);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                context.setRandom(null);
+            }
+        });
+    }
+
+    private void assertBoundRows(RecordCursorFactory factory, SqlExecutionContextImpl context, long limit, String expected) throws Exception {
+        bindVariableService.setLong(0, limit);
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            assertCursorTwoPass(expected, cursor, factory.getMetadata());
+        }
+    }
+
+    private void assertFails(SqlExecutionContextImpl context, String sql, String expectedError) {
+        try (
+                RecordCursorFactory factory = select(sql, context);
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            //noinspection StatementWithEmptyBody
+            while (cursor.hasNext()) {
+            }
+            Assert.fail("expected query to fail: " + sql);
+        } catch (Throwable e) {
+            TestUtils.assertContains(e.getMessage(), expectedError);
+        }
+    }
+
+    // gates the read on a worker taking a copy, see FanOutGatedStrategy
+    private void assertGatedFactoryRows(RecordCursorFactory factory, SqlExecutionContextImpl context, String expected) throws Exception {
+        final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+        Assert.assertNotNull(fanOut);
+        fanOut.getLocks().setTestAcquireLatch(new CountDownLatch(1));
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            assertCursorTwoPass(expected, cursor, factory.getMetadata());
+        } finally {
+            fanOut.getLocks().setTestAcquireLatch(null);
+        }
+    }
+
+    private void assertGatedRows(SqlExecutionContextImpl context, String sql, String expected) throws Exception {
+        try (RecordCursorFactory factory = select(sql, context)) {
+            assertGatedFactoryRows(factory, context, expected);
+        }
+        assertRows(context, sql, expected);
+    }
+
+    private void assertRows(SqlExecutionContextImpl context, String sql, String expected) throws Exception {
+        assertQuery(sql)
+                .withContext(context)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .sizeMayVary()
+                .returns(expected);
+    }
+
+    private static void createErrorMultiFrameTables() throws SqlException {
+        execute("CREATE TABLE te (id INT, x INT, a DOUBLE[], b DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO te VALUES
+                (1, 20, ARRAY[1.0, 2.0, 3.0], ARRAY[1.0, 2.0], '2024-01-01T01:00:00.000000Z'),
+                (2, 20, ARRAY[1.0, 2.0, 3.0], ARRAY[1.0, 2.0], '2024-01-01T02:00:00.000000Z')
+                """);
+        for (int i = 1; i <= 12; i++) {
+            execute("INSERT INTO te VALUES ("
+                    + (i + 2) + ", 20, ARRAY[" + i + ".0, " + (i + 1) + ".0], ARRAY[2.0, 3.0], '2024-01-02T00:"
+                    + String.format("%02d", i) + ":00.000000Z')");
+        }
+
+        execute("CREATE TABLE tm (id INT, x INT, m DOUBLE[][], n DOUBLE[][], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO tm VALUES
+                (1, 20, ARRAY[[1.0, 2.0]], ARRAY[[1.0]], '2024-01-01T01:00:00.000000Z'),
+                (2, 20, ARRAY[[1.0, 2.0]], ARRAY[[1.0]], '2024-01-01T02:00:00.000000Z')
+                """);
+        for (int i = 1; i <= 12; i++) {
+            execute("INSERT INTO tm VALUES ("
+                    + (i + 2) + ", 20, ARRAY[[" + i + ".0, 1.0]], ARRAY[[2.0], [1.0]], '2024-01-02T00:"
+                    + String.format("%02d", i) + ":00.000000Z')");
+        }
+    }
+
+    private static void createErrorPartialFrameTable() throws SqlException {
+        execute("CREATE TABLE tp (id INT, x INT, a DOUBLE[], b DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO tp VALUES
+                (1, 20, ARRAY[1.0, 2.0, 3.0], ARRAY[1.0, 2.0], '2024-01-01T00:01:00.000000Z'),
+                (2, 20, ARRAY[1.0, 2.0, 3.0], ARRAY[1.0, 2.0], '2024-01-01T00:02:00.000000Z'),
+                (3, 20, ARRAY[]::DOUBLE[], ARRAY[]::DOUBLE[], '2024-01-01T00:03:00.000000Z'),
+                (4, 20, NULL, NULL, '2024-01-01T00:04:00.000000Z')
+                """);
+        for (int id = 5; id <= 10; id++) {
+            execute("INSERT INTO tp VALUES ("
+                    + id + ", 20, ARRAY[" + id + ".0], ARRAY[2.0], '2024-01-01T01:"
+                    + String.format("%02d", id) + ":00.000000Z')");
+        }
+        for (int id = 11; id <= 16; id++) {
+            execute("INSERT INTO tp VALUES ("
+                    + id + ", 20, ARRAY[" + id + ".0], ARRAY[2.0], '2024-01-02T01:"
+                    + String.format("%02d", id) + ":00.000000Z')");
+        }
+    }
+
+    private static void createLargeJsonTable(Utf8String bigJson) throws SqlException {
+        execute("DROP TABLE IF EXISTS tl");
+        execute("CREATE TABLE tl (x INT, j VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        final TableToken token = engine.verifyTableName("tl");
+        final Utf8String smallJson = new Utf8String("[{\"a\":1,\"s\":\"x\"}]");
+        final long baseDay = 1_704_067_200_000_000L;
+        try (TableWriter writer = engine.getWriter(token, "test-large-json")) {
+            for (int p = 0; p < 16; p++) {
+                final long dayTs = baseDay + p * 86_400_000_000L;
+                for (int r = 0; r < 4; r++) {
+                    final TableWriter.Row row = writer.newRow(dayTs + r * 1_000L);
+                    row.putInt(0, p * 10 + r + 1);
+                    row.putVarchar(1, smallJson);
+                    row.append();
+                }
+                final TableWriter.Row bigRow = writer.newRow(dayTs + 100_000L);
+                bigRow.putInt(0, (p + 1) * 100);
+                bigRow.putVarchar(1, bigJson);
+                bigRow.append();
+            }
+            writer.commit();
+        }
+    }
+
+    // rows 1 to 5 hold the element of their id, the rest empty arrays, written [] and [ ]; 100 rows a day make
+    // 20 DAY partitions of a page frame each
+    private static void createJsonTable() throws SqlException {
+        execute("""
+                CREATE TABLE tw AS (
+                    SELECT x::INT id, x::INT x,
+                        CASE WHEN x <= 5 THEN '[' || x || ']' WHEN x % 2 = 0 THEN '[]' ELSE '[ ]' END::VARCHAR j,
+                        timestamp_sequence('2024-01-01', 864_000_000L) ts
+                    FROM long_sequence(2_000)
+                ) TIMESTAMP(ts) PARTITION BY DAY
+                """);
+    }
+
+    // the filter of the scan of the first table of the level, below the joins and UNNEST
+    private static AsyncFilterAtom findScanAtom(RecordCursorFactory factory) {
+        RecordCursorFactory current = factory;
+        while (current != null) {
+            if (current instanceof AsyncFilteredRecordCursorFactory filter) {
+                return filter.getAtom();
+            }
+            if (current instanceof AsyncJitFilteredRecordCursorFactory filter) {
+                return filter.getAtom();
+            }
+            current = current instanceof UnnestRecordCursorFactory unnest ? unnest.getUnnestBaseFactory() : current.getBaseFactory();
+        }
+        throw new AssertionError("no parallel filter");
+    }
+
+    private static String makeJsonObjectOfSize(int totalBytes) {
+        final String prefix = "{\"k\":\"";
+        final String suffix = "\"}";
+        final StringBuilder sb = new StringBuilder(totalBytes);
+        sb.append(prefix);
+        for (int i = 0, n = Math.max(0, totalBytes - prefix.length() - suffix.length()); i < n; i++) {
+            sb.append((char) ('a' + (i % 26)));
+        }
+        sb.append(suffix);
+        return sb.toString();
+    }
+
+    private static SqlExecutionContextImpl newContext() {
+        return new SqlExecutionContextImpl(engine, WORKER_COUNT).with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null);
+    }
+
+    private void withPool(PoolTest test) throws Exception {
+        assertMemoryLeak(() -> {
+            final TestWorkerPool pool = new TestWorkerPool(WORKER_COUNT);
+            TestUtils.setupWorkerPool(pool, engine);
+            pool.start();
+            try (SqlExecutionContextImpl context = newContext()) {
+                test.run(context);
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface PoolTest {
+        void run(SqlExecutionContextImpl context) throws Exception;
+    }
+
+    // Holds the owner of a query off its own frames until a worker took a copy of the UNNEST expressions, when
+    // a test installed a latch on the locks of the copies.
+    private static class FanOutGatedStrategy implements WorkStealingStrategy {
+        private final StatefulAtom atom;
+        private final WorkStealingStrategy strategy;
+
+        private FanOutGatedStrategy(WorkStealingStrategy strategy, StatefulAtom atom) {
+            this.strategy = strategy;
+            this.atom = atom;
+        }
+
+        @Override
+        public WorkStealingStrategy of(AtomicInteger startedCounter) {
+            strategy.of(startedCounter);
+            return this;
+        }
+
+        @Override
+        public void onBeforeDirectSteal() {
+            awaitWorkerCopy();
+            strategy.onBeforeDirectSteal();
+        }
+
+        @Override
+        public boolean shouldSteal(int finishedCount) {
+            awaitWorkerCopy();
+            return strategy.shouldSteal(finishedCount);
+        }
+
+        private void awaitWorkerCopy() {
+            final CountDownLatch latch = testAcquireLatch();
+            if (latch != null) {
+                final CountDownLatch waiting = ownerWaiting;
+                if (waiting != null) {
+                    waiting.countDown();
+                }
+                try {
+                    if (!latch.await(30, TimeUnit.SECONDS)) {
+                        throw new AssertionError("timed out waiting for a worker to take a copy");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted waiting for a worker to take a copy", e);
+                }
+            }
+        }
+
+        private @Nullable CountDownLatch testAcquireLatch() {
+            if (atom instanceof AsyncFilterAtom filterAtom) {
+                final AsyncFilterFanOut fanOut = filterAtom.getFanOut();
+                if (fanOut != null) {
+                    return fanOut.getLocks().getTestAcquireLatch();
+                }
+            }
+            return null;
+        }
+    }
+}

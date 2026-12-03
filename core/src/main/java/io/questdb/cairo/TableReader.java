@@ -301,22 +301,7 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     @Override
     public void close() {
-        if (isOpen()) {
-            goPassive();
-            freeSymbolMapReaders();
-            freeIndexCache();
-            Misc.free(metadata);
-            Misc.free(txFile);
-            freeColumns();
-            freeParquetPartitions();
-            parquetMetaReader.clear();
-            freeTempMem();
-            Misc.free(txnScoreboard);
-            Misc.free(path);
-            Misc.free(columnVersionReader);
-            partitionGeometry = Misc.free(partitionGeometry);
-            LOG.debug().$("closed [table=").$(tableToken).I$();
-        }
+        close0(true);
     }
 
     public void closeExcessPartitions() {
@@ -486,6 +471,7 @@ public class TableReader implements Closeable, SymbolTableSource {
             indexReader = null;
         }
         if (indexReader != null) {
+            assert isReaderOfIndexType(indexReader, metadata.getColumnIndexType(columnIndex)) : indexReader;
             // Single choke point for refreshing the scoreboard pin on cached
             // readers. TableReader.txn advances through several paths
             // (goActive / reload / ...); setting it here covers all of them.
@@ -1098,6 +1084,12 @@ public class TableReader implements Closeable, SymbolTableSource {
         return true;
     }
 
+    // whether a reader cached in a column's slot can serve the column: a stand-in null reader serves either kind of
+    // index, see getIndexReader()
+    private static boolean isReaderOfIndexType(IndexReader reader, byte indexType) {
+        return isStandInNullReader(reader) || IndexFactory.isReaderOfType(indexType, reader);
+    }
+
     private boolean acquireTxn() {
         if (!txnAcquired) {
             try {
@@ -1230,6 +1222,47 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
     }
 
+    private void close0(boolean callGoPassive) {
+        if (isOpen()) {
+            Throwable failure = null;
+            if (callGoPassive) {
+                try {
+                    goPassive();
+                } catch (Throwable th) {
+                    failure = th;
+                }
+            }
+            if (isActive()) {
+                try {
+                    if (partitionOverwriteControl != null) {
+                        partitionOverwriteControl.releasePartitions(this);
+                    }
+                    releaseTxn();
+                } catch (Throwable releaseFailure) {
+                    failure = Misc.foldCleanupFailure(failure, releaseFailure);
+                }
+            }
+            try {
+                freeSymbolMapReaders();
+                freeIndexCache();
+                Misc.free(metadata);
+                Misc.free(txFile);
+                freeColumns();
+                freeParquetPartitions();
+                parquetMetaReader.clear();
+                freeTempMem();
+                Misc.free(txnScoreboard);
+                Misc.free(path);
+                Misc.free(columnVersionReader);
+                partitionGeometry = Misc.free(partitionGeometry);
+                LOG.debug().$("closed [table=").$(tableToken).I$();
+            } catch (Throwable closeFailure) {
+                failure = Misc.foldCleanupFailure(failure, closeFailure);
+            }
+            CairoException.rethrowCleanupFailure(failure);
+        }
+    }
+
     private void closeDeletedPartition(int partitionIndex) {
         final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
         long partitionTimestamp = openPartitionInfo.getQuick(offset);
@@ -1266,6 +1299,9 @@ public class TableReader implements Closeable, SymbolTableSource {
         partitionCount--;
     }
 
+    // Closes the index readers of an open partition's column without vacating their slots so reloadColumnFiles()
+    // can reopen the same instances on in-place appends. Closing a partition or dropping a column uses
+    // freeIndexReaders() instead so closed partitions hold no index readers across schema changes.
     private void closeIndexReader(int base, int columnIndex) {
         int index = getPrimaryColumnIndex(base, columnIndex);
         Misc.free(indexes.getQuick(index));
@@ -1279,7 +1315,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         Misc.free(parquetPartitions.getQuick(partitionIndex));
         int columnBase = getColumnBase(partitionIndex);
         for (int i = 0; i < columnCount; i++) {
-            closeIndexReader(columnBase, i);
+            freeIndexReaders(columnBase, i);
         }
     }
 
@@ -1310,7 +1346,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
         Misc.free(columns.get(index));
         Misc.free(columns.get(index + 1));
-        closeIndexReader(base, columnIndex);
+        freeIndexReaders(base, columnIndex);
     }
 
     private void closePartitionColumns(int columnBase) {
@@ -1603,13 +1639,17 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     /**
-     * Frees the index readers of a column and empties their slots, so that the next index lookup creates them
-     * afresh for the column's current index type.
+     * Frees the index readers of a column and empties their slots, so closed partitions retain no index readers
+     * across schema changes and the next index lookup creates them afresh for the column's current index type.
      */
     private void freeIndexReaders(int base, int columnIndex) {
         final int index = getPrimaryColumnIndex(base, columnIndex);
-        Misc.free(indexes.getAndSetQuick(index, null));
-        Misc.free(indexes.getAndSetQuick(index + 1, null));
+        if (indexes.getQuick(index) != null) {
+            Misc.free(indexes.getAndSetQuick(index, null));
+        }
+        if (indexes.getQuick(index + 1) != null) {
+            Misc.free(indexes.getAndSetQuick(index + 1, null));
+        }
     }
 
     private void freeParquetPartitions() {
@@ -2556,6 +2596,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                 if (metadata.isColumnIndexed(columnIndex) && !hasDelta(partitionTimestamp)) {
                     IndexReader indexReader = indexReaders.getQuick(primaryIndex);
                     if (indexReader != null) {
+                        assert isReaderOfIndexType(indexReader, metadata.getColumnIndexType(columnIndex)) : indexReader;
                         indexReader.of(configuration, path.trimTo(plen), name, columnTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
                     }
                 } else {
@@ -2876,5 +2917,9 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (partitionFrameStates != null) {
             partitionFrameStates.setQuick(partitionIndex * PARTITION_STATES_SLOT_SIZE + PARTITION_STATES_SLOT_OFFSET_BASE_ID, baseId);
         }
+    }
+
+    protected final void closeWithoutGoPassive() {
+        close0(false);
     }
 }

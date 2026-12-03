@@ -50,6 +50,11 @@ public interface MemoizerFunction extends UnaryFunction {
     void clearMemo();
 
     @Override
+    default int getOwnComplexity() {
+        return COMPLEXITY_NONE;
+    }
+
+    @Override
     default void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         clearMemo();
         UnaryFunction.super.init(symbolTableSource, executionContext);

@@ -185,6 +185,9 @@ public class MultiHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
             if (state.getFilter() != null) {
                 sink.attr("slave filter").val(state.getFilter(), state.getFactory());
             }
+            if (state.hasSharedKeyCheck()) {
+                sink.attr("sharedKeyCheck").val(true);
+            }
             sink.child(state.getFactory());
         }
     }
@@ -346,7 +349,8 @@ public class MultiHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
                             bwdScanMinGap,
                             bwdScanSwitchFactor,
                             ss.getFilter(),
-                            ss.getAsOfJoinKeyTypes()
+                            ss.getAsOfJoinKeyTypes(),
+                            ss.getSharedKeyCheckTemplate()
                     ));
                 }
                 this.isOpen = false;
@@ -366,22 +370,21 @@ public class MultiHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
         public void close() {
             if (isOpen) {
                 isOpen = false;
-                Throwable cleanupFailure = null;
-                try {
-                    masterCursor = Misc.free(masterCursor);
-                    // freeObjList nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
-                    Misc.freeObjList(slaveCursors);
-                    mapCursor = Misc.free(mapCursor);
-                    Misc.free(dataMap);
-                    Misc.clearObjList(groupByFunctions);
-                    Misc.free(groupByAllocator);
-                    Misc.freeObjListAndKeepObjects(asOfJoinMaps);
-                    Misc.freeObjListAndKeepObjects(timeFrameHelpers);
-                    Misc.freeObjListAndKeepObjects(symbolTranslatingRecords);
-                    Misc.free(horizonIterator);
-                } catch (Throwable th) {
-                    cleanupFailure = th;
-                }
+                final RecordCursor master = masterCursor;
+                masterCursor = null;
+                final MapRecordCursor map = mapCursor;
+                mapCursor = null;
+                Throwable cleanupFailure = Misc.freeBestEffort(null, master);
+                // freeObjListBestEffort nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
+                cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, slaveCursors);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, map);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, dataMap);
+                cleanupFailure = Misc.clearObjListBestEffort(cleanupFailure, groupByFunctions);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, groupByAllocator);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, asOfJoinMaps);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, timeFrameHelpers);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, symbolTranslatingRecords);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, horizonIterator);
                 final int count = initializedSlaveFilterCount;
                 initializedSlaveFilterCount = 0;
                 for (int s = 0; s < count; s++) {

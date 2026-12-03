@@ -171,6 +171,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
         return null;
     }
 
+    /**
+     * Returns the single master child factory along which a {@code LimitRecordCursorFactory}
+     * may walk to locate an underlying {@link TailWindowSource} for a negative {@code LIMIT},
+     * or {@code null} if this factory cannot participate in two-phase tail-windowing.
+     * <p>
+     * Fail-safe: unknown factories return {@code null} and fall back to the standard
+     * full-scan negative {@code LIMIT} path. Only pull-based operators that emit all output
+     * rows for each master row consecutively, remain deterministic across phase 1 and phase 2
+     * within one execution, and preserve master row order may override this.
+     *
+     * @return the master child factory, or {@code null}
+     */
+    default @Nullable RecordCursorFactory getTailWindowBase() {
+        return null;
+    }
+
     // to be used in combination with compiled filter
     @Nullable
     default ObjList<Function> getBindVarFunctions() {
@@ -241,6 +257,24 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     /**
      * Returns an independent cursor for the given consumer ID. Idempotent —
      * same sharedId always returns the same cursor instance.
+     * <p>
+     * The cursor reads the state that the primary cursor of this factory builds. Do not
+     * read its rows, nor a size that it computes by reading rows, before
+     * {@link #getCursor(SqlExecutionContext)} of this factory has returned in the same
+     * execution. The parents of both cursors open their children in their own order, so
+     * a cursor that reads the rows of its children while it opens can break this.
+     * <p>
+     * Everything a parent may read while it opens, such as the symbol tables that
+     * {@link Function#init} binds, must be valid when this method returns, whichever of
+     * this method and {@code getCursor()} runs first in the execution: a hash join, for
+     * example, opens its build side before its probe side. An implementation therefore
+     * opens the owner state (the base cursor that the primary aggregates and the
+     * functions bound to it) on the first of the two calls, and the other call reuses it.
+     * The primary cursor owns that state from when it opens and releases it when it closes.
+     * Until then, the shared cursors that are open hold it, and the last of them to close
+     * releases it: an execution can end before the primary opens, when it fails between the
+     * two calls or a parent never opens the primary, and must leave no owner state open
+     * for the next execution of the factory to read.
      *
      * @param executionContext SQL execution context
      * @param sharedId         unique consumer identifier (0-based)
@@ -364,6 +398,18 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      */
     default boolean isStableWithinExecution() {
         return !isNonDeterministic();
+    }
+
+    /**
+     * Returns {@code true} if this factory blocks direct scan-limit pushdown or
+     * O(1) size/skip negative-limit evaluation (for example, an INNER hash join,
+     * a LEFT hash/nested-loop join, an UNNEST, or a post-join filter), making
+     * two-phase tail-windowing worthwhile when combined with a join.
+     *
+     * @return {@code true} if this operator benefits from tail-windowing
+     */
+    default boolean isTailWindowBlocking() {
+        return false;
     }
 
     /**
@@ -504,6 +550,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * @return true if page frame cursor is supported
      */
     default boolean supportsPageFrameCursor() {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@link #getPageFrameCursor(SqlExecutionContext, int)}
+     * supports reversing this factory's natural scan order (for example,
+     * {@code ORDER_DESC} for a forward scan or {@code ORDER_ASC} for a backward
+     * scan) without assertions or silent forward fallback.
+     * <p>
+     * Fail-safe: defaults to {@code false} so factories that only support forward
+     * page frames (such as {@code read_parquet()}, deferred single-symbol filters,
+     * or multi-key covering index merges) are excluded from tail-windowing.
+     *
+     * @return {@code true} if reverse-order page frames are supported
+     */
+    default boolean supportsReversePageFrameCursor() {
         return false;
     }
 

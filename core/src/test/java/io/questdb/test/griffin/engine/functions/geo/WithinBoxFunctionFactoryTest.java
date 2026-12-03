@@ -593,4 +593,41 @@ public class WithinBoxFunctionFactoryTest extends AbstractCairoTest {
                             """);
         });
     }
+
+    @Test
+    public void testWindowJoinNoArgDeduplicationCollisionWithEqualityOrDistinctBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES ('x', '2024-01-01T00:00:00.000000Z')");
+            execute("CREATE TABLE b (sym SYMBOL, lat DOUBLE, lon DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO b VALUES ('x', 37.77, -122.42, '2024-01-01T00:00:00.000000Z')");
+
+            // BinaryFunction.isEquivalentTo() must require exact class equality so AsyncWindowJoinAtom
+            // never merges within_box / geo_within_radius_latlon / within_radius with r.lat = r.lon,
+            // and custom isEquivalentTo() must keep distinct constant boxes/radii separate.
+            assertQuery("""
+                    SELECT a.ts,
+                           first(within_box(r.lat, r.lon, 30.0, -130.0, 40.0, -110.0)) AS in_box1,
+                           first(within_box(r.lat, r.lon, 50.0, 0.0, 60.0, 10.0)) AS in_box2,
+                           first(within_box(r.lat, r.lon, r.lat - 1.0, r.lon - 1.0, r.lat + 1.0, r.lon + 1.0)) AS in_var_box,
+                           first(geo_within_radius_latlon(r.lat, r.lon, 37.77, -122.42, 100000.0)) AS in_rad1,
+                           first(geo_within_radius_latlon(r.lat, r.lon, 0.0, 0.0, 1000.0)) AS in_rad2,
+                           first(within_radius(r.lat, r.lon, 37.77, -122.42, 1.0)) AS in_euclid1,
+                           first(within_radius(r.lat, r.lon, 0.0, 0.0, 1.0)) AS in_euclid2,
+                           first(within_radius(r.lat, r.lon, r.lat, r.lon, 1.0)) AS in_var_rad,
+                           first(r.lat = r.lon) AS eq_coords,
+                           first(r.lat < r.lon) AS lt_coords,
+                           first(r.lat > r.lon) AS gt_coords
+                    FROM a WINDOW JOIN b r ON (a.sym = r.sym)
+                    RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tin_box1\tin_box2\tin_var_box\tin_rad1\tin_rad2\tin_euclid1\tin_euclid2\tin_var_rad\teq_coords\tlt_coords\tgt_coords
+                            2024-01-01T00:00:00.000000Z\ttrue\tfalse\ttrue\ttrue\tfalse\ttrue\tfalse\ttrue\tfalse\tfalse\ttrue
+                            """);
+        });
+    }
 }
