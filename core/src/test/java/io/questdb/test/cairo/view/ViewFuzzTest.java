@@ -462,7 +462,8 @@ public class ViewFuzzTest extends AbstractFuzzTest {
             case 4 -> "WITH c AS (" + unused + "), unused AS (SELECT * FROM c) SELECT * FROM (" + query + ")";
             case 5 -> "WITH used AS (" + query + ") SELECT * FROM used UNION ALL SELECT * FROM used";
             case 6 -> "SELECT * FROM (" + query + ") WHERE 0 < (SELECT count() FROM t WHERE b > 0)";
-            default -> "SELECT * FROM (" + query + ") WHERE 0 < (SELECT count() FROM (WITH unused AS (" + unused + ") SELECT * FROM v_in))";
+            default ->
+                    "SELECT * FROM (" + query + ") WHERE 0 < (SELECT count() FROM (WITH unused AS (" + unused + ") SELECT * FROM v_in))";
         };
     }
 
