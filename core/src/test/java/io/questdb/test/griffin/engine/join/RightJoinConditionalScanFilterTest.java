@@ -24,6 +24,8 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
@@ -39,6 +41,8 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.engine.table.ConditionalScanFilterRecordCursorFactory;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
@@ -56,8 +60,11 @@ import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Verifies runtime-guarded conditional scan-filter copies ({@link ConditionalScanFilterRecordCursorFactory})
@@ -170,6 +177,111 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 setCurrentMicros(1_704_500_000_000_000L);
                 assertFactoryMatchesReference(factory, nowSql);
             }
+        });
+    }
+
+    @Test
+    public void testConstantFoldedConditionalScanFilterCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoreTables();
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setStr(1, "abc");
+
+            // 1) generateConditionalFilterOverFactory(): probeFilter folds to constant TRUE (passesNull=true),
+            //    frees probeFilter/nullRecord/filter, and returns the unwrapped base scan.
+            final String overFactoryProbeTrue = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE (t0.c = $1 OR true) ORDER BY t0.k, t2.k";
+            assertQuery(overFactoryProbeTrue)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertMatchesReferenceForBinds(overFactoryProbeTrue,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2)
+            );
+
+            // 2) generateConditionalFilterOverFactory(): ((t0.c = $1 AND false) OR false) stays a single
+            //    OR conjunct in SqlOptimiser (cannot be split) and constant-folds to FALSE in FunctionParser:
+            //    probeFilter.isConstant() with passesNull=false, filter.isConstant() with getBool(null)=false,
+            //    falling through to unconditional FilteredRecordCursorFactory.
+            final String overFactoryProbeFalse = "SELECT t0.c, t0.k, t2.k FROM (SELECT * FROM t0) t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE ((t0.c = $1 AND false) OR false) ORDER BY t0.k, t2.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(overFactoryProbeFalse)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertQuery(overFactoryProbeFalse)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("1", "c\tk\tk1\n", s -> s.setInt(0, 1)),
+                            BindVarTuple.ok("NULL", "c\tk\tk1\n", s -> s.setInt(0, Numbers.INT_NULL))
+                    ));
+
+            // 3) generateConditionalFilterOverFactory(): pruned filter folds to constant TRUE while unpruned
+            //    probeFilter stays non-constant (expensive md5(s) = $2 pruned from scan filter only),
+            //    hitting the filter.isConstant() && filter.getBool(null) cleanup and returning base.
+            final String overFactoryFilterTrueProbeNonConst = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE (t0.c = $1 OR true) AND md5(t0.s) = $2 ORDER BY t0.k, t2.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setStr(1, "abc");
+            assertQuery(overFactoryFilterTrueProbeNonConst)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertMatchesReferenceForBinds(overFactoryFilterTrueProbeNonConst,
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setStr(1, "abc");
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setStr(1, null);
+                    },
+                    s -> {
+                        s.setInt(0, 2);
+                        s.setStr(1, null);
+                    }
+            );
+
+            // 4) generateConditionalTableQuery(): timestamp interval access path extracted from t0.ts >= $1
+            //    while ((t0.c = $2 AND false) OR false) folds probeFilter to constant FALSE (passesNull=false),
+            //    freeing unfiltered and returning filtered.
+            final String tableQueryProbeFalse = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE t0.ts >= $1 AND ((t0.c = $2 AND false) OR false) ORDER BY t0.k, t2.k";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-05");
+            bindVariableService.setInt(1, 1);
+            assertQuery(tableQueryProbeFalse)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertMatchesReferenceForBinds(tableQueryProbeFalse,
+                    s -> {
+                        s.setStr(0, "2024-01-05");
+                        s.setInt(1, 1);
+                    },
+                    s -> {
+                        s.setStr(0, null);
+                        s.setInt(1, Numbers.INT_NULL);
+                    }
+            );
+
+            // 5) generateConditionalTableQuery(): empty workday NOT IN interval triggers an interval access path
+            //    while probeFilter folds NOT(FALSE) AND TRUE -> constant TRUE (passesNull=true),
+            //    freeing filtered and returning the unfiltered table scan.
+            final String tableQueryProbeTrue = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE t0.ts NOT IN '2024-01-06#workday' AND (t0.c = $1 OR true) ORDER BY t0.k, t2.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(tableQueryProbeTrue)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertMatchesReferenceForBinds(tableQueryProbeTrue,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2)
+            );
         });
     }
 
@@ -1044,6 +1156,123 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelReadParquetEnabled(savedParallelPq);
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
                 inputRoot = savedInputRoot;
+            }
+        });
+    }
+
+    @Test
+    public void testProbeCairoExceptionDeferralOomAndInterruption() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1) Non-fatal CairoException in probeFilter on empty tables:
+            //    dateadd($1, $2, ce0.ts) references column ce0.ts (so it evaluates per row, not in init())
+            //    and with non-constant unit $1='d' and NULL stride $2 throws non-fatal
+            //    CairoException("`null` is not a valid stride").
+            //    shouldFilter() catches it, returns false (unfiltered fallback), and empty join yields 0 rows cleanly.
+            execute("CREATE TABLE ce0 (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ce2 (k INT)");
+            final String dateAddSql = "SELECT ce0.k, ce2.k FROM ce0 RIGHT JOIN ce2 ON ce2.k = ce0.k"
+                    + " WHERE dateadd($1, $2, ce0.ts) >= '2024-01-01'::TIMESTAMP";
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            assertQuery(dateAddSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter");
+            assertQuery(dateAddSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("valid stride on empty tables", "k\tk1\n", s -> {
+                                s.setChar(0, 'd');
+                                s.setInt(1, 1);
+                            }),
+                            BindVarTuple.ok("NULL stride deferred on empty tables", "k\tk1\n", s -> {
+                                s.setChar(0, 'd');
+                                s.setInt(1, Numbers.INT_NULL);
+                            })
+                    ));
+
+            // Once ce2 has a row, the kept post-join filter evaluates dateadd($1, $2, NULL) and reports the error.
+            execute("INSERT INTO ce2 VALUES (1)");
+            assertQuery(dateAddSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("valid stride on non-empty table", "k\tk1\n", s -> {
+                                s.setChar(0, 'd');
+                                s.setInt(1, 1);
+                            }),
+                            BindVarTuple.fails("NULL stride on non-empty table", "`null` is not a valid stride", s -> {
+                                s.setChar(0, 'd');
+                                s.setInt(1, Numbers.INT_NULL);
+                            })
+                    ));
+
+            // 2) Probe OOM CairoException (e.isOutOfMemory() == true) MUST propagate even on empty tables:
+            //    when $1 is NULL, eo0.c = $1 evaluates to true on NullRecord and evaluates json_extract($2, '$.a'),
+            //    which exceeds the per-query memory limit during probe evaluation.
+            execute("CREATE TABLE eo0 (c INT, k INT, s VARCHAR)");
+            execute("CREATE TABLE eo2 (k INT)");
+            final String oomSql = "SELECT eo0.k, eo2.k FROM eo0 RIGHT JOIN eo2 ON eo2.k = eo0.k"
+                    + " WHERE eo0.c = $1 AND json_extract($2, '$.a') = eo0.s";
+            final String largeJson = "{\"a\":\"" + "x".repeat(4096) + "\"}";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setStr(1, largeJson);
+            assertQuery(oomSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter");
+
+            try (RecordCursorFactory factory = select(oomSql)) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, Numbers.INT_NULL);
+                bindVariableService.setStr(1, largeJson);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024L);
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("expected OOM CairoException from probe evaluation");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getMessage(), e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+
+                // After lifting the limit, the same compiled factory succeeds cleanly.
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .noRandomAccess()
+                        .returns("k\tk1\n");
+            }
+
+            // 3) Probe interruption CairoException (e.isInterruption() == true) MUST propagate and close probe state.
+            final AtomicBoolean probeClosed = new AtomicBoolean(false);
+            final BooleanFunction cancellingProbe = new BooleanFunction() {
+                @Override
+                public void cursorClosed() {
+                    probeClosed.set(true);
+                }
+
+                @Override
+                public boolean getBool(Record rec) {
+                    throw CairoException.queryCancelled();
+                }
+            };
+            final RecordCursorFactory filtered = select("SELECT x FROM long_sequence(1)");
+            final RecordCursorFactory unfiltered = select("SELECT x FROM long_sequence(2)");
+            try (ConditionalScanFilterRecordCursorFactory cond = new ConditionalScanFilterRecordCursorFactory(
+                    filtered,
+                    unfiltered,
+                    true,
+                    cancellingProbe,
+                    NullRecordFactory.getInstance(unfiltered.getMetadata())
+            )) {
+                try (RecordCursor ignored = cond.getCursor(sqlExecutionContext)) {
+                    Assert.fail("expected interruption CairoException from probe evaluation");
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected isInterruption()", e.isInterruption());
+                    Assert.assertTrue("expected isCancellation()", e.isCancellation());
+                }
+                Assert.assertTrue("probeFilter.cursorClosed() must run in finally", probeClosed.get());
             }
         });
     }

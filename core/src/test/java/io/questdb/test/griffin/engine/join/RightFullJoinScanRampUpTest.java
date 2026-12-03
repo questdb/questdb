@@ -28,6 +28,7 @@ import io.questdb.DefaultFactoryProvider;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
@@ -36,15 +37,20 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
@@ -160,6 +166,98 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                 assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
                 bindVariableService.setLong(0, 5);
                 assertReads(factory, "1\t1\n2\t2\n6\t1\n7\t2\n11\t1\n", RAMPED_FRAMES, -1);
+            }
+        });
+    }
+
+    @Test
+    public void testCancellationAndTimeoutDuringLocalFirstFrameReduction() throws Exception {
+        // Exercises PageFrameSequence.nextLocal()'s post-reduceLocally() cancellation/timeout check.
+        // Partition 0 splits along a column top at row 2 into Frame 0 (2 rows) and Frame 1 (8 rows),
+        // fitting within the 10-row local budget while partitions 1..19 stay unopened.
+        // Row 1 (k=1) matches w=(1), row 2 (k=2) does not. After reading row 1 from Frame 0, tripping
+        // cancellation or timeout on a throttled breaker lets the join cursor pull Frame 1 through
+        // nextLocal(), where reduceLocally() cancels the sequence and nextLocal() throws
+        // buildInterruptionException() immediately without opening partitions 1..19.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES (1, 1, 1, '2024-01-01T00:00:00.000000Z'), (2, 2, 2, '2024-01-01T00:01:00.000000Z')");
+            execute("ALTER TABLE t ADD COLUMN pad INT");
+            execute("INSERT INTO t SELECT (x + 2)::INT id, ((x + 2) % 5)::INT k, (x + 2)::INT x,"
+                    + " dateadd('m', (x + 1)::INT, '2024-01-01T00:01:00.000000Z'::TIMESTAMP) ts, 0 pad"
+                    + " FROM long_sequence(8)");
+            execute("INSERT INTO t SELECT (x + 10)::INT id, ((x + 10) % 5)::INT k, (x + 10)::INT x,"
+                    + " dateadd('d', x::INT, '2024-01-01T00:00:00.000000Z'::TIMESTAMP) ts, 0 pad"
+                    + " FROM long_sequence(19)");
+            execute("CREATE TABLE w (k INT)");
+            execute("INSERT INTO w VALUES (1)");
+
+            final DefaultSqlExecutionCircuitBreakerConfiguration cbConfig = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                @Override
+                public int getCircuitBreakerThrottle() {
+                    return 100;
+                }
+            };
+
+            final int[] jitModes = JitUtil.isJitSupported()
+                    ? new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}
+                    : new int[]{SqlJitMode.JIT_MODE_DISABLED};
+
+            final String cancelSql = "SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k WHERE t.x > 0 AND (t.pad IS NULL OR t.pad >= 0) LIMIT 3";
+
+            for (int jitMode : jitModes) {
+                for (boolean isTimeout : new boolean[]{false, true}) {
+                    engine.releaseAllReaders();
+                    try (
+                            NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig);
+                            SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)
+                    ) {
+                        breaker.resetTimer();
+                        ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, breaker);
+                        ctx.setJitMode(jitMode);
+
+                        try (RecordCursorFactory factory = engine.select(cancelSql, ctx)) {
+                            final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(1, cursor.getRecord().getInt(0));
+                                Assert.assertEquals(1, cursor.getRecord().getInt(1));
+                                Assert.assertEquals("2", scanFilter.frames());
+                                Assert.assertEquals(1, reducedFrameCount.get());
+
+                                if (isTimeout) {
+                                    breaker.setTimeout(-100);
+                                } else {
+                                    breaker.cancel();
+                                }
+
+                                try {
+                                    cursor.hasNext();
+                                    Assert.fail("expected interruption CairoException for isTimeout=" + isTimeout);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue("expected isInterruption()", e.isInterruption());
+                                    if (isTimeout) {
+                                        Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, e.getInterruptionReason());
+                                        TestUtils.assertContains(e.getFlyweightMessage(), "timeout");
+                                    } else {
+                                        Assert.assertTrue("expected isCancellation()", e.isCancellation());
+                                        Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled");
+                                    }
+                                }
+                                // nextLocal() pulled Frame 1, cancelled before starting reduction, and
+                                // threw immediately (cleaning up the frame sequence without escalating to
+                                // prepareForDispatch() over partitions 1..19).
+                                Assert.assertEquals(0, scanFilter.frameCount());
+                                Assert.assertEquals(1, reducedFrameCount.get());
+                            }
+                        }
+                    }
+                    try (TableReader reader = engine.getReader("t")) {
+                        Assert.assertEquals(20, reader.getPartitionCount());
+                        Assert.assertEquals(1, reader.getOpenPartitionCount());
+                    }
+                }
             }
         });
     }

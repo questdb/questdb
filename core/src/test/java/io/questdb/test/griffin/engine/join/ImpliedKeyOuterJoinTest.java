@@ -2214,6 +2214,124 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSinglePassNullKeyScanDirectNullBucketMatch() throws Exception {
+        // Exercises the direct NULL-bucket match arm of scanNullKeySinglePass() (rawOff == skipRawOff
+        // with filter.getBool(record) == true), covering:
+        // - LEFT and FULL joins (isPreservingSlave false vs true -> markSlaveMatched() suppresses Phase 3)
+        // - remaining NULL-bucket chain handoff (nextSkipOffset != CHAIN_END) and last-element match (CHAIN_END)
+        // - non-NULL suppression after all NULL-bucket rows are exhausted (else-if with nextSkipOffset == CHAIN_END)
+        // - consecutiveNullMisses reset to 0 on direct match (verified via exact ON evaluation count).
+        assertMemoryLeak(() -> {
+            // 1. Direct NULL-bucket matches with remaining chain handoff (nextSkipOffset != CHAIN_END):
+            //    b5 (highest offset, k=null, u=90) matches a3(v=100) directly before any non-NULL row,
+            //    and hands off b3 -> b1 to slaveChainCursor.
+            //    b4 (k=2, u=500) fails a6(v=45) so scan reaches b3 (k=null, u=40) directly and hands off b1.
+            //    b5 matches ONLY on this direct arm, so FULL JOIN Phase 3 would emit a spurious (null, 5)
+            //    if markSlaveMatched() did not run.
+            execute("CREATE TABLE sp_b2 (id INT, k INT, u INT)");
+            execute("INSERT INTO sp_b2 VALUES (1, null, 15), (2, 1, 25), (3, null, 40), (4, 2, 500), (5, null, 90)");
+            execute("CREATE TABLE sp_a2 (id INT, k INT, v INT)");
+            execute("INSERT INTO sp_a2 VALUES "
+                    + "(1, null, 0), (2, null, 0), (3, null, 100), "
+                    + "(4, null, 0), (5, null, 0), (6, null, 45)");
+
+            final String expectedChainHandoff = """
+                    aid\tbid
+                    1\tnull
+                    2\tnull
+                    3\t1
+                    3\t3
+                    3\t5
+                    4\tnull
+                    5\tnull
+                    6\t1
+                    6\t3
+                    """;
+            for (String join : new String[]{"LEFT JOIN", "FULL JOIN"}) {
+                final String sql = "SELECT a.id aid, b.id bid FROM sp_a2 a " + join + " sp_b2 b ON a.v > b.u WHERE a.k = b.k ORDER BY 1, 2";
+                Assert.assertEquals(expectedChainHandoff, fetchFullFatOracle(sql));
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("impliedKey: true")
+                        .returns(expectedChainHandoff);
+            }
+
+            // 2. Last NULL-bucket element (nextSkipOffset == CHAIN_END):
+            //    a3(v=60) skips b3(u=500) and matches the sole NULL row b2(u=50) directly with CHAIN_END.
+            //    a6(v=20) skips b3(u=500) and b2(u=50, exhausting the NULL chain) then hits non-NULL b1(u=10)
+            //    in the else-if branch with nextSkipOffset == CHAIN_END (SINGLE_PASS_SUPPRESSED).
+            execute("CREATE TABLE sp_b3 (id INT, k INT, u INT)");
+            execute("INSERT INTO sp_b3 VALUES (1, 1, 10), (2, null, 50), (3, 2, 500)");
+            execute("CREATE TABLE sp_a3 (id INT, k INT, v INT)");
+            execute("INSERT INTO sp_a3 VALUES "
+                    + "(1, null, 0), (2, null, 0), (3, null, 60), "
+                    + "(4, null, 0), (5, null, 0), (6, null, 20)");
+
+            final String expectedLastNullElement = """
+                    aid\tbid
+                    1\tnull
+                    2\tnull
+                    3\t2
+                    4\tnull
+                    5\tnull
+                    """;
+            for (String join : new String[]{"LEFT JOIN", "FULL JOIN"}) {
+                final String sql = "SELECT a.id aid, b.id bid FROM sp_a3 a " + join + " sp_b3 b ON a.v > b.u WHERE a.k = b.k ORDER BY 1, 2";
+                Assert.assertEquals(expectedLastNullElement, fetchFullFatOracle(sql));
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("impliedKey: true")
+                        .returns(expectedLastNullElement);
+            }
+
+            // 3. Direct match resets consecutiveNullMisses to 0:
+            //    a1(v=0), a2(v=0) each evaluate b1 + b2 (4 calls) and arm single-pass.
+            //    a3(v=20) enters scanNullKeySinglePass(), tests higher-offset non-NULL b2(u=999) first,
+            //    then matches b1(u=10) directly (2 calls) and resets consecutiveNullMisses to 0.
+            //    a4(v=20) therefore uses normal Phase 2 and evaluates only b1 (1 call -> 7 total, not 8).
+            execute("CREATE TABLE sp_vb2 (id INT, k INT, u INT)");
+            execute("INSERT INTO sp_vb2 VALUES (1, null, 10), (2, 1, 999)");
+            execute("CREATE TABLE sp_va2 (id INT, k INT, v INT)");
+            execute("INSERT INTO sp_va2 VALUES (1, null, 0), (2, null, 0), (3, null, 20), (4, null, 20)");
+
+            final AtomicLong onClockCalls = new AtomicLong();
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1) {
+                @Override
+                public long getMicrosecondTimestamp() {
+                    return 1_700_000_000_000_000L + onClockCalls.incrementAndGet();
+                }
+            }) {
+                ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd());
+                final String expectedReset = """
+                        aid\tbid
+                        1\tnull
+                        2\tnull
+                        3\t1
+                        4\t1
+                        """;
+                assertQueryWithEvalCount(
+                        "SELECT a.id aid, b.id bid FROM sp_va2 a LEFT JOIN sp_vb2 b ON systimestamp() > 0 AND a.v > b.u WHERE a.k = b.k ORDER BY 1, 2",
+                        false,
+                        ctx,
+                        "Hash Left Outer Join Light",
+                        onClockCalls,
+                        7L,
+                        expectedReset
+                );
+                assertQueryWithEvalCount(
+                        "SELECT a.id aid, b.id bid FROM sp_va2 a FULL JOIN sp_vb2 b ON systimestamp() > 0 AND a.v > b.u WHERE a.k = b.k ORDER BY 1, 2",
+                        false,
+                        ctx,
+                        "Hash Full Outer Join Light",
+                        onClockCalls,
+                        7L,
+                        expectedReset
+                );
+            }
+        });
+    }
+
+    @Test
     public void testJoinKeyFilterSkipsQuadraticScanOnMostlyNullKeys() throws Exception {
         // With N = 2,000 and 50% NULL-sentinel keys failing the correlated ON predicate, an unpruned
         // per-row opposite-side scan performs > 1,000 * 2,000 = 2,000,000 circuit-breaker checks.
