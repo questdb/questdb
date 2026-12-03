@@ -157,6 +157,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     @TestOnly
     private long maxRunDurationNanos = MAX_RUN_DURATION_NANOS;
     @TestOnly
+    private volatile Runnable onAllRowsRunningRefreshFloorPublishedForTesting;
+    @TestOnly
     private volatile Runnable onBaseReaderSnapshotForTesting;
     @TestOnly
     private volatile Runnable onBatchCommittedForTesting;
@@ -176,6 +178,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private volatile Runnable onHoldingLockForTesting;
     @TestOnly
     private volatile Runnable onInvalidationPublishedForTesting;
+    @TestOnly
+    private volatile Runnable onLowestBucketRunningRefreshFloorPublishedForTesting;
     @TestOnly
     private volatile Runnable onRefreshTaskDequeuedForTesting;
     @TestOnly
@@ -446,6 +450,17 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
+     * Test seam: runs when a full refresh that read a definition without REFRESH LIMIT has published its running
+     * refresh floor below every row, right before it reads the definition again, which decides its truncate. A test
+     * can add a REFRESH LIMIT here, which the refresh then runs under, without a truncate. Persistent: fires on every
+     * pass until reset.
+     */
+    @TestOnly
+    public void setOnAllRowsRunningRefreshFloorPublishedForTesting(Runnable onAllRowsRunningRefreshFloorPublishedForTesting) {
+        this.onAllRowsRunningRefreshFloorPublishedForTesting = onAllRowsRunningRefreshFloorPublishedForTesting;
+    }
+
+    /**
      * Test seam: runs after a full refresh fixes its base-table reader snapshot but before it resets
      * the view state. A test can apply a newer base transaction here to pin snapshot ownership.
      * Persistent: fires on every pass until reset.
@@ -489,8 +504,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     /**
      * Test seam: runs when a refresh under REFRESH LIMIT that can replace a bucket has taken its base
      * snapshot and computed its frozen-zone boundary floor, right before it publishes the floor as the
-     * view's running refresh floor. A test can commit a backfill here, which the floor does not cap
-     * yet. Persistent: fires on every pass until reset.
+     * view's running refresh floor, and when a refresh other than a user REFRESH ... RANGE planned under a
+     * definition without REFRESH LIMIT, right before it publishes the floor of its lowest bucket. A test
+     * can commit a backfill here, which the floor does not cap yet. Persistent: fires on every pass until
+     * reset.
      */
     @TestOnly
     public void setOnBeforeRunningRefreshFloorPublishForTesting(Runnable onBeforeRunningRefreshFloorPublishForTesting) {
@@ -547,6 +564,17 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     @TestOnly
     public void setOnInvalidationPublishedForTesting(Runnable onInvalidationPublishedForTesting) {
         this.onInvalidationPublishedForTesting = onInvalidationPublishedForTesting;
+    }
+
+    /**
+     * Test seam: runs when an incremental or period refresh that planned under a definition without REFRESH LIMIT has
+     * published the floor of its lowest bucket as its running refresh floor, right before it reads the definition
+     * again. A test can add a REFRESH LIMIT here, under which the refresh then plans again. Persistent: fires on every
+     * pass until reset.
+     */
+    @TestOnly
+    public void setOnLowestBucketRunningRefreshFloorPublishedForTesting(Runnable onLowestBucketRunningRefreshFloorPublishedForTesting) {
+        this.onLowestBucketRunningRefreshFloorPublishedForTesting = onLowestBucketRunningRefreshFloorPublishedForTesting;
     }
 
     /**
@@ -1623,6 +1651,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * mutates view-state fields (cached intervals, EMA accessors via
      * {@link MatViewState#getCommitGapThresholdTsUnits()}) that are protected
      * by that latch.
+     * <p>
+     * An incremental or period refresh that planned under a definition without
+     * REFRESH LIMIT reads the view's definition again, and plans once more under
+     * a limit that an ALTER added meanwhile. That definition then drives the
+     * plan only: the caller's definition, read under the latch, still drives
+     * the refresh's SQL.
      */
     private RefreshContext findRefreshIntervals(
             @NotNull TableReader baseTableReader,
@@ -1991,6 +2025,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
         }
 
+        // The iterator over the refresh's range, which may yield no interval, or null for an empty range.
+        SampleByIntervalIterator intervalIterator = null;
         if (minTs <= maxTs) {
             final TimestampSampler timestampSampler = viewDefinition.getTimestampSampler();
             final long approxBucketSize = timestampSampler.getApproxBucketSize();
@@ -2019,7 +2055,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             computePerClusterSteps(refreshIntervals, approxBucketSize, step, refreshContext.stepPerInterval);
 
             // there are no concurrent accesses to the sampler at this point as we've locked the state
-            final SampleByIntervalIterator intervalIterator = intervalIterator(
+            intervalIterator = intervalIterator(
                     driver,
                     timestampSampler,
                     viewDefinition.getTzRules(),
@@ -2032,34 +2068,58 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     refreshContext.stepPerInterval
             );
 
-            final long iteratorMinTs = intervalIterator.getMinTimestamp();
-            final long iteratorMaxTs = intervalIterator.getMaxTimestamp();
             // The iterator may yield no intervals even for a non-empty range: it skips buckets that no txn
             // interval intersects, and the period and refresh limit may trim all txn intervals away. Leave
             // the iterator null in that case, so that insertAsSelect() commits the watermark without running
             // the query; otherwise, the view would stay 'refreshing' forever (#7772). Calling next() here
             // is safe since insertAsSelect() rewinds the iterator before using it.
             if (intervalIterator.next()) {
-                LOG.info().$("refreshing materialized view [view=").$(viewToken)
-                        .$(", baseTable=").$(baseTableToken)
-                        .$(", fromTxn=").$(lastRefreshTxn)
-                        .$(", toTxn=").$(refreshContext.toBaseTxn)
-                        .$(", periodHi=").$ts(driver, refreshContext.periodHi)
-                        .$(", iteratorMinTs=").$ts(driver, iteratorMinTs)
-                        .$(", iteratorMaxTs=").$ts(driver, iteratorMaxTs)
-                        .$("), iteratorStep=").$(step)
-                        .I$();
                 refreshContext.intervalIterator = intervalIterator;
-            } else {
-                LOG.info().$("no intervals to refresh in materialized view [view=").$(viewToken)
-                        .$(", baseTable=").$(baseTableToken)
-                        .$(", fromTxn=").$(lastRefreshTxn)
-                        .$(", toTxn=").$(refreshContext.toBaseTxn)
-                        .$(", periodHi=").$ts(driver, refreshContext.periodHi)
-                        .$(", iteratorMinTs=").$ts(driver, iteratorMinTs)
-                        .$(", iteratorMaxTs=").$ts(driver, iteratorMaxTs)
-                        .I$();
             }
+        }
+
+        if (rangeFrom == Numbers.LONG_NULL && isRefreshWithoutLimit(viewDefinition)) {
+            // A refresh that planned without REFRESH LIMIT takes no part in the frozen-zone protocol, while the
+            // backfill check reads the current definition: an ALTER that adds a limit lets the check accept rows that
+            // this refresh replaces. The refresh publishes the floor of its lowest bucket, where its first
+            // REPLACE_RANGE starts at the earliest, which caps the check, and reads the definition again. An
+            // incremental or period refresh writes nothing before insertAsSelect(), so it plans again under a limit
+            // that appeared, through the protocol, which folds the backfills accepted before this publication. A FULL
+            // has truncated by now and rebuilds the view whole, see readFullRefreshDefinition(). A user REFRESH ...
+            // RANGE overwrites its range whatever the limit, so it publishes nothing.
+            runBeforeRunningRefreshFloorPublishSeamForTesting();
+            viewState.setRunningRefreshFrozenBoundaryFloor(
+                    refreshContext.intervalIterator != null ? refreshContext.intervalIterator.getMinTimestamp() : Numbers.LONG_NULL
+            );
+            if (incrementalRefresh || rangeRefresh) {
+                runLowestBucketRunningRefreshFloorPublishedSeamForTesting();
+                final MatViewDefinition latestDefinition = viewState.getViewDefinition();
+                if (!isRefreshWithoutLimit(latestDefinition)) {
+                    viewState.setRunningRefreshFrozenBoundaryFloor(Numbers.LONG_NULL);
+                    return findRefreshIntervals(baseTableReader, latestDefinition, viewState, walWriter, lastRefreshTxn, rangeFrom, rangeTo);
+                }
+            }
+        }
+
+        if (refreshContext.intervalIterator != null) {
+            LOG.info().$("refreshing materialized view [view=").$(viewToken)
+                    .$(", baseTable=").$(baseTableToken)
+                    .$(", fromTxn=").$(lastRefreshTxn)
+                    .$(", toTxn=").$(refreshContext.toBaseTxn)
+                    .$(", periodHi=").$ts(driver, refreshContext.periodHi)
+                    .$(", iteratorMinTs=").$ts(driver, intervalIterator.getMinTimestamp())
+                    .$(", iteratorMaxTs=").$ts(driver, intervalIterator.getMaxTimestamp())
+                    .$("), iteratorStep=").$(refreshContext.naturalStep)
+                    .I$();
+        } else if (intervalIterator != null) {
+            LOG.info().$("no intervals to refresh in materialized view [view=").$(viewToken)
+                    .$(", baseTable=").$(baseTableToken)
+                    .$(", fromTxn=").$(lastRefreshTxn)
+                    .$(", toTxn=").$(refreshContext.toBaseTxn)
+                    .$(", periodHi=").$ts(driver, refreshContext.periodHi)
+                    .$(", iteratorMinTs=").$ts(driver, intervalIterator.getMinTimestamp())
+                    .$(", iteratorMaxTs=").$ts(driver, intervalIterator.getMaxTimestamp())
+                    .I$();
         } else {
             LOG.info().$("no intervals to refresh in materialized view [view=").$(viewToken)
                     .$(", baseTable=").$(baseTableToken)
@@ -2227,7 +2287,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     isParkedOnDefinition = true;
                     return false;
                 }
-                viewDefinition = viewState.getViewDefinition();
+                viewDefinition = readFullRefreshDefinition(viewState);
                 // Operate SQL on a fixed reader that has known max transaction visible. The reader
                 // is used to initialize base table readers returned from the refreshExecutionContext.getReader()
                 // call, so that all of them are at the same txn.
@@ -2262,6 +2322,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     // also forces the legacy truncate so the whole frozen-zone feature
                     // reverts together. Users who want to discard the frozen-zone backfill
                     // on a view with REFRESH LIMIT set should DROP and recreate the view.
+                    // A limit that an ALTER adds once readFullRefreshDefinition() read none
+                    // meets the floor below every row that it published, so the backfill
+                    // check accepts no row that this truncate deletes.
                     if (viewDefinition.getRefreshLimitHoursOrMonths() == 0
                             || configuration.isMatViewRefreshLimitWallClockEnabled()) {
                         fencedTruncateSoft(walWriter);
@@ -3375,6 +3438,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return configuration.isMatViewRefreshBlocked(viewToken.getTableName());
     }
 
+    // Whether a refresh under the definition takes no part in the frozen-zone protocol, though the backfill check takes
+    // rows once an ALTER adds a limit while the refresh runs: the definition has no REFRESH LIMIT, and the wall-clock
+    // escape hatch, under which the check refuses every user row whatever the limit, is off.
+    private boolean isRefreshWithoutLimit(MatViewDefinition viewDefinition) {
+        return viewDefinition.getRefreshLimitHoursOrMonths() == 0 && !configuration.isMatViewRefreshLimitWallClockEnabled();
+    }
+
     private void invalidateView(
             TableToken viewToken,
             String invalidationReason,
@@ -4272,6 +4342,26 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return true;
     }
 
+    // Reads the definition that a FULL rebuilds the view under. A FULL that reads one without REFRESH LIMIT truncates
+    // the view, and the backfill check reads the current definition, so an ALTER that adds a limit after this read
+    // would let the check accept rows that the truncate deletes. The FULL publishes a running floor below every row
+    // first, then reads the definition again, which decides its truncate: under a limit that appeared in between it
+    // truncates nothing and runs through the frozen-zone protocol, so it clears the floor. Otherwise
+    // findRefreshIntervals() replaces the floor with the one of its lowest bucket once the truncate is sequenced.
+    private MatViewDefinition readFullRefreshDefinition(MatViewState viewState) {
+        final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+        if (!isRefreshWithoutLimit(viewDefinition)) {
+            return viewDefinition;
+        }
+        viewState.setRunningRefreshFrozenBoundaryFloor(MatViewState.RUNNING_REFRESH_FLOOR_ALL_ROWS);
+        runAllRowsRunningRefreshFloorPublishedSeamForTesting();
+        final MatViewDefinition latestDefinition = viewState.getViewDefinition();
+        if (!isRefreshWithoutLimit(latestDefinition)) {
+            viewState.setRunningRefreshFrozenBoundaryFloor(Numbers.LONG_NULL);
+        }
+        return latestDefinition;
+    }
+
     // A batch commit applies the view schema changes that other writers sequenced since this writer's previous
     // commit, such as a view column added or dropped, and moves the writer's metadata version. The copier writes
     // view columns by index, and a dropped column's buffer is gone, so the rows after the commit need a copier
@@ -4920,6 +5010,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
     }
 
+    private void runAllRowsRunningRefreshFloorPublishedSeamForTesting() {
+        final Runnable seam = onAllRowsRunningRefreshFloorPublishedForTesting;
+        if (seam != null) {
+            seam.run();
+        }
+    }
+
     private void runBaseReaderSnapshotSeamForTesting() {
         final Runnable seam = onBaseReaderSnapshotForTesting;
         if (seam != null) {
@@ -4989,6 +5086,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         final Runnable seam = onInvalidationPublishedForTesting;
         if (seam != null) {
             onInvalidationPublishedForTesting = null;
+            seam.run();
+        }
+    }
+
+    private void runLowestBucketRunningRefreshFloorPublishedSeamForTesting() {
+        final Runnable seam = onLowestBucketRunningRefreshFloorPublishedForTesting;
+        if (seam != null) {
             seam.run();
         }
     }

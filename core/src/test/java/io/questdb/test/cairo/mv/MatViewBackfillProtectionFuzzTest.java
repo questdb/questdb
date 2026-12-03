@@ -114,6 +114,17 @@ import java.util.Set;
  * ALTER that extends the limit may overwrite the backfills accepted before it, as documented, so those count at most
  * once.</li>
  * </ul>
+ * <p>
+ * The unlimited rounds run a REFRESH MANUAL view that starts without REFRESH LIMIT. Their operations: base rows ahead of
+ * and behind the newest one, clock steps, backfills while the view has a limit, REFRESH FULL and INCREMENTAL, and ALTER
+ * ... SET REFRESH LIMIT that adds a limit or removes it. A refresh that starts without a limit adds one in one of its
+ * seams, so that the check takes backfill while the refresh runs on the definition it read: between a FULL's two reads
+ * of the definition, at its base snapshot, before and after a refresh publishes the floor of its lowest bucket, and
+ * between its batch commits. Backfills follow in its seams, inside the base's range, in its gaps, below its first row
+ * and around {@code backfill_max_ts}. Oracle, after every refresh and at the end, once the view's WAL applied: every
+ * accepted backfill is in the view exactly once, at its timestamp, and no refused one is, and every refusal is the
+ * managed-zone refusal; an ALTER that removes the limit may overwrite the backfills accepted before it, as documented,
+ * so those count at most once.
  */
 public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     private static final long HOUR_MICROS = 3_600_000_000L;
@@ -132,6 +143,16 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     private static final long START_MICROS = parseFloorPartialTimestamp("2024-09-12T00:00:00.000000Z");
     private static final int STEPS_PER_PERIOD_ROUND = 40;
     private static final int STEPS_PER_ROUND = 30;
+    private static final int STEPS_PER_UNLIMITED_ROUND = 30;
+    // The seams of a refresh in an unlimited round, see unlimitedRoundRefresh(): between a FULL's two reads of the
+    // definition, at a FULL's base snapshot, before the publication of the lowest bucket's floor, right after it, at a
+    // batch commit, and at the REFRESH LIMIT protocol's own publication.
+    private static final int UNLIMITED_SEAM_AFTER_LOWEST_BUCKET_PUBLICATION = 3;
+    private static final int UNLIMITED_SEAM_BATCH = 4;
+    private static final int UNLIMITED_SEAM_BEFORE_PUBLICATION = 2;
+    private static final int UNLIMITED_SEAM_BETWEEN_FULL_READS = 0;
+    private static final int UNLIMITED_SEAM_LIMIT_PROTOCOL_PUBLICATION = 5;
+    private static final int UNLIMITED_SEAM_SNAPSHOT = 1;
     private static final String VIEW_SQL = "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h";
 
     @Override
@@ -177,6 +198,21 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBackfillSurvivesUnlimitedRefreshFuzz() throws Exception {
+        // The unlimited rounds, see the class comment.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final int rounds = Integer.getInteger(ROUNDS_PROPERTY, 3);
+        final UnlimitedShapeCounts counts = new UnlimitedShapeCounts();
+        assertMemoryLeak(() -> {
+            for (int round = 0; round < rounds; round++) {
+                LOG.info().$("fuzz: unlimited backfill protection round ").$(round).$();
+                runUnlimitedRound(rnd, counts);
+            }
+        });
+        LOG.info().$("fuzz: unlimited backfill protection shapes ").$(counts.toString()).$();
+    }
+
+    @Test
     public void testFuzzReachesEveryShape() throws Exception {
         // Pins that the generator reaches each shape the protocol guards, over a fixed seed: a refresh after the anchor
         // moved back below an accepted, unapplied backfill's; backfills accepted and refused while a refresh runs; a
@@ -186,13 +222,18 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         // floor would accept; a period refresh whose fold of an accepted position raised its lower bound; a checked
         // period refresh after ALTER ... SET REFRESH ... PERIOD on a view that held backfills; backfills during a
         // period refresh; a period computed whole after a limit shrink that followed a backfill near
-        // backfill_max_ts; and a period refresh after a restart whose fold raised its lower bound. Both run in one
-        // block: the restart opens a second engine on the table registry file, which the leak check's reset of the
-        // registry leaves unreadable to it.
+        // backfill_max_ts; and a period refresh after a restart whose fold raised its lower bound. The unlimited rounds,
+        // over a fixed seed of their own, reach a limit added while a refresh that read none runs: between a FULL's two
+        // reads of the definition, before and right after an incremental refresh publishes its lowest bucket's floor,
+        // where it plans again under the limit, and where a refresh runs to its end without one; and backfills
+        // accepted and refused while such a refresh runs. All run in one block: the restart opens a second engine on
+        // the table registry file, which the leak check's reset of the registry leaves unreadable to it.
         final ShapeCounts counts = new ShapeCounts();
         final Rnd rnd = new Rnd(4242, 42);
         final PeriodShapeCounts periodCounts = new PeriodShapeCounts();
         final Rnd periodRnd = new Rnd(4243, 43);
+        final UnlimitedShapeCounts unlimitedCounts = new UnlimitedShapeCounts();
+        final Rnd unlimitedRnd = new Rnd(4244, 44);
         assertMemoryLeak(() -> {
             for (int round = 0; round < 8; round++) {
                 runRound(rnd, counts, false);
@@ -200,9 +241,13 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             for (int round = 0; round < 12; round++) {
                 runPeriodRound(periodRnd, periodCounts, round % 3 == 2);
             }
+            for (int round = 0; round < 8; round++) {
+                runUnlimitedRound(unlimitedRnd, unlimitedCounts);
+            }
         });
         LOG.info().$("fuzz: backfill protection shapes ").$(counts.toString()).$();
         LOG.info().$("fuzz: period backfill protection shapes ").$(periodCounts.toString()).$();
+        LOG.info().$("fuzz: unlimited backfill protection shapes ").$(unlimitedCounts.toString()).$();
         // the seed gives 3, 15, 13 and 5; the floors are half of each
         Assert.assertTrue(counts.toString(), counts.retreatThenRefreshBeforeApply >= 1);
         Assert.assertTrue(counts.toString(), counts.acceptedDuringRun >= 7);
@@ -215,6 +260,13 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         Assert.assertTrue(periodCounts.toString(), periodCounts.backfillDuringPeriodRefresh >= 14);
         Assert.assertTrue(periodCounts.toString(), periodCounts.wholeAfterShrinkNearBackfill >= 1);
         Assert.assertTrue(periodCounts.toString(), periodCounts.foldAfterRestart >= 1);
+        // the unlimited seed gives 3, 3, 2, 7, 8 and 12; the floors are half of each
+        Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.limitAddedBetweenFullReads >= 1);
+        Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.limitAddedWhilePlanning >= 1);
+        Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.limitAddedAfterLowestBucketPublication >= 1);
+        Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.limitAddedAfterPlanning >= 3);
+        Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.acceptedDuringUnlimitedRun >= 4);
+        Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.refusedDuringUnlimitedRun >= 6);
     }
 
     @Test
@@ -1256,6 +1308,59 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         counts.refused += r.refused.size();
     }
 
+    // A round whose view starts without REFRESH LIMIT, see the class comment. It uses the round model's accepted,
+    // refused and may-be-overwritten backfills, clock, limit and counters only.
+    private void runUnlimitedRound(Rnd rnd, UnlimitedShapeCounts counts) throws Exception {
+        final Round r = new Round();
+        r.clock = START_MICROS + rnd.nextInt(48) * HOUR_MICROS;
+        setClock(r);
+        execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        // rows up to 60 hours back, so that the base spans up to four days, with gaps between them
+        for (int i = 0, n = 2 + rnd.nextInt(6); i < n; i++) {
+            execute("INSERT INTO base_price VALUES ('a', " + (r.nextPrice++) + ".0, '" + ts(r.clock - (1 + rnd.nextInt(60)) * HOUR_MICROS) + "')");
+        }
+        execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+        drainWalQueue();
+
+        for (int step = 0; step < STEPS_PER_UNLIMITED_ROUND; step++) {
+            switch (rnd.nextInt(10)) {
+                case 0, 1 -> baseInsert(rnd, r);
+                case 2 -> {
+                    r.clock += (rnd.nextInt(361) - 120) * MINUTE_MICROS;
+                    setClock(r);
+                }
+                case 3 -> {
+                    if (r.limitHours > 0) {
+                        unlimitedRoundBackfill(rnd, r, false, counts);
+                    }
+                }
+                case 4, 5, 6, 7 -> unlimitedRoundRefresh(rnd, r, counts);
+                default -> {
+                    if (r.limitHours == 0) {
+                        unlimitedRoundSetLimit(r, LIMIT_HOURS[rnd.nextInt(LIMIT_HOURS.length)]);
+                    } else if (rnd.nextBoolean()) {
+                        // a view without a limit takes no backfill, and its refreshes may overwrite the backfills
+                        // accepted before, as documented
+                        r.mayBeOverwritten.addAll(r.accepted.keySet());
+                        unlimitedRoundSetLimit(r, 0);
+                    }
+                }
+            }
+        }
+
+        if (r.limitHours > 0) {
+            // a last FULL under the limit folds every accepted backfill
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+        }
+        drainWalAndMatViewQueues();
+        assertBackfillRows(r.accepted, r.mayBeOverwritten, engine, sqlExecutionContext);
+        execute("DROP MATERIALIZED VIEW price_1h");
+        execute("DROP TABLE base_price");
+        drainWalAndMatViewQueues();
+        counts.accepted += r.accepted.size();
+        counts.refused += r.refused.size();
+    }
+
     // Sets another REFRESH LIMIT and applies the view's WAL, which is not suspended.
     private void setLimit(Round r, int limitHours) throws Exception {
         if (limitHours > r.limitHours) {
@@ -1265,6 +1370,145 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         r.limitHours = limitHours;
         execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + limitHours + " HOURS");
         applyViewWal(r);
+    }
+
+    // A backfill of an unlimited round, while the view has a limit: below the base's first row, inside the base's range,
+    // gaps included, or around backfill_max_ts, from three buckets below its floor to three above. The check accepts or
+    // refuses it with the managed-zone refusal; isDuringUnlimitedRun counts it for a refresh that started without a
+    // limit.
+    private void unlimitedRoundBackfill(Rnd rnd, Round r, boolean isDuringUnlimitedRun, UnlimitedShapeCounts counts) throws Exception {
+        final long baseMin = readTimestamp(engine, sqlExecutionContext, "SELECT min(ts) FROM base_price");
+        final long baseMax = readTimestamp(engine, sqlExecutionContext, "SELECT max(ts) FROM base_price");
+        final long ts = switch (rnd.nextInt(3)) {
+            case 0 -> baseMin - (1 + rnd.nextInt(6 * 60)) * MINUTE_MICROS;
+            case 1 -> baseMin + rnd.nextLong(baseMax - baseMin + 1);
+            default -> readTimestamp(engine, sqlExecutionContext, PERIOD_BACKFILL_MAX_TS_SQL)
+                    + (rnd.nextInt(7) - 3) * HOUR_MICROS - (1 + rnd.nextInt(59)) * MINUTE_MICROS;
+        };
+        if (ts < 0) {
+            return;
+        }
+        final String sym = "b" + r.nextSym++;
+        try {
+            execute("INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')");
+            r.accepted.put(sym, ts);
+            if (isDuringUnlimitedRun) {
+                counts.acceptedDuringUnlimitedRun++;
+            }
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), MANAGED_ZONE_REFUSAL);
+            r.refused.add(sym);
+            if (isDuringUnlimitedRun) {
+                counts.refusedDuringUnlimitedRun++;
+            }
+        }
+    }
+
+    // REFRESH FULL or INCREMENTAL in an unlimited round. A refresh that starts without a limit adds one in one of the
+    // seams that it reaches: a FULL between its two reads of the definition, at its base snapshot, before it publishes
+    // the floor of its lowest bucket after the truncate, or between its batch commits; an incremental refresh before or
+    // right after it publishes the floor of its lowest bucket, where it plans again under the limit, or between its batch
+    // commits. The seams backfill once the view has a limit. Then the view's WAL applies, and the round's oracle runs.
+    private void unlimitedRoundRefresh(Rnd rnd, Round r, UnlimitedShapeCounts counts) throws Exception {
+        final boolean isFull = rnd.nextBoolean();
+        final boolean isUnlimitedRun = r.limitHours == 0;
+        final int alterSeam;
+        if (!isUnlimitedRun) {
+            alterSeam = -1;
+        } else if (isFull) {
+            alterSeam = switch (rnd.nextInt(4)) {
+                case 0 -> UNLIMITED_SEAM_BETWEEN_FULL_READS;
+                case 1 -> UNLIMITED_SEAM_SNAPSHOT;
+                case 2 -> UNLIMITED_SEAM_BEFORE_PUBLICATION;
+                default -> UNLIMITED_SEAM_BATCH;
+            };
+        } else {
+            alterSeam = switch (rnd.nextInt(3)) {
+                case 0 -> UNLIMITED_SEAM_BEFORE_PUBLICATION;
+                case 1 -> UNLIMITED_SEAM_AFTER_LOWEST_BUCKET_PUBLICATION;
+                default -> UNLIMITED_SEAM_BATCH;
+            };
+        }
+        final int limitHours = LIMIT_HOURS[rnd.nextInt(LIMIT_HOURS.length)];
+        final boolean[] isBackfillSeam = new boolean[UNLIMITED_SEAM_LIMIT_PROTOCOL_PUBLICATION + 1];
+        for (int i = 0; i < isBackfillSeam.length; i++) {
+            isBackfillSeam[i] = rnd.nextBoolean();
+        }
+        execute("REFRESH MATERIALIZED VIEW price_1h " + (isFull ? "FULL" : "INCREMENTAL"));
+        final Throwable[] seamFailure = new Throwable[1];
+        try (MatViewRefreshJob job = createMatViewRefreshJob()) {
+            // each seam fires once: a refresh that plans again under the limit reaches some of them twice
+            job.setOnAllRowsRunningRefreshFloorPublishedForTesting(guarded(seamFailure, () -> {
+                job.setOnAllRowsRunningRefreshFloorPublishedForTesting(null);
+                unlimitedRoundSeam(rnd, r, counts, UNLIMITED_SEAM_BETWEEN_FULL_READS, alterSeam, isFull, limitHours, isBackfillSeam, isUnlimitedRun);
+            }));
+            job.setOnBaseReaderSnapshotForTesting(guarded(seamFailure, () -> {
+                job.setOnBaseReaderSnapshotForTesting(null);
+                unlimitedRoundSeam(rnd, r, counts, UNLIMITED_SEAM_SNAPSHOT, alterSeam, isFull, limitHours, isBackfillSeam, isUnlimitedRun);
+            }));
+            job.setOnBeforeRunningRefreshFloorPublishForTesting(guarded(seamFailure, () -> {
+                job.setOnBeforeRunningRefreshFloorPublishForTesting(null);
+                unlimitedRoundSeam(rnd, r, counts, UNLIMITED_SEAM_BEFORE_PUBLICATION, alterSeam, isFull, limitHours, isBackfillSeam, isUnlimitedRun);
+            }));
+            job.setOnLowestBucketRunningRefreshFloorPublishedForTesting(guarded(seamFailure, () -> {
+                job.setOnLowestBucketRunningRefreshFloorPublishedForTesting(null);
+                unlimitedRoundSeam(rnd, r, counts, UNLIMITED_SEAM_AFTER_LOWEST_BUCKET_PUBLICATION, alterSeam, isFull, limitHours, isBackfillSeam, isUnlimitedRun);
+            }));
+            job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                job.setOnBatchCommittedForTesting(null);
+                unlimitedRoundSeam(rnd, r, counts, UNLIMITED_SEAM_BATCH, alterSeam, isFull, limitHours, isBackfillSeam, isUnlimitedRun);
+            }));
+            job.setOnRunningRefreshFloorPublishedForTesting(guarded(seamFailure, () -> {
+                job.setOnRunningRefreshFloorPublishedForTesting(null);
+                unlimitedRoundSeam(rnd, r, counts, UNLIMITED_SEAM_LIMIT_PROTOCOL_PUBLICATION, alterSeam, isFull, limitHours, isBackfillSeam, isUnlimitedRun);
+            }));
+            drainMatViewQueue(job);
+        }
+        if (seamFailure[0] != null) {
+            throw new AssertionError(seamFailure[0]);
+        }
+        drainWalQueue();
+        assertBackfillRows(r.accepted, r.mayBeOverwritten, engine, sqlExecutionContext);
+    }
+
+    // A seam of a refresh in an unlimited round. The seam drawn to add the limit does so, as an ALTER that applies while
+    // the refresh runs, and counts the shape: a FULL that adds it between its reads runs under it without a truncate, an
+    // incremental refresh that adds it before or right after the publication of its lowest bucket's floor plans again
+    // under it, and every other refresh runs to its end without a limit. A seam drawn to backfill does so once the view
+    // has a limit.
+    private void unlimitedRoundSeam(
+            Rnd rnd,
+            Round r,
+            UnlimitedShapeCounts counts,
+            int seam,
+            int alterSeam,
+            boolean isFull,
+            int limitHours,
+            boolean[] isBackfillSeam,
+            boolean isUnlimitedRun
+    ) throws Exception {
+        if (seam == alterSeam) {
+            unlimitedRoundSetLimit(r, limitHours);
+            if (seam == UNLIMITED_SEAM_BETWEEN_FULL_READS) {
+                counts.limitAddedBetweenFullReads++;
+            } else if (seam == UNLIMITED_SEAM_AFTER_LOWEST_BUCKET_PUBLICATION) {
+                counts.limitAddedAfterLowestBucketPublication++;
+            } else if (seam == UNLIMITED_SEAM_BEFORE_PUBLICATION && !isFull) {
+                counts.limitAddedWhilePlanning++;
+            } else {
+                counts.limitAddedAfterPlanning++;
+            }
+        }
+        if (isBackfillSeam[seam] && r.limitHours > 0) {
+            unlimitedRoundBackfill(rnd, r, isUnlimitedRun, counts);
+        }
+    }
+
+    // ALTER ... SET REFRESH LIMIT to the given hours, 0 removing the limit, and the view's WAL applies.
+    private void unlimitedRoundSetLimit(Round r, int limitHours) throws Exception {
+        execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + limitHours + " HOURS");
+        drainWalQueue();
+        r.limitHours = limitHours;
     }
 
     private static Runnable guarded(Throwable[] failure, TestUtils.CheckedRunnable body) {
@@ -1367,6 +1611,30 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                     + ", wholeAfterShrinkNearBackfill=" + wholeAfterShrinkNearBackfill
                     + ", restartWithUnappliedBackfill=" + restartWithUnappliedBackfill
                     + ", foldAfterRestart=" + foldAfterRestart
+                    + ']';
+        }
+    }
+
+    private static class UnlimitedShapeCounts {
+        int accepted;
+        int acceptedDuringUnlimitedRun;
+        int limitAddedAfterLowestBucketPublication;
+        int limitAddedAfterPlanning;
+        int limitAddedBetweenFullReads;
+        int limitAddedWhilePlanning;
+        int refused;
+        int refusedDuringUnlimitedRun;
+
+        @Override
+        public String toString() {
+            return "[accepted=" + accepted
+                    + ", refused=" + refused
+                    + ", acceptedDuringUnlimitedRun=" + acceptedDuringUnlimitedRun
+                    + ", refusedDuringUnlimitedRun=" + refusedDuringUnlimitedRun
+                    + ", limitAddedBetweenFullReads=" + limitAddedBetweenFullReads
+                    + ", limitAddedWhilePlanning=" + limitAddedWhilePlanning
+                    + ", limitAddedAfterLowestBucketPublication=" + limitAddedAfterLowestBucketPublication
+                    + ", limitAddedAfterPlanning=" + limitAddedAfterPlanning
                     + ']';
         }
     }

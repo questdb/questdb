@@ -777,11 +777,50 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPeriodRefreshReplansUnderLimitAddedWhilePlanning() throws Exception {
+        // The period refresh of createUnlimitedPeriodView() planned without a limit, and ALTER adds 24 HOURS right before
+        // it publishes the floor of its lowest bucket, D-2 12:00: the check accepts D-1 05:20 under the own floor
+        // min(D 07:59, D 09:00) - 24h -> D-1 07:00 and the cap D 00:00 and records its bucket end D-1 06:00. The refresh
+        // reads the definition again and plans under the limit: it publishes D-2 12:00, folds D-1 06:00 and replaces
+        // [D-1 06:00, D 00:00) only. Before the change the refresh replaced [D-2 12:00, D 00:00) and deleted D-1 05:20.
+        assertMemoryLeak(() -> {
+            createUnlimitedPeriodView();
+            final MatViewState state = viewState();
+            final LongList publishedFloors = new LongList();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runPeriodRefresh(job -> {
+                job.setOnBeforeRunningRefreshFloorPublishForTesting(guarded(seamFailure, () -> {
+                    job.setOnBeforeRunningRefreshFloorPublishForTesting(null);
+                    Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+                    execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 24 HOURS");
+                    drainWalQueue();
+                    insertBackfill("p", "2024-09-09T05:20:00");
+                    Assert.assertEquals(ts("2024-09-09T06:00:00"), state.getAcceptedBackfillBucketEnd());
+                }));
+                job.setOnRunningRefreshFloorPublishedForTesting(() -> publishedFloors.add(state.getRunningRefreshFrozenBoundaryFloor()));
+            });
+            rethrow(seamFailure);
+            Assert.assertEquals(1, publishedFloors.size());
+            Assert.assertEquals(ts("2024-09-08T12:00:00"), publishedFloors.getQuick(0));
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(ts("2024-09-10T00:00:00"), state.getLastPeriodHi());
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-08T12:00:00.000000Z
+                    a\t2.0\t2024-09-09T03:00:00.000000Z
+                    p\t99.0\t2024-09-09T05:20:00.000000Z
+                    a\t3.0\t2024-09-10T07:00:00.000000Z
+                    """);
+            assertPeriodMatchesBase("2024-09-09T06:00:00", "2024-09-10T00:00:00");
+        });
+    }
+
+    @Test
     public void testPeriodRefreshWithoutFrozenZonePublishesNothing() throws Exception {
         // Without REFRESH LIMIT, or with the wall-clock escape hatch on, a view has no frozen zone: the period refresh
-        // publishes no floor, folds no backfill and computes its period whole. With the hatch on, the first period
-        // refresh after ALTER ... SET REFRESH ... PERIOD replaces [D-2 12:00, D 00:00), b included, as the old REFRESH
-        // LIMIT did, and computes the base row at D-1 04:00.
+        // publishes no frozen-zone floor, folds no backfill and computes its period whole. With the hatch on, the first
+        // period refresh after ALTER ... SET REFRESH ... PERIOD replaces [D-2 12:00, D 00:00), b included, as the old
+        // REFRESH LIMIT did, and computes the base row at D-1 04:00.
         assertMemoryLeak(() -> {
             createNonPeriodViewWithAppliedBackfill();
             execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH IMMEDIATE PERIOD (LENGTH 1d)");
@@ -1103,6 +1142,43 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUnlimitedPeriodRefreshRefusesBackfillInItsRange() throws Exception {
+        // The period refresh of createUnlimitedPeriodView() reads no limit, starts at the base's first row, D-2 12:00,
+        // and publishes that floor once it planned. ALTER adds 24 HOURS at its first batch commit: D-1 05:20 is refused
+        // at D-2 12:00, though the own floor min(D 07:59, D 09:00) - 24h -> D-1 07:00 and the cap D 00:00 would take
+        // it; D-2 05:20, below the floor, is accepted. Before the change the check accepted D-1 05:20, and the period
+        // refresh's next replace range deleted it.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_ROWS_PER_QUERY_ESTIMATE, 1);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE, 1);
+        assertMemoryLeak(() -> {
+            createUnlimitedPeriodView();
+            final MatViewState state = viewState();
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runPeriodRefresh(job -> job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                if (batches.getAndIncrement() == 0) {
+                    execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 24 HOURS");
+                    drainWalQueue();
+                    assertBackfillRefused("p", "2024-09-09T05:20:00", "2024-09-09T05:00:00", "2024-09-09T06:00:00", "2024-09-08T12:00:00");
+                    insertBackfill("o", "2024-09-08T05:20:00");
+                    Assert.assertEquals(ts("2024-09-08T12:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                }
+            })));
+            rethrow(seamFailure);
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(ts("2024-09-10T00:00:00"), state.getLastPeriodHi());
+            assertViewRows("""
+                    sym\tprice\tts
+                    o\t99.0\t2024-09-08T05:20:00.000000Z
+                    a\t1.0\t2024-09-08T12:00:00.000000Z
+                    a\t2.0\t2024-09-09T03:00:00.000000Z
+                    a\t3.0\t2024-09-10T07:00:00.000000Z
+                    """);
+            assertPeriodMatchesBase("2024-09-08T12:00:00", "2024-09-10T00:00:00");
+        });
+    }
+
     private static void assertRefused(String expectedMessage, TestUtils.CheckedRunnable commit) {
         try {
             commit.run();
@@ -1355,6 +1431,21 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
         execute("CREATE MATERIALIZED VIEW price_1h REFRESH " + refresh + " AS (" + VIEW_SQL + ") PARTITION BY DAY");
         timerJob = new MatViewTimerJob(engine);
         tick();
+    }
+
+    // A non-period IMMEDIATE view without a limit, built at D 08:00 over base rows at D-2 12:00, D-1 03:00 and D 07:59,
+    // moves to IMMEDIATE PERIOD (LENGTH 1d), which leaves lastPeriodHi unset, and the clock reads D 09:00: the period
+    // refresh for the period that ends at D 00:00 starts at the base's first row, D-2 12:00.
+    private void createUnlimitedPeriodView() throws Exception {
+        createBase("('a', 1.0, '2024-09-08T12:00'), ('a', 2.0, '2024-09-09T03:00'), ('a', 3.0, '2024-09-10T07:59')");
+        setClock("2024-09-10T08:00:00");
+        execute("CREATE MATERIALIZED VIEW price_1h REFRESH IMMEDIATE AS (" + VIEW_SQL + ") PARTITION BY DAY");
+        drainWalAndMatViewQueues();
+        execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH IMMEDIATE PERIOD (LENGTH 1d)");
+        drainWalQueue();
+        Assert.assertEquals(Numbers.LONG_NULL, viewState().getLastPeriodHi());
+        setClock("2024-09-10T09:00:00");
+        timerJob = new MatViewTimerJob(engine);
     }
 
     private void executeBackfillInsert(InsertOperation insert, String sym, String ts) throws Exception {

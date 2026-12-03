@@ -89,6 +89,10 @@ public class MatViewState implements QuietCloseable {
     public static final int MAT_VIEW_STATE_FORMAT_EXTRA_PERIOD_MSG_TYPE = 2;
     public static final int MAT_VIEW_STATE_FORMAT_EXTRA_TS_MSG_TYPE = 1;
     public static final int MAT_VIEW_STATE_FORMAT_MSG_TYPE = 0;
+    // The running refresh floor of a FULL refresh that read a definition without REFRESH LIMIT and may truncate the
+    // view, see MatViewRefreshJob: 1970-01-01, below the end of every row's bucket, since designated timestamps start
+    // at 1970-01-01. Not Long.MIN_VALUE, which is Numbers.LONG_NULL, no floor.
+    public static final long RUNNING_REFRESH_FLOOR_ALL_ROWS = 0;
     // EMA smoothing inverse: new = (prev * (N-1) + sample) / N. Larger N is
     // smoother but slower to adapt. 8 gives ~6 samples to reach halfway to a
     // new steady state, which is a reasonable balance.
@@ -378,7 +382,10 @@ public class MatViewState implements QuietCloseable {
     // under REFRESH LIMIT that can replace a bucket publishes it after its base snapshot and before
     // it reads acceptedBackfillFrontier, and unlock() clears it. The period timer's refresh publishes
     // the floor of its lowest bucket the same way, before it reads acceptedBackfillBucketEnd, and never
-    // commits it. The backfill validator and
+    // commits it. A refresh that read a definition without REFRESH LIMIT, which an ALTER can add while it
+    // runs, publishes a floor it never commits either: a FULL publishes RUNNING_REFRESH_FLOOR_ALL_ROWS
+    // before it reads the definition that decides its truncate, and every refresh but a user REFRESH ...
+    // RANGE publishes the floor of its lowest bucket once it planned. The backfill validator and
     // materialized_views().backfill_max_ts cap their floor at it. Base table's timestamp driver
     // units. Written under this.latch, read without it. Kept in memory only.
     private volatile long runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
@@ -1086,7 +1093,8 @@ public class MatViewState implements QuietCloseable {
     /**
      * The frozen-zone boundary floor of the refresh that holds the latch, see
      * {@link #setRunningRefreshFrozenBoundaryFloor(long)}, or {@link Numbers#LONG_NULL} when no
-     * refresh under REFRESH LIMIT runs or the running one replaces no bucket.
+     * refresh runs, the running one replaces no bucket, or it publishes no floor: a user REFRESH ... RANGE
+     * or a refresh with the wall-clock escape hatch on.
      */
     public long getRunningRefreshFrozenBoundaryFloor() {
         return runningRefreshFrozenBoundaryFloor;

@@ -49,6 +49,7 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -85,6 +86,11 @@ import java.util.function.Consumer;
  * <li>Group B: a refresh under REFRESH LIMIT runs while the anchor moves forward, during the first refresh under a new
  * or changed limit. The refresh publishes the floor it commits as the running refresh floor before it reads the
  * accepted-backfill frontier, and the check caps at it and reads it again after it records the backfill.</li>
+ * <li>Group C: a refresh read its definition before ALTER ... SET REFRESH LIMIT added the view's first limit, so the
+ * check, which reads the current definition, takes backfill while the refresh runs without a limit. A FULL publishes a
+ * running floor below every row, 1970-01-01, before it reads the definition again, which decides its truncate, and
+ * every refresh but a user REFRESH ... RANGE publishes the floor of its lowest bucket once it planned without a limit.
+ * An incremental or period refresh then reads the definition again and plans under a limit that appeared.</li>
  * </ul>
  * Expected floors, frontiers and rows come from {@code floor(min(max(base_ts), now) - LIMIT)} on the view's bucket
  * grid and {@code safeBackfillAnchor(bucketEnd, LIMIT) = bucketEnd + LIMIT} (hours), worked out by hand in each test.
@@ -92,6 +98,17 @@ import java.util.function.Consumer;
  */
 @RunWith(Parameterized.class)
 public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
+    // the view of createBuiltViewWithNewBaseRows() after an incremental refresh that met the ALTER and the backfills of
+    // backfillAroundIncrementalFloor() at its first batch commit
+    private static final String ROWS_AFTER_UNLIMITED_INCREMENTAL = """
+            sym\tprice\tts
+            o\t99.0\t2024-09-10T06:20:00.000000Z
+            a\t1.0\t2024-09-10T08:00:00.000000Z
+            f\t99.0\t2024-09-10T08:20:00.000000Z
+            a\t5.0\t2024-09-10T09:00:00.000000Z
+            a\t6.0\t2024-09-10T12:00:00.000000Z
+            a\t3.0\t2024-09-10T14:00:00.000000Z
+            """;
     private static final String VIEW_SQL = "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h";
     private final TestTimestampType timestampType;
 
@@ -674,6 +691,40 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDependentImmediateUnlimitedRefreshRefusesBackfillInItsRange() throws Exception {
+        // The IMMEDIATE refresh of a base commit, on a view without a limit, replaces from 09:00, the bucket of the
+        // commit's first row. The ALTER applies at its first batch commit: 12:20, in the bucket it replaces next, and
+        // 10:20 are refused at 09:00 though the own floor is min(14:00, 14:30) - 1h = 13:00; 08:20, whose bucket ends
+        // at the floor, and 06:20 are accepted. Before the change the check accepted 12:20, and the refresh deleted it.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T08:30'), ('a', 3.0, '2024-09-10T14:00')");
+            setClock("2024-09-10T14:30:00");
+            execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base_price VALUES ('a', 5.0, '2024-09-10T09:30'), ('a', 6.0, '2024-09-10T12:30')");
+            drainWalQueue();
+            final MatViewState state = viewState();
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            try (MatViewRefreshJob job = createMatViewRefreshJob()) {
+                job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                    if (batches.getAndIncrement() == 0) {
+                        setRefreshLimit("1 HOUR");
+                        backfillAroundIncrementalFloor();
+                        Assert.assertEquals(ts("2024-09-10T09:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                    }
+                }));
+                drainMatViewQueue(job);
+            }
+            rethrow(seamFailure);
+            Assert.assertEquals(1, batches.get());
+            drainWalAndMatViewQueues();
+            assertViewRows(ROWS_AFTER_UNLIMITED_INCREMENTAL);
+        });
+    }
+
+    @Test
     public void testEmptyBasePublishesNothing() throws Exception {
         // A refresh over an empty base has no bucket to replace and publishes no floor: the check keeps its own
         // floor, 14:3x - 1h = 13:3x -> 13:00, during every run, for INCREMENTAL, FULL and timer refreshes.
@@ -834,6 +885,118 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFirstBuildReplansUnderLimitAddedWhilePlanning() throws Exception {
+        // The first build planned without a limit, and the ALTER applies right before it publishes the floor of its
+        // lowest bucket, 08:00: the check accepts 09:20 at its own floor min(14:00, 14:30) - 1h = 13:00 and records the
+        // frontier 10:00 + 1h = 11:00. The build reads the definition again, finds the limit and plans under it, as a
+        // build that read the limit: it publishes 13:00, folds the frontier, which moves nothing, replaces [13:00, 15:00)
+        // and commits the floor 13:00. Before the change the build replaced [08:00, 15:00) and deleted 09:20.
+        assertMemoryLeak(() -> {
+            createUnlimitedView();
+            final MatViewState state = viewState();
+            final LongList publishedFloors = new LongList();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", job -> {
+                job.setOnBeforeRunningRefreshFloorPublishForTesting(guarded(seamFailure, () -> {
+                    job.setOnBeforeRunningRefreshFloorPublishForTesting(null);
+                    Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+                    setRefreshLimit("1 HOUR");
+                    insertBackfill("g", "2024-09-10T09:20:00");
+                    Assert.assertEquals(ts("2024-09-10T11:00:00"), state.getAcceptedBackfillFrontier());
+                }));
+                job.setOnRunningRefreshFloorPublishedForTesting(() -> publishedFloors.add(state.getRunningRefreshFrozenBoundaryFloor()));
+            });
+            rethrow(seamFailure);
+            Assert.assertEquals(1, publishedFloors.size());
+            Assert.assertEquals(ts("2024-09-10T13:00:00"), publishedFloors.getQuick(0));
+            Assert.assertEquals(ts("2024-09-10T13:00:00"), state.getLastRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(1, state.getLastRefreshFrozenBoundaryLimitHoursOrMonths());
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    g\t99.0\t2024-09-10T09:20:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+            assertManagedZoneMatchesBase("2024-09-10T13:00:00");
+        });
+    }
+
+    @Test
+    public void testIncrementalReplansUnderLimitAddedAfterItsFloorPublication() throws Exception {
+        // The incremental refresh planned without a limit and published the floor of its lowest bucket, 09:00; the
+        // ALTER applies before it reads the definition again: 08:20, whose bucket ends at the floor, is accepted, 10:20
+        // is refused at 09:00. The refresh clears its floor and plans under the limit: its boundary 13:00 lies above
+        // the cached range [09:30, 12:30], so it replaces nothing and publishes no floor. While it still holds the
+        // latch, the check takes 10:20 at its own floor min(14:00, 14:30) - 1h = 13:00.
+        assertMemoryLeak(() -> {
+            createBuiltViewWithNewBaseRows();
+            final MatViewState state = viewState();
+            final AtomicInteger publications = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", job -> {
+                job.setOnLowestBucketRunningRefreshFloorPublishedForTesting(guarded(seamFailure, () -> {
+                    Assert.assertEquals(ts("2024-09-10T09:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                    setRefreshLimit("1 HOUR");
+                    insertBackfill("f", "2024-09-10T08:20:00");
+                    assertBackfillRefused("r", "2024-09-10T10:20:00", "2024-09-10T10:00:00", "2024-09-10T11:00:00", "2024-09-10T09:00:00");
+                    state.setOnBeforeUnlockForTesting(guarded(seamFailure, () -> {
+                        Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+                        insertBackfill("r", "2024-09-10T10:20:00");
+                    }));
+                }));
+                countPublications(job, publications);
+            });
+            rethrow(seamFailure);
+            Assert.assertEquals(0, publications.get());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    f\t99.0\t2024-09-10T08:20:00.000000Z
+                    r\t99.0\t2024-09-10T10:20:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testIncrementalReplansUnderLimitAddedWhilePlanning() throws Exception {
+        // The incremental refresh planned without a limit, and the ALTER applies right before it publishes the floor of
+        // its lowest bucket, 09:00: the check accepts 12:20, whose bucket ends at its own floor min(14:00, 14:30) - 1h =
+        // 13:00, and records the frontier 13:00 + 1h = 14:00. The refresh reads the definition again and plans under
+        // the limit: its boundary 13:00, and the frontier's 14:00 - 1h = 13:00, lie above the cached range
+        // [09:30, 12:30], so it replaces nothing and publishes no floor. The base rows at 09:30 and 12:30 stay out of the
+        // view, in the frozen zone, as for a refresh that read the limit. Before the change the refresh replaced
+        // [09:00, 13:00) and deleted 12:20.
+        assertMemoryLeak(() -> {
+            createBuiltViewWithNewBaseRows();
+            final MatViewState state = viewState();
+            final AtomicInteger publications = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", job -> {
+                job.setOnBeforeRunningRefreshFloorPublishForTesting(guarded(seamFailure, () -> {
+                    job.setOnBeforeRunningRefreshFloorPublishForTesting(null);
+                    setRefreshLimit("1 HOUR");
+                    insertBackfill("s", "2024-09-10T12:20:00");
+                    Assert.assertEquals(ts("2024-09-10T14:00:00"), state.getAcceptedBackfillFrontier());
+                }));
+                countPublications(job, publications);
+            });
+            rethrow(seamFailure);
+            Assert.assertEquals(0, publications.get());
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    s\t99.0\t2024-09-10T12:20:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testInsertAsSelectAndCompiledInsertAgainstRunningFloor() throws Exception {
         oneBucketPerCommit();
         assertMemoryLeak(() -> {
@@ -871,6 +1034,42 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
                     e\t99.0\t2024-09-10T09:20:00.000000Z
                     a\t1.0\t2024-09-10T10:00:00.000000Z
                     a\t2.0\t2024-09-10T11:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testLimitAddedBetweenFullDefinitionReadsSkipsTruncate() throws Exception {
+        // The FULL read no limit and published its floor below every row; the ALTER applies before it reads the
+        // definition again. The FULL then runs under the limit: it clears its floor, so the check takes 09:20 at its own
+        // floor min(14:00, 14:30) - 1h = 13:00, truncates nothing, publishes 13:00, folds the frontier 10:00 + 1h =
+        // 11:00, which moves nothing, and replaces [13:00, 15:00) only.
+        assertMemoryLeak(() -> {
+            createUnlimitedView();
+            final MatViewState state = viewState();
+            final LongList publishedFloors = new LongList();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h FULL", job -> {
+                job.setOnAllRowsRunningRefreshFloorPublishedForTesting(guarded(seamFailure, () -> {
+                    Assert.assertEquals(ts("1970-01-01T00:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                    setRefreshLimit("1 HOUR");
+                }));
+                job.setOnBaseReaderSnapshotForTesting(guarded(seamFailure, () -> {
+                    Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+                    insertBackfill("g", "2024-09-10T09:20:00");
+                    Assert.assertEquals(ts("2024-09-10T11:00:00"), state.getAcceptedBackfillFrontier());
+                }));
+                job.setOnRunningRefreshFloorPublishedForTesting(() -> publishedFloors.add(state.getRunningRefreshFrozenBoundaryFloor()));
+            });
+            rethrow(seamFailure);
+            Assert.assertEquals(1, publishedFloors.size());
+            Assert.assertEquals(ts("2024-09-10T13:00:00"), publishedFloors.getQuick(0));
+            Assert.assertEquals(ts("2024-09-10T13:00:00"), state.getLastRefreshFrozenBoundaryFloor());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    g\t99.0\t2024-09-10T09:20:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
                     """);
         });
     }
@@ -1267,6 +1466,447 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnlimitedFirstBuildOfOneRowBasePublishesItsBucket() throws Exception {
+        // The first build of a base with one row, at 08:30, read no limit and replaces that row's bucket only: it
+        // publishes the bucket's floor, 08:00, and holds it to its unlock. The ALTER applies right before the unlock:
+        // the check's own floor, min(08:30, 14:30) - 1h -> 07:00, lies below the running floor, so the check takes 06:20,
+        // whose bucket ends at 07:00, and refuses 07:20 at 07:00.
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T08:30')");
+            createView();
+            setClock("2024-09-10T14:30:00");
+            final MatViewState state = viewState();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", job -> state.setOnBeforeUnlockForTesting(guarded(seamFailure, () -> {
+                Assert.assertEquals(ts("2024-09-10T08:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                setRefreshLimit("1 HOUR");
+                insertBackfill("o", "2024-09-10T06:20:00");
+                assertBackfillRefused("p", "2024-09-10T07:20:00", "2024-09-10T07:00:00", "2024-09-10T08:00:00", "2024-09-10T07:00:00");
+                assertBackfillMaxTs("2024-09-10T07:00:00.000000Z");
+            })));
+            rethrow(seamFailure);
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    o\t99.0\t2024-09-10T06:20:00.000000Z
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUnlimitedFirstBuildOnFiberHoldsFloorToUnlock() throws Exception {
+        // A first build without a limit on a fiber publishes the floor of its lowest bucket, 08:00, holds it to its
+        // unlock, and the unlock clears it; it commits no floor.
+        assertMemoryLeak(() -> {
+            createUnlimitedView();
+            final MatViewState state = viewState();
+            final AtomicLong floorBeforeUnlock = new AtomicLong(0);
+            drainMatViewQueue(engine);
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            state.setOnBeforeUnlockForTesting(() -> floorBeforeUnlock.set(state.getRunningRefreshFrozenBoundaryFloor()));
+            runOnFiber();
+            Assert.assertEquals(ts("2024-09-10T08:00:00"), floorBeforeUnlock.get());
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(Numbers.LONG_NULL, state.getLastRefreshFrozenBoundaryFloor());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    a\t2.0\t2024-09-10T11:00:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUnlimitedFirstBuildRefusesBackfillInItsRange() throws Exception {
+        // The first build read no limit and publishes the floor of its lowest bucket, 08:00, once it planned. The ALTER
+        // applies at its first batch commit: 09:20, in a base gap that its next replace range covers, and 12:20 are
+        // refused at 08:00 though the own floor is min(14:00, 14:30) - 1h = 13:00; 06:20, older than the base, is
+        // accepted. Before the change the check accepted 09:20, and the build's next replace range deleted it.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createUnlimitedView();
+            final MatViewState state = viewState();
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", job -> job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                if (batches.getAndIncrement() == 0) {
+                    setRefreshLimit("1 HOUR");
+                    assertBackfillRefused("g", "2024-09-10T09:20:00", "2024-09-10T09:00:00", "2024-09-10T10:00:00", "2024-09-10T08:00:00");
+                    assertBackfillRefused("s", "2024-09-10T12:20:00", "2024-09-10T12:00:00", "2024-09-10T13:00:00", "2024-09-10T08:00:00");
+                    insertBackfill("o", "2024-09-10T06:20:00");
+                    Assert.assertEquals(ts("2024-09-10T08:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                }
+            })));
+            rethrow(seamFailure);
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            // a build without a limit commits no floor
+            Assert.assertEquals(Numbers.LONG_NULL, state.getLastRefreshFrozenBoundaryFloor());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    o\t99.0\t2024-09-10T06:20:00.000000Z
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    a\t2.0\t2024-09-10T11:00:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUnlimitedFullFailureClearsAllRowsFloorAtUnlock() throws Exception {
+        // The FULL read no limit and fails at its snapshot seam, after the ALTER applied: until then the check refused
+        // 09:20 at the floor below every row, and the failure's unlock clears that floor. The view is invalid, and the
+        // check takes 09:20 at its own floor min(14:00, 14:30) - 1h = 13:00 on the writer that the FULL held.
+        assertMemoryLeak(() -> {
+            createUnlimitedView();
+            final MatViewState state = viewState();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h FULL", job -> job.setOnBaseReaderSnapshotForTesting(() -> {
+                job.setOnBaseReaderSnapshotForTesting(null);
+                guarded(seamFailure, () -> {
+                    setRefreshLimit("1 HOUR");
+                    assertBackfillRefused("g", "2024-09-10T09:20:00", "2024-09-10T09:00:00", "2024-09-10T10:00:00", "1970-01-01T00:00:00");
+                }).run();
+                throw CairoException.nonCritical().put("simulated refresh failure");
+            }));
+            rethrow(seamFailure);
+            Assert.assertTrue(state.isInvalid());
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            Assert.assertEquals(Numbers.LONG_NULL, state.getLastRefreshFrozenBoundaryFloor());
+            try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                Assert.assertFalse(writer.isDistressed());
+                appendViewRow(writer, "g", "2024-09-10T09:20:00");
+                writer.commit();
+            }
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    g\t99.0\t2024-09-10T09:20:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUnlimitedFullOnDstCollapsedGridNarrowsToCollapsedBucket() throws Exception {
+        // ALIGN TO CALENDAR TIME ZONE 'Africa/Cairo', which falls back at local midnight 2023-10-27, 10-26T21:00Z, from
+        // UTC+3 to UTC+2. The FULL's first row, 10-27T01:00Z, lies in local day 10-27, whose midnight lies in the
+        // repeated hour, so the refresh grid collapses it into the bucket of local day 10-26, [10-25T21:00Z,
+        // 10-26T22:00Z), a day below the plain local floor 10-26T22:00Z, see
+        // MatViewTest#testMatViewBackfillTimeZoneAlignedMidnightDstRefreshLimit. The ALTER applies at the FULL's first
+        // batch commit: a row in the collapsed bucket is refused at its start 10-25T21:00Z, though the own floor,
+        // min(10-28T12:00, 10-28T13:00) - 1h on the local grid, 10-27T22:00Z, would take it; a row of local day 10-25,
+        // which ends at 10-25T21:00Z, is accepted and kept.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2023-10-27T01:00'), ('a', 2.0, '2023-10-28T12:00')");
+            final String viewSql = "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Africa/Cairo'";
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL DEFERRED AS (" + viewSql + ") PARTITION BY MONTH");
+            drainWalQueue();
+            setClock("2023-10-28T13:00:00");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1d"));
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1d FULL", job -> job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                if (batches.getAndIncrement() == 0) {
+                    execute("ALTER MATERIALIZED VIEW price_1d SET REFRESH LIMIT 1 HOUR");
+                    drainWalQueue();
+                    assertRefused(
+                            managedZoneMessage("price_1d", "2023-10-25T21:30:00", "2023-10-25T21:00:00", "2023-10-26T22:00:00", "2023-10-25T21:00:00"),
+                            () -> execute("INSERT INTO price_1d VALUES ('c', 99.0, '2023-10-25T21:30')")
+                    );
+                    execute("INSERT INTO price_1d VALUES ('b', 99.0, '2023-10-25T12:00')");
+                    Assert.assertEquals(ts("2023-10-25T21:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                }
+            })));
+            rethrow(seamFailure);
+            drainWalQueue();
+            assertQuery("SELECT sym, price, ts FROM price_1d WHERE sym <> 'a'").timestamp("ts").noLeakCheck().returns(replaceTs("""
+                    sym\tprice\tts
+                    b\t99.0\t2023-10-25T12:00:00.000000Z
+                    """));
+            assertSqlCursors(viewSql, "SELECT sym, price, ts FROM price_1d WHERE sym = 'a'");
+        });
+    }
+
+    @Test
+    public void testUnlimitedFullOnEmptyBaseClearsFloorAfterTruncate() throws Exception {
+        // The FULL over an empty base read no limit: the ALTER applies at its snapshot seam, and the check refuses 06:20
+        // at the floor below every row. Once the FULL truncated, its range is empty, so it holds no floor for the rest of
+        // its run: before its unlock the check takes 06:20 at its own floor 14:30 - 1h -> 13:00.
+        assertMemoryLeak(() -> {
+            createBase(null);
+            createView();
+            setClock("2024-09-10T14:30:00");
+            final MatViewState state = viewState();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h FULL", job -> job.setOnBaseReaderSnapshotForTesting(guarded(seamFailure, () -> {
+                job.setOnBaseReaderSnapshotForTesting(null);
+                setRefreshLimit("1 HOUR");
+                assertBackfillRefused("o", "2024-09-10T06:20:00", "2024-09-10T06:00:00", "2024-09-10T07:00:00", "1970-01-01T00:00:00");
+                state.setOnBeforeUnlockForTesting(guarded(seamFailure, () -> {
+                    Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+                    insertBackfill("o", "2024-09-10T06:20:00");
+                }));
+            })));
+            rethrow(seamFailure);
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    o\t99.0\t2024-09-10T06:20:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUnlimitedFullOnTimeZoneGridNarrowsToLocalBucket() throws Exception {
+        // ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin': the FULL's lowest bucket is the local day of its first row,
+        // 09-10T10:00Z, which starts at local midnight 09-09T22:00Z in summer time, UTC+2. The ALTER applies at the
+        // FULL's first batch commit, and its floor follows that grid: a row whose local day ends at 09-09T22:00Z is
+        // accepted; a row an hour later, in the local day that the FULL starts with, is refused at 09-09T22:00Z, though
+        // the own floor, min(09-12T10:00, 09-12T12:00) - 24h -> local midnight 09-10T22:00Z, would take it.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T10:00'), ('a', 2.0, '2024-09-12T10:00')");
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin') PARTITION BY MONTH");
+            drainWalQueue();
+            setClock("2024-09-12T12:00:00");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1d"));
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1d FULL", job -> job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                if (batches.getAndIncrement() == 0) {
+                    execute("ALTER MATERIALIZED VIEW price_1d SET REFRESH LIMIT 1 DAY");
+                    drainWalQueue();
+                    // local day [09-08T22:00Z, 09-09T22:00Z)
+                    execute("INSERT INTO price_1d VALUES ('b', 99.0, '2024-09-09T05:00')");
+                    assertRefused(
+                            managedZoneMessage("price_1d", "2024-09-09T23:00:00", "2024-09-09T22:00:00", "2024-09-10T22:00:00", "2024-09-09T22:00:00"),
+                            () -> execute("INSERT INTO price_1d VALUES ('c', 99.0, '2024-09-09T23:00')")
+                    );
+                    Assert.assertEquals(ts("2024-09-09T22:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                }
+            })));
+            rethrow(seamFailure);
+            drainWalQueue();
+            assertQuery("price_1d ORDER BY ts, sym").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                    sym\tprice\tts
+                    b\t99.0\t2024-09-09T05:00:00.000000Z
+                    a\t1.0\t2024-09-09T22:00:00.000000Z
+                    a\t2.0\t2024-09-11T22:00:00.000000Z
+                    """));
+        });
+    }
+
+    @Test
+    public void testUnlimitedFullRefusesBackfillUntilRangeKnown() throws Exception {
+        // A FULL that read no limit truncates the view, so until it knows its range it holds a floor below every row:
+        // the ALTER applies at its snapshot seam, before the truncate, and the check refuses every row at 1970-01-01,
+        // the smallest designated timestamp included. Once the FULL planned, its floor is its lowest bucket, 08:00: a
+        // row whose bucket ends at or below it is accepted, a row above it refused, also one above the run's newest
+        // bucket. Before the change the check accepted 06:20 and 09:20 at its own floor 13:00, and the truncate deleted
+        // them.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createUnlimitedView();
+            final MatViewState state = viewState();
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h FULL", job -> {
+                job.setOnBaseReaderSnapshotForTesting(guarded(seamFailure, () -> {
+                    job.setOnBaseReaderSnapshotForTesting(null);
+                    setRefreshLimit("1 HOUR");
+                    assertBackfillRefused("k", "2024-09-10T06:20:00", "2024-09-10T06:00:00", "2024-09-10T07:00:00", "1970-01-01T00:00:00");
+                    assertBackfillRefused("l", "2024-09-10T09:20:00", "2024-09-10T09:00:00", "2024-09-10T10:00:00", "1970-01-01T00:00:00");
+                    assertBackfillRefused("m", "1970-01-01T00:00:00", "1970-01-01T00:00:00", "1970-01-01T01:00:00", "1970-01-01T00:00:00");
+                    Assert.assertEquals(ts("1970-01-01T00:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                    assertBackfillMaxTs("1970-01-01T00:00:00.000000Z");
+                }));
+                job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                    if (batches.getAndIncrement() == 0) {
+                        insertBackfill("o", "2024-09-10T06:20:00");
+                        // bucket [07:00, 08:00) ends at the floor
+                        insertBackfill("p", "2024-09-10T07:20:00");
+                        assertBackfillRefused("q", "2024-09-10T08:20:00", "2024-09-10T08:00:00", "2024-09-10T09:00:00", "2024-09-10T08:00:00");
+                        assertBackfillRefused("g", "2024-09-10T09:20:00", "2024-09-10T09:00:00", "2024-09-10T10:00:00", "2024-09-10T08:00:00");
+                        // own floor min(20:00, 20:30) - 1h = 19:00; the running floor has no upper end
+                        execute("INSERT INTO base_price VALUES ('a', 4.0, '2024-09-10T20:00')");
+                        applyBaseWalOnly();
+                        setClock("2024-09-10T20:30:00");
+                        assertBackfillRefused("r", "2024-09-10T16:20:00", "2024-09-10T16:00:00", "2024-09-10T17:00:00", "2024-09-10T08:00:00");
+                        Assert.assertEquals(ts("2024-09-10T08:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                        assertBackfillMaxTs("2024-09-10T08:00:00.000000Z");
+                    }
+                }));
+            });
+            rethrow(seamFailure);
+            Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    o\t99.0\t2024-09-10T06:20:00.000000Z
+                    p\t99.0\t2024-09-10T07:20:00.000000Z
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    a\t2.0\t2024-09-10T11:00:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUnlimitedFullRefusesEveryEntryPointInWindow() throws Exception {
+        // While the FULL that read no limit holds its floor below every row, after the ALTER: an INSERT, an INSERT AS
+        // SELECT, a compiled INSERT with bind variables and a prepared commit are refused at 1970-01-01, and the refused
+        // prepare leaves its writer usable. At the FULL's first batch commit its floor is 08:00, and the compiled INSERT
+        // runs again and lands 06:20.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createUnlimitedView();
+            final String refusal = managedZoneMessage("2024-09-10T06:20:00", "2024-09-10T06:00:00", "2024-09-10T07:00:00", "1970-01-01T00:00:00");
+            final AtomicReference<InsertOperation> insert = new AtomicReference<>();
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                runRefresh("REFRESH MATERIALIZED VIEW price_1h FULL", job -> {
+                    job.setOnBaseReaderSnapshotForTesting(guarded(seamFailure, () -> {
+                        job.setOnBaseReaderSnapshotForTesting(null);
+                        setRefreshLimit("1 HOUR");
+                        assertRefused(refusal, () -> execute("INSERT INTO price_1h VALUES ('b', 99.0, '2024-09-10T06:20')"));
+                        assertRefused(refusal, () -> execute("INSERT INTO price_1h SELECT 'c', 99.0, '2024-09-10T06:20'::" + timestampType.getTypeName() + " FROM long_sequence(1)"));
+                        // the gate lets the INSERT compile once the limit applied
+                        insert.set(compileBackfillInsert(compiler));
+                        assertRefused(refusal, () -> executeBackfillInsert(insert.get(), "d", "2024-09-10T06:20:00"));
+                        try (WalWriter writer = engine.getWalWriter(viewToken())) {
+                            appendViewRow(writer, "e", "2024-09-10T06:20:00");
+                            assertRefused(refusal, writer::prepareCommit);
+                            Assert.assertFalse(writer.isDistressed());
+                            Assert.assertFalse(writer.isCommitPrepared());
+                        }
+                    }));
+                    job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                        if (batches.getAndIncrement() == 0) {
+                            executeBackfillInsert(insert.get(), "d", "2024-09-10T06:20:00");
+                        }
+                    }));
+                });
+            } finally {
+                Misc.free(insert.get());
+            }
+            rethrow(seamFailure);
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    d\t99.0\t2024-09-10T06:20:00.000000Z
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    a\t2.0\t2024-09-10T11:00:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUnlimitedIncrementalRefusesBackfillInItsRange() throws Exception {
+        // The incremental refresh of a view built without a limit replaces from 09:00, the bucket of the new base rows'
+        // first row, and publishes 09:00 once it planned. The ALTER applies at its first batch commit: 12:20, in the
+        // bucket it replaces next, and 10:20 are refused at 09:00 though the own floor is min(14:00, 14:30) - 1h =
+        // 13:00; 08:20, whose bucket ends at the floor, and 06:20 are accepted. Before the change the check accepted
+        // 12:20, and the refresh's next replace range deleted it.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createBuiltViewWithNewBaseRows();
+            final MatViewState state = viewState();
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", job -> job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                if (batches.getAndIncrement() == 0) {
+                    setRefreshLimit("1 HOUR");
+                    backfillAroundIncrementalFloor();
+                    Assert.assertEquals(ts("2024-09-10T09:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                }
+            })));
+            rethrow(seamFailure);
+            Assert.assertEquals(1, batches.get());
+            drainWalQueue();
+            assertViewRows(ROWS_AFTER_UNLIMITED_INCREMENTAL);
+        });
+    }
+
+    @Test
+    public void testUnlimitedIncrementalRefusesBackfillInMergedPartitionGap() throws Exception {
+        // The base holds days 09-10 and 09-12; one commit adds rows on both. The incremental refresh of the view built
+        // without a limit crosses the missing 09-11 partition with one replace range, since the view holds no row there,
+        // and replaces from 09-10T20:00. The ALTER applies at its first batch commit: a row on 09-11 is refused at
+        // 09-10T20:00, though the own floor min(09-12T14:00, 09-12T14:30) - 1h = 09-12T13:00 would take it; a row older
+        // than the base is accepted. Before the change the check accepted the 09-11 row, and the replace range across
+        // the gap deleted it.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2024-09-10T08:30'), ('a', 3.0, '2024-09-12T14:00')");
+            createView();
+            setClock("2024-09-12T14:30:00");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base_price VALUES ('a', 5.0, '2024-09-10T20:30'), ('a', 6.0, '2024-09-12T03:30')");
+            drainWalQueue();
+            final MatViewState state = viewState();
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", job -> job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                if (batches.getAndIncrement() == 0) {
+                    setRefreshLimit("1 HOUR");
+                    assertBackfillRefused("m", "2024-09-11T10:20:00", "2024-09-11T10:00:00", "2024-09-11T11:00:00", "2024-09-10T20:00:00");
+                    insertBackfill("o", "2024-09-09T06:20:00");
+                    Assert.assertEquals(ts("2024-09-10T20:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                }
+            })));
+            rethrow(seamFailure);
+            Assert.assertEquals(1, batches.get());
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    o\t99.0\t2024-09-09T06:20:00.000000Z
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    a\t5.0\t2024-09-10T20:00:00.000000Z
+                    a\t6.0\t2024-09-12T03:00:00.000000Z
+                    a\t3.0\t2024-09-12T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testUserRangeRefreshWithoutLimitPublishesNoFloor() throws Exception {
+        // A user REFRESH ... RANGE overwrites its range whatever the limit, as documented, so it publishes no floor when
+        // it reads no limit either: it holds none at its batch commits and fires neither publication seam.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createUnlimitedView();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            final MatViewState state = viewState();
+            final AtomicInteger publications = new AtomicInteger();
+            final LongList batchFloors = new LongList();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-10T08:00' TO '2024-09-10T15:00'", job -> {
+                job.setOnBeforeRunningRefreshFloorPublishForTesting(publications::incrementAndGet);
+                job.setOnLowestBucketRunningRefreshFloorPublishedForTesting(publications::incrementAndGet);
+                job.setOnBatchCommittedForTesting(() -> batchFloors.add(state.getRunningRefreshFrozenBoundaryFloor()));
+            });
+            Assert.assertEquals(0, publications.get());
+            // three buckets with rows, three commits; the seam fires after every commit but the last
+            assertNoFloors(batchFloors, 2);
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    a\t2.0\t2024-09-10T11:00:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testValidatorRecordsBeforeSecondRunningFloorRead() throws Exception {
         // The check passes against its own floor 13:00 while the refresh holds its snapshot, base max 11:00, and has
         // not published its floor. Between that check and the record, the refresh publishes 10:00, reads the frontier
@@ -1382,6 +2022,45 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWallClockUnlimitedRefreshPublishesNoFloor() throws Exception {
+        // With the wall-clock escape hatch on, the check refuses every user row, so a refresh that reads no limit
+        // publishes no floor: neither the first build nor the FULL after it fires a publication seam, and neither holds
+        // a floor at its batch commits, the FULL's base snapshot or its unlock.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+            createUnlimitedView();
+            final MatViewState state = viewState();
+            final AtomicInteger publications = new AtomicInteger();
+            final LongList snapshotFloors = new LongList();
+            final LongList batchFloors = new LongList();
+            final LongList unlockFloors = new LongList();
+            for (String refreshSql : new String[]{"REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", "REFRESH MATERIALIZED VIEW price_1h FULL"}) {
+                runRefresh(refreshSql, job -> {
+                    job.setOnBeforeRunningRefreshFloorPublishForTesting(publications::incrementAndGet);
+                    job.setOnAllRowsRunningRefreshFloorPublishedForTesting(publications::incrementAndGet);
+                    job.setOnLowestBucketRunningRefreshFloorPublishedForTesting(publications::incrementAndGet);
+                    job.setOnBaseReaderSnapshotForTesting(() -> snapshotFloors.add(state.getRunningRefreshFrozenBoundaryFloor()));
+                    job.setOnBatchCommittedForTesting(() -> batchFloors.add(state.getRunningRefreshFrozenBoundaryFloor()));
+                    state.setOnBeforeUnlockForTesting(() -> unlockFloors.add(state.getRunningRefreshFrozenBoundaryFloor()));
+                });
+            }
+            Assert.assertEquals(0, publications.get());
+            assertNoFloors(snapshotFloors, 1);
+            // each run: three buckets with rows, three commits; the seam fires after every commit but the last
+            assertNoFloors(batchFloors, 4);
+            assertNoFloors(unlockFloors, 2);
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T08:00:00.000000Z
+                    a\t2.0\t2024-09-10T11:00:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testZeroCurrentLimitDoesNotFoldFrontierAsAnchor() throws Exception {
         // The removal of the limit applies while a limited FULL runs: the run keeps its 1h definition and folds the
         // frontier under it only. The applied backfill at 11:20 gives the frontier 13:00 and 13:00 - 1h = 12:00; the
@@ -1424,6 +2103,14 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
             Assert.assertEquals(Numbers.LONG_NULL, state.getRunningRefreshFrozenBoundaryFloor());
             execute("INSERT INTO " + viewName + " VALUES ('b" + runs.getAndIncrement() + "', 99.0, '2024-09-10T11:20')");
         }));
+    }
+
+    // The floors that a seam recorded: as many as expected, each none.
+    private static void assertNoFloors(LongList floors, int expectedCount) {
+        Assert.assertEquals(expectedCount, floors.size());
+        for (int i = 0; i < expectedCount; i++) {
+            Assert.assertEquals(Numbers.LONG_NULL, floors.getQuick(i));
+        }
     }
 
     private static void assertRefused(String expectedMessage, TestUtils.CheckedRunnable commit) {
@@ -1884,6 +2571,16 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
         assertQuery("price_1h ORDER BY ts, sym").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs(expected));
     }
 
+    // Inside a refresh of createBuiltViewWithNewBaseRows() that replaces from 09:00, after ALTER added a limit of 1
+    // hour: own floor min(14:00, 14:30) - 1h = 13:00. 12:20, in the bucket that the refresh replaces last, and 10:20 are
+    // refused at 09:00; 08:20, whose bucket ends at 09:00, and 06:20 are accepted.
+    private void backfillAroundIncrementalFloor() throws Exception {
+        assertBackfillRefused("s", "2024-09-10T12:20:00", "2024-09-10T12:00:00", "2024-09-10T13:00:00", "2024-09-10T09:00:00");
+        assertBackfillRefused("r", "2024-09-10T10:20:00", "2024-09-10T10:00:00", "2024-09-10T11:00:00", "2024-09-10T09:00:00");
+        insertBackfill("f", "2024-09-10T08:20:00");
+        insertBackfill("o", "2024-09-10T06:20:00");
+    }
+
     // Commits the rows one by one on one view writer, each in the 09:00 bucket.
     private void commitBackfillRows(int count) {
         try (WalWriter writer = engine.getWalWriter(viewToken())) {
@@ -1911,6 +2608,27 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
         drainWalQueue();
     }
 
+    // A view without a limit, built at 14:30 over base rows at 08:30 and 14:00, so it holds the 08:00 and 14:00
+    // buckets; then base rows at 09:30 and 12:30 commit in one transaction, which the next incremental refresh replaces
+    // from 09:00.
+    private void createBuiltViewWithNewBaseRows() throws Exception {
+        createBase("('a', 1.0, '2024-09-10T08:30'), ('a', 3.0, '2024-09-10T14:00')");
+        createView();
+        setClock("2024-09-10T14:30:00");
+        execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+        drainWalAndMatViewQueues();
+        execute("INSERT INTO base_price VALUES ('a', 5.0, '2024-09-10T09:30'), ('a', 6.0, '2024-09-10T12:30')");
+        drainWalQueue();
+    }
+
+    // Base rows at 08:30, 11:00 and 14:00, a view without a limit that is not built, and the clock at 14:30: once ALTER
+    // adds a limit of 1 hour, the check's own floor is min(14:00, 14:30) - 1h = 13:00.
+    private void createUnlimitedView() throws Exception {
+        createBase("('a', 1.0, '2024-09-10T08:30'), ('a', 2.0, '2024-09-10T11:00'), ('a', 3.0, '2024-09-10T14:00')");
+        createView();
+        setClock("2024-09-10T14:30:00");
+    }
+
     private void executeBackfillInsert(InsertOperation insert, String sym, String ts) throws Exception {
         bindVariableService.setStr("sym", sym);
         bindVariableService.setTimestamp("ts", parseFloorPartialTimestamp(ts));
@@ -1926,7 +2644,11 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     private String managedZoneMessage(String maxRowTs, String rowBucketLo, String rowBucketHi, String boundaryBucketFloor) {
-        return "backfill row falls in or past the managed zone of materialized view [view=price_1h, maxRowTs=" + fmt(maxRowTs)
+        return managedZoneMessage("price_1h", maxRowTs, rowBucketLo, rowBucketHi, boundaryBucketFloor);
+    }
+
+    private String managedZoneMessage(String viewName, String maxRowTs, String rowBucketLo, String rowBucketHi, String boundaryBucketFloor) {
+        return "backfill row falls in or past the managed zone of materialized view [view=" + viewName + ", maxRowTs=" + fmt(maxRowTs)
                 + ", rowBucket=[" + fmt(rowBucketLo) + ", " + fmt(rowBucketHi) + "), boundaryBucketFloor="
                 + fmt(boundaryBucketFloor) + "]; backfill bucket end must be at-or-before the boundary bucket floor";
     }

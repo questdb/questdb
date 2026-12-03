@@ -60,11 +60,14 @@ import org.jetbrains.annotations.TestOnly;
  * anchor it derived it from, (3) the floor of the refresh that holds the view's
  * latch, which it publishes via
  * {@link MatViewState#setRunningRefreshFrozenBoundaryFloor(long)} before it reads the
- * accepted backfills, and (4) for a view with a {@code PERIOD}, the bucket floor of the
- * earlier of {@link MatViewState#getLastPeriodHi()} and the start of the period that is
- * not complete yet: the period timer's refresh computes each period whole from
- * lastPeriodHi, whatever the limit, and a manual refresh computes a period only once it
- * completes, so the frozen zone ends below every period that no refresh computed.
+ * accepted backfills; a refresh that read a definition without REFRESH LIMIT, which an
+ * ALTER can add while it runs, publishes one at or below every row it may still delete
+ * and then reads the definition again, and (4) for a view with a {@code PERIOD}, the
+ * bucket floor of the earlier of {@link MatViewState#getLastPeriodHi()} and the start of
+ * the period that is not complete yet: the period timer's refresh computes each period
+ * whole from lastPeriodHi, whatever the limit, and a manual refresh computes a period
+ * only once it completes, so the frozen zone ends below every period that no refresh
+ * computed.
  * <p>
  * {@link #validate} records an accepted backfill in the view's accepted-backfill
  * frontier ({@link MatViewState#advanceAcceptedBackfillFrontier(long)}) before the
@@ -590,7 +593,9 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         // Accepted: this backfill sits in the frozen zone. Record it in the accepted-backfill frontier before the
         // commit is sequenced, then read the running refresh floor again. A refresh under REFRESH LIMIT publishes its
         // floor before it reads this frontier (MatViewRefreshJob.findRefreshIntervals), so either the refresh reads the
-        // record and keeps this row's bucket frozen, or this read sees its floor and refuses a row above it. A read
+        // record and keeps this row's bucket frozen, or this read sees its floor and refuses a row above it. A refresh
+        // that read no limit publishes its floor before it reads the definition again, so either it finds the limit
+        // that this check read and plans again under it, which folds the record, or this read sees its floor. A read
         // before the record would let a refresh publish and read the frontier in between, and replace the row. The
         // frontier is in memory only and never lowered: a commit that fails after this keeps the view frozen up to this
         // row's bucket end until a restart. The persisted backfill frontier still advances only on the WAL apply path
