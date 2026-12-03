@@ -58,6 +58,7 @@ import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -656,11 +657,13 @@ final class WindowBinder {
         return false;
     }
 
-    private WindowExpression lookupWindow(QueryModel model, CharSequence name) {
+    /**
+     * The block whose WINDOW clause defines the named window, or null.
+     */
+    private QueryModel lookupWindowDefiner(QueryModel model, CharSequence name) {
         while (model != null) {
-            final WindowExpression window = model.getNamedWindows().get(name);
-            if (window != null) {
-                return window;
+            if (model.getNamedWindows().keyIndex(name) < 0) {
+                return model;
             }
             if (model.isNestedModelIsSubQuery()) {
                 break;
@@ -668,23 +671,6 @@ final class WindowBinder {
             model = model.getNestedModel();
         }
         return null;
-    }
-
-    /**
-     * The name the WINDOW clause that defines the named window spells it with.
-     */
-    private CharSequence lookupWindowName(QueryModel model, CharSequence name) {
-        while (model != null) {
-            final int index = model.getNamedWindows().keyIndex(name);
-            if (index < 0) {
-                return model.getNamedWindows().getKey(-index - 1);
-            }
-            if (model.isNestedModelIsSubQuery()) {
-                break;
-            }
-            model = model.getNestedModel();
-        }
-        return name;
     }
 
     private boolean nameWindowNode(ExpressionNode node, QueryModel model) {
@@ -850,25 +836,28 @@ final class WindowBinder {
     private WindowExpression resolveWindow(WindowExpression syntax, QueryModel model) throws SqlException {
         final WindowExpression result = syntax.deepCloneSpec(ctx.windowSyntax, ctx.bindingExpressions);
         if (syntax.isNamedWindowReference()) {
-            final WindowExpression named = lookupWindow(model, syntax.getWindowName());
-            if (named == null) {
+            final QueryModel definer = lookupWindowDefiner(model, syntax.getWindowName());
+            if (definer == null) {
                 throw SqlException.$(syntax.getWindowNamePosition(), "window '").put(syntax.getWindowName()).put("' is not defined");
             }
-            final WindowExpression resolved = resolveWindow(named, model);
+            final LowerCaseCharSequenceObjHashMap<WindowExpression> windows = definer.getNamedWindows();
+            final int index = windows.keyIndex(syntax.getWindowName());
+            final WindowExpression resolved = resolveWindow(windows.valueAtQuick(index), model);
             result.copySpecFrom(resolved, ctx.bindingExpressions);
             result.copyAnchorFrom(resolved);
-            result.setResolvedWindowName(lookupWindowName(model, syntax.getWindowName()));
+            // the name as the WINDOW clause spells it
+            result.setResolvedWindowName(windows.getKey(-index - 1));
         }
         if (syntax.hasBaseWindow()) {
             final int position = syntax.getBaseWindowNamePosition();
             if (!windowInheritancePositions.add(position)) {
                 throw SqlException.$(position, "circular window reference");
             }
-            final WindowExpression parent = lookupWindow(model, syntax.getBaseWindowName());
-            if (parent == null) {
+            final QueryModel definer = lookupWindowDefiner(model, syntax.getBaseWindowName());
+            if (definer == null) {
                 throw SqlException.$(position, "window '").put(syntax.getBaseWindowName()).put("' is not defined");
             }
-            final WindowExpression base = resolveWindow(parent, model);
+            final WindowExpression base = resolveWindow(definer.getNamedWindows().get(syntax.getBaseWindowName()), model);
             if (result.getPartitionBy().size() == 0) {
                 result.getPartitionBy().addAll(base.getPartitionBy());
             }

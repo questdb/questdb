@@ -26,11 +26,12 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.lv.LiveViewAnchor;
+import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -214,6 +215,29 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
                                 2024-01-01T00:00:01.000000Z\t2.0
                                 2024-01-01T00:00:02.000000Z\t6.0
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testAnchoredWindowTakesTheNameItsClauseSpells() throws Exception {
+        // The checkpoints of the anchor carry the name of the anchored window, which a restore compares letter for
+        // letter with the name the view stores: the name as the WINDOW clause spells it, whatever letter case the
+        // call names it in.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String select = "SELECT ts, sum(x) OVER wA a FROM base WINDOW Wa AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00')";
+            execute(String.format(PREFIX, "lv") + select);
+            final LiveViewDefinition.LvAnchorSpec stored = engine.getLiveViewRegistry().getViewInstance("lv").getDefinition().getAnchorSpec();
+            Assert.assertNotNull(stored);
+            Assert.assertEquals("Wa", stored.windowName);
+            sqlExecutionContext.setLiveViewCompile(true);
+            try (RecordCursorFactory factory = select(select)) {
+                final LiveViewAnchor anchor = windowFactory(factory).getLiveViewAnchor();
+                Assert.assertNotNull(anchor);
+                Assert.assertEquals("Wa", anchor.getWindowName());
+            } finally {
+                sqlExecutionContext.setLiveViewCompile(false);
             }
         });
     }
@@ -416,14 +440,7 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
     private static byte[] checkpointIdentity(String select) throws Exception {
         sqlExecutionContext.setLiveViewCompile(true);
         try (RecordCursorFactory factory = select(select)) {
-            RecordCursorFactory root = factory;
-            while (root instanceof QueryProgress) {
-                root = root.getBaseFactory();
-            }
-            while (!(root instanceof WindowRecordCursorFactory)) {
-                root = root.getBaseFactory();
-            }
-            return ((WindowRecordCursorFactory) root).getWindowFunctions().getQuick(0).checkpointFunctionIdentity().getEncoded();
+            return windowFactory(factory).getWindowFunctions().getQuick(0).checkpointFunctionIdentity().getEncoded();
         } finally {
             sqlExecutionContext.setLiveViewCompile(false);
         }
@@ -435,6 +452,14 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
             names[i] = "lv" + i;
         }
         return names;
+    }
+
+    private static WindowRecordCursorFactory windowFactory(RecordCursorFactory factory) {
+        RecordCursorFactory root = factory;
+        while (!(root instanceof WindowRecordCursorFactory)) {
+            root = root.getBaseFactory();
+        }
+        return (WindowRecordCursorFactory) root;
     }
 
     private void assertTwoDays() throws Exception {
