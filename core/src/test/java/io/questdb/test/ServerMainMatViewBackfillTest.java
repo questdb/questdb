@@ -177,7 +177,12 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         // base ingestion across buckets, writes base rows into the band, so that refreshes replace its buckets, runs
         // REFRESH FULL, drops the newest base partition now and then, which moves the boundary's anchor back, and
         // changes the limit among 1, 2 and 3 hours: the first refresh under a limit has no floor committed under it,
-        // and the running refresh floor and the accepted-backfill frontier keep the backfills it would replace.
+        // and the running refresh floor and the accepted-backfill frontier keep the backfills it would replace. A
+        // quarter into the loop, and now and then after, the view switches to IMMEDIATE PERIOD (LENGTH 10s) and back:
+        // a period timer is due at once, and its first refresh after the switch starts at lastPeriodHi, unset unless an
+        // earlier period refresh set it and no FULL refresh without a period cleared it since, so at the base's first
+        // row, publishes its floor and folds the accepted bucket ends while the band backfills commit. The period cap,
+        // lastPeriodHi or the start of the incomplete 10-second period, lies near the wall clock, far above the band.
         // Oracle: every accepted backfill is in the view exactly once at its timestamp, no refused one is, and every
         // refusal is the managed-zone refusal. An ALTER that extends the limit recomputes the newly managed zone and
         // may overwrite the backfills accepted under a shorter limit, as documented, so those count at most once; a
@@ -207,6 +212,10 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                 final Map<String, Integer> acceptedLimitHours = new HashMap<>();
                 // accepted under a shorter limit than a later ALTER set
                 final Set<String> mayBeOverwritten = new HashSet<>();
+                boolean isPeriodView = false;
+                int periodSwitchCount = 0;
+                int periodHiChangeCount = 0;
+                long seenLastPeriodHi = Numbers.LONG_NULL;
                 int refusedCount = 0;
                 int acceptedAtFloorCount = 0;
                 int refusedBelowFloorCount = 0;
@@ -256,6 +265,21 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                             limitChangeCount++;
                         }
                     }
+                    if ((op == 8 && rnd.nextInt(4) == 0) || (i == steps / 4 && !isPeriodView)) {
+                        isPeriodView = !isPeriodView;
+                        serverMain.execute("alter materialized view price_1h set refresh immediate" + (isPeriodView ? " period (length 10s)" : ""));
+                        final long deadline = System.currentTimeMillis() + 60_000;
+                        while ((viewState.getViewDefinition().getPeriodLength() > 0) != isPeriodView) {
+                            Assert.assertTrue("SET REFRESH did not apply in time", System.currentTimeMillis() < deadline);
+                            Os.sleep(1);
+                        }
+                        periodSwitchCount++;
+                    }
+                    final long lastPeriodHi = viewState.getLastPeriodHi();
+                    if (lastPeriodHi != seenLastPeriodHi) {
+                        seenLastPeriodHi = lastPeriodHi;
+                        periodHiChangeCount++;
+                    }
                     if (viewState.getRunningRefreshFrozenBoundaryFloor() != Numbers.LONG_NULL) {
                         runningFloorSeenCount++;
                     }
@@ -290,11 +314,14 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                         .$(", bandBaseRows=").$(bandBaseRowCount)
                         .$(", fullRefreshes=").$(fullRefreshCount)
                         .$(", limitChanges=").$(limitChangeCount)
+                        .$(", periodSwitches=").$(periodSwitchCount)
+                        .$(", periodHiChanges=").$(periodHiChangeCount)
                         .I$();
                 // rows three buckets above the floor are always refused, rows three below it accepted unless a drop
                 // moved the floor a day back in between
                 Assert.assertTrue(refusedCount > 0);
                 Assert.assertFalse(accepted.isEmpty());
+                Assert.assertTrue(periodSwitchCount > 0);
 
                 awaitRefreshed(engine, "price_1h", seqTxn(engine, "base_price"), true);
                 final Map<String, Integer> counts = new HashMap<>();

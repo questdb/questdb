@@ -30,10 +30,12 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -79,6 +81,39 @@ import java.util.Set;
  * </ul>
  * The budget: {@code questdb.fuzz.matview.backfill.rounds} rounds per test. The restart test ends each round with a
  * restart and the last FULL before the view's WAL applies, so the boot load has to seed the frontier.
+ * <p>
+ * The period rounds run a view with a {@code PERIOD} of 6 hours or a day on the UTC grid, with a DELAY of up to 2
+ * hours, refreshed IMMEDIATE, EVERY 1h or MANUAL, and MatViewTimerJob on the test clock. Their operations: base rows
+ * ahead of and behind the newest one, clock steps forward, rarely back, the clock moved to the end of a period plus its
+ * delay and the period refresh run there, backfills around {@code backfill_max_ts}, also in the seams of the period
+ * refresh, REFRESH INCREMENTAL and FULL, SUSPEND and RESUME of the view's WAL, REFRESH LIMIT shrinks and rarer
+ * extends, a backfill near {@code backfill_max_ts} followed by a shrink, and ALTER ... SET REFRESH that changes the
+ * LENGTH, switches between MANUAL and a period timer, or adds or removes the period. A view with a period timer needs a
+ * REFRESH LIMIT that covers its LENGTH plus DELAY, and the round asserts the DDL refusal of every limit and definition
+ * that does not. A restart round ends with a restart while the view's WAL holds accepted backfills, then either a
+ * period refresh before the WAL applies them, or the WAL applies them, and a FULL refresh of the view without a period
+ * and ALTER ... SET REFRESH IMMEDIATE PERIOD make the next period refresh start at the base's first row. The period
+ * rounds drop no base partition: a period refresh recomputes only the buckets of the base's partitions, and the view
+ * rows of a dropped one would differ from the base there.
+ * <p>
+ * The period round's model records positions, never anchors: the highest bucket end of the backfills accepted since the
+ * engine started, plus, after a restart, of those its view's WAL had not applied, and of the backfills the view's WAL
+ * applied. Oracle:
+ * <ul>
+ * <li>{@code backfill_max_ts} is the floor of the earliest of {@code min(max(base_ts), now) - LIMIT}, the committed and
+ * the running refresh floors and, for a period view, {@code min(lastPeriodHi, start of the incomplete period)}; a
+ * backfill is accepted exactly when its bucket ends at or below it;</li>
+ * <li>the view's state holds the model's two positions;</li>
+ * <li>after the period refresh at a period's end, the buckets from the floor of the highest of the previous
+ * lastPeriodHi, or the base's first row, and the two positions up to the new lastPeriodHi equal the view's SQL on the
+ * base. The round checks an IMMEDIATE view, on which only the period refresh runs then, and an EVERY view when one
+ * period completed and the clock stands at or above every earlier one: the incremental refresh that its timer runs at
+ * the same time then computes the period whole too, given the limit the DDL enforces, where it could otherwise leave
+ * part of the period out, see #8725. A MANUAL view is not checked;</li>
+ * <li>at the end, every accepted backfill is in the view exactly once, at its timestamp, and no refused one is; an
+ * ALTER that extends the limit may overwrite the backfills accepted before it, as documented, so those count at most
+ * once.</li>
+ * </ul>
  */
 public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     private static final long HOUR_MICROS = 3_600_000_000L;
@@ -86,8 +121,16 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     private static final Log LOG = LogFactory.getLog(MatViewBackfillProtectionFuzzTest.class);
     private static final String MANAGED_ZONE_REFUSAL = "backfill row falls in or past the managed zone of materialized view [view=price_1h";
     private static final long MINUTE_MICROS = 60_000_000L;
+    private static final String PERIOD_BACKFILL_MAX_TS_SQL = "SELECT backfill_max_ts FROM materialized_views() WHERE view_name = 'price_1h'";
+    private static final int PERIOD_EVERY = 1;
+    private static final int PERIOD_IMMEDIATE = 0;
+    private static final String PERIOD_LIMIT_REFUSAL = "REFRESH LIMIT must cover PERIOD LENGTH plus DELAY";
+    // a REFRESH LIMIT below, at and above LENGTH plus DELAY of each period the round draws
+    private static final int[] PERIOD_LIMIT_HOURS = {1, 3, 6, 7, 8, 12, 24, 25, 26, 30, 48};
+    private static final int PERIOD_MANUAL = 2;
     private static final String ROUNDS_PROPERTY = "questdb.fuzz.matview.backfill.rounds";
     private static final long START_MICROS = parseFloorPartialTimestamp("2024-09-12T00:00:00.000000Z");
+    private static final int STEPS_PER_PERIOD_ROUND = 40;
     private static final int STEPS_PER_ROUND = 30;
     private static final String VIEW_SQL = "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h";
 
@@ -139,19 +182,54 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         // moved back below an accepted, unapplied backfill's; backfills accepted and refused while a refresh runs; a
         // limit shrink while a refresh runs. testBackfillSurvivesRestartFuzz pins the restart with an unapplied
         // accepted backfill on every run.
+        // The period rounds, over a fixed seed of their own, reach: a backfill that the period cap refuses and the own
+        // floor would accept; a period refresh whose fold of an accepted position raised its lower bound; a checked
+        // period refresh after ALTER ... SET REFRESH ... PERIOD on a view that held backfills; backfills during a
+        // period refresh; a period computed whole after a limit shrink that followed a backfill near
+        // backfill_max_ts; and a period refresh after a restart whose fold raised its lower bound. Both run in one
+        // block: the restart opens a second engine on the table registry file, which the leak check's reset of the
+        // registry leaves unreadable to it.
         final ShapeCounts counts = new ShapeCounts();
         final Rnd rnd = new Rnd(4242, 42);
+        final PeriodShapeCounts periodCounts = new PeriodShapeCounts();
+        final Rnd periodRnd = new Rnd(4243, 43);
         assertMemoryLeak(() -> {
             for (int round = 0; round < 8; round++) {
                 runRound(rnd, counts, false);
             }
+            for (int round = 0; round < 12; round++) {
+                runPeriodRound(periodRnd, periodCounts, round % 3 == 2);
+            }
         });
         LOG.info().$("fuzz: backfill protection shapes ").$(counts.toString()).$();
+        LOG.info().$("fuzz: period backfill protection shapes ").$(periodCounts.toString()).$();
         // the seed gives 3, 15, 13 and 5; the floors are half of each
         Assert.assertTrue(counts.toString(), counts.retreatThenRefreshBeforeApply >= 1);
         Assert.assertTrue(counts.toString(), counts.acceptedDuringRun >= 7);
         Assert.assertTrue(counts.toString(), counts.refusedDuringRun >= 6);
         Assert.assertTrue(counts.toString(), counts.shrinkDuringRun >= 2);
+        // the period seed gives 2, 4, 6, 29, 3 and 2; the floors are half of each
+        Assert.assertTrue(periodCounts.toString(), periodCounts.refusedAtPeriodCap >= 1);
+        Assert.assertTrue(periodCounts.toString(), periodCounts.foldRaisedLowerBound >= 2);
+        Assert.assertTrue(periodCounts.toString(), periodCounts.checkedAfterAlterToPeriodWithBackfill >= 3);
+        Assert.assertTrue(periodCounts.toString(), periodCounts.backfillDuringPeriodRefresh >= 14);
+        Assert.assertTrue(periodCounts.toString(), periodCounts.wholeAfterShrinkNearBackfill >= 1);
+        Assert.assertTrue(periodCounts.toString(), periodCounts.foldAfterRestart >= 1);
+    }
+
+    @Test
+    public void testPeriodViewBackfillSurvivesPeriodRefreshesFuzz() throws Exception {
+        // The period rounds, see the class comment; every third round on average ends with a restart.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final int rounds = Integer.getInteger(ROUNDS_PROPERTY, 3);
+        final PeriodShapeCounts counts = new PeriodShapeCounts();
+        assertMemoryLeak(() -> {
+            for (int round = 0; round < rounds; round++) {
+                LOG.info().$("fuzz: period backfill protection round ").$(round).$();
+                runPeriodRound(rnd, counts, rnd.nextInt(3) == 0);
+            }
+        });
+        LOG.info().$("fuzz: period backfill protection shapes ").$(counts.toString()).$();
     }
 
     private static long anchor(long baseMax, long clock) {
@@ -161,6 +239,17 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     private static void applyBaseWal(CairoEngine engine) {
         try (ApplyWal2TableJob job = new ApplyWal2TableJob(engine, 0)) {
             job.applyWalDirect(engine.verifyTableName("base_price"), Job.RUNNING_STATUS);
+        }
+    }
+
+    // Applies the view's WAL into the period round's model: unless the WAL is suspended, it applied every accepted
+    // backfill, which raises the applied position to the backfill's bucket end.
+    private static void applyPeriodModel(PeriodRound r) {
+        if (!r.isViewWalSuspended) {
+            for (String sym : r.unapplied) {
+                r.appliedBucketEnd = Math.max(r.appliedBucketEnd, bucketEnd(r.accepted.get(sym)));
+            }
+            r.unapplied.clear();
         }
     }
 
@@ -175,6 +264,38 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         r.unappliedAnchors.clear();
     }
 
+    // Every accepted backfill is in the view of the given engine exactly once, at its timestamp, and no refused one is;
+    // one that an ALTER extending the limit may overwrite counts at most once.
+    private static void assertBackfillRows(
+            Map<String, Long> accepted,
+            Set<String> mayBeOverwritten,
+            CairoEngine engine,
+            SqlExecutionContext context
+    ) throws Exception {
+        final Map<String, Integer> counts = new HashMap<>();
+        try (
+                RecordCursorFactory factory = engine.select("SELECT sym, ts FROM price_1h WHERE sym != 'a'", context);
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                final String sym = record.getSymA(0).toString();
+                final Long acceptedTs = accepted.get(sym);
+                Assert.assertNotNull("a refused or unknown backfill is in the view: " + sym + " at " + ts(record.getTimestamp(1)), acceptedTs);
+                Assert.assertEquals("backfill " + sym, (long) acceptedTs, record.getTimestamp(1));
+                counts.merge(sym, 1, Integer::sum);
+            }
+        }
+        for (Map.Entry<String, Long> e : accepted.entrySet()) {
+            final int count = counts.getOrDefault(e.getKey(), 0);
+            if (mayBeOverwritten.contains(e.getKey())) {
+                Assert.assertTrue("backfill " + e.getKey() + " twice", count <= 1);
+            } else {
+                Assert.assertEquals("accepted backfill lost or duplicated: " + e.getKey() + " at " + ts(e.getValue()), 1, count);
+            }
+        }
+    }
+
     // The floor that a refresh under the given limit committed, if it committed one, is the one the model staged for
     // it, and becomes the model's committed floor.
     private static void assertCommittedFloor(Round r, MatViewState state, long stagedBoundary, int limitHours) {
@@ -187,6 +308,24 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             r.committedFloorLimitHours = floorLimitHours;
             r.committedFloors.add(floorKey(floor, floorLimitHours));
         }
+    }
+
+    // The statement fails on the rule that a view with a period timer needs a REFRESH LIMIT that covers its LENGTH plus
+    // DELAY.
+    private static void assertPeriodLimitRefused(CairoEngine engine, SqlExecutionContext context, String sql) {
+        try {
+            engine.execute(sql, context);
+            Assert.fail("expected a refusal of " + sql);
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), PERIOD_LIMIT_REFUSAL);
+        }
+    }
+
+    // The view's state holds the model's positions: the highest bucket end of the backfills accepted since the engine
+    // started, and after a restart of those it found unapplied, and of the backfills the view's WAL applied.
+    private static void assertPositions(PeriodRound r, MatViewState state) {
+        assertTimestamp("accepted backfill bucket end", r.acceptedBucketEnd, state.getAcceptedBackfillBucketEnd());
+        assertTimestamp("applied backfill bucket end", r.appliedBucketEnd, state.getBackfillBucketEnd());
     }
 
     private static void assertTimestamp(String what, long expected, long actual) {
@@ -222,12 +361,62 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         return boundary;
     }
 
+    // Runs the WAL apply and the refresh job until both are idle, and applies the view's WAL into the model.
+    private static void drainPeriodRound(PeriodRound r, CairoEngine engine) {
+        drainWalAndMatViewQueues(engine);
+        applyPeriodModel(r);
+    }
+
+    // backfill_max_ts by its definition: the bucket floor of min(max(base_ts), now) - LIMIT, lowered to the committed
+    // and the running refresh floors and, for a period view, to the period cap.
+    private static long expectedBackfillMaxTs(PeriodRound r, MatViewState state, long baseMax) {
+        long floor = hourFloor(anchor(baseMax, r.clock) - r.limitHours * HOUR_MICROS);
+        final long committedFloor = state.getLastRefreshFrozenBoundaryFloor();
+        if (committedFloor != Numbers.LONG_NULL) {
+            floor = Math.min(floor, committedFloor);
+        }
+        final long runningFloor = state.getRunningRefreshFrozenBoundaryFloor();
+        if (runningFloor != Numbers.LONG_NULL) {
+            floor = Math.min(floor, runningFloor);
+        }
+        return r.lengthHours > 0 ? Math.min(floor, periodCap(r, state)) : floor;
+    }
+
     private static String floorKey(long floor, int limitHours) {
         return ts(floor) + " under " + limitHours + "h";
     }
 
     private static long hourFloor(long ts) {
         return ts - ts % HOUR_MICROS;
+    }
+
+    // The start of the period that holds now - DELAY on the UTC grid of the LENGTH: the first period that is not
+    // complete.
+    private static long incompletePeriodStart(PeriodRound r) {
+        final long ts = r.clock - r.delayHours * HOUR_MICROS;
+        return ts - Math.floorMod(ts, r.lengthHours * HOUR_MICROS);
+    }
+
+    // Whether the DDL refuses the limit for the refresh: a view with a period timer needs a limit that covers the
+    // LENGTH plus the DELAY. The period is on UTC, whose clock never steps back, so there is no margin for it.
+    private static boolean isLimitRefused(int refreshType, int lengthHours, int delayHours, int limitHours) {
+        return refreshType != PERIOD_MANUAL && lengthHours > 0 && limitHours < lengthHours + delayHours;
+    }
+
+    private static boolean isPeriodLimitCandidate(PeriodRound r, int limitHours, boolean isShrink, boolean isRefusalDrawn) {
+        return (isShrink ? limitHours < r.limitHours : limitHours > r.limitHours)
+                && (isRefusalDrawn || !isLimitRefused(r.refreshType, r.lengthHours, r.delayHours, limitHours));
+    }
+
+    // The period cap of backfill_max_ts: the bucket floor of the earlier of lastPeriodHi and the start of the incomplete
+    // period.
+    private static long periodCap(PeriodRound r, MatViewState state) {
+        long lo = incompletePeriodStart(r);
+        final long lastPeriodHi = state.getLastPeriodHi();
+        if (lastPeriodHi != Numbers.LONG_NULL) {
+            lo = Math.min(lo, lastPeriodHi);
+        }
+        return hourFloor(lo);
     }
 
     private static long readLong(CairoEngine engine, SqlExecutionContext context, String sql) throws Exception {
@@ -251,6 +440,23 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         }
     }
 
+    private static String refreshClause(int refreshType, int lengthHours, int delayHours) {
+        final StringSink sink = new StringSink();
+        switch (refreshType) {
+            case PERIOD_IMMEDIATE -> sink.put("IMMEDIATE");
+            case PERIOD_EVERY -> sink.put("EVERY 1h");
+            default -> sink.put("MANUAL");
+        }
+        if (lengthHours > 0) {
+            sink.put(" PERIOD (LENGTH ").put(lengthHours == 24 ? "1d" : lengthHours + "h");
+            if (delayHours > 0) {
+                sink.put(" DELAY ").put(delayHours).put('h');
+            }
+            sink.put(')');
+        }
+        return sink.toString();
+    }
+
     private static String ts(long micros) {
         if (micros == Numbers.LONG_NULL) {
             return "none";
@@ -269,29 +475,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     // Asserts the oracle on the view of the given engine, after its WAL applied and a last FULL ran, which replaced the
     // buckets from replacedLo by the model, or none for LONG_NULL.
     private void assertOracle(Round r, CairoEngine engine, SqlExecutionContext context, long replacedLo) throws Exception {
-        // every accepted backfill once at its timestamp, no refused one
-        final Map<String, Integer> counts = new HashMap<>();
-        try (
-                RecordCursorFactory factory = engine.select("SELECT sym, ts FROM price_1h WHERE sym != 'a'", context);
-                RecordCursor cursor = factory.getCursor(context)
-        ) {
-            final Record record = cursor.getRecord();
-            while (cursor.hasNext()) {
-                final String sym = record.getSymA(0).toString();
-                final Long acceptedTs = r.accepted.get(sym);
-                Assert.assertNotNull("a refused or unknown backfill is in the view: " + sym + " at " + ts(record.getTimestamp(1)), acceptedTs);
-                Assert.assertEquals("backfill " + sym, (long) acceptedTs, record.getTimestamp(1));
-                counts.merge(sym, 1, Integer::sum);
-            }
-        }
-        for (Map.Entry<String, Long> e : r.accepted.entrySet()) {
-            final int count = counts.getOrDefault(e.getKey(), 0);
-            if (r.mayBeOverwritten.contains(e.getKey())) {
-                Assert.assertTrue("backfill " + e.getKey() + " twice", count <= 1);
-            } else {
-                Assert.assertEquals("accepted backfill lost or duplicated: " + e.getKey() + " at " + ts(e.getValue()), 1, count);
-            }
-        }
+        assertBackfillRows(r.accepted, r.mayBeOverwritten, engine, context);
         // the buckets the last FULL replaced, by the model, equal the view's SQL on the base
         if (replacedLo != Numbers.LONG_NULL) {
             final long baseMax = readTimestamp(engine, context, "SELECT max(ts) FROM base_price");
@@ -420,6 +604,380 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         }
         final long lo = Math.max(baseMin, boundary);
         return lo <= baseMax ? hourFloor(lo) : Numbers.LONG_NULL;
+    }
+
+    // ALTER ... SET REFRESH: another LENGTH, a period added to a view without one, a switch between MANUAL and a period
+    // timer with the period kept, or the period added or removed. A definition that the limit does not cover for a
+    // period timer is refused. The change applies only with the view's WAL.
+    private void periodAlterRefresh(Rnd rnd, PeriodRound r, CairoEngine engine, SqlExecutionContext context, PeriodShapeCounts counts) throws Exception {
+        if (r.isViewWalSuspended) {
+            return;
+        }
+        int refreshType = r.refreshType;
+        int lengthHours = r.lengthHours;
+        int delayHours = r.delayHours;
+        switch (rnd.nextInt(3)) {
+            case 0 -> {
+                lengthHours = lengthHours == 6 ? 24 : 6;
+                delayHours = rnd.nextInt(3);
+            }
+            case 1 -> refreshType = refreshType != PERIOD_MANUAL ? PERIOD_MANUAL : (rnd.nextBoolean() ? PERIOD_IMMEDIATE : PERIOD_EVERY);
+            default -> {
+                lengthHours = lengthHours == 0 ? (rnd.nextBoolean() ? 6 : 24) : 0;
+                delayHours = lengthHours == 0 ? 0 : rnd.nextInt(3);
+            }
+        }
+        periodAlterRefresh(r, engine, context, counts, refreshType, lengthHours, delayHours);
+    }
+
+    // ALTER ... SET REFRESH IMMEDIATE PERIOD with a LENGTH and DELAY that the limit covers, when it covers 6 hours.
+    // Returns whether the view has the period now.
+    private boolean periodAlterToImmediatePeriod(
+            Rnd rnd,
+            PeriodRound r,
+            CairoEngine engine,
+            SqlExecutionContext context,
+            PeriodShapeCounts counts
+    ) throws Exception {
+        if (r.isViewWalSuspended || r.limitHours < 6) {
+            return false;
+        }
+        final int lengthHours = r.limitHours >= 24 && rnd.nextBoolean() ? 24 : 6;
+        periodAlterRefresh(r, engine, context, counts, PERIOD_IMMEDIATE, lengthHours, rnd.nextInt(Math.min(3, r.limitHours - lengthHours + 1)));
+        return true;
+    }
+
+    // ALTER ... SET REFRESH to the given definition. The refreshes that base commits queued run first, under the
+    // definition they were queued for, so that the period refresh, not an incremental refresh, is the first to run
+    // under the new one unless the base commits again.
+    private void periodAlterRefresh(
+            PeriodRound r,
+            CairoEngine engine,
+            SqlExecutionContext context,
+            PeriodShapeCounts counts,
+            int refreshType,
+            int lengthHours,
+            int delayHours
+    ) throws Exception {
+        drainPeriodRound(r, engine);
+        final String sql = "ALTER MATERIALIZED VIEW price_1h SET REFRESH " + refreshClause(refreshType, lengthHours, delayHours);
+        LOG.info().$("fuzz: period alter [sql=").$(sql).I$();
+        if (isLimitRefused(refreshType, lengthHours, delayHours, r.limitHours)) {
+            assertPeriodLimitRefused(engine, context, sql);
+            counts.limitRefusals++;
+            return;
+        }
+        engine.execute(sql, context);
+        if (lengthHours > 0 && r.lengthHours == 0 && !r.accepted.isEmpty()) {
+            r.isAlteredToPeriodWithBackfill = true;
+        }
+        r.refreshType = refreshType;
+        r.lengthHours = lengthHours;
+        r.delayHours = delayHours;
+        drainWalQueue(engine);
+        applyPeriodModel(r);
+    }
+
+    // A backfill from maxBucketOffset buckets below the bucket that ends at backfill_max_ts to as many above it, or, now
+    // and then, in a bucket above the period cap that the floor without the cap takes. The check accepts it exactly when
+    // its bucket ends at or below backfill_max_ts, which is the floor by its definition.
+    private void periodBackfill(
+            Rnd rnd,
+            PeriodRound r,
+            CairoEngine engine,
+            SqlExecutionContext context,
+            boolean isDuringRefresh,
+            PeriodShapeCounts counts,
+            int maxBucketOffset
+    ) throws Exception {
+        final MatViewState state = viewState(engine);
+        final long baseMax = readTimestamp(engine, context, "SELECT max(ts) FROM base_price");
+        final long backfillMaxTs = readTimestamp(engine, context, PERIOD_BACKFILL_MAX_TS_SQL);
+        assertTimestamp("backfill_max_ts", expectedBackfillMaxTs(r, state, baseMax), backfillMaxTs);
+        // the floor without the period cap
+        final PeriodRound uncappedRound = new PeriodRound();
+        uncappedRound.clock = r.clock;
+        uncappedRound.limitHours = r.limitHours;
+        final long uncappedFloor = expectedBackfillMaxTs(uncappedRound, state, baseMax);
+        int bucketOffset = rnd.nextInt(2 * maxBucketOffset + 1) - maxBucketOffset;
+        if (maxBucketOffset > 0 && uncappedFloor > backfillMaxTs && rnd.nextInt(4) == 0) {
+            bucketOffset = 1 + rnd.nextInt((int) ((uncappedFloor - backfillMaxTs) / HOUR_MICROS));
+        }
+        final long ts = backfillMaxTs + bucketOffset * HOUR_MICROS - (1 + rnd.nextInt(59)) * MINUTE_MICROS;
+        if (ts < 0) {
+            return;
+        }
+        final String sym = "b" + r.nextSym++;
+        final boolean isAcceptable = bucketEnd(ts) <= backfillMaxTs;
+        if (isDuringRefresh && r.refreshType == PERIOD_IMMEDIATE) {
+            // at a period's end, only the period refresh runs on an IMMEDIATE view
+            counts.backfillDuringPeriodRefresh++;
+        }
+        try {
+            engine.execute("INSERT INTO price_1h VALUES ('" + sym + "', 99.0, '" + ts(ts) + "')", context);
+            Assert.assertTrue("backfill accepted above backfill_max_ts " + ts(backfillMaxTs) + ": " + sym + " at " + ts(ts), isAcceptable);
+            r.accepted.put(sym, ts);
+            r.unapplied.add(sym);
+            r.acceptedBucketEnd = Math.max(r.acceptedBucketEnd, bucketEnd(ts));
+            if (Math.abs(bucketOffset) <= 2) {
+                r.isNearBackfillAccepted = true;
+            }
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), MANAGED_ZONE_REFUSAL);
+            Assert.assertFalse("backfill refused at or below backfill_max_ts " + ts(backfillMaxTs) + ": " + sym + " at " + ts(ts), isAcceptable);
+            r.refused.add(sym);
+            if (bucketEnd(ts) <= uncappedFloor) {
+                counts.refusedAtPeriodCap++;
+            }
+        }
+    }
+
+    private void periodBaseInsert(Rnd rnd, PeriodRound r, CairoEngine engine, SqlExecutionContext context) throws Exception {
+        final long baseMax = readTimestamp(engine, context, "SELECT max(ts) FROM base_price");
+        final long ts;
+        if (baseMax != Long.MIN_VALUE && rnd.nextInt(4) == 0) {
+            // out of order, into a computed period, the frozen zone or the incomplete period
+            ts = Math.max(0, baseMax - (1 + rnd.nextInt(6 * 60)) * MINUTE_MICROS);
+        } else {
+            ts = Math.max(baseMax == Long.MIN_VALUE ? 0 : baseMax, r.clock - 3 * HOUR_MICROS) + (1 + rnd.nextInt(90)) * MINUTE_MICROS;
+        }
+        engine.execute("INSERT INTO base_price VALUES ('a', " + (r.nextPrice++) + ".0, '" + ts(ts) + "')", context);
+        applyBaseWal(engine);
+    }
+
+    // Runs the refreshes that base commits queued, moves the clock to the end of the incomplete period plus its delay,
+    // and up to an hour on, ticks the timer and runs the refreshes it queues, a REFRESH INCREMENTAL for a MANUAL view,
+    // with backfills in the refresh's seams. Then checks the period that the refresh computed against the base, see the
+    // class comment. A view without a period gets a clock step and a timer tick. isResumingBeforeCheck resumes a
+    // suspended view's WAL before the check, after the refresh ran.
+    private void periodEnd(
+            Rnd rnd,
+            PeriodRound r,
+            CairoEngine engine,
+            SqlExecutionContext context,
+            MatViewTimerJob timerJob,
+            PeriodShapeCounts counts,
+            boolean isResumingBeforeCheck
+    ) throws Exception {
+        if (r.isViewWalSuspended && !isResumingBeforeCheck && rnd.nextBoolean()) {
+            engine.execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL", context);
+            r.isViewWalSuspended = false;
+        }
+        drainPeriodRound(r, engine);
+        if (r.lengthHours == 0) {
+            r.clock += (1 + rnd.nextInt(180)) * MINUTE_MICROS;
+            setClock(r);
+            drainMatViewTimerQueue(timerJob);
+            drainPeriodRound(r, engine);
+            return;
+        }
+        final long periodLo = incompletePeriodStart(r);
+        r.clock = periodLo + (r.lengthHours + r.delayHours) * HOUR_MICROS + rnd.nextInt(60) * MINUTE_MICROS;
+        setClock(r);
+        // an incremental refresh at the period's end folds the anchors of the backfills checked at a later clock
+        final boolean isClockBelowEarlier = r.clock < r.maxClock;
+        final MatViewState state = viewState(engine);
+        final long prevHi = state.getLastPeriodHi();
+        final long periodRefreshLo = prevHi != Numbers.LONG_NULL ? prevHi : readTimestamp(engine, context, "SELECT min(ts) FROM base_price");
+        if (r.refreshType == PERIOD_MANUAL) {
+            engine.execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL", context);
+        }
+        drainMatViewTimerQueue(timerJob);
+        final Throwable[] seamFailure = new Throwable[1];
+        try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+            if (rnd.nextBoolean()) {
+                job.setOnBeforeRunningRefreshFloorPublishForTesting(guarded(seamFailure, () -> {
+                    job.setOnBeforeRunningRefreshFloorPublishForTesting(null);
+                    periodBackfill(rnd, r, engine, context, true, counts, 3);
+                }));
+            }
+            if (rnd.nextBoolean()) {
+                job.setOnRunningRefreshFloorPublishedForTesting(guarded(seamFailure, () -> {
+                    job.setOnRunningRefreshFloorPublishedForTesting(null);
+                    periodBackfill(rnd, r, engine, context, true, counts, 3);
+                }));
+            }
+            if (rnd.nextBoolean()) {
+                job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                    job.setOnBatchCommittedForTesting(null);
+                    periodBackfill(rnd, r, engine, context, true, counts, 3);
+                }));
+            }
+            drainMatViewQueue(job);
+        }
+        if (seamFailure[0] != null) {
+            throw new AssertionError(seamFailure[0]);
+        }
+        assertPositions(r, state);
+        final long newHi = state.getLastPeriodHi();
+        // The period refresh starts at the highest of the period's lower bound and the two positions, which a backfill
+        // accepted in its seams raises no further than the floor it published.
+        final long lo = hourFloor(Math.max(periodRefreshLo, Math.max(state.getBackfillBucketEnd(), state.getAcceptedBackfillBucketEnd())));
+        if (isResumingBeforeCheck && r.isViewWalSuspended) {
+            engine.execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL", context);
+            r.isViewWalSuspended = false;
+        }
+        drainWalQueue(engine);
+        applyPeriodModel(r);
+        final boolean isCheckable = r.refreshType == PERIOD_IMMEDIATE
+                || (r.refreshType == PERIOD_EVERY && prevHi == periodLo && !isClockBelowEarlier);
+        LOG.info().$("fuzz: period end [clock=").$(ts(r.clock))
+                .$(", prevHi=").$(ts(prevHi))
+                .$(", newHi=").$(ts(newHi))
+                .$(", lo=").$(ts(lo))
+                .$(", periodRefreshLo=").$(ts(periodRefreshLo))
+                .$(", checkable=").$(isCheckable)
+                .$(", suspended=").$(r.isViewWalSuspended)
+                .I$();
+        if (
+                isCheckable
+                        && !r.isViewWalSuspended
+                        && newHi != Numbers.LONG_NULL
+                        && (prevHi == Numbers.LONG_NULL || newHi > prevHi)
+                        && lo < newHi
+        ) {
+            final String range = "ts >= '" + ts(lo) + "' AND ts < '" + ts(newHi) + "'";
+            TestUtils.assertSqlCursors(
+                    engine,
+                    context,
+                    "SELECT sym, last(price) AS price, ts FROM base_price WHERE " + range + " SAMPLE BY 1h",
+                    "SELECT sym, price, ts FROM price_1h WHERE sym = 'a' AND " + range,
+                    LOG
+            );
+            counts.periodRefreshChecked++;
+            if (lo > hourFloor(periodRefreshLo)) {
+                counts.foldRaisedLowerBound++;
+                if (r.isRestarted) {
+                    counts.foldAfterRestart++;
+                }
+            } else if (r.isShrunkAfterNearBackfill) {
+                counts.wholeAfterShrinkNearBackfill++;
+            }
+            if (prevHi == Numbers.LONG_NULL && r.isAlteredToPeriodWithBackfill) {
+                counts.checkedAfterAlterToPeriodWithBackfill++;
+            }
+        }
+        if (newHi != prevHi) {
+            r.isAlteredToPeriodWithBackfill = false;
+            r.isNearBackfillAccepted = false;
+            r.isShrunkAfterNearBackfill = false;
+        }
+    }
+
+    // Ends a period round with a restart while the view's WAL holds accepted backfills, which it makes sure of. On the
+    // restarted engine, either a period refresh runs before the WAL applies them, or the WAL applies them, and ALTER ...
+    // SET REFRESH and a period refresh follow. Then the WAL applies the rest, and the round's oracle runs.
+    private void periodRestart(Rnd rnd, PeriodRound r, PeriodShapeCounts counts) throws Exception {
+        if (!r.isViewWalSuspended) {
+            execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
+            r.isViewWalSuspended = true;
+        }
+        for (int attempt = 0; attempt < 3 && r.unapplied.isEmpty(); attempt++) {
+            // the bucket that ends at backfill_max_ts, which the check accepts
+            periodBackfill(rnd, r, engine, sqlExecutionContext, false, counts, 0);
+        }
+        if (!r.unapplied.isEmpty()) {
+            counts.restartWithUnappliedBackfill++;
+        }
+        engine.releaseInactive();
+        engine.releaseAllWriters();
+        try (
+                CairoEngine restarted = new CairoEngine(configuration);
+                SqlExecutionContext context = TestUtils.createSqlExecutionCtx(restarted)
+        ) {
+            restarted.load();
+            restarted.buildViewGraphs();
+            // the boot load seeds the accepted position from the backfills that the view's WAL holds unapplied
+            r.acceptedBucketEnd = Long.MIN_VALUE;
+            for (String sym : r.unapplied) {
+                r.acceptedBucketEnd = Math.max(r.acceptedBucketEnd, bucketEnd(r.accepted.get(sym)));
+            }
+            r.isRestarted = true;
+            assertPositions(r, viewState(restarted));
+            final MatViewTimerJob timerJob = new MatViewTimerJob(restarted);
+            // SUSPEND WAL lives in memory, so the restarted engine applies the view's WAL unless suspended again
+            if (rnd.nextBoolean()) {
+                restarted.execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL", context);
+                periodEnd(rnd, r, restarted, context, timerJob, counts, true);
+            } else {
+                // The view's WAL applies the backfills, which raises the applied position, persisted from then on. The
+                // view then gets a period with lastPeriodHi unset, which a FULL refresh of the view without a period
+                // leaves, so its first period refresh starts at the base's first row and folds the position.
+                r.isViewWalSuspended = false;
+                drainPeriodRound(r, restarted);
+                if (r.limitHours < 6) {
+                    periodSetLimit(r, restarted, context, 6 + rnd.nextInt(3));
+                }
+                if (r.lengthHours > 0) {
+                    periodAlterRefresh(r, restarted, context, counts, PERIOD_IMMEDIATE, 0, 0);
+                }
+                restarted.execute("REFRESH MATERIALIZED VIEW price_1h FULL", context);
+                drainPeriodRound(r, restarted);
+                periodAlterToImmediatePeriod(rnd, r, restarted, context, counts);
+                periodEnd(rnd, r, restarted, context, timerJob, counts, true);
+            }
+            if (r.isViewWalSuspended) {
+                restarted.execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL", context);
+                r.isViewWalSuspended = false;
+            }
+            drainPeriodRound(r, restarted);
+            assertPositions(r, viewState(restarted));
+            assertBackfillRows(r.accepted, r.mayBeOverwritten, restarted, context);
+        }
+    }
+
+    // ALTER ... SET REFRESH LIMIT to a shorter limit, or a longer one, which the DDL refuses below the LENGTH plus DELAY
+    // of a period timer; isRefusalDrawn draws such a limit too. An extend may overwrite the backfills accepted before
+    // it, as documented. The change applies only with the view's WAL.
+    private void periodSetLimit(
+            Rnd rnd,
+            PeriodRound r,
+            CairoEngine engine,
+            SqlExecutionContext context,
+            PeriodShapeCounts counts,
+            boolean isShrink,
+            boolean isRefusalDrawn
+    ) throws Exception {
+        if (r.isViewWalSuspended) {
+            return;
+        }
+        int candidateCount = 0;
+        for (int limitHours : PERIOD_LIMIT_HOURS) {
+            if (isPeriodLimitCandidate(r, limitHours, isShrink, isRefusalDrawn)) {
+                candidateCount++;
+            }
+        }
+        if (candidateCount == 0) {
+            return;
+        }
+        int limitHours = 0;
+        for (int i = 0, candidate = rnd.nextInt(candidateCount); i < PERIOD_LIMIT_HOURS.length; i++) {
+            if (isPeriodLimitCandidate(r, PERIOD_LIMIT_HOURS[i], isShrink, isRefusalDrawn) && candidate-- == 0) {
+                limitHours = PERIOD_LIMIT_HOURS[i];
+                break;
+            }
+        }
+        if (isLimitRefused(r.refreshType, r.lengthHours, r.delayHours, limitHours)) {
+            assertPeriodLimitRefused(engine, context, "ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + limitHours + " HOURS");
+            counts.limitRefusals++;
+            return;
+        }
+        if (limitHours < r.limitHours && r.isNearBackfillAccepted) {
+            r.isShrunkAfterNearBackfill = true;
+        }
+        periodSetLimit(r, engine, context, limitHours);
+    }
+
+    // ALTER ... SET REFRESH LIMIT to a limit that the DDL takes. An extend may overwrite the backfills accepted before
+    // it, as documented.
+    private void periodSetLimit(PeriodRound r, CairoEngine engine, SqlExecutionContext context, int limitHours) throws Exception {
+        engine.execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + limitHours + " HOURS", context);
+        if (limitHours > r.limitHours) {
+            r.mayBeOverwritten.addAll(r.accepted.keySet());
+        }
+        r.limitHours = limitHours;
+        drainWalQueue(engine);
+        applyPeriodModel(r);
     }
 
     private void refresh(Rnd rnd, Round r, ShapeCounts counts) throws Exception {
@@ -588,6 +1146,115 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         counts.refused += r.refused.size();
     }
 
+    private void runPeriodRound(Rnd rnd, PeriodShapeCounts counts, boolean isRestartRound) throws Exception {
+        final PeriodRound r = new PeriodRound();
+        r.clock = START_MICROS + rnd.nextInt(48) * HOUR_MICROS + rnd.nextInt(60) * MINUTE_MICROS;
+        r.maxClock = r.clock;
+        setClock(r);
+        execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        for (int i = 0, n = 1 + rnd.nextInt(4); i < n; i++) {
+            execute("INSERT INTO base_price VALUES ('a', " + (r.nextPrice++) + ".0, '" + ts(r.clock - (1 + rnd.nextInt(40)) * HOUR_MICROS) + "')");
+        }
+        r.refreshType = rnd.nextInt(3);
+        // half the views start without a period, so that they take backfills under their own floor alone first
+        r.lengthHours = rnd.nextBoolean() ? 0 : (rnd.nextBoolean() ? 6 : 24);
+        r.delayHours = r.lengthHours > 0 ? rnd.nextInt(3) : 0;
+        do {
+            r.limitHours = PERIOD_LIMIT_HOURS[rnd.nextInt(PERIOD_LIMIT_HOURS.length)];
+        } while (isLimitRefused(r.refreshType, r.lengthHours, r.delayHours, r.limitHours));
+        LOG.info().$("fuzz: period round [refresh=").$(refreshClause(r.refreshType, r.lengthHours, r.delayHours))
+                .$(", limitHours=").$(r.limitHours)
+                .$(", clock=").$(ts(r.clock))
+                .I$();
+        execute("CREATE MATERIALIZED VIEW price_1h REFRESH " + refreshClause(r.refreshType, r.lengthHours, r.delayHours)
+                + " AS (" + VIEW_SQL + ") PARTITION BY DAY");
+        execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + r.limitHours + " HOURS");
+        final MatViewTimerJob timerJob = new MatViewTimerJob(engine);
+        drainPeriodRound(r, engine);
+
+        for (int step = 0; step < STEPS_PER_PERIOD_ROUND; step++) {
+            final int op = rnd.nextInt(17);
+            LOG.info().$("fuzz: period step [step=").$(step)
+                    .$(", op=").$(op)
+                    .$(", clock=").$(ts(r.clock))
+                    .$(", refresh=").$(refreshClause(r.refreshType, r.lengthHours, r.delayHours))
+                    .$(", limitHours=").$(r.limitHours)
+                    .I$();
+            switch (op) {
+                case 0, 1, 2 -> periodBaseInsert(rnd, r, engine, sqlExecutionContext);
+                case 3 -> {
+                    r.clock += (1 + rnd.nextInt(120)) * MINUTE_MICROS;
+                    setClock(r);
+                }
+                case 4 -> {
+                    r.clock += (rnd.nextInt(3) == 0 ? -1 : 1) * (1 + rnd.nextInt(180)) * MINUTE_MICROS;
+                    setClock(r);
+                }
+                case 5, 6 -> periodEnd(rnd, r, engine, sqlExecutionContext, timerJob, counts, false);
+                case 7, 8, 9 -> periodBackfill(rnd, r, engine, sqlExecutionContext, false, counts, 3);
+                case 10 -> {
+                    execute("REFRESH MATERIALIZED VIEW price_1h " + (rnd.nextBoolean() ? "FULL" : "INCREMENTAL"));
+                    drainPeriodRound(r, engine);
+                }
+                case 11 -> {
+                    periodAlterRefresh(rnd, r, engine, sqlExecutionContext, counts);
+                    if (r.isAlteredToPeriodWithBackfill && rnd.nextBoolean()) {
+                        periodEnd(rnd, r, engine, sqlExecutionContext, timerJob, counts, false);
+                    }
+                }
+                case 12 -> periodSetLimit(rnd, r, engine, sqlExecutionContext, counts, rnd.nextInt(4) != 0, true);
+                case 13 -> {
+                    // a backfill near backfill_max_ts, then a limit shrink before the next period end
+                    periodBackfill(rnd, r, engine, sqlExecutionContext, false, counts, 2);
+                    periodSetLimit(rnd, r, engine, sqlExecutionContext, counts, true, false);
+                }
+                case 14 -> {
+                    if (r.isViewWalSuspended) {
+                        execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+                        r.isViewWalSuspended = false;
+                        drainWalQueue();
+                        applyPeriodModel(r);
+                    } else if (rnd.nextInt(3) == 0) {
+                        execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
+                        r.isViewWalSuspended = true;
+                    } else {
+                        drainWalQueue();
+                        applyPeriodModel(r);
+                    }
+                }
+                case 15 -> {
+                    // a view without a period gets one, and its first period refresh runs; a view with one loses it
+                    if (r.lengthHours == 0) {
+                        if (periodAlterToImmediatePeriod(rnd, r, engine, sqlExecutionContext, counts)) {
+                            periodEnd(rnd, r, engine, sqlExecutionContext, timerJob, counts, false);
+                        }
+                    } else if (!r.isViewWalSuspended) {
+                        periodAlterRefresh(r, engine, sqlExecutionContext, counts, PERIOD_IMMEDIATE, 0, 0);
+                    }
+                }
+                default -> drainPeriodRound(r, engine);
+            }
+            r.maxClock = Math.max(r.maxClock, r.clock);
+        }
+
+        if (isRestartRound) {
+            periodRestart(rnd, r, counts);
+        } else {
+            if (r.isViewWalSuspended) {
+                execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+                r.isViewWalSuspended = false;
+            }
+            periodEnd(rnd, r, engine, sqlExecutionContext, timerJob, counts, false);
+            assertPositions(r, viewState(engine));
+            assertBackfillRows(r.accepted, r.mayBeOverwritten, engine, sqlExecutionContext);
+        }
+        execute("DROP MATERIALIZED VIEW price_1h");
+        execute("DROP TABLE base_price");
+        drainWalAndMatViewQueues();
+        counts.accepted += r.accepted.size();
+        counts.refused += r.refused.size();
+    }
+
     // Sets another REFRESH LIMIT and applies the view's WAL, which is not suspended.
     private void setLimit(Round r, int limitHours) throws Exception {
         if (limitHours > r.limitHours) {
@@ -615,6 +1282,10 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         currentMicros = r.clock;
     }
 
+    private static void setClock(PeriodRound r) {
+        currentMicros = r.clock;
+    }
+
     private static class Round {
         final Map<String, Long> accepted = new HashMap<>();
         // the accepted-backfill frontier each accepted backfill records at its check: its bucket end plus the limit
@@ -635,6 +1306,68 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         int limitHours;
         int nextPrice = 1;
         int nextSym;
+    }
+
+    private static class PeriodRound {
+        final Map<String, Long> accepted = new HashMap<>();
+        final Set<String> mayBeOverwritten = new HashSet<>();
+        final Set<String> refused = new HashSet<>();
+        // the accepted backfills that the view's WAL has not applied
+        final Set<String> unapplied = new HashSet<>();
+        // the highest bucket end of the backfills accepted since the engine started and, after a restart, of those the
+        // restart found unapplied
+        long acceptedBucketEnd = Long.MIN_VALUE;
+        // the highest bucket end of the backfills that the view's WAL applied
+        long appliedBucketEnd = Long.MIN_VALUE;
+        long clock;
+        int delayHours;
+        // ALTER ... SET REFRESH added a period to the view, which held backfills, and no period refresh ran since
+        boolean isAlteredToPeriodWithBackfill;
+        // a backfill within two buckets of backfill_max_ts was accepted, and no period refresh ran since
+        boolean isNearBackfillAccepted;
+        boolean isRestarted;
+        // a limit shrink followed such a backfill
+        boolean isShrunkAfterNearBackfill;
+        boolean isViewWalSuspended;
+        // 0 for a view without a period
+        int lengthHours;
+        int limitHours;
+        // the latest clock of the steps before the current one
+        long maxClock;
+        int nextPrice = 1;
+        int nextSym;
+        // PERIOD_IMMEDIATE, PERIOD_EVERY or PERIOD_MANUAL
+        int refreshType;
+    }
+
+    private static class PeriodShapeCounts {
+        int accepted;
+        int backfillDuringPeriodRefresh;
+        int checkedAfterAlterToPeriodWithBackfill;
+        int foldAfterRestart;
+        int foldRaisedLowerBound;
+        int limitRefusals;
+        int periodRefreshChecked;
+        int refused;
+        int refusedAtPeriodCap;
+        int restartWithUnappliedBackfill;
+        int wholeAfterShrinkNearBackfill;
+
+        @Override
+        public String toString() {
+            return "[accepted=" + accepted
+                    + ", refused=" + refused
+                    + ", refusedAtPeriodCap=" + refusedAtPeriodCap
+                    + ", limitRefusals=" + limitRefusals
+                    + ", periodRefreshChecked=" + periodRefreshChecked
+                    + ", foldRaisedLowerBound=" + foldRaisedLowerBound
+                    + ", checkedAfterAlterToPeriodWithBackfill=" + checkedAfterAlterToPeriodWithBackfill
+                    + ", backfillDuringPeriodRefresh=" + backfillDuringPeriodRefresh
+                    + ", wholeAfterShrinkNearBackfill=" + wholeAfterShrinkNearBackfill
+                    + ", restartWithUnappliedBackfill=" + restartWithUnappliedBackfill
+                    + ", foldAfterRestart=" + foldAfterRestart
+                    + ']';
+        }
     }
 
     private static class ShapeCounts {
