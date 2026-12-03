@@ -94,6 +94,19 @@ import java.util.function.Consumer;
  */
 public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
 
+    // The view rows of the fixture's base rows: the last price of each symbol in the 12:00 bucket.
+    private static final String FIXTURE_ROWS = """
+            sym\tprice\tts
+            gbpusd\t1.323\t2024-09-10T12:00:00.000000Z
+            jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
+            """;
+    // The view rows once the base also holds gbpusd 1.5 at 13:01.
+    private static final String GBPUSD_13H_ROWS = """
+            sym\tprice\tts
+            gbpusd\t1.323\t2024-09-10T12:00:00.000000Z
+            gbpusd\t1.5\t2024-09-10T13:00:00.000000Z
+            jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
+            """;
     // Counts 2-arg enqueueFullRefresh(TableToken, Object) calls that reach the engine-installed
     // store wrapper. The 1-arg overload forwards straight to the delegate, and impl-internal
     // redeliveries bypass the wrapper entirely, so neither is counted here.
@@ -2042,6 +2055,50 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIncrementalRefreshOfBaseTableSkippedForCoveredInvalidationRunsAfterIt() throws Exception {
+        // A base commit's refresh skips a view whose invalidation is pending, and the invalidation can leave the view
+        // valid: here the view's last FULL refresh covers it, as a FULL that read the base after the column change
+        // the bare-name guard published it for. The skipped refresh leaves its request on the view, and the release of
+        // the INVALIDATE handler that consumes the invalidation wakes it, so the base row reaches the view without
+        // another base commit.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            execute("INSERT INTO base_price (sym, price, ts) VALUES ('gbpusd', 1.5, '2024-09-10T13:01')");
+            drainWalQueue();
+            publishCoveredInvalidation(fixture.viewToken(), state);
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals("the base commit's refresh, the INVALIDATE and the woken refresh", 3, dequeuedTaskCount.get());
+            assertRefreshedAfterSettledInvalidation(state, GBPUSD_13H_ROWS);
+        });
+    }
+
+    @Test
+    public void testIncrementalRefreshOfBaseTableSkippedForInvalidationLeavesManualViewAlone() throws Exception {
+        // Only an immediate view refreshes on a base commit, so the base commit's pass leaves no request on a manual
+        // view whose invalidation is pending: the woken refresh would refresh the view without a REFRESH statement.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createManualPriceViewAndDrainFixture();
+            final MatViewState state = fixture.state();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+
+            execute("INSERT INTO base_price (sym, price, ts) VALUES ('gbpusd', 1.5, '2024-09-10T13:01')");
+            drainWalQueue();
+            publishCoveredInvalidation(fixture.viewToken(), state);
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                drainMatViewQueue(job);
+            }
+            assertRefreshedAfterSettledInvalidation(state, FIXTURE_ROWS);
+        });
+    }
+
+    @Test
     public void testIncrementalRefreshOfViewRechecksViewStateUnderLock() throws Exception {
         // The same second read on the view-scoped path, which REFRESH ... INCREMENTAL, a timer or a lock
         // holder's wake enqueues: the refresh reads the view's state before it takes the lock and again
@@ -2056,6 +2113,28 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
                 drainMatViewQueue(job);
             }
             Assert.assertTrue("the refresh must leave the invalidated view invalid", state.isInvalid());
+        });
+    }
+
+    @Test
+    public void testIncrementalRefreshOfViewSkippedForDeclinedInvalidationRunsAfterIt() throws Exception {
+        // REFRESH ... INCREMENTAL of a view that never completed a refresh meets a pending invalidation, which the
+        // INVALIDATE handler then declines, as for the bare-name guard's invalidation of a view built later. The
+        // handler's release wakes the request the skipped refresh left, and the refresh builds the view.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createManualPriceViewAndDrainFixture();
+            final MatViewState state = fixture.state();
+
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            publishDeclinedInvalidation(fixture.viewToken(), state);
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals("the skipped refresh, the INVALIDATE and the woken refresh", 3, dequeuedTaskCount.get());
+            Assert.assertEquals(1, state.getLastRefreshBaseTxn());
+            assertRefreshedAfterSettledInvalidation(state, FIXTURE_ROWS);
         });
     }
 
@@ -2154,6 +2233,147 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
                     gbpusd\t1.5\t2024-09-10T13:00:00.000000Z
                     jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
                     """);
+        });
+    }
+
+    @Test
+    public void testIncrementalRefreshSkippedForInvalidationSettledBeforeItsRequestRunsAtOnce() throws Exception {
+        // The invalidation is settled, and the settler's release has read no request, between the skipped refresh's
+        // read of the marker and its request. The refresh reads the marker again after the request, finds it
+        // settled and wakes the request itself: no INVALIDATE is left to do it.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createManualPriceViewAndDrainFixture();
+            final TableToken viewToken = fixture.viewToken();
+            final MatViewState state = fixture.state();
+            final MatViewStateStore store = engine.getMatViewStateStore();
+
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            state.markAsPendingInvalidationForTesting("declined invalidation", null, Numbers.LONG_NULL, false);
+            final AtomicBoolean isSettled = new AtomicBoolean();
+            state.setOnPendingIncrementalRefreshRequestForTesting(() -> {
+                Assert.assertTrue(state.tryLock());
+                state.clearPendingInvalidationForTesting();
+                MatViewRefreshJob.finalizeAndUnlock(engine, store, viewToken, state, false);
+                isSettled.set(true);
+            });
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                drainMatViewQueue(job);
+            } finally {
+                state.setOnPendingIncrementalRefreshRequestForTesting(null);
+            }
+            Assert.assertTrue("the skipped refresh must request its run", isSettled.get());
+            Assert.assertEquals(1, state.getLastRefreshBaseTxn());
+            assertRefreshedAfterSettledInvalidation(state, FIXTURE_ROWS);
+        });
+    }
+
+    @Test
+    public void testIncrementalRefreshSkippedForInvalidationThatInvalidatesRunsNothing() throws Exception {
+        // An invalidation that marks the view invalid wakes the request of the refresh it skipped, and the woken
+        // refresh finishes without refreshing, as for any refresh of an invalid view: it adds no rows and leaves no
+        // request behind.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createAutoPriceViewFixture();
+            final TableToken viewToken = fixture.viewToken();
+            final MatViewState state = fixture.state();
+
+            execute("INSERT INTO base_price (sym, price, ts) VALUES ('gbpusd', 1.5, '2024-09-10T13:01')");
+            drainWalQueue();
+            final TableToken baseToken = engine.verifyTableName("base_price");
+            // no FULL refresh covers the base txn of the insert, and the view has completed a refresh
+            state.markAsPendingInvalidationForTesting("base invalidation", baseToken, 2, false);
+            enqueueBaseInvalidation(viewToken);
+            final long refreshSeqBefore = state.getRefreshSeq();
+            final AtomicInteger dequeuedTaskCount = new AtomicInteger();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnRefreshTaskDequeuedForTesting(dequeuedTaskCount::incrementAndGet);
+                drainMatViewQueue(job);
+            }
+            Assert.assertEquals("the base commit's refresh, the INVALIDATE and the woken refresh", 3, dequeuedTaskCount.get());
+            Assert.assertTrue("the view must go invalid", state.isInvalid());
+            Assert.assertFalse(state.hasPendingInvalidationReason());
+            Assert.assertFalse("the woken refresh must claim the request", state.hasPendingIncrementalRefreshForTesting());
+            Assert.assertEquals("the woken refresh finishes as a view-scoped task", refreshSeqBefore + 1, state.getRefreshSeq());
+            drainWalQueue();
+            assertQuery("price_1h order by sym, ts").expectSize().noLeakCheck().returns(FIXTURE_ROWS);
+        });
+    }
+
+    @Test
+    public void testIncrementalRefreshStoppedAtCompileForCoveredInvalidationRunsAfterIt() throws Exception {
+        // The invalidation is published after the base commit's refresh fixed its base reader, as the bare-name guard
+        // does before the base column change applies, and the refresh stops before it compiles the view's SQL: the
+        // base's column change made the cached plan stale. The view's last FULL refresh covers the invalidation, and
+        // the request the stopped refresh left brings the base row to the view.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            execute("ALTER TABLE base_price ADD COLUMN extra INT");
+            execute("INSERT INTO base_price (sym, price, ts) VALUES ('gbpusd', 1.5, '2024-09-10T13:01')");
+            drainWalQueue();
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnBeforeCompileForTesting(() -> {
+                    if (isPublished.compareAndSet(false, true)) {
+                        publishCoveredInvalidation(fixture.viewToken(), state);
+                    }
+                });
+                drainMatViewQueue(job);
+            }
+            Assert.assertTrue("the refresh must reach the compile", isPublished.get());
+            Assert.assertEquals("the insert's base txn, after the column change's", 3, state.getLastRefreshBaseTxn());
+            assertRefreshedAfterSettledInvalidation(state, GBPUSD_13H_ROWS);
+        });
+    }
+
+    @Test
+    public void testIncrementalRefreshStoppedAtReaderForCoveredInvalidationRunsAfterIt() throws Exception {
+        // The invalidation is published while the base commit's refresh holds the view lock, before it opens its base
+        // reader, which then stops the refresh. The view's last FULL refresh covers the invalidation, and the request
+        // the stopped refresh left brings the base row to the view.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            execute("INSERT INTO base_price (sym, price, ts) VALUES ('gbpusd', 1.5, '2024-09-10T13:01')");
+            drainWalQueue();
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnHoldingLockForTesting(() -> {
+                    if (isPublished.compareAndSet(false, true)) {
+                        publishCoveredInvalidation(fixture.viewToken(), state);
+                    }
+                });
+                drainMatViewQueue(job);
+            }
+            Assert.assertTrue("the refresh must take the lock", isPublished.get());
+            assertRefreshedAfterSettledInvalidation(state, GBPUSD_13H_ROWS);
+        });
+    }
+
+    @Test
+    public void testIncrementalRefreshStoppedAtRecheckForCoveredInvalidationRunsAfterIt() throws Exception {
+        // The invalidation is published between the base commit's refresh's first read of the view's state and the
+        // lock, so the re-check under the lock stops the refresh. The view's last FULL refresh covers the
+        // invalidation, and the request the stopped refresh left brings the base row to the view.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createFullRefreshedAutoPriceViewFixture();
+            final MatViewState state = fixture.state();
+
+            execute("INSERT INTO base_price (sym, price, ts) VALUES ('gbpusd', 1.5, '2024-09-10T13:01')");
+            drainWalQueue();
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                job.setOnBeforeRefreshLockForTesting(() -> {
+                    if (isPublished.compareAndSet(false, true)) {
+                        publishCoveredInvalidation(fixture.viewToken(), state);
+                    }
+                });
+                drainMatViewQueue(job);
+            }
+            Assert.assertTrue("the refresh must reach the lock", isPublished.get());
+            assertRefreshedAfterSettledInvalidation(state, GBPUSD_13H_ROWS);
         });
     }
 
@@ -4759,6 +4979,17 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
                         """);
     }
 
+    // The view after a refresh that an invalidation stopped ran again once the invalidation was settled: valid, with
+    // no invalidation or refresh request left, and holding the expected rows once its WAL applied.
+    private void assertRefreshedAfterSettledInvalidation(MatViewState state, String expectedRows) throws Exception {
+        Assert.assertFalse("the invalidation must leave the view valid", state.isInvalid());
+        Assert.assertFalse("the invalidation must be settled", state.hasPendingInvalidationReason());
+        Assert.assertFalse("the woken refresh must claim the request", state.hasPendingIncrementalRefreshForTesting());
+        drainWalQueue();
+        assertPriceViewValid();
+        assertQuery("price_1h order by sym, ts").expectSize().noLeakCheck().returns(expectedRows);
+    }
+
     private void assertSkippedTaskIncrementsRefreshSeq(TableToken viewToken, MatViewState state, String task) {
         final long seqBefore = state.getRefreshSeq();
         engine.getMatViewStateStore().enqueueIncrementalRefresh(viewToken);
@@ -4802,6 +5033,14 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
         execute("CREATE TABLE base_price (" +
                 "sym VARCHAR, price DOUBLE, amount INT, ts TIMESTAMP" +
                 ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+    }
+
+    // An immediate view whose last FULL refresh covers base txn 1, the insert of the fixture rows.
+    private MatViewFixture createFullRefreshedAutoPriceViewFixture() throws SqlException {
+        final MatViewFixture fixture = createAutoPriceViewFixture();
+        execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+        drainWalAndMatViewQueues();
+        return fixture;
     }
 
     private MatViewFixture createManualPriceViewAndDrainFixture() throws SqlException {
@@ -4863,6 +5102,21 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
                 ('gbpusd', 1.323, '2024-09-10T12:02'),
                 ('jpyusd', 103.21, '2024-09-10T12:02')
                 """);
+    }
+
+    // Publishes the invalidation of the view as the bare-name guard does, at base txn 1, which the view's last FULL
+    // refresh covers: the INVALIDATE handler consumes it, and the view stays valid.
+    private void publishCoveredInvalidation(TableToken viewToken, MatViewState state) {
+        final TableToken baseToken = engine.verifyTableName("base_price");
+        state.markAsPendingInvalidationForTesting("covered invalidation", baseToken, 1, false);
+        engine.getMatViewStateStore().enqueueInvalidate(viewToken, "covered invalidation", baseToken, 1, false);
+    }
+
+    // Publishes a non-forced invalidation, which the INVALIDATE handler declines for a view that never completed a
+    // refresh.
+    private void publishDeclinedInvalidation(TableToken viewToken, MatViewState state) {
+        state.markAsPendingInvalidationForTesting("declined invalidation", null, Numbers.LONG_NULL, false);
+        engine.getMatViewStateStore().enqueueInvalidate(viewToken, "declined invalidation", null, Numbers.LONG_NULL, false);
     }
 
     private MatViewFixture resolvePriceViewFixture() {

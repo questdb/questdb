@@ -870,6 +870,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return !viewState.isInvalid() || viewState.hasTrackedBacklog();
     }
 
+    // Whether a pending invalidation, rather than the view's invalid or dropped state, stops an incremental refresh of
+    // the view, see requestRefreshAfterInvalidation(). The caller holds the view lock, which every holder that clears
+    // the marker takes, so the marker that stopped the refresh is still pending here.
+    private static boolean isStoppedByPendingInvalidation(MatViewState viewState) {
+        return viewState.hasPendingInvalidationReason() && !viewState.isInvalid() && !viewState.isDropped();
+    }
+
     // Recognizes the "table is suspended" refusal that CairoEngine.getWalWriter raises for a hard-suspended
     // view when cairo.wal.apply.suspended.write.denied is on. It backstops the up-front isViewWriteSuspended
     // gate: a view can be suspended in the narrow window between that gate and the getWalWriter acquire, in
@@ -887,6 +894,33 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private static void refreshSucceeded(MatViewState viewState, int failureMode) {
         if (failureMode == FAILURE_MODE_USER_RANGE) {
             viewState.rangeRefreshSucceeded();
+        }
+    }
+
+    /**
+     * Leaves the run of an incremental refresh that a pending invalidation stopped on the view, as a refresh that
+     * loses the lock does ({@link #tryLockForIncrementalRefresh}). The invalidation can leave the view valid: the
+     * INVALIDATE handler declines a view that never completed a refresh, and a FULL refresh whose base snapshot
+     * covers the invalidation consumes it. Without the request, the view would then lack the base commits whose
+     * refresh the invalidation stopped until the base commits again. Whoever settles the invalidation holds the view
+     * lock, and its release wakes the request ({@link #wakePendingIncrementalRefresh}), which runs as a refresh that
+     * finishes without refreshing when the view went invalid.
+     * <p>
+     * A refresh that holds the lock leaves the request to its own release, whose wake meets the invalidation again
+     * while it is pending. One that stopped before it took the lock reads the marker again after the request: either
+     * that read sees the invalidation settled, and the refresh wakes the request itself, or the settler's release
+     * reads the request.
+     */
+    private static void requestRefreshAfterInvalidation(
+            CairoEngine engine,
+            MatViewStateStore stateStore,
+            TableToken viewToken,
+            MatViewState viewState,
+            boolean isLockHeld
+    ) {
+        viewState.requestPendingIncrementalRefresh();
+        if (!isLockHeld && !viewState.hasPendingInvalidationReason()) {
+            wakePendingIncrementalRefresh(engine, stateStore, viewToken, viewState);
         }
     }
 
@@ -3575,7 +3609,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * refresh that goes ahead reads the base table after the claim, so it covers every one of them: a base
      * commit's request comes from a notification that ApplyWal2TableJob sends only after it applies the
      * commit, so the commit is readable, and a view-scoped request asks for a refresh that starts after it
-     * was made. When the view no longer qualifies, the requests have nothing left to run.
+     * was made. When the view no longer qualifies, the requests have nothing left to run, unless a pending
+     * invalidation stops the refresh: the invalidation can leave the view valid, so the refresh leaves one request
+     * that stands for them all ({@link #requestRefreshAfterInvalidation}).
      */
     private boolean lockForIncrementalRefresh(TableToken viewToken, MatViewState viewState) {
         runBeforeRefreshLockSeamForTesting();
@@ -3586,6 +3622,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
         viewState.claimPendingIncrementalRefresh();
         if (!isStillRefreshable(viewState, true)) {
+            if (isStoppedByPendingInvalidation(viewState)) {
+                // the request stands for the claimed ones too
+                requestRefreshAfterInvalidation(engine, stateStore, viewToken, viewState, true);
+            }
             releaseLockLoggingFailure(viewToken, viewState, true);
             return false;
         }
@@ -4400,6 +4440,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 } finally {
                     releaseLockLoggingFailure(viewToken, viewState, true);
                 }
+            } else if (viewState != null && !viewState.isInvalid() && !viewState.isDropped()
+                    && viewState.getViewDefinition().getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                // An invalidation is pending, as read above: another read could miss it once settled, see
+                // requestRefreshAfterInvalidation(). Only an immediate view refreshes on a base commit, and the woken
+                // view-scoped refresh does what this one would have done.
+                requestRefreshAfterInvalidation(engine, stateStore, viewToken, viewState, false);
             }
         }
         refreshTask.clear();
@@ -4509,6 +4555,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return false;
         }
         if (viewState.hasPendingInvalidationReason() || viewState.isInvalid() || viewState.isDropped()) {
+            if (!viewState.isInvalid() && !viewState.isDropped()) {
+                // An invalidation is pending, as read above: another read could miss it once settled, see
+                // requestRefreshAfterInvalidation().
+                requestRefreshAfterInvalidation(engine, stateStore, viewToken, viewState, false);
+            }
             return skipIncrementalRefresh(viewState);
         }
 
@@ -4642,6 +4693,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             final long fromBaseTxn = viewState.getLastRefreshBaseTxn();
             final long toBaseTxn = baseTableReader.getSeqTxn();
             if (isInvalidationPublished(viewState, false)) {
+                requestRefreshAfterInvalidation(engine, stateStore, viewToken, viewState, true);
                 return toBaseTxn << 1;
             }
             // The reader can hold base rows committed after an ALTER MATERIALIZED VIEW ... AS returned whose definition
@@ -4683,6 +4735,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 final boolean refreshed = insertAsSelect(viewDefinition, viewState, walWriter, refreshContext, refreshTriggerTimestamp, refreshTask, true, FAILURE_MODE_INVALIDATE);
                 if (refreshed) {
                     publishBareNameSwitchAboveRefreshPosition(baseTableToken, viewDefinition, viewState);
+                } else if (isStoppedByPendingInvalidation(viewState)) {
+                    // the compile stopped on the invalidation
+                    requestRefreshAfterInvalidation(engine, stateStore, viewToken, viewState, true);
                 }
                 // Reached only when the refresh completed without a retriable failure; clear any
                 // accumulated retry backoff and counter so a future transient error starts fresh.

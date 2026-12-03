@@ -3023,11 +3023,11 @@ public class MatViewColumnChangeTest extends AbstractCairoTest {
     @Test
     public void testGuardRaceLeavesBaseNotificationIdle() throws Exception {
         // The base commits an insert, base txn 2, and the DROP of count, base txn 3, pauses. The IMMEDIATE view's first
-        // build runs from a base notification meanwhile: it reads the base at txn 2 under the column reading, commits
-        // refresh position 2 and publishes the guard's invalidation again, whose delivery marks the view invalid. The
-        // next base notification's pass skips the view and writes nothing, so the refresh job goes idle while the DROP
-        // applies. The insert applies before the DROP's apply run: a data transaction that the thread of the paused
-        // apply applies leaves a native path of that short-lived thread behind.
+        // build runs from the insert's base notification meanwhile: it reads the base at txn 2 under the column
+        // reading, commits refresh position 2 and publishes the guard's invalidation again, whose delivery marks the
+        // view invalid. The next base notification's pass skips the view and writes nothing, so the refresh job goes
+        // idle while the DROP applies. The insert applies before the DROP's apply run: a data transaction that the
+        // thread of the paused apply applies leaves a native path of that short-lived thread behind.
         assertMemoryLeak(pausingFf, () -> {
             createCountBaseWithView("REFRESH IMMEDIATE DEFERRED");
             execute("INSERT INTO base VALUES ('c', 3.0, 9, '2024-01-01T02:10:00.000000Z')");
@@ -3035,22 +3035,29 @@ public class MatViewColumnChangeTest extends AbstractCairoTest {
             final String rows = COUNT_COLUMN_ROWS + "2024-01-01T02:00:00.000000Z\tc\t9\t3.0\n";
             final TableToken viewToken = engine.verifyTableName("mv");
             raceColumnChange("base", DROP_COUNT, () -> {
-                // the insert's notification skips the view, whose guard invalidation is pending, and the INVALIDATE
-                // handler declines the never-refreshed view
-                drainMatViewQueue(engine);
-                Assert.assertFalse(getViewState("mv").hasPendingInvalidationReason());
-                Assert.assertEquals(-1, getViewState("mv").getLastRefreshBaseTxn());
-                final MatViewRefreshTask task = new MatViewRefreshTask();
-                task.operation = MatViewRefreshTask.INCREMENTAL_REFRESH;
-                task.baseTableToken = engine.verifyTableName("base");
-                engine.notifyMatViewBaseTableCommit(task, 2);
-                final AtomicReference<String> stateAtUnlock = captureStateAtUnlock("mv");
-                runRefreshJobUntilIdle();
-                Assert.assertEquals(pendingGuardState("base", 2, 3), stateAtUnlock.get());
+                // The insert's notification skips the view, whose guard invalidation is pending, and leaves its
+                // refresh on the view. The INVALIDATE handler declines the never-refreshed view, and its release wakes
+                // that refresh, the view's first build, the third task of the pass.
+                final MatViewState state = getViewState("mv");
+                final AtomicReference<String> stateAtBuildUnlock = new AtomicReference<>();
+                final AtomicLong dequeuedTaskCount = new AtomicLong();
+                try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+                    job.setOnRefreshTaskDequeuedForTesting(() -> {
+                        if (dequeuedTaskCount.incrementAndGet() == 3) {
+                            state.setOnBeforeUnlockForTesting(() -> stateAtBuildUnlock.set(describeState(state)));
+                        }
+                    });
+                    drainMatViewQueue(job);
+                }
+                Assert.assertTrue(engine.getMatViewStateStore().isRefreshQueueEmpty());
+                Assert.assertEquals(pendingGuardState("base", 2, 3), stateAtBuildUnlock.get());
                 drainWalQueue();
                 assertViewState("mv", "invalid", COUNT_REASON, 2);
                 assertViewRows("mv", rows);
 
+                final MatViewRefreshTask task = new MatViewRefreshTask();
+                task.operation = MatViewRefreshTask.INCREMENTAL_REFRESH;
+                task.baseTableToken = engine.verifyTableName("base");
                 final long viewSeqTxn = getSeqTxn(viewToken);
                 engine.notifyMatViewBaseTableCommit(task, 2);
                 runRefreshJobUntilIdle();
