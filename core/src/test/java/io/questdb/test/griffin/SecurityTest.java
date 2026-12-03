@@ -422,6 +422,38 @@ public class SecurityTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExplainCreateLiveViewAuthorizesEveryColumnItsSelectReads() throws Exception {
+        // EXPLAIN CREATE LIVE VIEW opens the cursor of the plan of the SELECT, which checks its reads as a plain SELECT
+        // does, and creates nothing
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT, y INT, secret INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String window = "count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) rn";
+            final String[] selects = {
+                    "SELECT ts, x, " + window + " FROM base WHERE y > 0",
+                    "SELECT ts, x, " + window + " FROM base WHERE x > 0 OR y > 0 AND 1 = 0"
+            };
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                for (String select : selects) {
+                    final String sql = "EXPLAIN CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " + select;
+                    for (String column : new String[]{"ts", "x", "y"}) {
+                        try (SqlExecutionContext context = denyColumnContext(column, jitMode)) {
+                            TestUtils.printSql(engine, context, sql, sink);
+                            Assert.fail(sql + " must need SELECT on " + column);
+                        } catch (Exception e) {
+                            TestUtils.assertContains(e.getMessage(), "permission denied [table=base, column=" + column + ']');
+                        }
+                    }
+                    try (SqlExecutionContext context = denyColumnContext("secret", jitMode)) {
+                        TestUtils.printSql(engine, context, sql, sink);
+                    }
+                    TestUtils.assertContains(sink, "Create live view");
+                    Assert.assertNull(engine.getTableTokenIfExists("lv"));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCreateLiveViewAuthorizesColumnsItsSubQueryReads() throws Exception {
         // a sub-query of the SELECT of a live view reads its table as the principal that creates the view
         assertMemoryLeak(() -> {
