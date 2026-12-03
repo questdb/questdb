@@ -618,7 +618,7 @@ final class AccessPathPlanning {
             capture(hasModel);
             return;
         }
-        if (residual != null && !executionContext.isLiveViewCompile() && !scan.hasHint(ScanPlan.HINT_NO_INDEX)) {
+        if (residual != null && !scan.hasHint(ScanPlan.HINT_NO_INDEX)) {
             residual = keys.extractIndexed(residual, output, tableColumnIndexes, table, context.getRewriter());
             if (keys.isFalse()) {
                 scan.setAccessPath(ScanPlan.AccessPath.EMPTY, null);

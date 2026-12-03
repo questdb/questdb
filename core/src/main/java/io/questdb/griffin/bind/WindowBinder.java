@@ -1221,7 +1221,7 @@ final class WindowBinder {
                 }
                 final ExpressionNode node = bindScope.windowNodes.getQuick(i);
                 final WindowSpec spec = bindScope.windowLevelSpecs.getQuick(specIndex++);
-                if (spec.getCheckpointWindowName() != null) {
+                if (spec.isCheckpointed()) {
                     LiveViewCheckpointFunctionCompiler.validateRange(spec, node.token, bindScope.windowInput.getOutput(), node.position);
                 }
                 final FunctionExpression function = bindWindowFunction(replaceWindowCallReferences(node), spec, bindScope.windowInput.getOutput(), windowInputScope(),

@@ -447,7 +447,8 @@ final class WindowFactoryGenerator {
             final ObjList<WindowMapSpec> specs = frame.windowSpecs;
             final ObjList<WindowFunction> specFunctions = frame.windowSpecFunctions;
             final ObjList<TableColumnMetadata> windowMetadata = frame.windowMetadata;
-            final boolean isLiveView = executionContext.isLiveViewCompile();
+            // the binder binds every window of a live view checkpointed
+            final boolean isCheckpointed = plan.getSpecs().getQuick(0).isCheckpointed();
             final WindowPlan.Algorithm algorithm = plan.getAlgorithm();
             if (algorithm == null) {
                 throw new IllegalStateException("window algorithm is not planned");
@@ -498,8 +499,7 @@ final class WindowFactoryGenerator {
                     for (int k = 0; k < spec.getPartitionBy().size(); k++) {
                         final Function function = functionInstantiator.instantiate(spec.getPartitionBy().getQuick(k), bindSchema, bindMetadata, executionContext);
                         partitionFunctions.add(function);
-                        // A live-view refresh reads WAL-segment-local symbol keys, so it partitions by the resolved string.
-                        if (isLiveView && ColumnType.isSymbol(function.getType())) {
+                        if (isCheckpointed && ColumnType.isSymbol(function.getType())) {
                             if (symbolsAsStrings == null) {
                                 symbolsAsStrings = new BitSet();
                             }
@@ -600,7 +600,7 @@ final class WindowFactoryGenerator {
             metadata.setTimestampIndex(projection == null ? inputMetadata.getTimestampIndex()
                     : PlanToFactoryRules.projectedTimestampIndex(projection, inputMetadata.getTimestampIndex()));
             if (isStreaming) {
-                if (!isLiveView) {
+                if (!isCheckpointed) {
                     isTransferred = true;
                     return generateStreamingWindow(base, metadata, functions, specs, null, null, null, null, null, null);
                 }

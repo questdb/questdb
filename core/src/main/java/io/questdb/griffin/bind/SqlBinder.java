@@ -944,7 +944,7 @@ public final class SqlBinder implements Mutable {
             if (expiryPredicate != null && ExpiryReadBinder.isQueryPolicy(expiryPredicate)) {
                 return bindTimestamp(expiryReadBinder.bindQueryRead(table.getTableToken(), expiryPolicy, source.getViewNameExpr(), tableName.position, executionContext), source);
             }
-            final ScanPlan scan = bindScan(source, tableName, table.getTableToken(), table.getMetadataVersion());
+            final ScanPlan scan = bindScan(source, tableName, table.getTableToken(), table.getMetadataVersion(), executionContext);
             for (int i = 0, n = table.getColumnCount(); i < n; i++) {
                 bindScanColumn(scan, i, table.getColumnName(i), table.getColumnType(i), table.isSymbolTableStatic(i),
                         table.isIndexed(i), i == table.getTimestampIndex());
@@ -1048,7 +1048,7 @@ public final class SqlBinder implements Mutable {
      * Collects the columns whose IN (subquery) conjunct binds as a key subquery: the single
      * SYMBOL LATEST BY key, otherwise the indexed columns of a plain scan.
      */
-    private void collectKeySubqueryColumns(LogicalPlan source, LatestByPlan latest, SqlExecutionContext executionContext) {
+    private void collectKeySubqueryColumns(LogicalPlan source, LatestByPlan latest) {
         if (!(source instanceof ScanPlan scan)) {
             return;
         }
@@ -1061,7 +1061,7 @@ public final class SqlBinder implements Mutable {
                     ids.add(id);
                 }
             }
-        } else if (!scan.hasHint(ScanPlan.HINT_NO_INDEX) && !executionContext.isLiveViewCompile()) {
+        } else if (!scan.hasHint(ScanPlan.HINT_NO_INDEX)) {
             final IntList indexed = scan.getIndexedColumnIds();
             for (int i = 0, n = indexed.size(); i < n; i++) {
                 ids.add(indexed.getQuick(i));
@@ -1159,12 +1159,14 @@ public final class SqlBinder implements Mutable {
         return referenceScope;
     }
 
-    private int scanHints(QueryModel source) {
+    private int scanHints(QueryModel source, SqlExecutionContext executionContext) {
+        // A live view's refresh filters the rows each commit adds as it reads them off page frames, which no index
+        // read yields.
+        int hints = executionContext.isLiveViewCompile() ? ScanPlan.HINT_NO_INDEX : 0;
         final BindScope scope = ctx.scope();
         if (scope.currentHints == null) {
-            return 0;
+            return hints;
         }
-        int hints = 0;
         if (scope.currentHints.keyIndex(SqlHints.NO_INDEX_HINT) < 0) {
             hints |= ScanPlan.HINT_NO_INDEX | ScanPlan.HINT_NO_COVERING;
         }
@@ -1446,12 +1448,12 @@ public final class SqlBinder implements Mutable {
     /**
      * Binds the scan of a table without columns; {@link #bindScanColumn} adds each column of the table to it.
      */
-    ScanPlan bindScan(QueryModel source, ExpressionNode tableName, TableToken token, long metadataVersion) {
+    ScanPlan bindScan(QueryModel source, ExpressionNode tableName, TableToken token, long metadataVersion, SqlExecutionContext executionContext) {
         final ScanPlan scan = ctx.planNodes.scans.next().of(token, metadataVersion, tableName.position, source.isUpdate());
         if (updateBinder.isSequenced() && consumedSubqueryDepth == 0) {
             scan.markSequencedUpdate();
         }
-        scan.setHints(scanHints(source));
+        scan.setHints(scanHints(source, executionContext));
         final ExpressionNode view = source.getViewNameExpr();
         if (view != null) {
             // SqlParser.compileViewQuery() stamps the name of every view it expands with the definition it expanded
@@ -1622,7 +1624,7 @@ public final class SqlBinder implements Mutable {
                 ctx.scope().hasWithin = false;
                 validateWithin(where, sourcePlan.getOutput(), sourceAlias(source), executionContext);
             }
-            collectKeySubqueryColumns(sourcePlan, latest, executionContext);
+            collectKeySubqueryColumns(sourcePlan, latest);
             try {
                 predicate = bindPredicate(where, sourcePlan, source, executionContext);
             } finally {

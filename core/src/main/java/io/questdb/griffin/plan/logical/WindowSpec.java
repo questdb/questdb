@@ -276,6 +276,15 @@ public final class WindowSpec implements PlanFactSource {
         return anchorKind != WindowExpression.ANCHOR_KIND_NONE;
     }
 
+    /**
+     * Whether the window is a live view's: the binder records the identity of its functions' checkpoint state, see
+     * {@link #ofCheckpointIdentity}, and its refresh, which reads the WAL-segment-local keys of the SYMBOL values each
+     * commit adds, partitions it by the strings of SYMBOL keys.
+     */
+    public boolean isCheckpointed() {
+        return checkpointWindowName != null;
+    }
+
     public boolean isIgnoreNulls() {
         return isIgnoreNulls;
     }
