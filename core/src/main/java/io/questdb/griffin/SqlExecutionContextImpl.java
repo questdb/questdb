@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.PageFrameSequence;
+import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowContextImpl;
@@ -95,6 +96,8 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private final MicrosecondClock microClock;
     private final NanosecondClock nanoClock;
     private final ObjList<PageFrameSequence<?>> pageFrameSequences = new ObjList<>();
+    // sequences of rounds, whose round in flight awaitPageFrameSequences() waits for
+    private final ObjList<UnorderedPageFrameSequence<?>> roundSequences = new ObjList<>();
     private final int sharedQueryWorkerCount;
     private final AtomicBooleanCircuitBreaker simpleCircuitBreaker;
     private final Telemetry<TelemetryTask> telemetry;
@@ -198,6 +201,9 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public void awaitPageFrameSequences() {
+        for (int i = 0, n = roundSequences.size(); i < n; i++) {
+            roundSequences.getQuick(i).awaitReduced();
+        }
         for (int i = 0, n = pageFrameSequences.size(); i < n; i++) {
             pageFrameSequences.getQuick(i).awaitReduced();
         }
@@ -678,6 +684,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void registerPageFrameSequence(UnorderedPageFrameSequence<?> frameSequence) {
+        roundSequences.add(frameSequence);
+    }
+
+    @Override
     public void reset() {
         checkNoMountedQueryOwner();
         resetState();
@@ -922,6 +933,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void unregisterPageFrameSequence(PageFrameSequence<?> frameSequence) {
         pageFrameSequences.remove(frameSequence);
+    }
+
+    @Override
+    public void unregisterPageFrameSequence(UnorderedPageFrameSequence<?> frameSequence) {
+        roundSequences.remove(frameSequence);
     }
 
     public SqlExecutionContextImpl with(@NotNull SecurityContext securityContext, @Nullable BindVariableService bindVariableService, @Nullable Rnd rnd) {

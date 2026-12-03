@@ -154,6 +154,12 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         UNTRACKED_SCOPE_DEPTH.get()[0]--;
     }
 
+    // Whether a sequence that opens on this thread registers with its execution context, see
+    // enterUntrackedScope(); UnorderedPageFrameSequence rounds follow the same scope.
+    static boolean isScopeTracked() {
+        return UNTRACKED_SCOPE_DEPTH.get()[0] == 0;
+    }
+
     public void await() {
         LOG.debug()
                 .$("awaiting completion [shard=").$(shard)

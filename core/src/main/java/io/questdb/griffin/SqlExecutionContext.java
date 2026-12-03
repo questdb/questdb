@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.PageFrameSequence;
+import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.window.WindowContext;
@@ -586,6 +587,13 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default void registerPageFrameSequence(PageFrameSequence<?> frameSequence) {
     }
 
+    /**
+     * Registers a sequence of rounds, whose round in flight {@link #awaitPageFrameSequences()}
+     * waits for, as for an ordered {@link PageFrameSequence}.
+     */
+    default void registerPageFrameSequence(UnorderedPageFrameSequence<?> frameSequence) {
+    }
+
     void reset();
 
     default void restoreCancelledFlag(
@@ -745,6 +753,9 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     default void unregisterPageFrameSequence(PageFrameSequence<?> frameSequence) {
+    }
+
+    default void unregisterPageFrameSequence(UnorderedPageFrameSequence<?> frameSequence) {
     }
 
     // the view definition, as of the compile, that a table-name function or SHOW statement reads through

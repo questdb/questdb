@@ -112,6 +112,8 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     // dispatchAndAwait() reduces them on the calling thread
     private boolean reduceFramesLocally;
     private PageFrameMemoryRecord localRecord;
+    // the context a sequence of rounds registered with, see ofRounds() and awaitReduced()
+    private SqlExecutionContext registeredContext;
     // Set while a round of tasks other than the frames runs; see dispatchRoundAndAwait().
     private UnorderedPageFrameReducer roundReducer;
     // The running round's task sizes, borrowed from the caller for the round.
@@ -179,6 +181,19 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             } else {
                 yieldOrPause(isFiberSuspendable);
             }
+        }
+    }
+
+    /**
+     * Waits for the tasks of the round in flight, see {@link #dispatchRound}, taking queued tasks
+     * meanwhile, as {@link #await()} does; returns at once when no round is in flight. The round's
+     * caller still calls {@link #awaitRound()}, which then finds the tasks done. The execution
+     * context a sequence of rounds registered with calls this before it rewrites the bind
+     * variables the tasks read, see {@link SqlExecutionContext#awaitPageFrameSequences()}.
+     */
+    public void awaitReduced() {
+        if (roundReducer != null) {
+            await();
         }
     }
 
@@ -771,6 +786,12 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         workStealingStrategy.of(reduceStartedCounter);
         errorState.clear();
         atom.init(symbolTableSource, executionContext);
+        if (registeredContext == null && PageFrameSequence.isScopeTracked()) {
+            // A round's tasks can still run after the caller's hasNext() returned, and read the
+            // context's bind variables: whoever rewrites those first waits for the round.
+            executionContext.registerPageFrameSequence(this);
+            registeredContext = executionContext;
+        }
         return this;
     }
 
@@ -784,6 +805,10 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     public void reset() {
         // reset() must be called only if there are no tasks in progress for this page frame sequence
         assert queuedCount == 0 || doneLatch.done(queuedCount);
+        if (registeredContext != null) {
+            registeredContext.unregisterPageFrameSequence(this);
+            registeredContext = null;
+        }
 
         frameCount = 0;
         queuedCount = 0;
