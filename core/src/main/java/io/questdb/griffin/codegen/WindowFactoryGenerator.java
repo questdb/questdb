@@ -53,12 +53,10 @@ import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
-import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowMapGroups;
 import io.questdb.griffin.engine.window.CachedWindowRecordCursorFactory;
 import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
-import io.questdb.griffin.engine.window.LiveViewWindowDescription;
 import io.questdb.griffin.engine.window.WindowAccumulatorPlan;
 import io.questdb.griffin.engine.window.WindowAccumulatorPlanBuilder;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -69,6 +67,7 @@ import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
@@ -116,51 +115,6 @@ final class WindowFactoryGenerator {
         this.entityColumnFilter = entityColumnFilter;
         this.recordComparatorCompiler = recordComparatorCompiler;
         this.characterStore = characterStore;
-    }
-
-    /**
-     * A live view resolves its anchor expression and partition keys against the window's input,
-     * so projection aliases of input columns name that input.
-     */
-    private static RecordCursorFactory renameWindowInput(RecordCursorFactory base, OutputSchema input, ProjectPlan projection) {
-        final GenericRecordMetadata renamed;
-        final IntList mapping;
-        try {
-            final RecordMetadata metadata = base.getMetadata();
-            final int columnCount = metadata.getColumnCount();
-            final ObjList<CharSequence> names = new ObjList<>(columnCount);
-            names.setPos(columnCount);
-            boolean isRenamed = false;
-            for (int i = 0, n = projection.getExpressions().size(); i < n; i++) {
-                if (!(projection.getExpressions().getQuick(i) instanceof ColumnExpression column)) {
-                    continue;
-                }
-                final int index = input.getColumnIndexById(column.getColumnId());
-                final CharSequence name = projection.getOutput().getColumnName(i);
-                if (index >= 0 && names.getQuick(index) == null && !Chars.equalsIgnoreCase(name, metadata.getColumnName(index))
-                        && metadata.getColumnIndexQuiet(name) < 0) {
-                    names.setQuick(index, name);
-                    isRenamed = true;
-                }
-            }
-            if (!isRenamed) {
-                return base;
-            }
-            renamed = new GenericRecordMetadata();
-            mapping = new IntList(columnCount);
-            for (int i = 0; i < columnCount; i++) {
-                final TableColumnMetadata column = metadata.getColumnMetadata(i);
-                final CharSequence name = names.getQuick(i);
-                renamed.add(name == null ? column : new TableColumnMetadata(Chars.toString(name), column.getColumnType(),
-                        column.getIndexType(), column.getIndexValueBlockCapacity(), column.isSymbolTableStatic(), column.getMetadata()));
-                mapping.add(i);
-            }
-            renamed.setTimestampIndex(metadata.getTimestampIndex());
-        } catch (Throwable th) {
-            Misc.free(base, th);
-            throw th;
-        }
-        return new SelectedRecordCursorFactory(renamed, mapping, base);
     }
 
     // Borrows the factory. The internal marker guarantees the outer projection drops the keep flag: fusion skips its
@@ -215,7 +169,7 @@ final class WindowFactoryGenerator {
                 inputMetadata.getTimestampType(), windowFunctions, anchorable);
         final boolean isMonotone = LiveViewCheckpointFunctionCompiler.isAnchorMonotone(spec.getAnchor(), input);
         final Function function = functionInstantiator.instantiate(spec.getAnchor(), input, inputMetadata, executionContext);
-        return new LiveViewAnchor(Chars.toString(spec.getAnchorWindowName()), function, partitionColumnIndexes, isMonotone, checkpointPlan);
+        return new LiveViewAnchor(Chars.toString(spec.getWindowName()), function, partitionColumnIndexes, isMonotone, checkpointPlan);
     }
 
     /**
@@ -399,9 +353,6 @@ final class WindowFactoryGenerator {
     RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan plan, @Nullable ProjectPlan projection, RecordCursorFactory base,
                                        SqlExecutionContext executionContext) throws SqlException {
         final OutputSchema input = plan.getChild().getOutput();
-        if (projection != null && executionContext.isLiveViewCompile()) {
-            base = renameWindowInput(base, input, projection);
-        }
         final ObjObjHashMap<IntList, ObjList<WindowFunction>> groups = frame.windowGroups;
         groups.clear();
         ObjList<Function> functions = null;
@@ -497,12 +448,6 @@ final class WindowFactoryGenerator {
             final ObjList<WindowFunction> specFunctions = frame.windowSpecFunctions;
             final ObjList<TableColumnMetadata> windowMetadata = frame.windowMetadata;
             final boolean isLiveView = executionContext.isLiveViewCompile();
-            if (isLiveView) {
-                for (int i = 0, n = plan.getFunctions().size(); i < n; i++) {
-                    LiveViewCheckpointFunctionCompiler.validateRange(plan.getSpecs().getQuick(i).getLiveViewDescription(),
-                            plan.getFunctions().getQuick(i).getName(), inputMetadata);
-                }
-            }
             final WindowPlan.Algorithm algorithm = plan.getAlgorithm();
             if (algorithm == null) {
                 throw new IllegalStateException("window algorithm is not planned");
@@ -659,23 +604,27 @@ final class WindowFactoryGenerator {
                     isTransferred = true;
                     return generateStreamingWindow(base, metadata, functions, specs, null, null, null, null, null, null);
                 }
-                final ObjList<LiveViewWindowDescription> descriptions = new ObjList<>(outputCount);
-                descriptions.setPos(outputCount);
+                // the window of each function output and the position of its call, by output position
+                final ObjList<WindowSpec> windows = new ObjList<>(outputCount);
+                windows.setPos(outputCount);
+                final IntList positions = new IntList(outputCount);
+                positions.setPos(outputCount);
                 ObjList<WindowFunction> anchorable = null;
                 for (int i = 0; i < outputCount; i++) {
                     final int source = sources.getQuick(i);
                     if (source >= 0) {
                         continue;
                     }
-                    final LiveViewWindowDescription description = plan.getSpecs().getQuick(-source - 1).getLiveViewDescription();
-                    descriptions.setQuick(i, description);
+                    final WindowSpec window = plan.getSpecs().getQuick(-source - 1);
+                    final FunctionExpression call = plan.getFunctions().getQuick(-source - 1);
+                    windows.setQuick(i, window);
+                    positions.setQuick(i, call.getPosition());
                     final WindowFunction function = (WindowFunction) functions.getQuick(i);
                     if (function.supportsCheckpointState() || function.isCheckpointStateless()) {
-                        LiveViewCheckpointFunctionCompiler.configure(function, description,
-                                plan.getFunctions().getQuick(-source - 1).getOverload().getFactory().getSignature(),
-                                i, inputMetadata);
+                        LiveViewCheckpointFunctionCompiler.configure(function, window, call.getOverload().getFactory().getSignature(),
+                                i, inputMetadata, call.getPosition());
                     }
-                    if (description.isAnchorReset() && (description.isAnchored() || function.isCheckpointStateless())) {
+                    if (window.isAnchorReset() && (window.isAnchored() || function.isCheckpointStateless())) {
                         if (anchorable == null) {
                             anchorable = new ObjList<>();
                         }
@@ -686,14 +635,14 @@ final class WindowFactoryGenerator {
                     final WindowPartitionKeys keys = frame.windowPartitionKeys.of(functionInstantiator, plan, sources, input,
                             inputMetadata, executionContext);
                     // the partition key every checkpoint-capable function shares, compiled once for every plan that names a key
-                    keyProjector = LiveViewCheckpointFunctionCompiler.sharedKeyProjector(functions, descriptions, inputMetadata,
+                    keyProjector = LiveViewCheckpointFunctionCompiler.sharedKeyProjector(functions, windows, input, inputMetadata,
                             configuration, asm, keys);
-                    rowsPlan = LiveViewCheckpointFunctionCompiler.rowsPlan(functions, descriptions, inputMetadata, keyProjector,
+                    rowsPlan = LiveViewCheckpointFunctionCompiler.rowsPlan(functions, windows, input, inputMetadata, keyProjector,
                             configuration, asm, keys);
                 } finally {
                     frame.windowPartitionKeys.clear();
                 }
-                final LiveViewCheckpointRangePlan rangePlan = LiveViewCheckpointFunctionCompiler.rangePlan(functions, descriptions);
+                final LiveViewCheckpointRangePlan rangePlan = LiveViewCheckpointFunctionCompiler.rangePlan(functions, positions);
                 final LiveViewWindowStatePlan windowStatePlan = LiveViewCheckpointFunctionCompiler.windowStatePlan(functions,
                         anchorable, inputMetadata);
                 anchor = compileAnchor(plan, functions, anchorable, input, inputMetadata, executionContext);

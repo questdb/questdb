@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts.DependencyKind;
 import io.questdb.cairo.lv.LiveViewCheckpointDependency;
@@ -88,6 +89,53 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
             );
             Assert.assertFalse(Arrays.equals(first.identity.getEncoded(), otherFactory.identity.getEncoded()));
             Assert.assertNotEquals(first.identity.getFactorySignature(), otherFactory.identity.getFactorySignature());
+        });
+    }
+
+    @Test
+    public void testIdentityKeepsTheFormEarlierBuildsAndTheLegacyPlannerWrite() throws Exception {
+        // A checkpoint restores only into functions whose identity matches the one it was written with, so the
+        // identity keeps the form earlier builds wrote: the window name in lower case, empty for an inline window,
+        // and PARTITION BY and ORDER BY as written, each term as the length of its text, a colon and the text, an
+        // ORDER BY term then a colon and its direction, 0 for ascending. The legacy planner, which the server can
+        // switch back to, writes the same identity for a window that spells its columns as the table does, so such
+        // a view keeps its checkpoints across the switch. It writes the table's spelling of a column the window
+        // spells otherwise, so that view rebuilds after the switch.
+        assertMemoryLeak(() -> {
+            execute("create table base (ts timestamp, sym symbol, x double) timestamp(ts) partition by day wal");
+            // {the query, the window name, the PARTITION BY, the ORDER BY, whether the legacy planner agrees}
+            final String[][] cases = {
+                    {
+                            "select ts, sym, avg(x) over w as a from base "
+                                    + "window w as (partition by sym order by ts range between 10 preceding and current row)",
+                            "w", "1:3:sym;", "1:2:ts:0;", "true"
+                    },
+                    {
+                            "select ts, sym, avg(x) over Win as a from base "
+                                    + "window WIN as (partition by Sym order by TS rows between 3 preceding and current row)",
+                            "win", "1:3:Sym;", "1:2:TS:0;", "false"
+                    },
+                    {
+                            "select ts, sym, avg(x) over (partition by sym, x order by ts rows between 3 preceding and current row) as a from base",
+                            "", "2:3:sym;1:x;", "1:2:ts:0;", "true"
+                    }
+            };
+            for (String[] c : cases) {
+                final Metadata metadata = compileMetadata(c[0], 0);
+                Assert.assertEquals(c[0], c[1], metadata.identity.getCanonicalWindowName());
+                Assert.assertEquals(c[0], c[2], metadata.identity.getPartitionSignature());
+                Assert.assertEquals(c[0], c[3], metadata.identity.getOrderSignature());
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+                try {
+                    Assert.assertEquals(
+                            c[0],
+                            Boolean.parseBoolean(c[4]),
+                            Arrays.equals(metadata.identity.getEncoded(), compileMetadata(c[0], 0).identity.getEncoded())
+                    );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+                }
+            }
         });
     }
 

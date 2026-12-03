@@ -91,6 +91,53 @@ public class LiveViewAnchorBindingTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAnchorAndPartitionKeysReadSelectAliases() throws Exception {
+        // PARTITION BY s and ANCHOR EXPRESSION m name the SELECT aliases of sym and l. lv_e restarts a sum where
+        // the m of its s changes; lv_d at each midnight.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute(String.format(PREFIX, "lv_e") + "SELECT ts, sym AS s, l AS m, sum(x) OVER w a FROM base "
+                    + "WINDOW w AS (PARTITION BY s ORDER BY ts ANCHOR EXPRESSION m)");
+            execute(String.format(PREFIX, "lv_d") + "SELECT ts, sym AS s, sum(x) OVER w a FROM base "
+                    + "WINDOW w AS (PARTITION BY s ORDER BY ts ANCHOR DAILY '00:00')");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T01:00:00.000000Z', 'a', 1, 1),
+                    ('2024-01-01T02:00:00.000000Z', 'b', 10, 1),
+                    ('2024-01-01T03:00:00.000000Z', 'a', 2, 2),
+                    ('2024-01-02T01:00:00.000000Z', 'b', 20, 1),
+                    ('2024-01-02T02:00:00.000000Z', 'a', 4, 2)""");
+            refresh("lv_e", "lv_d");
+            assertNoRefreshFaults("lv_e");
+            assertQuery("SELECT * FROM lv_e ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts\tm\ta
+                            2024-01-01T01:00:00.000000Z\ta\t1\t1.0
+                            2024-01-01T02:00:00.000000Z\tb\t1\t10.0
+                            2024-01-01T03:00:00.000000Z\ta\t2\t2.0
+                            2024-01-02T01:00:00.000000Z\tb\t1\t30.0
+                            2024-01-02T02:00:00.000000Z\ta\t2\t6.0
+                            """);
+            assertNoRefreshFaults("lv_d");
+            assertQuery("SELECT * FROM lv_d ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts\ta
+                            2024-01-01T01:00:00.000000Z\ta\t1.0
+                            2024-01-01T02:00:00.000000Z\tb\t10.0
+                            2024-01-01T03:00:00.000000Z\ta\t3.0
+                            2024-01-02T01:00:00.000000Z\tb\t20.0
+                            2024-01-02T02:00:00.000000Z\ta\t4.0
+                            """);
+        });
+    }
+
+    @Test
     public void testAnchorTakesAnyExpressionTheSelectTakes() throws Exception {
         // CASE, IN and BETWEEN anchors, which the stored anchor text does not render back faithfully. Each
         // anchor steps once, between the first two rows, so the sums are 1, then 2 and 2 + 4.

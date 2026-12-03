@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.optimiser;
 
-import io.questdb.griffin.engine.window.LiveViewWindowDescription;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -174,12 +173,9 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         return definition != null && other != null && !LogicalPlans.isVolatile(definition) && LogicalPlans.isSameExpression(definition, other);
     }
 
-    private static boolean isSameLiveViewDescription(LiveViewWindowDescription description, LiveViewWindowDescription other) {
-        return description == null ? other == null : other != null
-                                                     && description.getCanonicalWindowName().equals(other.getCanonicalWindowName())
-                                                     && description.getOrderSignature().equals(other.getOrderSignature())
-                                                     && description.getPartitionSignature().equals(other.getPartitionSignature())
-                                                     && description.isAnchored() == other.isAnchored();
+    private static boolean isSameAnchor(WindowSpec spec, WindowSpec other) {
+        return spec.getAnchor() == null ? other.getAnchor() == null
+                : other.getAnchor() != null && LogicalPlans.isSameExpression(spec.getAnchor(), other.getAnchor());
     }
 
     private static boolean isSameSpec(WindowSpec spec, WindowSpec other, LogicalPlan scope) {
@@ -189,7 +185,7 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
                 || spec.isIgnoreNulls() != other.isIgnoreNulls() || spec.isSubsampleKeepFlag() != other.isSubsampleKeepFlag()
                 || spec.getPartitionBy().size() != other.getPartitionBy().size()
                 || !spec.getOrderByDirections().equals(other.getOrderByDirections())
-                || !isSameLiveViewDescription(spec.getLiveViewDescription(), other.getLiveViewDescription())) {
+                || !isSameAnchor(spec, other)) {
             return false;
         }
         for (int i = 0, n = spec.getPartitionBy().size(); i < n; i++) {

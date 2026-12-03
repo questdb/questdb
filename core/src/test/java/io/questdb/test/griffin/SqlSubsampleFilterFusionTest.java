@@ -108,12 +108,15 @@ public class SqlSubsampleFilterFusionTest extends AbstractCairoTest {
 
     private static void ofFrame(WindowSpec spec, boolean isSubsampleKeepFlag) {
         spec.ofFrame(
+                null,
                 WindowExpression.FRAMING_RANGE,
                 Long.MIN_VALUE,
+                WindowExpression.PRECEDING,
                 0,
                 0,
                 (char) 0,
                 Long.MAX_VALUE,
+                WindowExpression.FOLLOWING,
                 0,
                 0,
                 (char) 0,
