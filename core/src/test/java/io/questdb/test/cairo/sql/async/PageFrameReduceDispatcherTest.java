@@ -102,6 +102,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
@@ -1858,6 +1859,159 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 close(ownerRuntime);
                 close(dispatcherRuntime);
                 Misc.free(dispatcher);
+            }
+        });
+    }
+
+    // An owner that gets no helper permit for a task leaves the task unstaged: the helper that ends the task before it
+    // in its lane would take a staged task and reduce it without a permit. With one lane and one permit, the owner
+    // publishes task 0 and cannot stage task 1; it publishes each next task once a helper has ended the task before it.
+    @Test
+    public void testHelperPermitRefusalLeavesTaskUnstaged() throws Exception {
+        assertOrderedHelperPermits(1, 1, 0, 1, 3);
+    }
+
+    // A task that the owner could not publish gives its helper permit back. Otherwise the permit stays taken while no
+    // helper holds the task, and the next try to publish the task takes another one, which nothing gives back. With
+    // room in the shard's queue for task 0 only, task 1 takes a permit and fails to publish until helpers make room.
+    @Test
+    public void testHelperPermitReturnsWhenPublishFails() throws Exception {
+        assertOrderedHelperPermits(0, 4, 3, 2, 4);
+    }
+
+    // A frame that the owner could not queue gives its helper permit back before the owner reduces the frame itself, or
+    // the permit stays taken for good. The unordered queue has room for frame 0 only, so the owner, under a CPU limit
+    // that stops it from stealing, takes a permit for each of frames 1 and 2, and reduces each itself once the queue
+    // refuses it.
+    @Test
+    public void testHelperPermitReturnsWhenUnorderedQueueIsFull() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE unordered_permits AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final MessageBusImpl messageBus = new MessageBusImpl(new CairoConfigurationWrapper(configuration) {
+                @Override
+                public int getUnorderedPageFrameReduceQueueCapacity() {
+                    return 4;
+                }
+            });
+            final FiberRuntime ownerRuntime = new RecordingFiberDispatchController().createRuntime(1);
+            // A helper that goes on from another query's task to the owner's switches to the owner's dispatch context,
+            // which takes a runtime with a dispatch controller.
+            final FiberRuntime reduceRuntime = new RecordingFiberDispatchController().createRuntime(1);
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(engine, messageBus, reduceRuntime);
+            messageBus.setPageFrameReduceDispatcher(dispatcher);
+            final RingQueue<UnorderedPageFrameReduceTask> queue = messageBus.getUnorderedPageFrameReduceQueue();
+            final MPSequence pubSeq = messageBus.getUnorderedPageFrameReducePubSeq();
+            final MCSequence subSeq = messageBus.getUnorderedPageFrameReduceSubSeq();
+            final HelperPermitContext context = new HelperPermitContext(4, true);
+            final IntList helperFrames = new IntList();
+            final IntList ownerFrames = new IntList();
+            final IntList unpermittedFrames = new IntList();
+            final UnorderedPageFrameSequence<StatefulAtom> ownerSequence = new UnorderedPageFrameSequence<>(
+                    engine,
+                    configuration,
+                    messageBus,
+                    new StatefulAtom() {
+                    },
+                    (_, _, frameIndex, _, _, _) -> recordReducer(
+                            ownerRuntime,
+                            context,
+                            frameIndex,
+                            ownerFrames,
+                            helperFrames,
+                            unpermittedFrames
+                    ),
+                    1
+            );
+            final AtomicInteger foreignReduceCount = new AtomicInteger();
+            final UnorderedPageFrameSequence<StatefulAtom> foreignSequence = new UnorderedPageFrameSequence<>(
+                    engine,
+                    configuration,
+                    messageBus,
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _, _) -> foreignReduceCount.incrementAndGet(),
+                    1
+            );
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            try (
+                    RecordCursorFactory ownerFactory = select("SELECT * FROM unordered_permits");
+                    RecordCursorFactory foreignFactory = select("SELECT * FROM unordered_permits")
+            ) {
+                final FiberTask ownerTask = new FiberTask() {
+                    @Override
+                    protected void onError(Throwable th) {
+                        failure.set(th);
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        // The sequence takes its helper permits from the dispatch context of the Fiber that opens it.
+                        try {
+                            ownerSequence.of(ownerFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                        } catch (SqlException e) {
+                            throw new AssertionError(e);
+                        }
+                        ownerSequence.prepareForDispatch();
+                        ownerSequence.dispatchAndAwait();
+                        return true;
+                    }
+                };
+                foreignSequence.of(foreignFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                foreignSequence.prepareForDispatch();
+                final int foreignTaskCount = queue.getCycle() - 1;
+                for (int i = 0; i < foreignTaskCount; i++) {
+                    final long cursor = pubSeq.next();
+                    Assert.assertTrue(cursor > -1);
+                    queue.get(cursor).of(foreignSequence, 0);
+                    pubSeq.done(cursor);
+                }
+                final long publishedBefore = pubSeq.current();
+                Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, context));
+                try {
+                    runUntilParked(ownerRuntime, ownerTask);
+                    Assert.assertNull(failure.get());
+                    Assert.assertEquals("the owner queued frame 0 only", 1, pubSeq.current() - publishedBefore);
+                    Assert.assertEquals("[1,2]", ownerFrames.toString());
+                    Assert.assertEquals(
+                            "a frame that the owner reduced kept its helper permit",
+                            1,
+                            context.heldCount.get()
+                    );
+                    Assert.assertEquals(3, context.grantedCount.get());
+                } finally {
+                    // Ends the query after a failed assertion too, which closing the sequence would hide otherwise.
+                    runOwnerBehindHelpers(
+                            ownerRuntime,
+                            ownerTask,
+                            reduceRuntime,
+                            () -> dispatcher.consumeUnordered(-1, queue, subSeq, null)
+                    );
+                }
+                Assert.assertTrue("the owner did not finish", ownerTask.isDone());
+                Assert.assertNull(failure.get());
+                Assert.assertEquals(
+                        "a helper reduced a frame without a helper permit",
+                        "[]",
+                        unpermittedFrames.toString()
+                );
+                Assert.assertEquals("[0]", helperFrames.toString());
+                Assert.assertEquals("[1,2]", ownerFrames.toString());
+                Assert.assertEquals(foreignTaskCount, foreignReduceCount.get());
+                Assert.assertEquals(0, context.heldCount.get());
+                Assert.assertEquals(0, context.overReleaseCount.get());
+                Assert.assertEquals(3, context.grantedCount.get());
+            } finally {
+                close(ownerRuntime);
+                close(reduceRuntime);
+                Misc.free(dispatcher);
+                Misc.free(foreignSequence);
+                Misc.free(ownerSequence);
+                Misc.free(messageBus);
             }
         });
     }
@@ -5707,6 +5861,27 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         pubSeq.done(cursor);
     }
 
+    // Records who reduced the frame: the owner, or a helper, which may reduce only a task that holds a helper permit. A
+    // task gives its permit back after the reducer returns, and one helper runs at a time, so a helper that finds no
+    // permit taken reduces a task without one.
+    private static void recordReducer(
+            FiberRuntime ownerRuntime,
+            HelperPermitContext context,
+            int frameIndex,
+            IntList ownerFrames,
+            IntList helperFrames,
+            IntList unpermittedFrames
+    ) {
+        if (ownerRuntime.isCurrentFiberOwned()) {
+            ownerFrames.add(frameIndex);
+            return;
+        }
+        helperFrames.add(frameIndex);
+        if (context.heldCount.get() < 1) {
+            unpermittedFrames.add(frameIndex);
+        }
+    }
+
     private static void runOwner(
             FiberRuntime runtime,
             Runnable owner,
@@ -5733,6 +5908,26 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         Assert.assertEquals(1, runtime.drain(1));
         Assert.assertTrue(ownerTask.isDone());
         Assert.assertNull(failure.get());
+    }
+
+    // Runs the owner after helpers have reduced every queued task, and every task that one of them took on, until the
+    // owner finishes or 20 seconds pass. consume launches a helper for the next queued task, and answers whether it
+    // launched none.
+    private static void runOwnerBehindHelpers(
+            FiberRuntime ownerRuntime,
+            FiberTask ownerTask,
+            FiberRuntime reduceRuntime,
+            BooleanSupplier consume
+    ) {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (!ownerTask.isDone() && System.nanoTime() < deadline) {
+            boolean isIdle;
+            do {
+                isIdle = consume.getAsBoolean();
+                isIdle &= reduceRuntime.drain(8) == 0;
+            } while (!isIdle);
+            ownerRuntime.drain(1);
+        }
     }
 
     private static void runToCompletion(FiberRuntime runtime, FiberTask task) {
@@ -5831,6 +6026,16 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         }
         if (dispatcher.consumeUnordered(0, queue, subSeq, null)) {
             throw new IllegalStateException("test dispatcher did not consume the task");
+        }
+    }
+
+    // Runs the owner until it parks, while no helper runs.
+    private static void runUntilParked(FiberRuntime runtime, FiberTask task) {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (runtime.getParkedFiberCount() == 0) {
+            Assert.assertFalse("the owner finished without parking", task.isDone());
+            Assert.assertTrue("the owner did not park", System.nanoTime() < deadline);
+            runtime.drain(1);
         }
     }
 
@@ -6888,6 +7093,156 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 if (isLocal) {
                     Assert.assertEquals("the owner published a task", foreignCursor, pubSeq.current());
                 }
+            } finally {
+                messageBus.setPageFrameReduceDispatcher(previousDispatcher);
+                close(ownerRuntime);
+                close(reduceRuntime);
+                Misc.free(dispatcher);
+                Misc.free(ownerSequence);
+                Misc.free(foreignSequence);
+            }
+        }, configuration, LOG));
+    }
+
+    // Runs a completion-tracked query of three one-row frames. Its owner is under a CPU limit, so it does not steal,
+    // and its context grants at most permitLimit helper permits. foreignTaskCount tasks of another query wait in the
+    // shard's queue, which has four slots. The owner runs until it parks, having published task 0, before any helper
+    // runs; from then on, helpers end every queued task before the owner runs again. Helpers reduce every task, each
+    // while the task holds a permit, and every permit comes back.
+    private void assertOrderedHelperPermits(
+            int laneCount,
+            int permitLimit,
+            int foreignTaskCount,
+            int expectedGrantedCountAtPark,
+            int expectedGrantedCount
+    ) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 4);
+        assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, sqlExecutionContext) -> {
+            execute(compiler, "CREATE TABLE ordered_permits AS (SELECT x FROM long_sequence(3))", sqlExecutionContext);
+            final MessageBus messageBus = engine.getMessageBus();
+            final FiberRuntime ownerRuntime = new RecordingFiberDispatchController().createRuntime(1);
+            // A helper that goes on from another query's task to the owner's switches to the owner's dispatch context,
+            // which takes a runtime with a dispatch controller.
+            final FiberRuntime reduceRuntime = new RecordingFiberDispatchController().createRuntime(1);
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(engine, messageBus, reduceRuntime);
+            final PageFrameReduceDispatcher previousDispatcher = messageBus.getPageFrameReduceDispatcher();
+            final HelperPermitContext context = new HelperPermitContext(permitLimit, true);
+            final AtomicInteger foreignReduceCount = new AtomicInteger();
+            final PageFrameSequence<StatefulAtom> foreignSequence = new SyntheticPageFrameSequence<>(
+                    engine,
+                    configuration,
+                    messageBus,
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _) -> foreignReduceCount.incrementAndGet(),
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    1,
+                    PageFrameReduceTask.TYPE_FILTER
+            ) {
+                @Override
+                public SqlExecutionCircuitBreaker getCircuitBreaker() {
+                    return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                }
+            };
+            final IntList helperFrames = new IntList();
+            final IntList ownerFrames = new IntList();
+            final IntList unpermittedFrames = new IntList();
+            final PageFrameSequence<StatefulAtom> ownerSequence = new PageFrameSequence<>(
+                    engine,
+                    configuration,
+                    messageBus,
+                    new StatefulAtom() {
+                    },
+                    (_, _, task, _, _) -> recordReducer(
+                            ownerRuntime,
+                            context,
+                            task.getFrameIndex(),
+                            ownerFrames,
+                            helperFrames,
+                            unpermittedFrames
+                    ),
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    1,
+                    PageFrameReduceTask.TYPE_GROUP_BY
+            );
+            ownerSequence.setLaneCount(laneCount);
+            final AtomicInteger collectedCount = new AtomicInteger();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            messageBus.setPageFrameReduceDispatcher(dispatcher);
+            try (
+                    NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration());
+                    SqlExecutionContextImpl executionContext = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), null, null, -1, breaker);
+                    RecordCursorFactory factory = compiler.compile("ordered_permits", sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final RingQueue<PageFrameReduceTask> queue = messageBus.getPageFrameReduceQueue(0);
+                final MPSequence pubSeq = messageBus.getPageFrameReducePubSeq(0);
+                final MCSequence subSeq = messageBus.getPageFrameReduceSubSeq(0);
+                for (int i = 0; i < foreignTaskCount; i++) {
+                    final long cursor = pubSeq.next();
+                    Assert.assertTrue(cursor > -1);
+                    queue.get(cursor).of(foreignSequence, 0, false);
+                    pubSeq.done(cursor);
+                }
+                final long publishedBefore = pubSeq.current();
+                final FiberTask ownerTask = new FiberTask() {
+                    @Override
+                    protected void onError(Throwable th) {
+                        failure.set(th);
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        // The sequence takes its helper permits from the dispatch context of the Fiber that opens it.
+                        try {
+                            ownerSequence.of(factory, executionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
+                        } catch (SqlException e) {
+                            throw new AssertionError(e);
+                        }
+                        ownerSequence.prepareForDispatch();
+                        while (collectedCount.get() < ownerSequence.getFrameCount()) {
+                            final long cursor = ownerSequence.next();
+                            Assert.assertTrue("the owner could not park", cursor > -1);
+                            ownerSequence.collect(cursor, false);
+                            collectedCount.incrementAndGet();
+                        }
+                        ownerSequence.await();
+                        return true;
+                    }
+                };
+                Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask, context));
+                try {
+                    runUntilParked(ownerRuntime, ownerTask);
+                    Assert.assertNull(failure.get());
+                    Assert.assertEquals("the owner published task 0 only", 1, pubSeq.current() - publishedBefore);
+                    Assert.assertEquals("a task that no helper holds kept a helper permit", 1, context.heldCount.get());
+                    Assert.assertEquals(expectedGrantedCountAtPark, context.grantedCount.get());
+                } finally {
+                    // Ends the query after a failed assertion too, which closing the sequence would hide otherwise.
+                    runOwnerBehindHelpers(
+                            ownerRuntime,
+                            ownerTask,
+                            reduceRuntime,
+                            () -> dispatcher.consumeOrdered(-1, queue, subSeq, null)
+                    );
+                }
+                Assert.assertTrue("the owner did not finish", ownerTask.isDone());
+                Assert.assertNull(failure.get());
+                Assert.assertEquals(
+                        "a helper reduced a task without a helper permit",
+                        "[]",
+                        unpermittedFrames.toString()
+                );
+                Assert.assertEquals("[0,1,2]", helperFrames.toString());
+                Assert.assertEquals("[]", ownerFrames.toString());
+                Assert.assertEquals(3, collectedCount.get());
+                Assert.assertEquals("the owner published every task", 3, pubSeq.current() - publishedBefore);
+                Assert.assertEquals(foreignTaskCount, foreignReduceCount.get());
+                Assert.assertEquals(0, context.heldCount.get());
+                Assert.assertEquals(0, context.overReleaseCount.get());
+                Assert.assertEquals(expectedGrantedCount, context.grantedCount.get());
             } finally {
                 messageBus.setPageFrameReduceDispatcher(previousDispatcher);
                 close(ownerRuntime);
@@ -8327,11 +8682,22 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     private static final class HelperPermitContext implements FiberDispatchContext {
         private final AtomicInteger grantedCount = new AtomicInteger();
         private final AtomicInteger heldCount = new AtomicInteger();
+        private final boolean isParallelWorkLimited;
         private final int limit;
         private final AtomicInteger overReleaseCount = new AtomicInteger();
 
         private HelperPermitContext(int limit) {
+            this(limit, false);
+        }
+
+        private HelperPermitContext(int limit, boolean isParallelWorkLimited) {
             this.limit = limit;
+            this.isParallelWorkLimited = isParallelWorkLimited;
+        }
+
+        @Override
+        public boolean isParallelWorkLimited() {
+            return isParallelWorkLimited;
         }
 
         @Override
