@@ -25,17 +25,27 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class CountDistinctSymbolGroupByFunctionFactory implements FunctionFactory {
+public class CountDistinctSymbolGroupByFunctionFactory implements CountDistinctAggregate {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.LONG;
+    }
 
     @Override
     public String getSignature() {
         return "count_distinct(K)";
+    }
+
+    @Override
+    public SymbolRead getSymbolRead(ObjList<Function> args) {
+        return SymbolRead.KEY;
     }
 
     @Override

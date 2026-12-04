@@ -47,6 +47,11 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
     private static final int MAX_DIM_LEN = 16;
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return "rnd_double_array(lv)";
     }
@@ -58,6 +63,18 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
             @Transient IntList argPositions,
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        // the function keeps the values it reads, not the arguments
+        final Function function = newFunction(position, args, argPositions, configuration);
+        Misc.freeObjList(args);
+        return function;
+    }
+
+    private static Function newFunction(
+            int position,
+            ObjList<Function> args,
+            IntList argPositions,
+            CairoConfiguration configuration
     ) throws SqlException {
         // The following forms are supported:
         // - rnd_double_array(nDims) - 1 arg, generates random dim lengths up to 16 and random element values. No NaNs.

@@ -24,6 +24,7 @@
 
 package org.questdb;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -33,6 +34,7 @@ import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpHeaderParser;
 import io.questdb.cutlass.http.processors.JsonQueryProcessorState;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.network.PlainSocketFactory;
 import io.questdb.std.ConcurrentAssociativeCache;
 import io.questdb.std.str.DirectUtf8Sequence;
@@ -85,14 +87,16 @@ public class HttpSelectCacheBenchmark {
     @Param({"0", "16", "1024"})
     public int valueLength;
     private HttpConnectionContext context;
+    private CairoEngine engine;
     private DirectUtf8Sequence query;
+    private SqlExecutionContextImpl sqlExecutionContext;
     private JsonQueryProcessorState state;
 
     @Benchmark
     public RecordCursorFactory lookupAndReturn() throws Exception {
         state.configure(context.getRequestHeader(), query, 0, Long.MAX_VALUE);
         state.parseQueryVariables(context.getRequestHeader());
-        final RecordCursorFactory hit = context.getSelectCache().poll(state.getSelectCacheKey(AllowAllSecurityContext.INSTANCE));
+        final RecordCursorFactory hit = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext));
         state.setFactoryForTest(hit != null ? hit : FACTORY, true);
         state.clear();
         return hit;
@@ -100,7 +104,11 @@ public class HttpSelectCacheBenchmark {
 
     @Setup
     public void setup() {
-        final DefaultHttpServerConfiguration config = new DefaultHttpServerConfiguration(new DefaultCairoConfiguration("."));
+        final DefaultCairoConfiguration cairoConfig = new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir"));
+        final DefaultHttpServerConfiguration config = new DefaultHttpServerConfiguration(cairoConfig);
+        // the key holds the planner the engine's configuration names, see SelectCacheKey
+        engine = new CairoEngine(cairoConfig);
+        sqlExecutionContext = new SqlExecutionContextImpl(engine, 1).with(AllowAllSecurityContext.INSTANCE);
         if (isCacheEnabled) {
             context = new HttpConnectionContext(
                     config,
@@ -131,5 +139,7 @@ public class HttpSelectCacheBenchmark {
         state.close();
         context.getSelectCache().close();
         context.close();
+        sqlExecutionContext.close();
+        engine.close();
     }
 }

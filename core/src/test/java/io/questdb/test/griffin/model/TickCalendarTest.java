@@ -895,6 +895,16 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testExchangeFilterWithTimezoneAndDuration() throws SqlException {
+        // 2025-01-24 in -05:00 is [05:00, next day 04:59:59.999999] UTC, which holds the whole XNYS session,
+        // 14:30-21:00 UTC; ;1h then extends the session by 1 hour
+        assertTickInterval(
+                "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]",
+                "2025-01-24@-05:00#XNYS;1h"
+        );
+    }
+
+    @Test
     public void testExchangeFilterWithNegativeDuration() throws SqlException {
         // XNYS Jan 24: 14:30-21:00 UTC (6.5h session)
         // ;-1h shrinks session by 1h from the end: 14:30-20:00

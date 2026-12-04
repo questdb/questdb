@@ -28,9 +28,14 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFactoryCacheBuilder;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
+import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
+import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ModeBooleanGroupByFunctionFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
@@ -38,9 +43,89 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.TreeSet;
+
 public class FunctionFactoryDescriptorTest {
 
     private static final StringSink sink = new StringSink();
+
+    @Test
+    public void testAggregateOrderDependence() throws SqlException {
+        final TreeSet<String> tableOrder = new TreeSet<>();
+        final TreeSet<String> inputOrder = new TreeSet<>();
+        final TreeSet<String> independent = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            if (factory.isGroupBy()) {
+                switch (descriptor.getOrderDependence()) {
+                    case TABLE_ORDER -> tableOrder.add(descriptor.getName());
+                    case INPUT_ORDER -> inputOrder.add(descriptor.getName());
+                    case NONE -> independent.add(descriptor.getName());
+                }
+            } else {
+                Assert.assertEquals(factory.getSignature(), FunctionFactory.OrderDependence.NONE, descriptor.getOrderDependence());
+            }
+        }
+        Assert.assertEquals("[array_agg, first, first_not_null, last, last_not_null, sparkline, twap]", tableOrder.toString());
+        Assert.assertEquals("[arg_max, arg_min, haversine_dist_deg, isOrdered, mode, string_agg, string_distinct_agg]", inputOrder.toString());
+        Assert.assertEquals("[approx_count_distinct, approx_median, approx_percentile, array_elem_avg, array_elem_max, array_elem_min, "
+                + "array_elem_sum, avg, bit_and, bit_or, bit_xor, bool_and, bool_or, corr, count, count_distinct, covar_pop, covar_samp, "
+                + "geomean, grouping, grouping_id, ksum, kurtosis, kurtosis_pop, kurtosis_samp, max, min, mode, nsum, percentile_cont, percentile_disc, "
+                + "quantile_cont, quantile_disc, regr_intercept, regr_r2, regr_slope, skewness, skewness_pop, skewness_samp, stddev, "
+                + "stddev_pop, stddev_samp, sum, sum_t, sumx, var_pop, var_samp, variance, vwap, weighted_avg, weighted_stddev, "
+                + "weighted_stddev_freq, weighted_stddev_rel]", independent.toString());
+        Assert.assertEquals(FunctionFactory.OrderDependence.NONE, new FunctionFactoryDescriptor(new ModeBooleanGroupByFunctionFactory()).getOrderDependence());
+    }
+
+    @Test
+    public void testPolicyVariants() throws SqlException {
+        // Only the factories whose functions parse the text of an argument themselves have a policy variant; it
+        // keeps the signature, and the variant of a variant is the variant itself.
+        final TreeSet<String> variants = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            final FunctionFactoryDescriptor variant = descriptor.getPolicyVariant();
+            if (variant != descriptor) {
+                variants.add(factory.getClass().getSimpleName() + ' ' + factory.getSignature());
+                Assert.assertNotSame(factory, variant.getFactory());
+                Assert.assertSame(factory.getClass(), variant.getFactory().getClass());
+                Assert.assertEquals(factory.getSignature(), variant.getFactory().getSignature());
+                Assert.assertSame(variant, variant.getPolicyVariant());
+                Assert.assertSame(variant.getFactory(), variant.getFactory().getPolicyVariant());
+            }
+        }
+        Assert.assertEquals("[CastStrToDecimalFunctionFactory cast(Sξ), CastVarcharToDecimalFunctionFactory cast(Øξ), "
+                + "EqSymTimestampFunctionFactory =(KN), InTimestampTimestampFunctionFactory in(NV)]", variants.toString());
+        // of the conversions the binder records, those of runtime-constant temporal text have a variant, and the
+        // conversion a policy records for other text is a variant of its own
+        final TreeSet<String> signatures = new TreeSet<>();
+        for (int textType : new int[]{ColumnType.STRING, ColumnType.VARCHAR}) {
+            for (int type : new int[]{ColumnType.DATE, ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+                for (int i = -1; i < TemporalReading.values().length; i++) {
+                    final FunctionFactoryDescriptor conversion = TemporalTextFunctionFactory.of(textType, type, i < 0 ? null : TemporalReading.values()[i]);
+                    signatures.add(conversion.getFactory().getSignature());
+                    Assert.assertEquals(textType, FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(0)));
+                    Assert.assertEquals(ColumnType.tagOf(type), FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(1)));
+                    final FunctionFactoryDescriptor variant = conversion.getPolicyVariant();
+                    Assert.assertNotSame(conversion, variant);
+                    Assert.assertEquals(conversion.getFactory().getSignature(), variant.getFactory().getSignature());
+                    Assert.assertSame(variant, variant.getPolicyVariant());
+                    Assert.assertTrue(variant.isRelocatableScalar());
+                }
+            }
+        }
+        Assert.assertEquals("[date_text(Sm), date_text(Øm), date_text_ceil(Sm), date_text_ceil(Øm), date_text_exact(Sm), "
+                + "date_text_exact(Øm), date_text_floor(Sm), date_text_floor(Øm), date_text_symmetric(Sm), date_text_symmetric(Øm), "
+                + "timestamp_text(Sn), timestamp_text(Øn), timestamp_text_ceil(Sn), timestamp_text_ceil(Øn), timestamp_text_exact(Sn), "
+                + "timestamp_text_exact(Øn), timestamp_text_floor(Sn), timestamp_text_floor(Øn), timestamp_text_symmetric(Sn), "
+                + "timestamp_text_symmetric(Øn)]", signatures.toString());
+        for (int textType : new int[]{ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL}) {
+            final FunctionFactoryDescriptor conversion = PolicyTextFunctionFactory.of(textType);
+            Assert.assertEquals(textType, FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(0)));
+            Assert.assertSame(conversion, conversion.getPolicyVariant());
+            Assert.assertTrue(conversion.isRelocatableScalar());
+        }
+    }
 
     @Test
     public void testSignatureWithArrayAsAFirstArgument() throws SqlException {

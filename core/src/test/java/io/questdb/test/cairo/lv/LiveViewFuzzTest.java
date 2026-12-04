@@ -93,7 +93,9 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CyclicBarrier;
@@ -2394,6 +2396,17 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return variant == RANGE_SUM_VARIANT || variant == RANGE_AVG_VARIANT || variant == RANGE_FIRST_VALUE_VARIANT;
     }
 
+    // Whether every row not yet committed sits at or above maxCommittedTs, so that committing them
+    // in timestamp order is never late. tsv ascends.
+    private static boolean isUncommittedAtOrAbove(long[] tsv, boolean[] committed, long maxCommittedTs) {
+        for (int k = 0; k < tsv.length; k++) {
+            if (!committed[k]) {
+                return tsv[k] >= maxCommittedTs;
+            }
+        }
+        return true;
+    }
+
     // Opens the inner LiveViewRecordCursor for the SELECT (unwrapping any
     // QueryProgress wrapper), drains it, asserts the read routed through the tier
     // (Mode A), and returns the number of un-flushed lead rows it served.
@@ -2720,8 +2733,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // (STRING, VARCHAR, BINARY, DOUBLE[]) - each an occasional NULL, else a random
     // value. STRING/VARCHAR carry an empty string on some rows (a real value
     // distinct from NULL) and range up to 24 chars so the run exercises both the
-    // inlined and the split VARCHAR path; BINARY rides a non-empty 'string'::binary
-    // cast; the array carries 1..5 doubles. The value bytes need not be
+    // inlined and the split VARCHAR path; BINARY carries 1..16 bytes through
+    // from_base64(); the array carries 1..5 doubles. The value bytes need not be
     // reconstructible by the recompute - they are materialized once into the base
     // table, and both the live view and the from-scratch recompute read them back
     // from there.
@@ -2742,7 +2755,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         if (rnd.nextInt(20) == 0) {
             sb.append("null");
         } else {
-            sb.append('\'').append(randomAscii(rnd, 1, 16)).append("'::binary");
+            sb.append("from_base64('")
+                    .append(Base64.getEncoder().encodeToString(randomAscii(rnd, 1, 16).getBytes(StandardCharsets.US_ASCII)))
+                    .append("')");
         }
         sb.append(", ");
         if (rnd.nextInt(20) == 0) {
@@ -8934,7 +8949,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             boolean isLateSincePause = false;
             // A restart rebuild the episode's suspension refused, which runs again after RESUME.
             boolean isRestartRebuildPending = false;
-            final boolean[] committedBeforePause = new boolean[rowCount];
+            // The rows committed before the pause began, which the view emitted unless it lagged, and the
+            // base seqTxn of the last of their commits.
+            final boolean[] emittedBeforePause = new boolean[rowCount];
+            long baseSeqTxnBeforePause = 0;
             for (int c = 0; c < commitCount; c++) {
                 final boolean isStarting = episode < episodes && c == episodeStart[episode];
                 final boolean isInside = episode < episodes && c > episodeStart[episode] && c < episodeEnd[episode];
@@ -8952,12 +8970,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 // A removal of rows the view emitted before the pause, with no late row pending since: the
                 // drain after RESUME reads every pending row in order from the WAL, and the rest of the run
                 // commits in order, so no repair reads the base below the removal (freeze-and-continue).
+                // Sorting the rows left to commit puts them in order among themselves, so the removal also
+                // waits until none of them sits below a committed row. A late commit after it would hand
+                // the view a repair, which re-derives the rows above the removed day over the base that
+                // no longer holds it (LiveViewApplyAheadRemovalTest), where the shadow keeps that day.
                 // Nor while a restart rebuild is pending: it runs over the base as RESUME finds it, and the
                 // restatement guard stops a rebuild that would drop rows the view retains. Checked after the
                 // draw, so the draws of every other episode stay as they were.
                 if (isInside && !isAnchored && !isRemoved && !isLateSincePause && rnd.nextInt(5) == 0
-                        && !isRestartRebuildPending) {
-                    final long day = removableDay(tsv, committedBeforePause);
+                        && !isRestartRebuildPending && isUncommittedAtOrAbove(tsv, committed, maxCommittedTs)) {
+                    final long day = removableDay(tsv, emittedBeforePause);
                     if (day != Numbers.LONG_NULL) {
                         execute("ALTER TABLE base DROP PARTITION LIST '" + Micros.toString(day).substring(0, 10) + "'");
                         drainWalQueue();
@@ -8981,7 +9003,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 }
 
                 if (isStarting) {
-                    System.arraycopy(committed, 0, committedBeforePause, 0, rowCount);
+                    System.arraycopy(committed, 0, emittedBeforePause, 0, rowCount);
+                    baseSeqTxnBeforePause = engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("base"));
                     isLateSincePause = false;
                 }
                 boolean isLate = false;
@@ -9108,6 +9131,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     pausedConsumed = paused.getStateReader().getLvConsumedSeqTxn();
                     pausedViewSeqTxn = engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("lv")).getSeqTxn();
                     pausedRetries = paused.getFlushRetryCount();
+                    // A drain that faulted before the pause can still be waiting out its retry backoff, so the
+                    // view has not emitted the rows of every commit before the pause. Its drain after RESUME can
+                    // meet them in the pass that meets a late row, and the repair re-derives that pass's rows
+                    // from the base. A removal freezes only rows a view emitted, so this episode removes nothing.
+                    if (pausedProcessed < baseSeqTxnBeforePause) {
+                        Arrays.fill(emittedBeforePause, false);
+                    }
                 } else if (rnd.nextInt(3) == 0) {
                     // One pass, which can leave a repair parked on its turn budget for the next episode.
                     setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
@@ -11083,7 +11113,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // ended on a restart would otherwise leave the freshly-rebuilt tier
             // empty, routing the read-back disk-only and leaving Mode B unexercised.
             execute("INSERT INTO base (ts, vs, vv, vb, va) VALUES ("
-                    + (tsv[rowCount - 1] + 1) + "::timestamp, 'zz', 'yy', 'xx'::binary, ARRAY[1.0, 2.0])");
+                    + (tsv[rowCount - 1] + 1) + "::timestamp, 'zz', 'yy', from_base64('eHg='), ARRAY[1.0, 2.0])");
             drainWalQueue();
             refreshCycle(job);
             driveRefreshToQuiescence(job);

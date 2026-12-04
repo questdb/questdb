@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
@@ -44,6 +45,7 @@ import io.questdb.std.ObjList;
 class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
     private final ObjList<GroupByFunction> groupByFunctions;
     private final VirtualRecord recordA;
+    private final SharedCursorHandover handover = new SharedCursorHandover();
     private SqlExecutionCircuitBreaker circuitBreaker;
     private UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom> frameSequence;
     private boolean isExhausted;
@@ -70,6 +72,7 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public void close() {
+        handover.clear();
         if (isOpen) {
             try {
                 if (frameSequence != null) {
@@ -159,6 +162,17 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
         }
 
         isValueBuilt = true;
+    }
+
+    boolean isOpen() {
+        return isOpen;
+    }
+
+    /**
+     * The hand-over of this cursor when a shared cursor opens it before the factory hands it out.
+     */
+    SharedCursorHandover getHandover() {
+        return handover;
     }
 
     void of(UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom> frameSequence, SqlExecutionContext executionContext) throws SqlException {

@@ -270,6 +270,7 @@ public class CopyExportSourceTest extends AbstractCairoTest {
             assertNullStringColumn("null_case_strings", "n", 3);
             assertQuery("SELECT typeOf(s2) s2_type, typeOf(s3) s3_type, count() FROM " + readParquet("null_case_strings"))
                     .noLeakCheck()
+                    .noRandomAccess()
                     .expectSize()
                     .returns("s2_type\ts3_type\tcount\nSTRING\tSTRING\t3\n");
 
@@ -624,6 +625,7 @@ public class CopyExportSourceTest extends AbstractCairoTest {
     private void assertNullStringColumn(String fileName, String column, int rowCount) throws Exception {
         assertQuery("SELECT typeOf(" + column + ") type, count() FROM " + readParquet(fileName) + " WHERE " + column + " IS NULL")
                 .noLeakCheck()
+                .noRandomAccess()
                 .expectSize()
                 .returns("type\tcount\nSTRING\t" + rowCount + "\n");
     }

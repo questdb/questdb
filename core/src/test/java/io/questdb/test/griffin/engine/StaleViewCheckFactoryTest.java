@@ -24,10 +24,15 @@
 
 package io.questdb.test.griffin.engine;
 
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -44,6 +49,41 @@ public class StaleViewCheckFactoryTest extends AbstractCairoTest {
     public void setUp() {
         super.setUp();
         inputRoot = root;
+    }
+
+    @Test
+    public void testPageFrameCursorRejectsViewChangedSinceThePlanCompiled() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE xs AS (SELECT x::INT i, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(3))");
+            execute("CREATE VIEW v AS (SELECT * FROM xs)");
+            drainWalAndViewQueues();
+            try (RecordCursorFactory factory = select("SELECT * FROM v")) {
+                assertWrapsViewPlan(factory);
+                Assert.assertTrue(factory.supportsPageFrameCursor());
+                long rowCount = 0;
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    PageFrame frame;
+                    while ((frame = cursor.next()) != null) {
+                        rowCount += frame.getPartitionHi() - frame.getPartitionLo();
+                    }
+                }
+                Assert.assertEquals(3, rowCount);
+
+                final long compiledSeqTxn = viewSeqTxn("v");
+                execute("ALTER VIEW v AS (SELECT i, ts FROM xs WHERE i > 1)");
+                drainWalAndViewQueues();
+                Assert.assertNotEquals(compiledSeqTxn, viewSeqTxn("v"));
+                try {
+                    factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                    Assert.fail("expected the plan of the view's old definition to be out of date");
+                } catch (TableReferenceOutOfDateException e) {
+                    TestUtils.assertContains(
+                            e.getFlyweightMessage(),
+                            "v', expectedSeqTxn=" + compiledSeqTxn + ", actualSeqTxn=" + viewSeqTxn("v") + ']'
+                    );
+                }
+            }
+        });
     }
 
     @Test
@@ -127,6 +167,10 @@ public class StaleViewCheckFactoryTest extends AbstractCairoTest {
                 );
             }
         });
+    }
+
+    private static long viewSeqTxn(String viewName) {
+        return engine.getViewGraph().getViewDefinition(engine.verifyTableName(viewName)).getSeqTxn();
     }
 
     private static void assertWrapsViewPlan(RecordCursorFactory factory) {

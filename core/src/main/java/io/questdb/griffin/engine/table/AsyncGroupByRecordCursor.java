@@ -43,6 +43,7 @@ import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByLongTopKJob;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
@@ -77,6 +78,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
     private final VirtualRecord recordB;
     private final ObjList<Function> recordFunctions;
     private final ShardedMapCursor shardedCursor = new ShardedMapCursor();
+    private final SharedCursorHandover handover = new SharedCursorHandover();
     private SqlExecutionCircuitBreaker circuitBreaker;
     private UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence;
     private boolean isDataMapBuilt;
@@ -112,6 +114,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
 
     @Override
     public void close() {
+        handover.clear();
         if (isOpen) {
             try {
                 if (frameSequence != null) {
@@ -120,6 +123,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
                 }
             } finally {
                 mapCursor = Misc.free(mapCursor);
+                Function.cursorClosed(nonGroupByFunctions);
                 isOpen = false;
             }
         }
@@ -403,6 +407,17 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         } else {
             return ownerMap.newCursor();
         }
+    }
+
+    boolean isOpen() {
+        return isOpen;
+    }
+
+    /**
+     * The hand-over of this cursor when a shared cursor opens it before the factory hands it out.
+     */
+    SharedCursorHandover getHandover() {
+        return handover;
     }
 
     void longTopK(DirectLongLongSortedList list, Function recordFunction, MapRecordCursor sharedMapCursor) {

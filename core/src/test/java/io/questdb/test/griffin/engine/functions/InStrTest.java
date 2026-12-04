@@ -374,7 +374,24 @@ public class InStrTest extends AbstractCairoTest {
     public void testCastSymbolRejectsBadConstant() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (s SYMBOL)");
-            assertException("SELECT * FROM x WHERE s::STRING IN ('a', 10)", 41, "STRING constant expected");
+            assertException("SELECT * FROM x WHERE s::STRING IN ('a', 1.5)", 41, "STRING constant expected");
+            // A SYMBOL IN list matches an integer by its decimal text, which a STRING IN list rejects, so the cast stays.
+            assertException("SELECT * FROM x WHERE s::STRING IN ('a', 10)", 41, "cannot compare STRING with type INT");
+            execute("INSERT INTO x VALUES ('10'), ('b')");
+            assertQuery("SELECT * FROM x WHERE s IN ('a', 10)")
+                    .noLeakCheck()
+                    .returns("""
+                            s
+                            10
+                            """);
+        });
+    }
+
+    @Test
+    public void testCastSymbolOfUnknownFunctionNamesText() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s SYMBOL)");
+            assertException("SELECT no_such_function(s::STRING) FROM x", 7, "unknown function name: no_such_function(STRING)");
         });
     }
 

@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
@@ -72,7 +73,7 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
     protected final DirectArray arrayOut;
     /**
      * Cached array views from the current row, populated by {@link #scanInputs}.
-     * Null entries represent NULL/empty inputs.
+     * Null entries represent NULL inputs.
      */
     private final ObjList<ArrayView> cachedViews = new ObjList<>();
     private final int position;
@@ -101,11 +102,11 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
      */
     protected int[] outStrides;
 
-    protected AbstractDoubleArrayElemFunction(CairoConfiguration configuration, ObjList<Function> args, int resolvedDims, int position) {
+    protected AbstractDoubleArrayElemFunction(CairoConfiguration configuration, int position, ObjList<Function> args, int type) {
         this.args = args;
         this.position = position;
         this.arrayOut = new DirectArray(configuration);
-        resolveType(resolvedDims);
+        resolveType(ColumnType.decodeKnownArrayDimensionality(type));
     }
 
     @Override
@@ -115,8 +116,8 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
 
     @Override
     public void close() {
-        MultiArgFunction.super.close();
         Misc.free(arrayOut);
+        MultiArgFunction.super.close();
     }
 
     @Override
@@ -183,7 +184,7 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
         ArrayView.computeRowMajorStrides(maxShape, outStrides);
         for (int a = 0, n = cachedViews.size(); a < n; a++) {
             ArrayView arr = cachedViews.getQuick(a);
-            if (arr == null) {
+            if (arr == null || arr.isEmpty()) {
                 continue;
             }
             for (int d = 0; d < nDims; d++) {
@@ -320,9 +321,9 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
     /**
      * Validates that all arguments are DOUBLE[] with consistent dimensionality.
      *
-     * @return resolved dimensionality (0 if all args have weak dims)
+     * @return the result type, with weak dimensions while no argument's dimensionality is known
      */
-    static int validateArgsAndResolveDims(
+    static int validateArgsAndResolveType(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -331,21 +332,17 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
         if (args == null || args.size() < 2) {
             throw SqlException.$(position, funcName + " requires at least 2 arguments");
         }
-        int resolvedDims = 0;
         for (int i = 0, n = args.size(); i < n; i++) {
             int t = args.getQuick(i).getType();
             if (!ColumnType.isArray(t) || ColumnType.decodeArrayElementType(t) != ColumnType.DOUBLE) {
                 throw SqlException.$(argPositions.getQuick(i), "expected DOUBLE[] argument");
             }
-            int d = ColumnType.decodeWeakArrayDimensionality(t);
-            if (d > 0) {
-                if (resolvedDims > 0 && resolvedDims != d) {
-                    throw SqlException.$(position, "dimension mismatch");
-                }
-                resolvedDims = d;
-            }
         }
-        return resolvedDims;
+        final int type = ResultTypes.doubleArrayElementwise(ResultTypes.argTypes(args));
+        if (type == ColumnType.UNDEFINED) {
+            throw SqlException.$(position, "dimension mismatch");
+        }
+        return type;
     }
 
     /**

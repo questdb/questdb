@@ -30,13 +30,68 @@ import org.junit.Test;
 public class SubTimestampFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
+    public void testNonConstantShiftKeepsNoOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE y (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO y VALUES (1::timestamp, 10), (2::timestamp, -5), (3::timestamp, 0)");
+            assertQuery("SELECT ts + v s FROM y WHERE ts + v > 0::timestamp ORDER BY s")
+                    .noLeakCheck()
+                    .timestamp("s")
+                    .withPlanContaining("keys: [s]")
+                    .returns("""
+                            s
+                            1970-01-01T00:00:00.000003Z
+                            1970-01-01T00:00:00.000011Z
+                            """);
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 1);
+            assertQuery("SELECT ts FROM y WHERE ts - $1 > 1::timestamp")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts
+                            1970-01-01T00:00:00.000003Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testNonNumericCharShiftOfColumnFailsOnEvaluation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String[][] queries = {
+                    {"SELECT ts - 'a' FROM x", "column\n"},
+                    {"SELECT ts + 'a' FROM x", "column\n"},
+                    {"SELECT ts - 'a' k, count() FROM x GROUP BY k", "k\tcount\n"},
+                    {"SELECT ts FROM x WHERE ts - 'a' > '1970-01-01'", "ts\n"},
+                    {"SELECT ts FROM x WHERE ts + 'a' < '2000-01-01'", "ts\n"},
+                    {"SELECT ts FROM x ORDER BY ts - 'a'", "ts\n"}
+            };
+            for (String[] query : queries) {
+                assertQuery(query[0]).noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(query[1]);
+            }
+            execute("INSERT INTO x VALUES (8::timestamp)");
+            for (String[] query : queries) {
+                assertExceptionNoLeakCheck(query[0], -1, "inconvertible value: a [CHAR -> LONG]");
+            }
+            assertQuery("SELECT ts - '1' FROM x").noLeakCheck().expectSize().returns("column\n1970-01-01T00:00:00.000007Z\n");
+        });
+    }
+
+    @Test
     public void testNonNumericCharThrows() throws Exception {
         // A non-numeric CHAR cannot be converted to LONG; the user gets a typed cast error,
         // not an internal UnsupportedOperationException.
-        assertMemoryLeak(() -> assertException(
-                "SELECT '2020-01-01T00:00:00.000000Z'::timestamp - 'a'",
-                0,
-                "inconvertible value"));
+        assertMemoryLeak(() -> {
+            assertException(
+                    "SELECT '2020-01-01T00:00:00.000000Z'::timestamp - 'a'",
+                    48,
+                    "inconvertible value: a [CHAR -> LONG]");
+            assertException(
+                    "SELECT '2020-01-01T00:00:00.000000Z'::timestamp + 'a'",
+                    48,
+                    "inconvertible value: a [CHAR -> LONG]");
+        });
     }
 
     @Test

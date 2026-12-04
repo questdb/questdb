@@ -26,16 +26,17 @@ package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.CairoTable;
-import io.questdb.cairo.MetadataCacheReader;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.RowExpiryCleanupJob;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.mv.MatViewDefinition;
+import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.OperationFuture;
@@ -45,12 +46,14 @@ import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.ExpiryReadPolicy;
+import io.questdb.griffin.ExpiryValidationResult;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.mp.Job;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
@@ -58,8 +61,13 @@ import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.TestTimestampType;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -71,6 +79,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -598,8 +607,8 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     public void testExpireScalarCleanupKeepsNullPredicateRow() throws Exception {
         // A row whose scalar predicate operand is NULL is KEPT here: QuestDB comparisons are two-valued,
         // so "v < 2.0" is FALSE for a NULL v, not TRUE. Physical cleanup must not delete it: the partial
-        // partition compacts but retains the NULL row. Scalar-WHEN cleanup uses its own keep-filter
-        // (buildRowExpiryKeepFilter), so this guards that path's NULL handling. A predicate that IS true
+        // partition compacts but retains the NULL row. The cleanup reads the view through its keep-filter,
+        // so this guards the NULL handling of its survivor scan. A predicate that IS true
         // on a NULL operand expires the row instead -- see
         // testExpireScalarNullRowsFollowPredicateTruthValue.
         assertMemoryLeak(() -> {
@@ -946,6 +955,612 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertQuery("select count() p, sum(numRows) r from table_partitions('mv_not')")
                     .noRandomAccess().expectSize().noLeakCheck().returns("p\tr\n2\t2\n");
+        });
+    }
+
+    @Test
+    public void testInconvertibleTextInPolicyReadsAsNull() throws Exception {
+        // A read applies the policy as NOT (<policy>), so a row value the policy cannot convert to a timestamp failed
+        // every read of the view. The value reads as NULL instead: the policy does not hold for its row, which stays
+        // visible as a row with a NULL value does, and the row whose value matches still expires.
+        assertMemoryLeak(() -> {
+            for (String timestampType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                execute("CREATE TABLE base (ts " + timestampType + ", sym SYMBOL, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE MATERIALIZED VIEW v_sym AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN sym");
+                execute("CREATE MATERIALIZED VIEW v_str AS (SELECT * FROM base) EXPIRE ROWS WHEN ts = s");
+                // IN reads the text of a row as "=" does, alone after IN as in a list: the epoch number of the row's
+                // instant in the unit of its timestamp, and its PostgreSQL date with a zone name, expire their rows
+                execute("CREATE MATERIALIZED VIEW v_in_str AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN s");
+                execute("CREATE MATERIALIZED VIEW v_in_list AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN (s, '1999')");
+                final String epoch = timestampType.equals("TIMESTAMP") ? "1704189600000000" : "1704189600000000000";
+                execute("""
+                        INSERT INTO base VALUES
+                        ('2024-01-01T08:00:00.000000Z', '2024-01-01T08:00:00.000000Z', '2024-01-01T08:00:00.000000Z'),
+                        ('2024-01-02T10:00:00.000000Z', '#', '#'),
+                        ('2024-01-02T11:00:00.000000Z', '2024-01-02 06:00:00EST', '2024-01-02 06:00:00EST'),
+                        ('2024-01-03T10:00:00.000000Z', 'not a timestamp', 'not a timestamp')
+                        """.replace("#", epoch));
+                drainWalAndMatViewQueues();
+                final String fraction = timestampType.equals("TIMESTAMP") ? "000000" : "000000000";
+                final String expected = "ts\tsym\ts\n2024-01-03T10:00:00." + fraction + "Z\tnot a timestamp\tnot a timestamp\n";
+                assertQuery("SELECT * FROM v_sym").timestamp("ts").noLeakCheck().returns(expected);
+                assertQuery("SELECT * FROM v_str").timestamp("ts").noLeakCheck().returns(expected);
+                assertQuery("SELECT * FROM v_in_str").timestamp("ts").noLeakCheck().returns(expected);
+                assertQuery("SELECT * FROM v_in_list").timestamp("ts").noLeakCheck().returns(expected);
+                // the plan shows the policy as a query states it, the conversion of its text being transparent, and
+                // the bound tree records the conversion of the text the comparison reads, at the column's type
+                assertQuery("SELECT * FROM v_str").noLeakCheck().assertsPlanContaining("filter: ts!=s\n");
+                assertQuery("SELECT * FROM v_str").noLeakCheck().assertsLogicalPlan("""
+                        Project
+                          columns: [ts, sym, s]
+                          Filter
+                            predicate: ts != timestamp_text_exact(s, #)
+                            Scan
+                              table: v_str
+                              columns: [ts, sym, s]
+                        """.replace("#", timestampType));
+                assertQuery("SELECT ts FROM base").timestamp("ts").expectSize().noLeakCheck().returns(
+                        "ts\n2024-01-01T08:00:00." + fraction + "Z\n2024-01-02T10:00:00." + fraction + "Z\n2024-01-02T11:00:00." + fraction
+                                + "Z\n2024-01-03T10:00:00." + fraction + "Z\n");
+                // outside a policy the same predicates still fail on the value
+                final String inSymbol = "SELECT * FROM base WHERE ts IN sym";
+                assertExceptionNoLeakCheck(inSymbol, inSymbol.indexOf("sym"), "inconvertible value: `not a timestamp` [SYMBOL -> " + timestampType + "]");
+                assertExceptionNoLeakCheck("SELECT * FROM base WHERE ts = s", 30, "inconvertible value: `not a timestamp` [STRING -> " + timestampType + "]");
+                execute("DROP MATERIALIZED VIEW v_sym");
+                execute("DROP MATERIALIZED VIEW v_str");
+                execute("DROP MATERIALIZED VIEW v_in_str");
+                execute("DROP MATERIALIZED VIEW v_in_list");
+                execute("DROP TABLE base");
+                drainWalAndMatViewQueues();
+            }
+        });
+    }
+
+    @Test
+    public void testInconvertibleTextInPolicyReadsAsNullForEveryColumnType() throws Exception {
+        // A policy converts each value as the same predicate converts it in a query, by the same parse, and reads only
+        // a value the query fails on as NULL: the view keeps or hides the row of such a value as it keeps or hides the
+        // row of NULL text. Row 0 holds NULL text; the other rows hold text a query reads in forms other than a
+        // timestamp literal, numbers at and beyond the bounds of each type, text of one and of more characters, and
+        // text a query rejects. The verdict of each row comes from the predicate evaluated in a query over that row.
+        assertMemoryLeak(() -> {
+            final String[] texts = {
+                    "2024-01-01T00:00:00.000000Z",
+                    "1704067200000000000",
+                    "1704067200000000",
+                    "1704067200000",
+                    "2024-01-01 Z",
+                    "2024-01-01 EST",
+                    "2024-01-01 +01:00",
+                    "2024-01-01 03:00:00.123+0100",
+                    "3000-01-01T00:00:00Z",
+                    "3000-01-01 00:00:00+00",
+                    "2024-01-01 03:00:00 UTC",
+                    "127",
+                    "128",
+                    "-128",
+                    "-129",
+                    "32767",
+                    "32768",
+                    "2147483647",
+                    "2147483648",
+                    "-2147483647",
+                    "-2147483648",
+                    "9223372036854775807",
+                    "9223372036854775808",
+                    "1_000",
+                    "1.5",
+                    "1.25",
+                    "1.255",
+                    "-0.0",
+                    "1e39",
+                    "123456789012345678901234567890",
+                    "",
+                    "a",
+                    "d",
+                    "ab",
+                    "\u00e9",
+                    "\ud83d\ude00",
+                    "not a value"
+            };
+            execute("""
+                    CREATE TABLE base (
+                        ts TIMESTAMP, k INT, b BYTE, sh SHORT, ch CHAR, i INT, l LONG, f FLOAT, v DOUBLE, d DATE, t TIMESTAMP,
+                        tn TIMESTAMP_NS, s STRING, vc VARCHAR, sym SYMBOL
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL""");
+            final StringSink insert = new StringSink();
+            insert.put("INSERT INTO base VALUES ");
+            for (int k = 0; k <= texts.length; k++) {
+                final String text = k == 0 ? "NULL" : '\'' + texts[k - 1] + '\'';
+                insert.put(k == 0 ? "" : ", ").put("(").put(k).put("::timestamp, ").put(k)
+                        .put(", 127, 32767, 'a', 2147483647, 9223372036854775807, 1.5, 1.5, '2024-01-01T00:00:00.000Z', ")
+                        .put("'2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z', ")
+                        .put(text).put(", ").put(text).put(", ").put(text).put(')');
+            }
+            execute(insert);
+            drainWalAndMatViewQueues();
+            final ObjList<String> policies = new ObjList<>();
+            for (String column : new String[]{"b", "sh", "ch", "i", "l", "f", "v", "d", "t", "tn"}) {
+                for (String text : new String[]{"s", "vc", "sym"}) {
+                    for (String operator : new String[]{"=", "<", "!="}) {
+                        policies.add(column + ' ' + operator + ' ' + text);
+                    }
+                }
+            }
+            for (String text : new String[]{"s", "vc"}) {
+                policies.add("dateadd(" + text + ", 1, t) > t");
+                policies.add(text + "::decimal(10, 2) > 1");
+                policies.add(text + "::decimal(30, 2) < 2");
+                policies.add(text + "::decimal(60, 2) != 1");
+            }
+            for (int i = 0, n = policies.size(); i < n; i++) {
+                final String policy = policies.getQuick(i);
+                try {
+                    execute("CREATE MATERIALIZED VIEW mv" + i + " AS (SELECT * FROM base) EXPIRE ROWS WHEN " + policy);
+                } catch (SqlException e) {
+                    // a policy refuses only a predicate that a query refuses as well
+                    TestUtils.assertContains(e.getFlyweightMessage(), "there is no matching operator");
+                    assertExceptionNoLeakCheck("SELECT k FROM base WHERE " + policy, -1, "there is no matching operator");
+                    policies.setQuick(i, null);
+                }
+            }
+            drainWalAndMatViewQueues();
+            final StringSink expected = new StringSink();
+            int rejected = 0;
+            for (int i = 0, n = policies.size(); i < n; i++) {
+                final String policy = policies.getQuick(i);
+                if (policy == null) {
+                    continue;
+                }
+                final boolean isNullKept = isKeptByQuery(policy, 0);
+                expected.clear();
+                expected.put("k\n");
+                for (int k = 0; k <= texts.length; k++) {
+                    boolean isKept;
+                    try {
+                        isKept = isKeptByQuery(policy, k);
+                    } catch (ImplicitCastException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                        isKept = isNullKept;
+                        rejected++;
+                    }
+                    if (isKept) {
+                        expected.put(k).put('\n');
+                    }
+                }
+                assertQuery("SELECT k FROM mv" + i + " ORDER BY k").noLeakCheck().returns(expected);
+                // the plan shows the filter of a read as a query states it, the conversion being transparent
+                assertEquals(policy, filterOf("EXPLAIN SELECT * FROM base WHERE NOT (" + policy + ")"), filterOf("EXPLAIN SELECT * FROM mv" + i));
+            }
+            assertTrue(rejected > 0);
+            // an empty symbol reads as the CHAR 0, as empty text and NULL do, rather than failing the query
+            assertQuery("SELECT k, ch < sym lt, sym < ch gt FROM base WHERE sym = '' OR sym IS NULL ORDER BY k").noLeakCheck().returns("""
+                    k\tlt\tgt
+                    0\tfalse\tfalse
+                    31\tfalse\tfalse
+                    """);
+        });
+    }
+
+    @Test
+    public void testInconvertibleTextInPolicyReadsAsNullForEveryTemporalAndTextType() throws Exception {
+        // Each predicate reads as its SQL says, with a text value that does not convert, empty text included, reading
+        // as NULL: rows 1 to 3 hold timestamp text, row 4 NULL, rows 5 and 6 text that spells no timestamp, row 6 in
+        // a partition of its own. "!=" holds for NULL and so expires the NULL row and both rows whose text does not
+        // convert, and in an OR the other operand still expires the row of such a value.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE base (
+                        ts TIMESTAMP, k INT, t_ts TIMESTAMP, t_ns TIMESTAMP_NS, t_d DATE, x_s STRING, x_vc VARCHAR, x_sym SYMBOL
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL""");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T00:00:00.000000Z', 1, '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z',
+                        '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z'),
+                    ('2024-01-01T01:00:00.000000Z', 2, '2024-01-01T09:00:00.000Z', '2024-01-01T09:00:00.000Z', '2024-01-01T09:00:00.000Z',
+                        '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z'),
+                    ('2024-01-02T00:00:00.000000Z', 3, '2024-01-01T07:00:00.000Z', '2024-01-01T07:00:00.000Z', '2024-01-01T07:00:00.000Z',
+                        '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z'),
+                    ('2024-01-02T01:00:00.000000Z', 4, '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z',
+                        NULL, NULL, NULL),
+                    ('2024-01-03T00:00:00.000000Z', 5, '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z',
+                        'not a timestamp', 'not a timestamp', 'not a timestamp'),
+                    ('2024-01-04T00:00:00.000000Z', 6, '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z', '2024-01-01T08:00:00.000Z',
+                        '', '', '')
+                    """);
+            drainWalAndMatViewQueues();
+            final String[][] predicates = {
+                    {"$t = $x", "2,3,4,5,6"},
+                    {"$t != $x", "1"},
+                    {"$t < $x", "1,2,4,5,6"},
+                    {"$t BETWEEN $x AND '2025-01-01'", "3,4,5,6"},
+                    {"$t IN $x", "2,3,4,5,6"},
+                    {"$t IN ($x, $x)", "2,3,4,5,6"},
+                    {"$t = $x OR k = 2", "3,4,5,6"},
+                    {"$t = $x OR k = 5", "2,3,4,6"}
+            };
+            final String[] temporalColumns = {"t_ts", "t_ns", "t_d"};
+            final String[][] textColumns = {{"x_s", "STRING"}, {"x_vc", "VARCHAR"}, {"x_sym", "SYMBOL"}};
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (String temporal : temporalColumns) {
+                    for (String[] text : textColumns) {
+                        for (int i = 0; i < predicates.length; i++) {
+                            final String predicate = predicates[i][0].replace("$t", temporal).replace("$x", text[0]);
+                            execute("CREATE MATERIALIZED VIEW mv" + i + " AS (SELECT * FROM base) EXPIRE ROWS WHEN " + predicate);
+                        }
+                        drainWalAndMatViewQueues();
+                        for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                            sqlExecutionContext.setJitMode(mode);
+                            for (int i = 0; i < predicates.length; i++) {
+                                final String predicate = predicates[i][0].replace("$t", temporal).replace("$x", text[0]);
+                                assertQuery("SELECT k FROM mv" + i + " ORDER BY k").noLeakCheck()
+                                        .returns("k\n" + predicates[i][1].replace(",", "\n") + "\n");
+                                if (predicates[i][0].equals("$t IN $x") && !text[1].equals("SYMBOL")) {
+                                    // a single STRING or VARCHAR value is an interval search, which matches no row
+                                    // for text that spells no interval, in a policy or not
+                                    assertQuery("SELECT k FROM base WHERE " + predicate).noLeakCheck().returns("k\n1\n");
+                                } else {
+                                    assertExceptionNoLeakCheck("SELECT k FROM base WHERE " + predicate, -1, "inconvertible value: `not a timestamp` [" + text[1] + " -> ");
+                                }
+                            }
+                        }
+                        sqlExecutionContext.setJitMode(jitMode);
+                        for (int i = 0; i < predicates.length; i++) {
+                            execute("DROP MATERIALIZED VIEW mv" + i);
+                        }
+                        drainWalAndMatViewQueues();
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testInconvertibleTextInPolicyAfterAlterSetExpire() throws Exception {
+        // A policy set on a view that already holds a value the policy cannot convert binds without reading a row,
+        // and every read after it keeps that row visible.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base)");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T08:00:00.000000Z', '2024-01-01T08:00:00.000000Z', '2024-01-01T08:00:00.000000Z'),
+                    ('2024-01-03T10:00:00.000000Z', 'not a timestamp', 'not a timestamp')
+                    """);
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv SET EXPIRE ROWS WHEN ts IN sym OR ts = s");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM mv").timestamp("ts").noLeakCheck().returns("""
+                    ts\tsym\ts
+                    2024-01-03T10:00:00.000000Z\tnot a timestamp\tnot a timestamp
+                    """);
+        });
+    }
+
+    @Test
+    public void testInconvertibleTextInPolicyIsSweptAsReadsHideIt() throws Exception {
+        // The cleanup sweep reads the view through its policy, as every read does, so it deletes exactly the rows a
+        // read hides. A value that does not convert reads as NULL in both: "=" keeps its row, so the sweep compacts
+        // its partition around it, and "!=" hides it, as it hides a NULL value's row, so the sweep deletes it. E holds
+        // the epoch number of its timestamp in the column's microseconds, and F a PostgreSQL date form, which text and a
+        // symbol compared with a TIMESTAMP read, so "=" expires them and "!=" never deletes them. G spells a timestamp
+        // beyond TIMESTAMP_NS, which converts as text and as a symbol, but equals the timestamp of G in neither. Neither
+        // sweep fails on a value.
+        assertMemoryLeak(() -> {
+            for (String text : new String[]{"s", "vc", "sym"}) {
+                for (String[] policy : new String[][]{
+                        {"ts = " + text, "B\nG\nD\n", "name\tnumRows\n2024-01-01\t2\n2024-01-03\t1\n"},
+                        {"ts != " + text, "A\nE\nF\nC\n", "name\tnumRows\n2024-01-01\t3\n2024-01-02\t1\n2024-01-03\t1\n"}
+                }) {
+                    execute("CREATE TABLE base (k SYMBOL, ts TIMESTAMP, s STRING, vc VARCHAR, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("""
+                            INSERT INTO base VALUES
+                            ('A', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                            ('B', '2024-01-01T01:00:00.000000Z', 'not a timestamp', 'not a timestamp', 'not a timestamp'),
+                            ('E', '2024-01-01T02:00:00.000000Z', '1704074400000000', '1704074400000000', '1704074400000000'),
+                            ('F', '2024-01-01T05:00:00.000000Z', '2024-01-01 EST', '2024-01-01 EST', '2024-01-01 EST'),
+                            ('G', '2024-01-01T06:00:00.000000Z', '3000-01-01T00:00:00Z', '3000-01-01T00:00:00Z', '3000-01-01T00:00:00Z'),
+                            ('C', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
+                            ('D', '2024-01-03T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
+                            """);
+                    drainWalAndMatViewQueues();
+                    execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN " + policy[0]);
+                    drainWalAndMatViewQueues();
+                    final String expected = "k\n" + policy[1];
+                    assertQuery("SELECT k FROM mv ORDER BY ts").noLeakCheck().returns(expected);
+                    // a query over the rows whose values convert reads them as the policy does
+                    assertQuery("SELECT k FROM base WHERE k != 'B' AND NOT (" + policy[0] + ") ORDER BY ts").noLeakCheck()
+                            .returns(expected.replace("B\n", ""));
+                    final LogCapture capture = new LogCapture();
+                    capture.start();
+                    try {
+                        assertTrue(policy[0], sweepExpiredRows("mv"));
+                        capture.drain();
+                        capture.assertNotLogged("row-expiry partition cleanup failed");
+                    } finally {
+                        capture.stop();
+                    }
+                    // every non-active partition holds only the rows a read shows; the sweep leaves the active one alone
+                    assertQuery("SELECT name, numRows FROM table_partitions('mv')").noRandomAccess().expectSize().noLeakCheck().returns(policy[2]);
+                    assertQuery("SELECT k FROM mv ORDER BY ts").noLeakCheck().returns(expected);
+                    execute("DROP MATERIALIZED VIEW mv");
+                    execute("DROP TABLE base");
+                    drainWalAndMatViewQueues();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInconvertibleTextInPolicyMatchesRowModel() throws Exception {
+        // One value that does not convert among many, and a partition that holds only such values, reach the views
+        // through WAL refreshes of several transactions. A row expires exactly when its text spells its own
+        // timestamp, which the model below knows from what it generates.
+        assertMemoryLeak(() -> {
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            execute("CREATE TABLE base (ts TIMESTAMP, k INT, s STRING, vc VARCHAR, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW v_s AS (SELECT * FROM base) EXPIRE ROWS WHEN ts = s");
+            execute("CREATE MATERIALIZED VIEW v_vc AS (SELECT * FROM base) EXPIRE ROWS WHEN vc = ts");
+            execute("CREATE MATERIALIZED VIEW v_sym AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN sym");
+            final long start = MicrosTimestampDriver.floor("2024-01-01");
+            final int batchCount = 5;
+            final int rowsPerBatch = 400;
+            final int badRow = rnd.nextInt(batchCount * rowsPerBatch);
+            final StringSink expected = new StringSink();
+            expected.put("k\n");
+            final StringSink insert = new StringSink();
+            final StringSink text = new StringSink();
+            int k = 0;
+            for (int batch = 0; batch <= batchCount; batch++) {
+                insert.clear();
+                insert.put("INSERT INTO base VALUES ");
+                // the last batch fills a partition of its own with text that spells no timestamp
+                final boolean isBadBatch = batch == batchCount;
+                for (int row = 0; row < rowsPerBatch; row++, k++) {
+                    final long ts = isBadBatch
+                            ? start + 30 * Micros.DAY_MICROS + row * Micros.SECOND_MICROS
+                            : start + k * (Micros.DAY_MICROS / 100);
+                    text.clear();
+                    final boolean isExpired;
+                    if (isBadBatch || k == badRow) {
+                        text.put("'not a timestamp ").put(k).put('\'');
+                        isExpired = false;
+                    } else {
+                        switch (rnd.nextInt(3)) {
+                            case 0 -> {
+                                text.put('\'');
+                                MicrosFormatUtils.appendDateTimeUSec(text, ts);
+                                text.put('\'');
+                                isExpired = true;
+                            }
+                            case 1 -> {
+                                text.put('\'');
+                                MicrosFormatUtils.appendDateTimeUSec(text, ts + 1);
+                                text.put('\'');
+                                isExpired = false;
+                            }
+                            default -> {
+                                text.put("NULL");
+                                isExpired = false;
+                            }
+                        }
+                    }
+                    if (row > 0) {
+                        insert.put(", ");
+                    }
+                    insert.put("('");
+                    MicrosFormatUtils.appendDateTimeUSec(insert, ts);
+                    insert.put("', ").put(k).put(", ").put(text).put(", ").put(text).put(", ").put(text).put(')');
+                    if (!isExpired) {
+                        expected.put(k).put('\n');
+                    }
+                }
+                execute(insert);
+                drainWalAndMatViewQueues();
+            }
+            for (String view : new String[]{"v_s", "v_vc", "v_sym"}) {
+                assertQuery("SELECT k FROM " + view + " ORDER BY k").noLeakCheck().returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testInconvertibleTextInPolicyReadsAsNullAfterRestart() throws Exception {
+        // The policy loads from the view's metadata on a fresh engine, and reads there read the value as NULL too.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW v_sym AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN sym");
+            execute("CREATE MATERIALIZED VIEW v_str AS (SELECT * FROM base) EXPIRE ROWS WHEN ts = s");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T08:00:00.000000Z', '2024-01-01T08:00:00.000000Z', '2024-01-01T08:00:00.000000Z'),
+                    ('2024-01-03T10:00:00.000000Z', 'not a timestamp', 'not a timestamp')
+                    """);
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+            engine.releaseAllWriters();
+            try (
+                    CairoEngine restarted = new CairoEngine(configuration);
+                    SqlExecutionContext restartedContext = TestUtils.createSqlExecutionCtx(restarted)
+            ) {
+                restarted.load();
+                restarted.buildViewGraphs();
+                for (String view : new String[]{"v_sym", "v_str"}) {
+                    assertQuery("SELECT * FROM " + view)
+                            .withEngine(restarted)
+                            .withContext(restartedContext)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .returns("""
+                                    ts\tsym\ts
+                                    2024-01-03T10:00:00.000000Z\tnot a timestamp\tnot a timestamp
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInconvertibleTextInPolicyReadsAsNullInEveryRead() throws Exception {
+        // Every query over the view applies the policy, so each sees the row of the value that does not convert, and
+        // a window policy reads it as NULL in its keep query too. Row 1 expires, row 2 holds text that spells no
+        // timestamp, row 3 NULL.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k INT, sym SYMBOL, s STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T08:00:00.000000Z', 1, '2024-01-01T08:00:00.000000Z', '2024-01-01T08:00:00.000000Z'),
+                    ('2024-01-03T10:00:00.000000Z', 2, 'not a timestamp', 'not a timestamp'),
+                    ('2024-01-04T10:00:00.000000Z', 3, NULL, NULL)
+                    """);
+            drainWalAndMatViewQueues();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN sym");
+            execute("CREATE MATERIALIZED VIEW mw AS (SELECT * FROM base) EXPIRE ROWS WHEN ts = s AND ts < max(ts) OVER ()");
+            execute("CREATE VIEW pv AS (SELECT * FROM mv)");
+            drainWalAndMatViewQueues();
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    for (String view : new String[]{"mv", "mw", "pv"}) {
+                        assertQuery("SELECT k FROM " + view + " ORDER BY k").noLeakCheck().returns("k\n2\n3\n");
+                    }
+                    assertQuery("SELECT k FROM mv WHERE s IS NOT NULL").noLeakCheck().returns("k\n2\n");
+                    assertQuery("SELECT count() FROM mv").noRandomAccess().expectSize().noLeakCheck().returns("count\n2\n");
+                    assertQuery("SELECT ts, count() FROM mv SAMPLE BY 1d").timestamp("ts").noRandomAccess().noLeakCheck().returns("""
+                            ts\tcount
+                            2024-01-03T00:00:00.000000Z\t1
+                            2024-01-04T00:00:00.000000Z\t1
+                            """);
+                    assertQuery("SELECT b.k, mv.k k1 FROM base b LEFT JOIN mv ON b.ts = mv.ts ORDER BY b.k").noLeakCheck().returns("""
+                            k\tk1
+                            1\tnull
+                            2\t2
+                            3\t3
+                            """);
+                    assertQuery("SELECT mv.k, b.k k1 FROM mv JOIN base b ON mv.ts = b.ts ORDER BY mv.k").noLeakCheck().returns("""
+                            k\tk1
+                            2\t2
+                            3\t3
+                            """);
+                    assertQuery("WITH w AS (SELECT k, ts FROM mv) SELECT k FROM w ORDER BY ts DESC LIMIT -1").expectSize().noLeakCheck().returns("k\n2\n");
+                    assertQuery("SELECT k FROM mv LATEST ON ts PARTITION BY s ORDER BY k").expectSize().noLeakCheck().returns("k\n2\n3\n");
+                    assertQuery("SELECT k FROM mv UNION ALL SELECT k FROM mw ORDER BY k").noLeakCheck().returns("k\n2\n2\n3\n3\n");
+                    assertQuery("SELECT k FROM (SELECT * FROM mv WHERE k > 0) ORDER BY k").noLeakCheck().returns("k\n2\n3\n");
+                }
+                // the plan shows the policy as it states it
+                printSql("EXPLAIN SELECT * FROM mv");
+                TestUtils.assertContains(sink, "filter: not (ts in [sym])");
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testInconvertibleTextInPolicyReadsAsNullInOtherConversions() throws Exception {
+        // Numeric text, a cast the policy states, a function over text and runtime-constant text convert as a query
+        // converts them, and text a query fails on reads as NULL. A cast that reads such text as NULL in any query, as
+        // to TIMESTAMP, keeps doing so, and one that fails outside a policy, as to DECIMAL, reads it as NULL in the
+        // policy. Runtime-constant text converts by the rule of its place, as in a query: a comparison with a
+        // TIMESTAMP reads '2026' as the year, and a function's TIMESTAMP parameter as an epoch number. Row 1 holds
+        // values that convert, row 2 NULL, row 3 values that do not convert.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k INT, v DOUBLE, i INT, s STRING, vc VARCHAR, sym SYMBOL, d DATE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2024-01-01T00:00:00.000000Z', 1, 1.0, 1, '2', '2', '2024-01-01T00:00:00.000000Z', '2024-01-01'),
+                    ('2024-01-02T00:00:00.000000Z', 2, 1.0, 1, NULL, NULL, NULL, NULL),
+                    ('2024-01-03T00:00:00.000000Z', 3, 1.0, 1, 'abc', 'abc', 'abc', '2024-01-03')
+                    """);
+            drainWalAndMatViewQueues();
+            final String[][] policies = {
+                    {"v < s", "2\n3\n"},
+                    {"i < vc", "2\n3\n"},
+                    {"v < sym::double OR ts = sym", "2\n3\n"},
+                    {"s::decimal(10, 2) > 1", "2\n3\n"},
+                    {"s::decimal(30, 2) > 1", "2\n3\n"},
+                    {"s::decimal(60, 2) > 1", "2\n3\n"},
+                    {"vc::decimal(10, 2) > 1", "2\n3\n"},
+                    {"vc::decimal(30, 2) > 1", "2\n3\n"},
+                    {"vc::decimal(60, 2) > 1", "2\n3\n"},
+                    {"sym = '2024-01-01T00:00:00.000000Z'::timestamp OR k < 0", "2\n3\n"},
+                    {"sym = now() OR k < 0", "1\n2\n3\n"},
+                    {"sym::timestamp < '2025-01-01'", "2\n3\n"},
+                    {"dateadd('d', 1, sym) > ts", "2\n3\n"},
+                    {"ts = concat(sym, '')", "2\n3\n"},
+                    {"ts = sym OR k = 3", "2\n"},
+                    // runtime-constant text that spells no timestamp reads as NULL too, and no row expires
+                    {"ts < to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
+                    {"i < to_str(now(), 'yyyy')", ""},
+                    {"ts < to_str(now(), 'yyyy')", ""},
+                    // a comparison with a DATE reads '2026' as the year too, and rejected text as NULL
+                    {"d < to_str(now(), 'yyyy')", "2\n"},
+                    {"d < to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
+                    {"d BETWEEN to_str(now(), 'yyyy') AND '2025'", "1\n2\n3\n"},
+                    // and epoch milliseconds and a PostgreSQL date with a zone name as DATE text always has
+                    {"d < left('1704153600000' || to_str(now(), 'yyyy'), 13)", "2\n3\n"},
+                    {"d < left('1704153600000' || to_str(now(), 'yyyy'), 13)::varchar", "2\n3\n"},
+                    {"d < (now()::long / 1000)::string", "2\n"},
+                    {"d < left('2024-01-02 UTC' || to_str(now(), 'yyyy'), 14)", "2\n3\n"},
+                    {"d < left('2024.5' || to_str(now(), 'yyyy'), 6)", "1\n2\n3\n"},
+                    {"d = left('2024-W01' || to_str(now(), 'yyyy'), 8)", "2\n3\n"},
+                    {"d < '1704153600000'", "2\n3\n"},
+                    {"d < '2024-01-02 UTC'", "2\n3\n"},
+                    {"d = '2024-W01'", "2\n3\n"},
+                    {"dateadd('d', 1, to_str(now(), 'yyyy')) > ts", "1\n2\n3\n"},
+                    {"ts IN to_str(now(), 'dd/MM/yyyy')", "1\n2\n3\n"},
+                    {"ts IN to_str(now(), 'yyyy')", "1\n2\n3\n"},
+                    {"ts IN (to_str(now(), 'dd/MM/yyyy'), '2024-01-01T00:00:00.000000Z')", "2\n3\n"},
+                    {"ts IN (to_str(now(), 'dd/MM/yyyy')::varchar, '2024-01-01T00:00:00.000000Z')", "2\n3\n"},
+                    {"ts IN (to_str(now(), 'yyyy-MM-dd'), '2024-01-01T00:00:00.000000Z')", "2\n3\n"},
+                    {"ts IN (to_str(now(), 'yyyy-MM-dd')::varchar, '2024-01-01T00:00:00.000000Z')", "2\n3\n"},
+                    {"ts IN ('2024-01-01T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z')", "3\n"},
+                    {"ts IN now()", "1\n2\n3\n"}
+            };
+            for (int i = 0; i < policies.length; i++) {
+                execute("CREATE MATERIALIZED VIEW mv" + i + " AS (SELECT * FROM base) EXPIRE ROWS WHEN " + policies[i][0]);
+            }
+            drainWalAndMatViewQueues();
+            for (int i = 0; i < policies.length; i++) {
+                assertQuery("SELECT k FROM mv" + i + " ORDER BY k").noLeakCheck().returns("k\n" + policies[i][1]);
+            }
+            assertExceptionNoLeakCheck("SELECT k FROM base WHERE v < s", 0, "inconvertible value: `abc` [STRING -> DOUBLE]");
+            for (String text : new String[]{"s", "vc"}) {
+                for (int precision : new int[]{10, 30, 60}) {
+                    assertExceptionNoLeakCheck("SELECT k FROM base WHERE " + text + "::decimal(" + precision + ", 2) > 1", 25,
+                            "inconvertible value: `abc` [" + (text.equals("s") ? "STRING" : "VARCHAR") + " -> DECIMAL(" + precision + ",2)]");
+                }
+            }
+            assertQuery("SELECT k FROM base WHERE sym::timestamp < '2025-01-01'").noLeakCheck().returns("k\n1\n");
+            assertQuery("SELECT k FROM base WHERE ts < to_str(now(), 'yyyy') ORDER BY k").noLeakCheck().returns("k\n1\n2\n3\n");
+            assertQuery("SELECT k FROM base WHERE d < to_str(now(), 'yyyy') ORDER BY k").noLeakCheck().returns("k\n1\n3\n");
+            final String dateText = "SELECT k FROM base WHERE d < to_str(now(), 'dd/MM/yyyy')";
+            assertExceptionNoLeakCheck(dateText, dateText.indexOf("to_str"), "inconvertible value: `");
+            assertQuery("SELECT k FROM base WHERE d < left('1704153600000' || to_str(now(), 'yyyy'), 13)").noLeakCheck().returns("k\n1\n");
+            assertQuery("SELECT k FROM base WHERE d < left('2024-01-02 UTC' || to_str(now(), 'yyyy'), 14)").noLeakCheck().returns("k\n1\n");
+            final String rejectedDateText = "SELECT k FROM base WHERE d < left('2024.5' || to_str(now(), 'yyyy'), 6)";
+            assertExceptionNoLeakCheck(rejectedDateText, rejectedDateText.indexOf("left"), "inconvertible value: `2024.5` [STRING -> DATE]");
+            assertQuery("SELECT k FROM base WHERE dateadd('d', 1, to_str(now(), 'yyyy')) > ts").noLeakCheck().returns("k\n");
+            final String inText = "SELECT k FROM base WHERE ts IN to_str(now(), 'dd/MM/yyyy')";
+            assertExceptionNoLeakCheck(inText, inText.indexOf("to_str"), "Invalid date");
+            final String inList = "SELECT k FROM base WHERE ts IN (to_str(now(), 'dd/MM/yyyy'), '2024-01-01T00:00:00.000000Z')";
+            assertExceptionNoLeakCheck(inList, inList.indexOf("to_str"), "inconvertible value: `");
+            // the same lists over a key the scan cannot search by intervals fail in the filter
+            final String inKeyText = "SELECT k FROM base WHERE dateadd('s', 0, ts) IN to_str(now(), 'dd/MM/yyyy')";
+            assertExceptionNoLeakCheck(inKeyText, inKeyText.indexOf("to_str"), "Invalid date");
+            for (String text : new String[]{"to_str(now(), 'yyyy-MM-dd')", "to_str(now(), 'yyyy-MM-dd')::varchar"}) {
+                assertQuery("SELECT k FROM base WHERE dateadd('s', 0, ts) IN (" + text + ", '2024-01-01T00:00:00.000000Z')").noLeakCheck().returns("k\n1\n");
+            }
+            for (String text : new String[]{"to_str(now(), 'dd/MM/yyyy')", "to_str(now(), 'dd/MM/yyyy')::varchar"}) {
+                final String inKeyList = "SELECT k FROM base WHERE dateadd('s', 0, ts) IN (" + text + ", '2024-01-01T00:00:00.000000Z')";
+                // the error points at the element, which a cast spells at its operator
+                final int position = text.contains("::") ? inKeyList.indexOf("::") : inKeyList.indexOf("to_str");
+                assertExceptionNoLeakCheck(inKeyList, position, "inconvertible value: `");
+            }
         });
     }
 
@@ -1519,18 +2134,17 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
 
     @Test
     public void testReadFilterMarkDoesNotSpreadToCallerNot() throws Exception {
-        // The mark reaches only the blocks the parser builds, and the caller's own predicates land in them
-        // well after the inversion has run, so a NOT the caller writes is still inverted -- and drops NULL
-        // rows -- exactly as it does on a plain table.
+        // A comparison and its negation differ on a NULL operand, so a NOT the caller writes stays a NOT, on the
+        // view as on a plain table. v < 100.0 is false for B's NULL v, so NOT (v < 100.0) keeps B.
         assertMemoryLeak(() -> {
             createValuePolicyView();
 
             printSql("explain select sym, v from mv where not (v < 100.0)");
-            TestUtils.assertContains(sink, "v>=100.0");
+            TestUtils.assertContains(sink, "not (v<100.0)");
 
-            final String noRows = "sym\tv\n";
-            assertQuery("select sym, v from mv where not (v < 100.0)").noLeakCheck().returns(noRows);
-            assertQuery("select sym, v from base where not (v < 100.0)").noLeakCheck().returns(noRows);
+            final String nullRow = "sym\tv\nB\tnull\n";
+            assertQuery("select sym, v from mv where not (v < 100.0)").noLeakCheck().returns(nullRow);
+            assertQuery("select sym, v from base where not (v < 100.0)").noLeakCheck().returns(nullRow);
         });
     }
 
@@ -1560,31 +2174,319 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCreateWithNonDigitCharThresholdRejected() throws Exception {
-        // A one-character literal binds as CHAR, and the comparison with the timestamp reads it as a number on
-        // every row. Only a digit converts, so a policy such as ts < 'a' would fail every read of the view with
-        // "inconvertible value: a [CHAR -> LONG]". DDL refuses it at CREATE and at ALTER, with the timestamp
-        // on either side. A digit such as '5' converts, and the view keeps it.
+    public void testBareNoArgFunctionCallsFollowPassthroughFlag() throws Exception {
         assertMemoryLeak(() -> {
-            execute("create table base (sym symbol, ts timestamp) timestamp(ts) partition by day wal");
-            for (String predicate : new String[]{"ts < 'a'", "'a' > ts", "ts >= 'x'"}) {
-                assertExceptionNoLeakCheck(
-                        "create materialized view mv as (select * from base) expire rows when " + predicate,
-                        25,
-                        "a CHAR threshold must be a digit, or every read of the view fails"
+            execute("create table base (ts timestamp) timestamp(ts) partition by day");
+            final MatViewRefreshSqlExecutionContext refreshCtx = new MatViewRefreshSqlExecutionContext(engine, 0);
+            try (TableReader baseReader = getReader("base")) {
+                refreshCtx.of(baseReader, baseReader.getTableToken(), true);
+                Assert.assertFalse(
+                        "a passthrough view's refresh reads a bare name as a column",
+                        refreshCtx.allowBareNoArgFunctionCalls()
+                );
+
+                refreshCtx.of(baseReader, baseReader.getTableToken(), false);
+                Assert.assertTrue(
+                        "an aggregating view's refresh reads a bare name that matches no column as a call",
+                        refreshCtx.allowBareNoArgFunctionCalls()
+                );
+
+                refreshCtx.of(baseReader, baseReader.getTableToken(), true);
+                refreshCtx.clearReader();
+                Assert.assertTrue(
+                        "clearReader() drops the passthrough flag of the previous view",
+                        refreshCtx.allowBareNoArgFunctionCalls()
                 );
             }
-            execute("create materialized view mv as (select * from base) expire rows when ts < '5'");
+        });
+    }
+
+    @Test
+    public void testCreateWithCharThresholdRejected() throws Exception {
+        // A one-character literal binds as CHAR, and a read compares the timestamp with it as timestamp text,
+        // which no single character but a digit is, an epoch number, so such a policy would fail every read of the
+        // view with "Invalid date".
+        // DDL binds the policy as a read does, so it refuses it at CREATE and at ALTER with the read's error, with
+        // the timestamp on either side.
+        assertMemoryLeak(() -> {
+            execute("create table base (sym symbol, ts timestamp) timestamp(ts) partition by day wal");
+            final String[][] policies = {{"ts < 'a'", "a"}, {"'a' > ts", "a"}, {"ts >= 'x'", "x"}, {"ts < 'Z'", "Z"}};
+            for (String[] policy : policies) {
+                assertExceptionNoLeakCheck(
+                        "create materialized view mv as (select * from base) expire rows when " + policy[0],
+                        25,
+                        "invalid EXPIRE ROWS predicate: Invalid date [str='" + policy[1] + "']"
+                );
+            }
+            execute("create materialized view mv as (select * from base) expire rows when ts < '2024'");
             drainWalAndMatViewQueues();
             assertExceptionNoLeakCheck(
                     "alter materialized view mv set expire rows when ts < 'a'",
                     48,
-                    "a CHAR threshold must be a digit, or every read of the view fails"
+                    "invalid EXPIRE ROWS predicate: Invalid date [str='a']"
             );
             assertQuery("select expire_clause from materialized_views() where view_name = 'mv'")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .returns("expire_clause\nts < '2024'\n");
+            execute("alter materialized view mv set expire rows when ts < '5'");
+            drainWalAndMatViewQueues();
+            assertQuery("select expire_clause from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
                     .returns("expire_clause\nts < '5'\n");
+        });
+    }
+
+    @Test
+    public void testPolicyEveryReadOfWhichFailsRejected() throws Exception {
+        // A read binds the keep filter with temporal checks that a bind of the bare predicate does not run: timestamp
+        // text outside the TIMESTAMP_NS range, and text no timestamp reads. DDL compiles that read, so it refuses such
+        // a policy at CREATE and at ALTER, with the error the read would raise.
+        assertMemoryLeak(() -> {
+            execute("create table base (v double, ts2 timestamp, tsn timestamp_ns, ts timestamp_ns) timestamp(ts) partition by day wal");
+            final String[][] policies = {
+                    {"ts > '2300-01-01'", "inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]"},
+                    {"ts < '1600-01-01'", "inconvertible value: -11676096000000000 [TIMESTAMP -> TIMESTAMP_NS]"},
+                    {"tsn > '2300-01-01'", "inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]"},
+                    {"ts2 in '1583077401000000x'", "Invalid date: 1583077401000000x"},
+                    {"tsn in '1583077401000000x'", "Invalid date: 1583077401000000x"},
+                    {"ts2 < 'Z'", "Invalid date [str='Z']"},
+                    {"'Z' > ts2", "Invalid date [str='Z']"},
+                    {"v > 0 and ts < 'Z'", "Invalid date [str='Z']"},
+                    {"ts != 'a'", "invalid timestamp"},
+                    {"ts = 'a'", "invalid timestamp"},
+                    {"ts2 = 'a'", "invalid timestamp"}
+            };
+            for (String[] policy : policies) {
+                assertExceptionNoLeakCheck(
+                        "create materialized view mv as (select * from base) expire rows when " + policy[0],
+                        25,
+                        "invalid EXPIRE ROWS predicate: " + policy[1]
+                );
+            }
+            execute("create materialized view mv as (select * from base) expire rows when ts < '2200-01-01'");
+            drainWalAndMatViewQueues();
+            for (String[] policy : policies) {
+                assertExceptionNoLeakCheck(
+                        "alter materialized view mv set expire rows when " + policy[0],
+                        48,
+                        "invalid EXPIRE ROWS predicate: " + policy[1]
+                );
+            }
+            assertQuery("select expire_clause from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\nts < '2200-01-01'\n");
+        });
+    }
+
+    @Test
+    public void testReadNamesStoredPolicyThatFailsToBind() throws Exception {
+        // WAL apply replays a SET EXPIRE without compiling a read of the view, so a policy an older version accepted
+        // reaches the reads as it was stored. The test replays it as the apply job does: it compiles the statement in
+        // a WAL apply context and applies the operation to the view's writer. A read reports the policy as the view's,
+        // at the view's name in the statement, and DROP EXPIRE makes the view readable again.
+        assertMemoryLeak(() -> {
+            execute("create table base (v double, ts timestamp_ns) timestamp(ts) partition by day wal");
+            execute("insert into base values (1, '2024-01-01'), (2, '2024-01-02')");
+            execute("create materialized view mv as (select * from base)");
+            drainWalAndMatViewQueues();
+            replaySetExpireAsWalApply("ts > '2300-01-01'");
+            assertQuery("select expire_clause from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\nts > '2300-01-01'\n");
+            final String error = "invalid EXPIRE ROWS policy of 'mv': inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]";
+            assertExceptionNoLeakCheck("select * from mv", 14, error);
+            assertExceptionNoLeakCheck("select count() from base join mv on base.v = mv.v", 30, error);
+            execute("alter materialized view mv drop expire");
+            drainWalAndMatViewQueues();
+            assertQuery("select v from mv")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n1.0\n2.0\n");
+        });
+    }
+
+    @Test
+    public void testNegationCancellingOverNullRejected() throws Exception {
+        // A read binds the keep-filter, NOT (<predicate>) with the negation pushed down, so an odd count of NOT over
+        // NULL cancels to a bare NULL at the root of the filter, which is no boolean expression, while the predicate
+        // binds on its own as one. DDL binds the keep-filter through the read path itself, so it refuses such a
+        // policy at CREATE and at ALTER with the read's error. A stored one fails every read of the view, which the
+        // replay of a SET EXPIRE shows. An even count leaves a negation over NULL, which reads NULL as false, and an
+        // operand of AND or OR, which takes NULL as false; both bind.
+        assertMemoryLeak(() -> {
+            execute("create table base (v double, ts timestamp) timestamp(ts) partition by day wal");
+            execute("insert into base values (1.0, '2024-01-01'), (2.0, '2024-01-02')");
+            drainWalQueue();
+            final String error = "invalid EXPIRE ROWS predicate: boolean expression expected";
+            final String[] rejected = {"NOT null", "not (null)", "NOT NOT NOT null", "NOT ((null))"};
+            for (String policy : rejected) {
+                assertExceptionNoLeakCheck("create materialized view mv as (select * from base) expire rows when " + policy, 25, error);
+                assertNull(engine.getTableTokenIfExists("mv"));
+            }
+            // NULL reads as false, so NOT NOT NULL expires no row, and NOT NULL as true expires every row it meets. A
+            // keep-filter that folds to TRUE leaves the scan of the view, whose size is known.
+            final String[][] accepted = {
+                    {"NOT NOT null", "v\n1.0\n2.0\n", "sized"},
+                    {"v > 1.5 and not null", "v\n1.0\n", "unsized"},
+                    {"v > 1.5 or not null", "v\n", "unsized"},
+                    {"v > 1.5 or null", "v\n1.0\n", "unsized"}
+            };
+            for (String[] policy : accepted) {
+                execute("create materialized view mv as (select * from base) expire rows when " + policy[0]);
+                drainWalAndMatViewQueues();
+                if ("sized".equals(policy[2])) {
+                    assertQuery("select v from mv").noLeakCheck().expectSize().returns(policy[1]);
+                } else {
+                    assertQuery("select v from mv").noLeakCheck().returns(policy[1]);
+                }
+                execute("drop materialized view mv");
+                drainWalAndMatViewQueues();
+            }
+            execute("create materialized view mv as (select * from base) expire rows when v > 1.5");
+            drainWalAndMatViewQueues();
+            for (String policy : rejected) {
+                assertExceptionNoLeakCheck("alter materialized view mv set expire rows when " + policy, 48, error);
+            }
+            assertQuery("select expire_clause from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\nv > 1.5\n");
+            assertQuery("select v from mv").noLeakCheck().returns("v\n1.0\n");
+            replaySetExpireAsWalApply("NOT null");
+            assertQuery("select expire_clause from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\nNOT null\n");
+            assertExceptionNoLeakCheck("select v from mv", 14, "invalid EXPIRE ROWS policy of 'mv': boolean expression expected");
+            assertExceptionNoLeakCheck("select count() from mv", 20, "invalid EXPIRE ROWS policy of 'mv': boolean expression expected");
+        });
+    }
+
+    @Test
+    public void testRootAggregateClassifiedByBoundOverload() throws Exception {
+        // Every read and the sweep embed the predicate as an argument, where an aggregate is illegal, so DDL refuses
+        // an aggregate root with the policy's own rule. The overload the root binds to decides it, not the name of
+        // the call: array_elem_max over one array is the aggregate, over two the element-wise scalar, which is no
+        // boolean expression, and binds where a boolean wraps it. An aggregate nested in an argument fails as in any
+        // expression. A window function makes the policy a window policy, which binds as one.
+        assertMemoryLeak(() -> {
+            execute("create table base (flag boolean, v double, a double[], ts timestamp) timestamp(ts) partition by day wal");
+            execute("insert into base values (true, 1.0, ARRAY[1.0], '2024-01-01'), (false, 2.0, ARRAY[-1.0], '2024-01-02')");
+            drainWalQueue();
+            final String[][] rejected = {
+                    {"bool_and(flag)", "invalid EXPIRE ROWS predicate: aggregate functions are not supported"},
+                    {"(bool_and(flag))", "invalid EXPIRE ROWS predicate: aggregate functions are not supported"},
+                    {"count()", "invalid EXPIRE ROWS predicate: aggregate functions are not supported"},
+                    {"array_elem_max(a)", "invalid EXPIRE ROWS predicate: aggregate functions are not supported"},
+                    {"array_elem_max(a, a)", "invalid EXPIRE ROWS predicate: expected a boolean expression"},
+                    {"not bool_and(flag)", "invalid EXPIRE ROWS predicate: Aggregate function cannot be passed as an argument"},
+                    {"max(v) > 1.0", "invalid EXPIRE ROWS predicate: Aggregate function cannot be passed as an argument"},
+                    {"bool_or(flag) over ()", "invalid EXPIRE ROWS policy: non-window function called in window context"}
+            };
+            for (String[] policy : rejected) {
+                assertExceptionNoLeakCheck("create materialized view mv as (select * from base) expire rows when " + policy[0], 25, policy[1]);
+                assertNull(engine.getTableTokenIfExists("mv"));
+            }
+            execute("create materialized view mv as (select * from base) expire rows when array_elem_max(a, a)[1] > 0");
+            drainWalAndMatViewQueues();
+            assertQuery("select v from mv").noLeakCheck().returns("v\n2.0\n");
+            for (String[] policy : rejected) {
+                assertExceptionNoLeakCheck("alter materialized view mv set expire rows when " + policy[0], 48, policy[1]);
+            }
+            assertQuery("select expire_clause from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\narray_elem_max(a, a)[1] > 0\n");
+        });
+    }
+
+    @Test
+    public void testPredicateWithNoExpressionRejected() throws Exception {
+        // Text that holds no expression binds to nothing, which is no boolean expression. The grammar refuses an empty
+        // WHEN before validation, so only a caller of the compiler API reaches this.
+        assertMemoryLeak(() -> {
+            execute("create table x (v double, ts timestamp) timestamp(ts) partition by day");
+            try (
+                    TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("x"));
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                for (String text : new String[]{"", "   ", "/* no expression */"}) {
+                    try {
+                        compiler.validateExpiryPolicy(sqlExecutionContext, null, metadata, text, 7);
+                        Assert.fail("expected a rejection of '" + text + "'");
+                    } catch (SqlException e) {
+                        assertEquals(7, e.getPosition());
+                        TestUtils.assertEquals("invalid EXPIRE ROWS predicate: expected a boolean expression", e.getFlyweightMessage());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testClassificationWithoutDesignatedTimestampProvesNoThreshold() throws Exception {
+        // Only a comparison with the designated timestamp proves that a clock threshold advances. Over metadata with
+        // no designated timestamp, which only a caller of the compiler API passes, the same comparison on a TIMESTAMP
+        // column reads the clock and proves nothing, while a clock-free predicate stays monotonic.
+        assertMemoryLeak(() -> {
+            execute("create table x (v double, t timestamp)");
+            try (
+                    TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("x"));
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                final ExpiryValidationResult clockThreshold = compiler.validateExpiryPolicy(
+                        sqlExecutionContext, null, metadata, "t < dateadd('d', -1, now())", 0);
+                assertTrue(clockThreshold.hasClock());
+                assertFalse(clockThreshold.isDeterministic());
+                assertFalse(clockThreshold.isMonotonic());
+                final ExpiryValidationResult clockFree = compiler.validateExpiryPolicy(
+                        sqlExecutionContext, null, metadata, "v < 0", 0);
+                assertFalse(clockFree.hasClock());
+                assertTrue(clockFree.isMonotonic());
+            }
+        });
+    }
+
+    @Test
+    public void testCreateValidatesPolicyOverViewTimestamp() throws Exception {
+        // The TIMESTAMP clause of a view can designate a column its SELECT does not. CREATE validates and classifies
+        // the policy over the metadata the view is created with, as the cleanup job and materialized_views() do, so
+        // a threshold on the view's designated timestamp counts as one at CREATE too: no advisory says the policy
+        // keeps its rows on disk while materialized_views() reports that cleanup reclaims them, and a NULL threshold
+        // fails as it does at ALTER.
+        assertMemoryLeak(() -> {
+            execute("create table base (v double, ts2 timestamp, ts timestamp) timestamp(ts) partition by day wal");
+            assertExceptionNoLeakCheck(
+                    "create materialized view mv as (select ts, max(ts2) mx, sum(v) s from base sample by 1h) timestamp(mx) "
+                            + "expire rows when mx < cast(null as timestamp)",
+                    25,
+                    "invalid EXPIRE ROWS predicate: the threshold is NULL, so no row can ever expire"
+            );
+            assertNull(engine.getTableTokenIfExists("mv"));
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                execute("create materialized view mv as (select ts, max(ts2) mx, sum(v) s from base sample by 1h) timestamp(mx) "
+                        + "expire rows when mx < dateadd('d', -1, now())");
+                capture.drain();
+                capture.assertLogged("EXPIRE ROWS on an aggregating (non-passthrough) materialized view");
+                capture.assertNotLogged("EXPIRE ROWS policy hides rows without reclaiming disk");
+            } finally {
+                capture.stop();
+            }
+            assertQuery("select expire_enforcement from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_enforcement\nFILTER_AND_RECLAIM\n");
+            assertExceptionNoLeakCheck(
+                    "alter materialized view mv set expire rows when mx < cast(null as timestamp)",
+                    48,
+                    "invalid EXPIRE ROWS predicate: the threshold is NULL, so no row can ever expire"
+            );
         });
     }
 
@@ -1754,7 +2656,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             execute("create materialized view mv as (select * from base) expire rows when ts > '2024-01-05T12:00:00.000000Z'");
             drainWalAndMatViewQueues();
 
-            // The reversed orientation flips too: NOT (ts > T) becomes ts <= T, which prunes to an interval.
+            // The reversed orientation prunes too: NOT (ts > T) reads as the interval ts <= T.
             assertQuery("select sym from mv")
                     .noLeakCheck()
                     .withPlanContaining("Interval forward scan")
@@ -1801,10 +2703,8 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
 
     @Test
     public void testNullThresholdRejectedInEveryOrientation() throws Exception {
-        // The read-filter flip accepts all four ordering operators with the timestamp on either side, and
-        // trusts constant arithmetic on the strength of DDL having evaluated it, so the rejection has to
-        // span the same set. A NULL threshold expires nothing whichever way the comparison points, and
-        // once flipped it reads as an empty view while every row stays on disk.
+        // A NULL threshold expires nothing whichever way the comparison points, so the rejection spans all four
+        // ordering operators with the timestamp on either side.
         assertMemoryLeak(() -> {
             execute("create table base (sym symbol, ts timestamp) timestamp(ts) partition by day wal");
             for (String predicate : new String[]{
@@ -1848,9 +2748,8 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
 
     @Test
     public void testConstantArithmeticThresholdPrunesPartitions() throws Exception {
-        // A duration written as a product is a compile-time constant, so DDL has already evaluated it and
-        // proven it non-NULL. The parser can therefore flip NOT(ts < T) to the bare ts >= T, and the scan
-        // reduces to an interval. Without that, this policy would read through a full scan.
+        // A duration written as a product is a compile-time constant, so NOT (ts < T) reads as the interval
+        // ts >= T. Without that, this policy would read through a full scan.
         assertMemoryLeak(() -> {
             execute("create table base (sym symbol, ts timestamp) timestamp(ts) partition by day wal");
             execute("create materialized view mv as (select * from base) expire rows when ts < 24*3600*1000000");
@@ -1862,13 +2761,11 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testFloatingPointTimestampThresholdKeepsUnflippedFilter() throws Exception {
-        // The parser flips NOT(ts < T) to the bare ts >= T only when WhereClauseParser can turn T into a
-        // timestamp bound: it reads a constant's text as a date or a long, and requires any other bound to
-        // have a type it can convert to a timestamp. A DOUBLE threshold is neither, so the flipped filter
-        // would fail every read with "Invalid date". Such a policy keeps the un-inverted NOT, which compares
-        // ts with the DOUBLE row by row, the same way the cleanup sweep does. An integer threshold still
-        // flips and prunes. 1.5e15 microseconds is 2017-07-14T02:40:00Z, the timestamp of row B.
+    public void testFloatingPointTimestampThresholdKeepsFilter() throws Exception {
+        // NOT (ts < T) reads as an interval only when T is a timestamp bound. A DOUBLE threshold is not one, so
+        // such a policy compares ts with the DOUBLE row by row, the same way the cleanup sweep does, also when
+        // the DOUBLE is a constant expression. An integer threshold still prunes. 1.5e15 microseconds is
+        // 2017-07-14T02:40:00Z, the timestamp of row B.
         assertMemoryLeak(() -> {
             execute("create table base (sym symbol, ts timestamp) timestamp(ts) partition by day wal");
             execute("""
@@ -1878,15 +2775,17 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     ('C', '2018-01-01T00:00:00.000000Z'),
                     ('D', '2018-01-02T00:00:00.000000Z')""");
             drainWalQueue();
+            // A query's own filter may not compare the timestamp with a DOUBLE; only a policy does.
+            assertExceptionNoLeakCheck("select sym from base where ts < 1.5 * 1e15", 36, "Invalid date");
             final String[][] cases = {
                     // predicate, visible rows, rows on disk after a sweep, whether the read prunes
                     {"ts < 1500000000000000", "B\nC\nD\n", "3", "true"},
                     {"ts < 1.5e15", "B\nC\nD\n", "3", "false"},
                     {"1.5e15 > ts", "B\nC\nD\n", "3", "false"},
                     {"ts < 1.5 * 1e15", "B\nC\nD\n", "3", "false"},
+                    {"ts < 1.5e15::double", "B\nC\nD\n", "3", "false"},
                     {"ts <= 1.5e15", "C\nD\n", "2", "false"},
-                    {"ts > -1.5", "", "1", "false"},
-                    {"ts < '5'", "A\nB\nC\nD\n", "4", "false"}
+                    {"ts > -1.5", "", "1", "false"}
             };
             for (String[] c : cases) {
                 final String predicate = c[0];
@@ -1912,20 +2811,355 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 execute("drop materialized view mv");
                 drainWalAndMatViewQueues();
             }
+
+            // A double negation cancels, so the keep-filter reads as the bare comparison, which is still the policy's.
+            execute("create materialized view mv as (select * from base) expire rows when NOT (ts >= 1.5e15)");
+            drainWalAndMatViewQueues();
+            assertQuery("select sym from mv order by sym").noLeakCheck().returns("sym\nB\nC\nD\n");
+            // The policy compares with a DOUBLE, while a filter of the read over the same scan still may not.
+            final String ownFilter = "select sym from mv where ts > 1.5";
+            assertExceptionNoLeakCheck(ownFilter, ownFilter.indexOf("1.5"), "Invalid date");
         });
     }
 
     @Test
-    public void testClockArithmeticThresholdKeepsUnflippedFilter() throws Exception {
+    public void testClockArithmeticThresholdPrunesPartitions() throws Exception {
         // now() - c is a runtime constant: its value comes from the clock at cursor open, so the DDL check
-        // cannot evaluate it and the parser will not flip it. The policy is correct, it just reads through a
-        // full scan with the un-inverted NOT. dateadd expresses the same window and does prune.
+        // cannot evaluate it. The designated timestamp is never NULL, so the negated comparison reads as an
+        // interval from that value at cursor open, as dateadd does.
         assertMemoryLeak(() -> {
             execute("create table base (sym symbol, ts timestamp) timestamp(ts) partition by day wal");
             execute("create materialized view mv as (select * from base) expire rows when ts < now() - 3_600_000_000L");
             drainWalAndMatViewQueues();
             printSql("explain select * from mv");
-            TestUtils.assertContains(sink, "not (");
+            TestUtils.assertContains(sink, "Interval forward scan on: mv");
+            TestUtils.assertNotContains(sink, "not (");
+        });
+    }
+
+    @Test
+    public void testClockThresholdNullAtReadKeepsEveryRow() throws Exception {
+        // A row expires only when the predicate is TRUE, and a comparison with NULL is FALSE, so a threshold that is
+        // NULL when the cursor opens keeps every row.
+        assertMemoryLeak(() -> {
+            execute("create table base (sym symbol, ts timestamp) timestamp(ts) partition by day wal");
+            execute("insert into base values ('A', '2024-01-01T00:00:00.000000Z'), ('B', '2024-01-02T00:00:00.000000Z')");
+            drainWalQueue();
+            execute("create materialized view mv as (select * from base) expire rows when ts < now() + null::long");
+            drainWalAndMatViewQueues();
+            assertQuery("select sym, ts from mv").noLeakCheck().timestamp("ts").returns("""
+                    sym\tts
+                    A\t2024-01-01T00:00:00.000000Z
+                    B\t2024-01-02T00:00:00.000000Z
+                    """);
+            assertQuery("select count() from mv").noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+        });
+    }
+
+    @Test
+    public void testSampleByOverKeepAndWindowPolicyStaysInCursor() throws Exception {
+        // These policies read through a query of their own, so the read is a sub-query to the SAMPLE BY. KEEP LATEST
+        // leaves A's NULL row and B's 5.0; KEEP HIGHEST also leaves A's 3.0, since a NULL compares false to the highest.
+        assertMemoryLeak(() -> {
+            createSampleByPolicyFixture(TestTimestampType.MICRO);
+            execute("CREATE MATERIALIZED VIEW kl AS (SELECT * FROM base) EXPIRE ROWS KEEP LATEST PARTITION BY k");
+            execute("CREATE MATERIALIZED VIEW kh AS (SELECT * FROM base) EXPIRE ROWS KEEP HIGHEST ON v PARTITION BY k");
+            execute("CREATE MATERIALIZED VIEW wn AS (SELECT * FROM base) EXPIRE ROWS WHEN v < max(v) OVER (PARTITION BY k)");
+            drainWalAndMatViewQueues();
+            assertSampleByCursor("kl", """
+                    ts\tc
+                    2024-01-03T00:00:00.000000Z\t1
+                    2024-01-04T00:00:00.000000Z\t1
+                    """);
+            final String highest = """
+                    ts\tc
+                    2024-01-01T00:00:00.000000Z\t1
+                    2024-01-03T00:00:00.000000Z\t1
+                    2024-01-04T00:00:00.000000Z\t1
+                    """;
+            assertSampleByCursor("kh", highest);
+            assertSampleByCursor("wn", highest);
+        });
+    }
+
+    @Test
+    public void testSampleByOverScalarPolicyAnswersAsWhereOverBase() throws Exception {
+        // The view runs the SAMPLE BY cursor, the reference the GROUP BY over the bucket of a plain table.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (k SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base SELECT
+                        ('k' || (x % 3))::SYMBOL,
+                        CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DOUBLE END,
+                        timestamp_sequence('2024-01-01', 3_600_000_000L)
+                    FROM long_sequence(2_000)""");
+            execute("CREATE TABLE other (k SYMBOL, w DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO other SELECT
+                        ('k' || (x % 3))::SYMBOL,
+                        x::DOUBLE,
+                        timestamp_sequence('2024-01-01', 86_400_000_000L)
+                    FROM long_sequence(30)""");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN v < 2.0");
+            drainWalAndMatViewQueues();
+
+            final String range = "FROM '2024-01-10' TO '2024-02-20'";
+            final String[] shapes = {
+                    "SELECT ts, count() c FROM @read SAMPLE BY 1d",
+                    "SELECT ts, k, sum(v) s, min(v) lo, max(v) hi FROM @read SAMPLE BY 3h ORDER BY ts, k",
+                    "SELECT ts, first(v) f, last(v) l FROM @read SAMPLE BY 1d",
+                    "SELECT ts, sum(v) s FROM @read SAMPLE BY 1h FILL(NULL)",
+                    "SELECT ts, sum(v) s FROM @read SAMPLE BY 1h FILL(PREV)",
+                    "SELECT ts, count() c FROM @read SAMPLE BY 1h FILL(0)",
+                    "SELECT ts, k, sum(v) s FROM @read SAMPLE BY 1d FILL(PREV) ORDER BY ts, k",
+                    "SELECT ts, sum(v) s FROM @read SAMPLE BY 1d " + range,
+                    "SELECT ts, sum(v) s FROM @read SAMPLE BY 1d " + range + " FILL(NULL)",
+                    "SELECT ts, k, sum(v) s FROM @read SAMPLE BY 1d " + range + " FILL(0) ORDER BY ts, k",
+                    "SELECT ts, count() c FROM @read SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'",
+                    "SELECT ts, count() c FROM @read SAMPLE BY 1d ALIGN TO CALENDAR WITH OFFSET '01:00'",
+                    "SELECT ts, count() c FROM @read SAMPLE BY 1d ALIGN TO FIRST OBSERVATION",
+                    "SELECT ts, sum(v) s FROM @read SAMPLE BY 1h FILL(LINEAR)",
+                    "SELECT ts, count() c FROM @read SAMPLE BY 1d ORDER BY ts DESC LIMIT 2",
+                    "SELECT ts, count() c FROM @read SAMPLE BY 1d LIMIT 3",
+                    "SELECT ts, count() c FROM @read SAMPLE BY 1d LIMIT -3",
+                    "SELECT ts, count() c FROM @read LATEST ON ts PARTITION BY k SAMPLE BY 1d",
+                    "SELECT ts, count() c FROM @read LATEST ON ts PARTITION BY k SAMPLE BY 1d FILL(0)",
+                    "SELECT ts, count() c FROM @read LATEST ON ts PARTITION BY k SAMPLE BY 1d " + range,
+                    "SELECT ts, count() c FROM @read LATEST ON ts PARTITION BY k SAMPLE BY 1d " + range + " FILL(0)",
+                    "SELECT * FROM (SELECT ts, count() c FROM @read SAMPLE BY 1d) WHERE ts >= '2024-02-01'",
+                    "SELECT * FROM (SELECT ts, k, count() c FROM @read SAMPLE BY 1d) WHERE k = 'k1' ORDER BY ts",
+                    "SELECT * FROM (SELECT ts, count() c FROM @read SAMPLE BY 1d) ASOF JOIN other",
+                    "WITH c AS (SELECT ts, count() c FROM @read SAMPLE BY 1d) SELECT a.ts, a.c, b.c FROM c a JOIN c b ON (ts)",
+                    "SELECT ts, count() c FROM @read SAMPLE BY 1d UNION ALL SELECT ts, count() c FROM @read SAMPLE BY 2d",
+                    "SELECT count() FROM (SELECT ts, count() c FROM @read SAMPLE BY 1d)",
+            };
+            for (String shape : shapes) {
+                assertSqlCursors(shape.replace("@read", "base WHERE NOT (v < 2.0)"), shape.replace("@read", "mv"));
+            }
+            assertSqlCursors(
+                    "SELECT ts, count() c FROM base LATEST BY k WHERE NOT (v < 2.0) SAMPLE BY 1d",
+                    "SELECT ts, count() c FROM mv LATEST BY k SAMPLE BY 1d"
+            );
+            assertSqlCursors(
+                    "SELECT ts, count() c FROM base WHERE NOT (v < 2.0) AND k = 'k1' SAMPLE BY 1d",
+                    "SELECT ts, count() c FROM mv WHERE k = 'k1' SAMPLE BY 1d"
+            );
+            assertSqlCursors(
+                    "SELECT x.ts, count() c FROM base x JOIN other y ON (k) WHERE NOT (x.v < 2.0) SAMPLE BY 1d",
+                    "SELECT x.ts, count() c FROM mv x JOIN other y ON (k) SAMPLE BY 1d"
+            );
+            assertSqlCursors(
+                    "SELECT x.ts, count() c FROM base x ASOF JOIN other y ON (k) WHERE NOT (x.v < 2.0) SAMPLE BY 1d",
+                    "SELECT x.ts, count() c FROM mv x ASOF JOIN other y ON (k) SAMPLE BY 1d"
+            );
+        });
+    }
+
+    @Test
+    public void testSampleByOverScalarPolicyBucketsOnLatestOnColumn() throws Exception {
+        // LATEST ON names a timestamp the read does not designate, so the SAMPLE BY buckets on that column. The policy
+        // hides A's row with the highest ts2, so A's latest row is the one at 2024-01-05.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (k SYMBOL, v DOUBLE, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('A', 1.0, '2024-01-01T00:00:00.000000Z', '2024-01-05T00:00:00.000000Z'),
+                    ('A', -1.0, '2024-01-02T00:00:00.000000Z', '2024-01-07T00:00:00.000000Z'),
+                    ('B', 5.0, '2024-01-03T00:00:00.000000Z', '2024-01-06T00:00:00.000000Z')""");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN v < 0");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts2, count() c FROM mv LATEST ON ts2 PARTITION BY k SAMPLE BY 1d")
+                    .noLeakCheck().timestamp("ts2").expectSize()
+                    .returns("""
+                            ts2\tc
+                            2024-01-05T00:00:00.000000Z\t1
+                            2024-01-06T00:00:00.000000Z\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByOverScalarPolicyFiltersBeforeLatestOn() throws Exception {
+        // The policy hides B's newest row, so B's latest row is its older -1.0: a LATEST ON that read past the filter
+        // would put B in the 2024-01-03 bucket.
+        assertMemoryLeak(() -> {
+            createSampleByPolicyFixture(TestTimestampType.MICRO);
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN v > 4");
+            drainWalAndMatViewQueues();
+            final String buckets = """
+                    ts\tc
+                    2024-01-02T00:00:00.000000Z\t1
+                    2024-01-04T00:00:00.000000Z\t1
+                    """;
+            assertQuery("SELECT ts, count() c FROM mv LATEST ON ts PARTITION BY k SAMPLE BY 1d")
+                    .noLeakCheck().timestamp("ts").expectSize()
+                    .withPlanContaining("filter: not (4<v)")
+                    .returns(buckets);
+            assertQuery("SELECT ts, count() c FROM mv LATEST BY k SAMPLE BY 1d")
+                    .noLeakCheck().timestamp("ts").noRandomAccess()
+                    .returns(buckets);
+            assertQuery("SELECT ts, count() c FROM mv LATEST ON ts PARTITION BY k SAMPLE BY 1d FILL(0)")
+                    .noLeakCheck().timestamp("ts").noRandomAccess()
+                    .returns("""
+                            ts\tc
+                            2024-01-02T00:00:00.000000Z\t1
+                            2024-01-03T00:00:00.000000Z\t0
+                            2024-01-04T00:00:00.000000Z\t1
+                            """);
+            // The range applies below the LATEST ON, so A's latest row before TO is its 3.0.
+            assertQuery("SELECT ts, count() c FROM mv LATEST ON ts PARTITION BY k SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-03'")
+                    .noLeakCheck().timestamp("ts").noRandomAccess()
+                    .returns("""
+                            ts\tc
+                            2024-01-01T00:00:00.000000Z\t1
+                            2024-01-02T00:00:00.000000Z\t1
+                            """);
+            assertQuery("SELECT ts, count() c FROM mv LATEST ON ts PARTITION BY k SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-06' FILL(0)")
+                    .noLeakCheck().timestamp("ts").noRandomAccess()
+                    .returns("""
+                            ts\tc
+                            2024-01-01T00:00:00.000000Z\t0
+                            2024-01-02T00:00:00.000000Z\t1
+                            2024-01-03T00:00:00.000000Z\t0
+                            2024-01-04T00:00:00.000000Z\t1
+                            2024-01-05T00:00:00.000000Z\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByOverScalarPolicyHidingEveryRow() throws Exception {
+        assertMemoryLeak(() -> {
+            createSampleByPolicyFixture(TestTimestampType.MICRO);
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN v < 100 OR v IS NULL");
+            drainWalAndMatViewQueues();
+            assertSampleByCursor("mv", "ts\tc\n");
+            assertQuery("SELECT ts, count() c FROM mv SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-03' FILL(0)")
+                    .noLeakCheck().timestamp("ts").noRandomAccess()
+                    .returns("""
+                            ts\tc
+                            2024-01-01T00:00:00.000000Z\t0
+                            2024-01-02T00:00:00.000000Z\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByOverScalarPolicyStreams() throws Exception {
+        // The SAMPLE BY cursor emits a bucket as it closes, so a LIMIT reads only the rows of the buckets it returns and
+        // a keyed read holds the keys of one bucket. WHEN v < 0 hides B's -1.0 and keeps A's NULL; WHEN ts < ... hides
+        // both rows of the first day.
+        assertMemoryLeak(() -> {
+            final int previousJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (TestTimestampType timestampType : TestTimestampType.values()) {
+                    createSampleByPolicyFixture(timestampType);
+                    execute("CREATE MATERIALIZED VIEW val AS (SELECT * FROM base) EXPIRE ROWS WHEN v < 0");
+                    execute("CREATE MATERIALIZED VIEW tim AS (SELECT * FROM base) EXPIRE ROWS WHEN ts < '2024-01-02T00:00:00.000000Z'");
+                    drainWalAndMatViewQueues();
+                    final String midnight = "T00:00:00.000000" + getTimestampSuffix(timestampType.getTypeName()) + "\t";
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        assertSampleByCursor("val", "ts\tc\n"
+                                + "2024-01-01" + midnight + "2\n"
+                                + "2024-01-03" + midnight + "1\n"
+                                + "2024-01-04" + midnight + "1\n");
+                        assertSampleByCursor("tim", "ts\tc\n"
+                                + "2024-01-02" + midnight + "1\n"
+                                + "2024-01-03" + midnight + "1\n"
+                                + "2024-01-04" + midnight + "1\n");
+                        assertQuery("SELECT ts, count() c FROM val SAMPLE BY 1d LIMIT 2")
+                                .noLeakCheck().timestamp("ts").noRandomAccess()
+                                .withPlanContaining("Limit value: 2")
+                                .withPlanContaining("Sample By")
+                                .returns("ts\tc\n"
+                                        + "2024-01-01" + midnight + "2\n"
+                                        + "2024-01-03" + midnight + "1\n");
+                        assertQuery("SELECT * FROM (SELECT ts, count() c FROM tim SAMPLE BY 1d) LIMIT 2")
+                                .noLeakCheck().timestamp("ts").noRandomAccess()
+                                .withPlanContaining("Limit value: 2")
+                                .withPlanContaining("Sample By")
+                                .returns("ts\tc\n"
+                                        + "2024-01-02" + midnight + "1\n"
+                                        + "2024-01-03" + midnight + "1\n");
+                        assertQuery("SELECT ts, k, count() c FROM val SAMPLE BY 1d")
+                                .noLeakCheck().timestamp("ts").noRandomAccess()
+                                .withPlanContaining("Sample By")
+                                .returns("ts\tk\tc\n"
+                                        + "2024-01-01" + midnight + "A\t2\n"
+                                        + "2024-01-03" + midnight + "B\t1\n"
+                                        + "2024-01-04" + midnight + "A\t1\n");
+                        assertQuery("SELECT ts, count() c FROM val SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-06' FILL(0)")
+                                .noLeakCheck().timestamp("ts").noRandomAccess()
+                                .withPlanContaining("Sample By")
+                                .returns("ts\tc\n"
+                                        + "2024-01-01" + midnight + "2\n"
+                                        + "2024-01-02" + midnight + "0\n"
+                                        + "2024-01-03" + midnight + "1\n"
+                                        + "2024-01-04" + midnight + "1\n"
+                                        + "2024-01-05" + midnight + "0\n");
+                        assertQuery("SELECT ts, count() c FROM tim SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-06' FILL(0)")
+                                .noLeakCheck().timestamp("ts").noRandomAccess()
+                                .withPlanContaining("Sample By")
+                                .returns("ts\tc\n"
+                                        + "2024-01-01" + midnight + "0\n"
+                                        + "2024-01-02" + midnight + "1\n"
+                                        + "2024-01-03" + midnight + "1\n"
+                                        + "2024-01-04" + midnight + "1\n"
+                                        + "2024-01-05" + midnight + "0\n");
+                    }
+                    execute("DROP MATERIALIZED VIEW val");
+                    execute("DROP MATERIALIZED VIEW tim");
+                    execute("DROP TABLE base");
+                    drainWalAndMatViewQueues();
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(previousJitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByOverTableFunctionKeepsItsPlan() throws Exception {
+        assertQuery("SELECT generate_series, count() c FROM generate_series('2024-01-01', '2024-01-03', '1d') SAMPLE BY 1d")
+                .withPlanContaining("GroupBy vectorized: false")
+                .timestamp("generate_series")
+                .expectSize()
+                .returns("""
+                        generate_series\tc
+                        2024-01-01T00:00:00.000000Z\t1
+                        2024-01-02T00:00:00.000000Z\t1
+                        2024-01-03T00:00:00.000000Z\t1
+                        """);
+    }
+
+    @Test
+    public void testDeprecatedLatestByOverPolicyFeedsSampleBy() throws Exception {
+        // A scalar policy reads the table directly, so LATEST BY publishes the designated timestamp a SAMPLE BY above
+        // it needs. A KEEP policy reads through LatestBy light, which publishes none.
+        assertMemoryLeak(() -> {
+            execute("create table base (k symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
+            execute("""
+                    insert into base values
+                    ('A', 1.0, '2024-01-01T00:00:00.000000Z'),
+                    ('A', 3.0, '2024-01-02T00:00:00.000000Z'),
+                    ('B', -1.0, '2024-01-03T00:00:00.000000Z')""");
+            drainWalQueue();
+            execute("create materialized view mv as (select * from base)");
+            drainWalAndMatViewQueues();
+            final String sql = "select ts, count() c from (select * from mv latest by k) sample by 1d";
+            // Each policy expires only the B row, which leaves the newest A row as the one latest row.
+            for (String policy : new String[]{"when v < 0", "when ts > '2024-01-02T12:00:00.000000Z'"}) {
+                execute("alter materialized view mv set expire rows " + policy);
+                drainWalQueue();
+                assertQuery(sql).noLeakCheck().noRandomAccess().timestamp("ts")
+                        .returns("ts\tc\n2024-01-02T00:00:00.000000Z\t1\n");
+            }
+            execute("alter materialized view mv set expire rows keep highest on v partition by k");
+            drainWalQueue();
+            assertExceptionNoLeakCheck(sql, sql.indexOf("select *"), "TIMESTAMP column is required but not provided");
         });
     }
 
@@ -1967,10 +3201,8 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
 
     @Test
     public void testRetentionWindowWithNegativeStridePrunesPartitions() throws Exception {
-        // A retention window is written with a negative dateadd stride, and the parser builds that -1 as a
-        // one-operand minus over the constant 1. That subtree must count as non-null, or the whole dateadd
-        // threshold reads as possibly-NULL, the flip is refused, and the view loses the partition pruning
-        // this policy shape exists for.
+        // A retention window is written with a negative dateadd stride, and the view must keep the partition
+        // pruning this policy shape exists for.
         assertMemoryLeak(() -> {
             execute("create table base (sym symbol, ts timestamp) timestamp(ts) partition by day wal");
             execute("create materialized view mv_window as (select * from base) expire rows when ts < dateadd('h', -1, now())");
@@ -2141,11 +3373,11 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         // WINDOW JOIN and HORIZON JOIN need time frames from their right-hand side. A policy that is not a
         // cutoff on the designated timestamp reads the view through a row filter, which has none. HORIZON
         // JOIN takes a plain per-row filter off its right-hand side and applies it while it looks up the
-        // prevailing row, so a value WHEN policy, clock arithmetic included, keeps it working. WINDOW JOIN
-        // takes no filter, and a KEEP or window WHEN policy decides each row against the other rows, so its
-        // read has no per-row filter to take. Those joins are refused with an error that names the view the
-        // caller wrote: WINDOW JOIN's names the missing cutoff, HORIZON JOIN's the KEEP or window policy.
-        // A timestamp cutoff reads as an interval scan and keeps both joins working.
+        // prevailing row, so a value WHEN policy keeps it working. WINDOW JOIN takes no filter, and a KEEP or
+        // window WHEN policy decides each row against the other rows, so its read has no per-row filter to take.
+        // Those joins are refused with an error that names the view the caller wrote: WINDOW JOIN's names the
+        // missing cutoff, HORIZON JOIN's the KEEP or window policy. A timestamp cutoff, clock arithmetic
+        // included, reads as an interval scan and keeps both joins working.
         assertMemoryLeak(() -> {
             execute("create table prices (ts timestamp, sym symbol, price double) timestamp(ts) partition by day wal");
             execute("create table trades (ts timestamp, sym symbol, qty double) timestamp(ts) partition by day");
@@ -2203,13 +3435,19 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     5.5\t5.0
                     """);
 
-            // now() - c does not flip to an interval, so it reads through a per-row filter too. An hour before
+            // now() - c reads as an interval from the clock at cursor open. An hour before
             // the clock keeps only the 2024-02-10 prices: the first two trades find no price, and the last two
             // see 20.0 and -2.0.
             setCurrentMicros(MicrosTimestampDriver.floor("2024-02-10T00:01:00.000000Z"));
             execute("alter materialized view pmv set expire rows when ts < now() - 3_600_000_000L");
             drainWalAndMatViewQueues();
-            assertExceptionNoLeakCheck(windowJoin, windowJoin.indexOf("pmv"), "right side of window join" + cutoffReason);
+            assertQuery(windowJoin).noLeakCheck().timestamp("ts").returns("""
+                    sym\tts\twp
+                    A\t2020-01-01T00:00:00.000000Z\tnull
+                    A\t2024-01-01T00:00:10.000000Z\tnull
+                    A\t2024-02-10T00:00:10.000000Z\t20.0
+                    B\t2024-02-10T00:00:50.000000Z\t28.0
+                    """);
             assertQuery(horizonJoin).noLeakCheck().noRandomAccess().expectSize().returns("""
                     avg
                     9.0
@@ -2526,78 +3764,6 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("mv"))) {
                 org.junit.Assert.assertNull(metadata.getExpiryPredicate());
             }
-        });
-    }
-
-    @Test
-    public void testReadFilterMemoizesFlipEligibilityOnCairoTable() throws Exception {
-        // The parser derives the keep-filter's flip verdict once per CairoTable instance; every later
-        // compile reads the memo. Proven by planting the opposite verdict on the live instance: a fresh
-        // compile (distinct SQL text, so the query cache cannot serve it) obeys the planted value. A
-        // policy or metadata change replaces the CairoTable, so a stale memo cannot survive a change.
-        assertMemoryLeak(() -> {
-            execute("create table base (sym symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
-            execute("create materialized view mv as (select * from base) expire rows when ts < '2024-01-02T00:00:00.000000Z'");
-            drainWalAndMatViewQueues();
-
-            final CairoTable table;
-            try (MetadataCacheReader ro = engine.getMetadataCache().readLock()) {
-                table = ro.getTable(engine.verifyTableName("mv"));
-            }
-            assertNotNull(table);
-            assertEquals(CairoTable.EXPIRY_FLIP_UNKNOWN, table.getExpiryFlipEligibility());
-
-            // A DECLARE-carrying compile shares the memo with every other compile: the keep-filter and the
-            // flip probe both parse with no declarations in scope, so the verdict cannot vary by query
-            // (testDeclareCannotSteerKeepFilter covers the visibility side of that).
-            printSql("explain declare @unused := 1 select * from mv");
-            TestUtils.assertContains(sink, "Interval forward scan");
-            assertEquals(CairoTable.EXPIRY_FLIP_YES, table.getExpiryFlipEligibility());
-
-            printSql("explain select * from mv");
-            TestUtils.assertContains(sink, "Interval forward scan");
-            assertEquals(CairoTable.EXPIRY_FLIP_YES, table.getExpiryFlipEligibility());
-
-            // Without the flip the filter stays the NOT the parser wrote, which no longer yields a
-            // timestamp interval, so the scan covers every partition.
-            table.setExpiryFlipEligibility(CairoTable.EXPIRY_FLIP_NO);
-            printSql("explain select * from mv where true");
-            TestUtils.assertContains(sink, "not (");
-            Assert.assertFalse(sink.toString(), sink.toString().contains("Interval forward scan"));
-
-            table.setExpiryFlipEligibility(CairoTable.EXPIRY_FLIP_YES);
-            printSql("explain select * from mv where not false");
-            TestUtils.assertContains(sink, "Interval forward scan");
-        });
-    }
-
-    @Test
-    public void testReadFilterMemoizesWindowColumnListOnCairoTable() throws Exception {
-        // The window read-filter's outer projection CSV is derived once per CairoTable instance; every
-        // later compile reads the memo. Proven by planting a narrower projection: a fresh compile serves
-        // only the planted columns.
-        assertMemoryLeak(() -> {
-            execute("create table base (k symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
-            execute("create materialized view mv as (select * from base) expire rows keep highest on v partition by k");
-            drainWalAndMatViewQueues();
-
-            printSql("select * from mv");
-            TestUtils.assertEquals("k\tv\tts\n", sink);
-
-            final CairoTable table;
-            try (MetadataCacheReader ro = engine.getMetadataCache().readLock()) {
-                table = ro.getTable(engine.verifyTableName("mv"));
-            }
-            assertNotNull(table);
-            assertEquals("\"k\",\"v\",\"ts\"", table.getExpiryQuotedColumnsCsv());
-
-            table.setExpiryQuotedColumnsCsv("\"k\",\"ts\"");
-            printSql("select * from mv where true");
-            TestUtils.assertEquals("k\tts\n", sink);
-
-            table.setExpiryQuotedColumnsCsv(null);
-            printSql("select * from mv where not false");
-            TestUtils.assertEquals("k\tv\tts\n", sink);
         });
     }
 
@@ -3282,6 +4448,22 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             assertEquals("the compile must spend the whole budget and then finish", maxAttempts + 1, attempts.get());
             assertNotNull(engine.getTableTokenIfExists("v1"));
             assertQuery("SELECT k, v FROM v1 ORDER BY k").noLeakCheck().returns("k\tv\nB\t9.0\n");
+
+            // ALTER VIEW compiles its SELECT in the same loop
+            attempts.set(0);
+            SqlCompilerImpl.setViewFactoryGenerationBarrier(() -> {
+                if (attempts.getAndIncrement() < maxAttempts) {
+                    engine.getMetadataCache().publishExpiryPolicyUpdate();
+                }
+            });
+            try {
+                execute("ALTER VIEW v1 AS SELECT v, k FROM mv");
+            } finally {
+                SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
+            }
+            assertEquals("ALTER VIEW must spend the whole budget and then finish", maxAttempts + 1, attempts.get());
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM v1").noLeakCheck().returns("v\tk\n9.0\tB\n");
         });
     }
 
@@ -3308,6 +4490,120 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             }
             assertEquals("the loop must stop after the budget, not spin", maxAttempts + 1, attempts.get());
             assertNull(engine.getTableTokenIfExists("v1"));
+
+            // nor does ALTER VIEW, which keeps the definition the view has
+            execute("CREATE VIEW v1 AS SELECT k, v FROM mv");
+            attempts.set(0);
+            SqlCompilerImpl.setViewFactoryGenerationBarrier(() -> {
+                attempts.getAndIncrement();
+                engine.getMetadataCache().publishExpiryPolicyUpdate();
+            });
+            try {
+                execute("ALTER VIEW v1 AS SELECT v, k FROM mv");
+                Assert.fail("expected the retry budget of ALTER VIEW to run out");
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "too many row-expiry policy changes during view compilation");
+            } finally {
+                SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
+            }
+            assertEquals("ALTER VIEW must stop after the budget, not spin", maxAttempts + 1, attempts.get());
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM v1").noLeakCheck().returns("k\tv\nB\t9.0\n");
+        });
+    }
+
+    @Test
+    public void testAlterViewCompiledAgainWhenThePolicyEpochMovesAsTheViewIsRecorded() throws Exception {
+        // A policy change that lands as ALTER VIEW checks its permission, after the compile, makes ALTER VIEW compile
+        // the SELECT once more and record the view again, under the policy in force.
+        assertMemoryLeak(() -> {
+            createPolicedViewBase();
+            execute("CREATE VIEW v1 AS SELECT k, v FROM mv");
+            drainWalAndMatViewQueues();
+            final AtomicInteger generationCount = new AtomicInteger();
+            final AtomicInteger alterCheckCount = new AtomicInteger();
+            final AllowAllSecurityContext securityContext = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeAlterView(TableToken tableToken) {
+                    if (alterCheckCount.getAndIncrement() == 0) {
+                        engine.getMetadataCache().publishExpiryPolicyUpdate();
+                    }
+                }
+            };
+            SqlCompilerImpl.setViewFactoryGenerationBarrier(generationCount::incrementAndGet);
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext)) {
+                execute("ALTER VIEW v1 AS SELECT v, k FROM mv", context);
+            } finally {
+                SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
+            }
+            assertEquals(2, generationCount.get());
+            assertEquals(2, alterCheckCount.get());
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM v1").noLeakCheck().returns("v\tk\n9.0\tB\n");
+        });
+    }
+
+    @Test
+    public void testViewDefinitionCompiledAgainReportsErrorsAtTheirPositionInTheStatement() throws Exception {
+        // The compile of the SELECT that CREATE VIEW runs again, when the policy epoch moves as it records the view,
+        // checks the views the SELECT expanded and reports an error at its position in the statement, as the first
+        // compile and ALTER VIEW do. The barrier alters iv as that compile generates its plan, which finds iv out of
+        // date, so the compile runs again and finds no column v in iv.
+        assertMemoryLeak(() -> {
+            createPolicedViewBase();
+            execute("CREATE VIEW iv AS (SELECT k, v FROM mv)");
+            drainWalAndMatViewQueues();
+            final AtomicInteger generationCount = new AtomicInteger();
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            final AllowAllSecurityContext securityContext = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeViewCreate() {
+                    if (isPublished.compareAndSet(false, true)) {
+                        engine.getMetadataCache().publishExpiryPolicyUpdate();
+                    }
+                }
+            };
+            SqlCompilerImpl.setViewFactoryGenerationBarrier(() -> {
+                if (generationCount.incrementAndGet() == 2) {
+                    try {
+                        execute("ALTER VIEW iv AS (SELECT k FROM mv)");
+                    } catch (SqlException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            });
+            final String ddl = "CREATE VIEW v1 AS SELECT k, v FROM iv";
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext)) {
+                execute(ddl, context);
+                Assert.fail("expected the compile after the epoch moved to find no column v in iv");
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: v");
+                assertEquals(ddl.indexOf(", v") + 2, e.getPosition());
+            } finally {
+                SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
+            }
+            Assert.assertTrue(isPublished.get());
+            // the two compiles of CREATE VIEW, and that of ALTER VIEW
+            assertEquals(3, generationCount.get());
+        });
+    }
+
+    @Test
+    public void testViewDefinitionCompiledAgainWhenThePolicyEpochMovesAsTheViewIsRecorded() throws Exception {
+        // A policy change that lands after the compile, while CREATE VIEW records the view, makes CREATE VIEW compile
+        // the SELECT once more for the definition the view keeps, under the policy in force: that compile reads mv
+        // again, and the view reads what the policy keeps. Each compile of the SELECT borrows three readers of mv:
+        // binding acquires the table, PlanTables.refresh() reads its facts again before generation, and the JIT
+        // compiler opens a page frame cursor of the scan to serialize the filter that applies the policy.
+        assertMemoryLeak(() -> {
+            createPolicedViewBase();
+            assertEquals(3, createViewReadingMv("CREATE VIEW v0 AS SELECT k, v FROM mv", false));
+            assertEquals(6, createViewReadingMv("CREATE VIEW v1 AS SELECT k, v FROM mv", true));
+            drainWalAndViewQueues();
+            final LowerCaseCharSequenceHashSet columns = engine.getViewGraph().getViewDefinition(engine.verifyTableName("v1")).getDependencies().get("mv");
+            assertEquals(2, columns.size());
+            Assert.assertTrue(columns.contains("k") && columns.contains("v"));
+            assertQuery("SELECT k, v FROM v1 ORDER BY k").noLeakCheck().returns("k\tv\nB\t9.0\n");
         });
     }
 
@@ -3365,7 +4661,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 .returns("expire_clause\n" + expected + "\n");
     }
 
-    // Asserts that the keep-filter reached the plan as the NOT the parser wrote, never as the inverted
+    // Asserts that the keep-filter reached the plan as the NOT a read binds, never as the inverted
     // comparison, and that the query returns the rows the un-inverted filter keeps.
     private void assertKeepFilterSurvives(String sql, String expected) throws Exception {
         assertKeepFilterSurvives(sql, null, expected);
@@ -3410,6 +4706,45 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 future.await();
             }
         }
+    }
+
+    // Runs a CREATE VIEW and returns how many readers of mv it borrowed. With isPolicyChanged, the view's creation
+    // publishes a row-expiry policy change as the statement records the view, after it compiled the view's query, as a
+    // concurrent SET EXPIRE on another view does.
+    private static int createViewReadingMv(String ddl, boolean isPolicyChanged) throws Exception {
+        final AtomicInteger readerBorrows = new AtomicInteger();
+        final AtomicBoolean isPublished = new AtomicBoolean(!isPolicyChanged);
+        final AllowAllSecurityContext securityContext = new AllowAllSecurityContext() {
+            @Override
+            public void authorizeViewCreate() {
+                if (isPublished.compareAndSet(false, true)) {
+                    engine.getMetadataCache().publishExpiryPolicyUpdate();
+                }
+            }
+        };
+        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public TableReader getReader(TableToken tableToken, long version) {
+                onBorrow(tableToken);
+                return super.getReader(tableToken, version);
+            }
+
+            @Override
+            public TableReader getReader(TableToken tableToken) {
+                onBorrow(tableToken);
+                return super.getReader(tableToken);
+            }
+
+            private void onBorrow(TableToken tableToken) {
+                if (tableToken.getTableName().equals("mv")) {
+                    readerBorrows.incrementAndGet();
+                }
+            }
+        }.with(securityContext)) {
+            execute(ddl, context);
+        }
+        Assert.assertTrue(isPublished.get());
+        return readerBorrows.get();
     }
 
     // Runs a CREATE MATERIALIZED VIEW and returns how many base table readers it borrowed while compiling the
@@ -3473,6 +4808,25 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
 
     // Base table plus a policied passthrough mat view "mv" over a value column that holds a NULL: row A
     // expires, row B has a NULL v and is kept, row C is kept.
+    private void assertSampleByCursor(String view, String expected) throws Exception {
+        assertQuery("SELECT ts, count() c FROM " + view + " SAMPLE BY 1d")
+                .noLeakCheck().timestamp("ts").noRandomAccess()
+                .withPlanContaining("Sample By")
+                .returns(expected);
+    }
+
+    private static void createSampleByPolicyFixture(TestTimestampType timestampType) throws Exception {
+        execute("CREATE TABLE base (k SYMBOL, v DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("""
+                INSERT INTO base VALUES
+                ('A', 1.0, '2024-01-01T00:00:00.000000Z'),
+                ('A', 3.0, '2024-01-01T12:00:00.000000Z'),
+                ('B', -1.0, '2024-01-02T00:00:00.000000Z'),
+                ('B', 5.0, '2024-01-03T00:00:00.000000Z'),
+                ('A', null, '2024-01-04T00:00:00.000000Z')""");
+        drainWalQueue();
+    }
+
     private void createValuePolicyView() throws Exception {
         execute("CREATE TABLE base (sym SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
         execute("""
@@ -3488,6 +4842,34 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     // Everything a CREATE pass decides about a view, with the view's own name masked so two views compare
     // equal: the DDL, every column's type and index (type, capacity, INCLUDE list), partitioning, the stored
     // SQL and the rows.
+
+    /**
+     * The filter line of a plan.
+     */
+    private static String filterOf(String explain) throws SqlException {
+        printSql(explain);
+        final String plan = sink.toString();
+        final int start = plan.indexOf("filter: ");
+        assertTrue(plan, start >= 0);
+        return plan.substring(start, plan.indexOf('\n', start));
+    }
+
+    /**
+     * Whether a query keeps row {@code k} of {@code base}, as a view whose policy is the predicate keeps it. The
+     * query evaluates the predicate in its projection, so over that row alone.
+     */
+    private static boolean isKeptByQuery(String predicate, int k) throws SqlException {
+        try (
+                RecordCursorFactory factory = select("SELECT NOT (" + predicate + ") FROM base WHERE k = " + k);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            assertTrue(cursor.hasNext());
+            final boolean isKept = cursor.getRecord().getBool(0);
+            assertFalse(cursor.hasNext());
+            return isKept;
+        }
+    }
+
     private static String describeMatView(String viewName) throws Exception {
         final StringBuilder description = new StringBuilder();
         for (String sql : new String[]{
@@ -3654,13 +5036,11 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         drainWalAndMatViewQueues();
     }
 
-    // A scalar EXPIRE ROWS policy rewrites the view reference into a "SELECT * FROM v WHERE <keep>"
-    // sub-query. A LATEST ON written above that sub-query reads a derived cursor, which resolves to
-    // LatestByLightRecordCursorFactory: it emits one row per partition key in map-insertion order and so
-    // publishes no designated timestamp. SqlOptimiser.pushLatestByToTableModel hoists the table read back
-    // up into the LATEST ON model, which restores the direct read, its designated timestamp and its
-    // timestamp ordering - so SAMPLE BY and ASOF JOIN above the LATEST ON compile and read correctly.
-    // The key here is deliberately NOT indexed: the hoist must not depend on an index for this.
+    // A scalar EXPIRE ROWS policy binds as a filter over the scan, so a LATEST ON over the read is a direct
+    // read of the table, with its designated timestamp and its timestamp ordering - so SAMPLE BY and ASOF JOIN
+    // above the LATEST ON compile and read correctly. LatestByLightRecordCursorFactory would emit one row per
+    // partition key in map-insertion order and publish no designated timestamp.
+    // The key here is deliberately NOT indexed: the direct read must not depend on an index for this.
     @Test
     public void testScalarPoliciedViewCarriesDesignatedTimestampThroughLatestOn() throws Exception {
         assertMemoryLeak(() -> {
@@ -3711,13 +5091,12 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         });
     }
 
-    // Known limitation. The relative and window policies rewrite the view reference into a shape the hoist
-    // cannot take (its own LATEST ON, or a projection over a window function), so a LATEST ON above them
-    // still reads a derived cursor through LatestBy light, which carries no designated timestamp. Reading
+    // Known limitation. The relative and window policies read through a LATEST ON of their own or a projection
+    // over a window function, so a LATEST ON above them reads a derived cursor through LatestBy light, which carries no designated timestamp. Reading
     // such a view directly works; only a timestamp-requiring operator ABOVE a LATEST ON of it is refused.
     // Refusing is the correct outcome while the base is unordered - advertising a timestamp over
-    // key-ordered rows would give silently wrong SAMPLE BY buckets. Update this test if the rewrite
-    // changes to produce a hoistable shape.
+    // key-ordered rows would give silently wrong SAMPLE BY buckets. Update this test if those reads
+    // change to publish a timestamp.
     @Test
     public void testRelativePoliciedViewRejectsTimestampOperatorAboveLatestOn() throws Exception {
         assertMemoryLeak(() -> {
@@ -3758,5 +5137,25 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         final int start = showCreateOutput.indexOf("CREATE MATERIALIZED VIEW");
         assertTrue("no CREATE statement in: " + showCreateOutput, start > -1);
         return showCreateOutput.substring(start).replace("'mv'", "'" + newName + "'");
+    }
+
+    // Replays SET EXPIRE ROWS WHEN <predicate> on view mv as the WAL apply job does: it compiles the statement in a
+    // WAL apply context, which validates nothing, and applies the operation to the view's writer.
+    private static void replaySetExpireAsWalApply(String predicate) throws Exception {
+        try (
+                SqlExecutionContextImpl walApplyContext = new SqlExecutionContextImpl(engine, 1) {
+                    @Override
+                    public boolean isWalApplication() {
+                        return true;
+                    }
+                }.with(AllowAllSecurityContext.INSTANCE);
+                SqlCompiler compiler = engine.getSqlCompiler();
+                AlterOperation alter = compiler.compile("alter materialized view mv set expire rows when " + predicate, walApplyContext)
+                        .getAlterOperation();
+                TableWriter writer = getWriter("mv")
+        ) {
+            alter.withContext(walApplyContext);
+            writer.apply(alter, true);
+        }
     }
 }

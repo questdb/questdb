@@ -66,6 +66,12 @@ public class CountRecordCursorFactory extends AbstractRecordCursorFactory {
         }
     }
 
+    // The cursor computes its one row once and emits it again on a rewind.
+    @Override
+    public boolean isRewindRecomputing() {
+        return false;
+    }
+
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;

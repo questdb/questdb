@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -34,8 +35,11 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 
 /**
@@ -44,11 +48,32 @@ import io.questdb.std.ObjList;
  * <p>
  * where timestamp = '2021-09-01'::symbol
  * <p>
- * in fact, this is the only comparison that is supported
+ * in fact, this is the only comparison that is supported. The symbol reads by the rule every comparison reads text by,
+ * see {@link ComparedInstant#ofText}, at the precision of the TIMESTAMP or DATE operand, so the text a timestamp casts
+ * to a symbol, its epoch number in its own unit, equals it again, and equals the operand value it spells exactly: an
+ * instant between two values of the operand's precision equals none of them.
  */
 public class EqSymTimestampFunctionFactory implements FunctionFactory {
 
     public static final int BITSET_OPTIMISATION_THRESHOLD = 1048576;
+    private final boolean isLenient;
+
+    public EqSymTimestampFunctionFactory() {
+        this(false);
+    }
+
+    private EqSymTimestampFunctionFactory(boolean isLenient) {
+        this.isLenient = isLenient;
+    }
+
+    /**
+     * The factory whose functions read a symbol that spells no timestamp as NULL, which an EXPIRE ROWS policy binds,
+     * see {@link FunctionFactory#getPolicyVariant}. It reads any other symbol as this factory's functions do.
+     */
+    @Override
+    public FunctionFactory getPolicyVariant() {
+        return isLenient ? this : new EqSymTimestampFunctionFactory(true);
+    }
 
     @Override
     public String getSignature() {
@@ -71,59 +96,104 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
 
         Function symbolFunc = args.getQuick(0);
         Function timestampFunc = args.getQuick(1);
-        TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getTimestampType(timestampFunc.getType()));
+        final SymbolInstant symbol = new SymbolInstant(timestampFunc.getType(), isLenient);
 
         if (symbolFunc.isConstant()) {
-            CharSequence value = symbolFunc.getSymbol(null);
-            long symbolConstant = driver.implicitCast(value, ColumnType.SYMBOL);
-
+            symbol.read(symbolFunc.getSymbol(null));
             if (timestampFunc.isConstant()) {
-                return symbolConstant == timestampFunc.getLong(null) ? BooleanConstant.TRUE : BooleanConstant.FALSE;
+                return symbol.isEqual(symbol.operandValue(timestampFunc, null)) ? BooleanConstant.TRUE : BooleanConstant.FALSE;
             }
-
-            return new ConstSymbolVarTimestampFunction(symbolFunc, timestampFunc, symbolConstant);
+            return new ConstSymbolVarTimestampFunction(symbolFunc, timestampFunc, symbol);
         }
 
-
         if (timestampFunc.isRuntimeConstant() && !symbolFunc.isNonDeterministic()) {
-            return new VarSymbolRuntimeConstTimestampFunction(symbolFunc, timestampFunc, driver);
+            return new VarSymbolRuntimeConstTimestampFunction(symbolFunc, timestampFunc, symbol);
         }
 
         if (timestampFunc.isConstant() && !symbolFunc.isNonDeterministic()) {
-            return new VarSymbolConstTimestampFunction(symbolFunc, timestampFunc, timestampFunc.getTimestamp(null), driver);
+            return new VarSymbolConstTimestampFunction(symbolFunc, timestampFunc, symbol.operandValue(timestampFunc, null), symbol);
         }
 
-        return new VarSymbolVarTimestampFunction(symbolFunc, timestampFunc, driver);
+        return new VarSymbolVarTimestampFunction(symbolFunc, timestampFunc, symbol);
     }
 
     private static class ConstSymbolVarTimestampFunction extends AbstractEqBinaryFunction {
-        private final long symbolConstant;
+        private final SymbolInstant symbol;
 
-        public ConstSymbolVarTimestampFunction(Function symbolFunc, Function timestampFunc, long symbolConstant) {
+        public ConstSymbolVarTimestampFunction(Function symbolFunc, Function timestampFunc, SymbolInstant symbol) {
             super(symbolFunc, timestampFunc);
-            this.symbolConstant = symbolConstant;
+            this.symbol = symbol;
         }
 
         @Override
         public boolean getBool(Record rec) {
-            long timestamp = right.getTimestamp(rec);
-            return negated == (timestamp != symbolConstant);
+            return negated != symbol.isEqual(symbol.operandValue(right, rec));
+        }
+    }
+
+    /**
+     * The instant a symbol spells for the equality with a TIMESTAMP or DATE operand: from the first value of the
+     * operand's precision not before it to the last one not after it, or no value for an instant between two. A
+     * symbol that spells no instant the operand can hold fails, or, as a policy variant reads it, reads as NULL, which
+     * the flyweight {@link NumericException} reports without allocating.
+     */
+    private static final class SymbolInstant {
+        private final ComparedInstant instant = new ComparedInstant();
+        private final boolean isDate;
+        private final boolean isLenient;
+        private final TimestampDriver operandDriver;
+        private final int operandType;
+        private long ceil;
+        private long floor;
+
+        private SymbolInstant(int operandType, boolean isLenient) {
+            this.operandType = operandType;
+            this.isLenient = isLenient;
+            this.isDate = operandType == ColumnType.DATE;
+            this.operandDriver = ComparedInstant.getDriver(operandType);
+        }
+
+        private boolean isEqual(long value) {
+            return ceil <= value && value <= floor;
+        }
+
+        /**
+         * The value of the operand at its own precision, which the instant is read at.
+         */
+        private long operandValue(Function operand, Record rec) {
+            return isDate ? operand.getDate(rec) : operand.getTimestamp(rec);
+        }
+
+        private void read(CharSequence value) {
+            try {
+                instant.ofText(operandDriver, value);
+                ceil = instant.getCeil(operandDriver);
+                floor = instant.getFloor(operandDriver);
+                if (ceil != floor) {
+                    ceil = Long.MAX_VALUE;
+                    floor = Long.MIN_VALUE;
+                }
+            } catch (NumericException | ImplicitCastException e) {
+                if (!isLenient) {
+                    throw ImplicitCastException.inconvertibleValue(value, ColumnType.SYMBOL, operandType);
+                }
+                ceil = floor = Numbers.LONG_NULL;
+            }
         }
     }
 
     private static class VarSymbolConstTimestampFunction extends AbstractEqBinaryFunction {
-        private final TimestampDriver driver;
         private final BitSet hits;
         private final BitSet misses;
+        private final SymbolInstant symbol;
         private final long timestampConstant;
 
-
-        public VarSymbolConstTimestampFunction(Function symbolFunc, Function timestampFunc, long timestampConstant, TimestampDriver driver) {
+        public VarSymbolConstTimestampFunction(Function symbolFunc, Function timestampFunc, long timestampConstant, SymbolInstant symbol) {
             super(symbolFunc, timestampFunc);
             this.timestampConstant = timestampConstant;
             this.hits = new BitSet();
             this.misses = new BitSet();
-            this.driver = driver;
+            this.symbol = symbol;
         }
 
         @Override
@@ -146,9 +216,8 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
                 }
             }
 
-            final CharSequence value = left.getSymbol(rec);
-            long symbol = driver.implicitCast(value, ColumnType.SYMBOL);
-            boolean result = negated == (symbol != timestampConstant);
+            symbol.read(left.getSymbol(rec));
+            boolean result = negated != symbol.isEqual(timestampConstant);
             if (id >= 0 && id < BITSET_OPTIMISATION_THRESHOLD) {
                 if (result) {
                     hits.set(id);
@@ -173,12 +242,12 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
     }
 
     private static class VarSymbolRuntimeConstTimestampFunction extends AbstractEqBinaryFunction {
-        private final TimestampDriver driver;
+        private final SymbolInstant symbol;
         private VarSymbolConstTimestampFunction innerFunc;
 
-        public VarSymbolRuntimeConstTimestampFunction(Function symbolFunc, Function timestampFunc, TimestampDriver driver) {
+        public VarSymbolRuntimeConstTimestampFunction(Function symbolFunc, Function timestampFunc, SymbolInstant symbol) {
             super(symbolFunc, timestampFunc);
-            this.driver = driver;
+            this.symbol = symbol;
         }
 
         @Override
@@ -190,28 +259,35 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
 
-            long timestampConstant = right.getTimestamp(null);
-            this.innerFunc = new VarSymbolConstTimestampFunction(left, right, timestampConstant, driver);
+            this.innerFunc = new VarSymbolConstTimestampFunction(left, right, symbol.operandValue(right, null), symbol);
             if (negated) {
                 innerFunc.setNegated();
             }
         }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
+        }
     }
 
     private static class VarSymbolVarTimestampFunction extends AbstractEqBinaryFunction {
-        private final TimestampDriver driver;
+        private final SymbolInstant symbol;
 
-        public VarSymbolVarTimestampFunction(Function symbolFunc, Function timestampFunc, TimestampDriver driver) {
+        public VarSymbolVarTimestampFunction(Function symbolFunc, Function timestampFunc, SymbolInstant symbol) {
             super(symbolFunc, timestampFunc);
-            this.driver = driver;
+            this.symbol = symbol;
         }
 
         @Override
         public boolean getBool(Record rec) {
-            final CharSequence value = left.getSymbol(rec);
-            long symbol = driver.implicitCast(value, ColumnType.SYMBOL);
-            long timestamp = right.getTimestamp(rec);
-            return negated == (symbol != timestamp);
+            symbol.read(left.getSymbol(rec));
+            return negated != symbol.isEqual(symbol.operandValue(right, rec));
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
         }
     }
 }

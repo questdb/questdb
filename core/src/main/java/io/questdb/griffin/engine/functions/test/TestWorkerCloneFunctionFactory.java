@@ -34,7 +34,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 import java.util.concurrent.CountDownLatch;
@@ -42,8 +41,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Dev-mode probe that makes worker-clone execution observable to concurrency tests. Outside dev
- * mode the factory folds to its boolean argument.
+ * Dev-mode probe that makes worker-clone execution observable to concurrency tests. The factory builds the probe only
+ * in dev mode, on a thread a test armed before it compiles, see {@link #arm}, and refuses to build anything else: the
+ * probe is as constant as both its arguments, as the factory declares, see {@link FunctionFactory#getConstness}, which
+ * its boolean argument alone, a fold outside dev mode would build, is not.
  */
 public class TestWorkerCloneFunctionFactory implements FunctionFactory {
     private static final ThreadLocal<RunState> RUN_STATE = new ThreadLocal<>();
@@ -101,10 +102,7 @@ public class TestWorkerCloneFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         if (!configuration.isDevModeEnabled()) {
-            final Function discarded = args.getQuick(1);
-            args.setQuick(1, null);
-            Misc.free(discarded);
-            return args.getQuick(0);
+            throw SqlException.$(position, "test_worker_clone runs in dev mode only");
         }
         final RunState state = RUN_STATE.get();
         if (state == null) {

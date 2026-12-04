@@ -81,10 +81,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * base.
  */
 public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
-    // The day below the 2025-10-26 Europe/Berlin fall-back, then the rows of the half hour the
-    // clocks go back over, 02:30 CEST, whose anchor value no instant below it carries, and the
-    // rows of 10-26's own segment that depart: see rowsOfTheFallBackEve.
-    private static final String FALL_BACK_OPEN_RUN_ROWS = "('2025-10-26T00:40:00.000000Z', 'a', 1.0), ('2025-10-26T00:45:00.000000Z', 'a', 1.0), "
+    // The rows of 10-26's segment of ANCHOR DAILY '02:30' Europe/Berlin, which opens at 00:30Z,
+    // 02:30 CEST, above the day below the 2025-10-26 fall-back: two in the half hour before the
+    // transition, and three at 02:00Z to 02:10Z that depart. See rowsOfTheFallBackEve.
+    private static final String FALL_BACK_DAY_ROWS = "('2025-10-26T00:40:00.000000Z', 'a', 1.0), ('2025-10-26T00:45:00.000000Z', 'a', 1.0), "
             + "('2025-10-26T02:00:00.000000Z', 'a', 1.0), ('2025-10-26T02:05:00.000000Z', 'a', 1.0), ('2025-10-26T02:10:00.000000Z', 'a', 1.0)";
     // The view's rows on 10-24 and from 10-26T00:20Z on, which the fall-back tests assert.
     private static final String FALL_BACK_TAIL_SQL = "SELECT ts, sym, x, s FROM lv "
@@ -1828,15 +1828,14 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testTwoPureDeleteBandsLeavingTheFrontierInAFallBackRunOpenBelowRestoreTheNewestRootBelowIt() throws Exception {
+    public void testTwoPureDeleteBandsLeavingTheFrontierBeforeTheFallBackWarmFromItsSegmentStart() throws Exception {
         // ANCHOR DAILY '02:30' Europe/Berlin across the 2025-10-26 fall-back, over a root a day
-        // below. The rows of 10-26's own segment go in two pure-delete bands: the first takes a
-        // localized head miss warmed from that segment's start, 01:30Z, whose splice re-versions the
-        // roots at 02:00Z and 02:05Z, and the second resumes from the root at 02:00Z, which holds
-        // nothing below 01:30Z, and replays nothing. The view's new frontier 00:45Z sits in the half
-        // hour 02:30 CEST, whose segment has no start of its own, so its floor is the view's start:
-        // the resume restores the root a day below and folds every base row above it up to the
-        // frontier. The late row at 00:50Z continues the half hour's run: 1.0 + 1.0 + 1.0.
+        // below. The rows of 10-26's segment, which opens at 00:30Z, 02:30 CEST, go in two
+        // pure-delete bands: the first takes a localized head miss warmed from that start, whose
+        // splice re-versions the roots at 02:00Z and 02:05Z, and the second resumes from the root at
+        // 02:00Z and replays nothing. The view's new frontier 00:45Z sits on that same segment, so its
+        // floor is 00:30Z, above the root a day below: the resume folds the base rows from there up to
+        // the frontier. The late row at 00:50Z continues the run: 1.0 + 1.0 + 1.0.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
@@ -1871,13 +1870,14 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     driveRefreshToQuiescence(job);
                     capture.drain();
                     capture.assertLogged("live view O3 resume derived the frontier state [view=lv, frontier=2025-10-26T00:45:00.000000Z, "
-                            + "floor=, openBelow=true, route=restore, rootMaxTs=2025-10-24T12:00:00.000000Z, rows=57]");
+                            + "floor=2025-10-26T00:30:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=2025-10-24T12:00:00.000000Z, rows=2]");
                 } finally {
                     capture.stop();
                 }
                 final LiveViewRefreshStats stats = job.getStatsForTest();
                 Assert.assertEquals("the second band resumes", 1, stats.getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR));
-                Assert.assertEquals(1, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
+                Assert.assertEquals(0, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
+                Assert.assertEquals(1, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_WARM_UP_COUNT));
                 assertCheckpointLadder(instance, false, """
                         2025-10-24T12:00:00.000000Z -> 1
                         2025-10-26T00:45:00.000000Z -> 58
@@ -2565,16 +2565,14 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testAnEndOfTableRepairInsideAFallBackRunOpenBelowSealsWithoutAFold() throws Exception {
+    public void testAnEndOfTableRepairOnTheFallBackDayWarmsAFrontierOnTheDayBelow() throws Exception {
         // ANCHOR DAILY '02:30' Europe/Berlin across the 2025-10-26 fall-back. The departed rows
-        // start at 00:30Z, 02:30 CEST, in the half hour the clocks go back over: its anchor value
-        // 10-26T00:30Z recurs nowhere below it, while the half hour after it, 02:00 CET, floors
-        // back to 10-25T00:30Z, so its segment has no start of its own and the replay read from
-        // the view's start. The new frontier 00:25Z sits on 10-25's segment, whose start is a real
-        // timestamp above the replay's floor: the replay already folded every row the frontier's
-        // state holds, and more, and the rebuild seals it without a read. The frontier truncate
-        // drops the only root, and the seal opens a fresh history at the frontier. After the
-        // restart, b's row in the half hour after the transition continues its 10-25 run.
+        // start at 00:30Z, 02:30 CEST, where 10-26's segment opens, so the replay reads from there
+        // and finds nothing. The new frontier 00:25Z sits on 10-25's segment, whose start lies a day
+        // below the replay's floor, so the rebuild folds the base rows from that start. The frontier
+        // truncate drops the only root, and the seal opens a fresh history at the frontier. After the
+        // restart, b's row in the half hour after the transition, which reads 02:10 CET, stays on
+        // 10-26's segment and starts a run of its own.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
@@ -2588,7 +2586,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             job,
                             () -> replaceBaseRange(ts("2025-10-26T00:30:00.000000Z"), ts("2025-10-26T01:00:00.000000Z"), Double.NaN),
                             "2025-10-26T00:25:00.000000Z",
-                            FRONTIER_STATE_SKIP,
+                            FRONTIER_STATE_WARM_UP,
                             1,
                             55,
                             0,
@@ -2597,7 +2595,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     );
                     capture.drain();
                     capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000Z, "
-                            + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
+                            + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=55]");
                 } finally {
                     capture.stop();
                 }
@@ -2614,26 +2612,24 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     "('2025-10-26T00:25:00.000000Z', 'a', 1.0), ('2025-10-26T01:10:00.000000Z', 'b', 1.0)",
                     rows + """
                             2025-10-26T00:25:00.000000Z\ta\t1.0\t55.0
-                            2025-10-26T01:10:00.000000Z\tb\t1.0\t2.0
+                            2025-10-26T01:10:00.000000Z\tb\t1.0\t1.0
                             """
             );
         });
     }
 
     @Test
-    public void testAFrontierInAFallBackRunOpenBelowWarmsFromTheViewStart() throws Exception {
-        // The fall-back fixture with the new frontier 00:45Z inside the half hour 02:30 CEST that
-        // has no segment start of its own, and the departed rows at 02:00Z, on 10-26's own
-        // segment, which the replay warmed from its start 01:30Z. The frontier's floor is the
-        // view's start: b's row at 01:10Z after the restart continues the run b's 00:20Z row is
-        // on, below the half hour. No root sits at or below the frontier, so the rebuild folds
-        // every base row up to it - the rows a restart's rebuild without the timeline would read.
+    public void testAFrontierBeforeTheFallBackSharesTheRepairsFloor() throws Exception {
+        // The fall-back fixture with the new frontier 00:45Z in the half hour before the transition,
+        // and the departed rows at 02:00Z, all on 10-26's segment, which opens at 00:30Z, 02:30 CEST.
+        // The replay read from that start, the frontier's own floor, so it already folded every row
+        // the frontier's state holds, and the rebuild seals it without a read.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
-                commitAndRefresh(job, rowsOfTheFallBackEve(FALL_BACK_OPEN_RUN_ROWS));
+                commitAndRefresh(job, rowsOfTheFallBackEve(FALL_BACK_DAY_ROWS));
                 final LogCapture capture = new LogCapture();
                 capture.start();
                 try {
@@ -2641,28 +2637,29 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             job,
                             () -> replaceBaseRange(ts("2025-10-26T02:00:00.000000Z"), ts("2025-10-26T02:15:00.000000Z"), Double.NaN),
                             "2025-10-26T00:45:00.000000Z",
-                            FRONTIER_STATE_WARM_UP,
+                            FRONTIER_STATE_SKIP,
                             1,
-                            57,
+                            2,
                             0,
                             true,
                             "2025-10-26T00:45:00.000000Z -> 57\n"
                     );
                     capture.drain();
                     capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:45:00.000000Z, "
-                            + "floor=, openBelow=true, route=warm-up, rootMaxTs=, rows=57]");
+                            + "floor=2025-10-26T00:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
                 } finally {
                     capture.stop();
                 }
             }
-            assertTheFallBackOpenRunRestores("");
+            assertTheFallBackDayRestores("");
         });
     }
 
     @Test
-    public void testAnEndOfTableRepairInsideAFallBackRunOpenBelowOverALostDaySealsWithoutAFold() throws Exception {
-        // The open-run skip over a base that has lost 10-24, whose row the view keeps: the seal of
-        // the fresh history at the frontier counts it, and every restart restores with it.
+    public void testAnEndOfTableRepairOnTheFallBackDayOverALostDayWarmsAFrontierOnTheDayBelow() throws Exception {
+        // The warm-up of testAnEndOfTableRepairOnTheFallBackDayWarmsAFrontierOnTheDayBelow over a
+        // base that has lost 10-24, whose row the view keeps: the seal of the fresh history at the
+        // frontier counts it, and every restart restores with it.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
@@ -2676,7 +2673,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                         job,
                         () -> replaceBaseRange(ts("2025-10-26T00:30:00.000000Z"), ts("2025-10-26T01:00:00.000000Z"), Double.NaN),
                         "2025-10-26T00:25:00.000000Z",
-                        FRONTIER_STATE_SKIP,
+                        FRONTIER_STATE_WARM_UP,
                         1,
                         55,
                         0,
@@ -2697,17 +2694,17 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     "('2025-10-26T00:25:00.000000Z', 'a', 1.0), ('2025-10-26T01:10:00.000000Z', 'b', 1.0)",
                     rows + """
                             2025-10-26T00:25:00.000000Z\ta\t1.0\t55.0
-                            2025-10-26T01:10:00.000000Z\tb\t1.0\t2.0
+                            2025-10-26T01:10:00.000000Z\tb\t1.0\t1.0
                             """
             );
         });
     }
 
     @Test
-    public void testAnEndOfTableRepairInsideAFallBackRunOpenBelowInNanosSealsWithoutAFold() throws Exception {
-        // The open-run skip over a base with nanosecond timestamps: the zoned anchor plan, the
-        // floors and the seal work in the base's unit, and the derivation's log line prints them
-        // as the base's dates.
+    public void testAnEndOfTableRepairOnTheFallBackDayInNanosWarmsAFrontierOnTheDayBelow() throws Exception {
+        // The warm-up of testAnEndOfTableRepairOnTheFallBackDayWarmsAFrontierOnTheDayBelow over a
+        // base with nanosecond timestamps: the zoned anchor plan, the floors and the seal work in the
+        // base's unit, and the derivation's log line prints them as the base's dates.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP_NS, sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2723,7 +2720,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             job,
                             () -> replaceBaseRange(ts("2025-10-26T00:30:00.000000Z") * 1000, ts("2025-10-26T01:00:00.000000Z") * 1000, Double.NaN),
                             "2025-10-26T00:25:00.000000000Z",
-                            FRONTIER_STATE_SKIP,
+                            FRONTIER_STATE_WARM_UP,
                             1,
                             55,
                             0,
@@ -2732,7 +2729,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     );
                     capture.drain();
                     capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000000Z, "
-                            + "floor=2025-10-25T00:30:00.000000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
+                            + "floor=2025-10-25T00:30:00.000000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=55]");
                 } finally {
                     capture.stop();
                 }
@@ -2749,18 +2746,19 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     "('2025-10-26T00:25:00.000000000Z', 'a', 1.0), ('2025-10-26T01:10:00.000000000Z', 'b', 1.0)",
                     rows + """
                             2025-10-26T00:25:00.000000000Z\ta\t1.0\t55.0
-                            2025-10-26T01:10:00.000000000Z\tb\t1.0\t2.0
+                            2025-10-26T01:10:00.000000000Z\tb\t1.0\t1.0
                             """
             );
         });
     }
 
     @Test
-    public void testAFrontierInAFallBackRunOpenBelowWarmsFromAViewStartBelowIt() throws Exception {
-        // The open-run warm-up under a view that starts at 10-26T00:21Z: the frontier's floor is
-        // that start, a finite timestamp, so the rebuild folds the three view rows from there and
-        // none below it. b's 00:20Z row is below the view's start and in no run of the view, so
-        // b's row at 01:10Z after the restart reads only itself.
+    public void testAFrontierOnTheDayBelowTheFallBackWarmsFromAViewStartAboveItsSegmentStart() throws Exception {
+        // The departure of testAnEndOfTableRepairOnTheFallBackDayWarmsAFrontierOnTheDayBelow under
+        // a view that starts at 10-26T00:21Z: the frontier's floor is that start, above 10-25's
+        // segment start, so the rebuild folds the one view row from there and none below it. b's
+        // 00:20Z row is below the view's start and in no run of the view, so b's row at 01:10Z
+        // after the restart reads only itself.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2768,24 +2766,24 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     + "FROM base WHERE x > 0 WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '02:30' 'Europe/Berlin')");
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
-                commitAndRefresh(job, rowsOfTheFallBackEve(FALL_BACK_OPEN_RUN_ROWS));
+                commitAndRefresh(job, rowsOfTheFallBackEve("('2025-10-26T00:50:00.000000Z', 'a', 1.0)"));
                 final LogCapture capture = new LogCapture();
                 capture.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
-                            () -> replaceBaseRange(ts("2025-10-26T02:00:00.000000Z"), ts("2025-10-26T02:15:00.000000Z"), Double.NaN),
-                            "2025-10-26T00:45:00.000000Z",
+                            () -> replaceBaseRange(ts("2025-10-26T00:30:00.000000Z"), ts("2025-10-26T01:00:00.000000Z"), Double.NaN),
+                            "2025-10-26T00:25:00.000000Z",
                             FRONTIER_STATE_WARM_UP,
                             1,
-                            3,
+                            1,
                             0,
                             true,
-                            "2025-10-26T00:45:00.000000Z -> 3\n"
+                            "2025-10-26T00:25:00.000000Z -> 1\n"
                     );
                     capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:45:00.000000Z, "
-                            + "floor=2025-10-26T00:21:00.000000Z, openBelow=true, route=warm-up, rootMaxTs=, rows=3]");
+                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000Z, "
+                            + "floor=2025-10-26T00:21:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=1]");
                 } finally {
                     capture.stop();
                 }
@@ -2793,14 +2791,12 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
             final String rows = """
                     ts\tsym\tx\ts
                     2025-10-26T00:25:00.000000Z\ta\t1.0\t1.0
-                    2025-10-26T00:40:00.000000Z\ta\t1.0\t1.0
-                    2025-10-26T00:45:00.000000Z\ta\t1.0\t2.0
                     """;
             assertTieAtTheFrontierFoldsOntoTheRestoredRoot(
                     rows,
-                    "('2025-10-26T00:45:00.000000Z', 'a', 1.0), ('2025-10-26T01:10:00.000000Z', 'b', 1.0)",
+                    "('2025-10-26T00:25:00.000000Z', 'a', 1.0), ('2025-10-26T01:10:00.000000Z', 'b', 1.0)",
                     rows + """
-                            2025-10-26T00:45:00.000000Z\ta\t1.0\t3.0
+                            2025-10-26T00:25:00.000000Z\ta\t1.0\t2.0
                             2025-10-26T01:10:00.000000Z\tb\t1.0\t1.0
                             """
             );
@@ -2808,47 +2804,72 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testAFrontierInAFallBackRunOpenBelowRestoresTheNewestRootBelowIt() throws Exception {
-        // As above, over a timeline whose only root, a day below, counts every row of the view
-        // there: the frontier's floor is the view's start, so any complete root below the frontier
-        // serves, and the rebuild restores it and folds the base rows above it.
+    public void testAFrontierOnTheDayBelowTheFallBackRestoresTheNewestRootOnItsSegment() throws Exception {
+        // The departure of testAnEndOfTableRepairOnTheFallBackDayWarmsAFrontierOnTheDayBelow over a
+        // timeline whose only root, at 10-25T12:00Z, sits on the frontier's own segment, which
+        // starts at 10-25T00:30Z, and counts every row of the view there: the rebuild restores it
+        // and folds the base rows above it up to the frontier.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
-                commitAndRefresh(job, "('2025-10-24T12:00:00.000000Z', 'a', 0.5)");
-                commitAndRefresh(job, rowsOfTheFallBackEve(FALL_BACK_OPEN_RUN_ROWS));
-                assertZeroRowDepartureSealsTheFrontier(
-                        job,
-                        () -> replaceBaseRange(ts("2025-10-26T02:00:00.000000Z"), ts("2025-10-26T02:15:00.000000Z"), Double.NaN),
-                        "2025-10-26T00:45:00.000000Z",
-                        FRONTIER_STATE_RESTORE,
-                        0,
-                        57,
-                        2,
-                        false,
-                        """
-                                2025-10-24T12:00:00.000000Z -> 1
-                                2025-10-26T00:45:00.000000Z -> 58
-                                """
-                );
+                commitAndRefresh(job, "('2025-10-25T12:00:00.000000Z', 'a', 0.5)");
+                commitAndRefresh(job, rowsOfTheFallBackEve("('2025-10-26T00:50:00.000000Z', 'a', 1.0)"));
+                final LogCapture capture = new LogCapture();
+                capture.start();
+                try {
+                    assertZeroRowDepartureSealsTheFrontier(
+                            job,
+                            () -> replaceBaseRange(ts("2025-10-26T00:30:00.000000Z"), ts("2025-10-26T01:00:00.000000Z"), Double.NaN),
+                            "2025-10-26T00:25:00.000000Z",
+                            FRONTIER_STATE_RESTORE,
+                            0,
+                            55,
+                            2,
+                            false,
+                            """
+                                    2025-10-25T12:00:00.000000Z -> 1
+                                    2025-10-26T00:25:00.000000Z -> 56
+                                    """
+                    );
+                    capture.drain();
+                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000Z, "
+                            + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=restore, rootMaxTs=2025-10-25T12:00:00.000000Z, rows=55]");
+                } finally {
+                    capture.stop();
+                }
             }
-            assertTheFallBackOpenRunRestores("2025-10-24T12:00:00.000000Z\ta\t0.5\t0.5\n");
+            final String rows = """
+                    ts\tsym\tx\ts
+                    2025-10-26T00:20:00.000000Z\ta\t1.0\t53.5
+                    2025-10-26T00:20:00.000000Z\tb\t1.0\t1.0
+                    2025-10-26T00:25:00.000000Z\ta\t1.0\t54.5
+                    """;
+            assertTieAtTheFrontierFoldsOntoTheRestoredRoot(
+                    FALL_BACK_TAIL_SQL,
+                    rows,
+                    "('2025-10-26T00:25:00.000000Z', 'a', 1.0), ('2025-10-26T01:10:00.000000Z', 'b', 1.0)",
+                    rows + """
+                            2025-10-26T00:25:00.000000Z\ta\t1.0\t55.5
+                            2025-10-26T01:10:00.000000Z\tb\t1.0\t1.0
+                            """
+            );
         });
     }
 
     @Test
-    public void testAFrontierInAFallBackRunOpenBelowOverALostDayRestoresRetainedRows() throws Exception {
-        // The restoring fall-back departure over a base that has lost the day of the root below
-        // the frontier: the view keeps that day's row through both restarts.
+    public void testAFrontierBeforeTheFallBackOverALostDaySharesTheRepairsFloor() throws Exception {
+        // The departure of testAFrontierBeforeTheFallBackSharesTheRepairsFloor over a timeline whose
+        // root a day below sits on a day the base has since lost: the seal at the frontier counts that
+        // day's row, and the view keeps it through both restarts.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 commitAndRefresh(job, "('2025-10-24T12:00:00.000000Z', 'a', 0.5)");
-                commitAndRefresh(job, rowsOfTheFallBackEve(FALL_BACK_OPEN_RUN_ROWS));
+                commitAndRefresh(job, rowsOfTheFallBackEve(FALL_BACK_DAY_ROWS));
                 execute("ALTER TABLE base DROP PARTITION LIST '2025-10-24'");
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
@@ -2856,9 +2877,9 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                         job,
                         () -> replaceBaseRange(ts("2025-10-26T02:00:00.000000Z"), ts("2025-10-26T02:15:00.000000Z"), Double.NaN),
                         "2025-10-26T00:45:00.000000Z",
-                        FRONTIER_STATE_RESTORE,
+                        FRONTIER_STATE_SKIP,
                         0,
-                        57,
+                        2,
                         2,
                         false,
                         """
@@ -2867,18 +2888,17 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                 """
                 );
             }
-            assertTheFallBackOpenRunRestores("2025-10-24T12:00:00.000000Z\ta\t0.5\t0.5\n");
+            assertTheFallBackDayRestores("2025-10-24T12:00:00.000000Z\ta\t0.5\t0.5\n");
         });
     }
 
     @Test
-    public void testAnEndOfTableRepairInTheRepeatedHalfHourSharesItsFloorWithTheFrontier() throws Exception {
+    public void testAnEndOfTableRepairInTheRepeatedHalfHourWarmsAFrontierOnTheDayBelow() throws Exception {
         // The fall-back eve with the departed rows at 01:10Z to 01:20Z, in the half hour after the
-        // transition, which reads 02:10 to 02:20 again and carries 10-25's anchor value: the
-        // replay warmed from 10-25's segment start, and the new frontier 00:25Z sits on that same
-        // segment, so the two floors are one timestamp reached from two stretches, and the
-        // rebuild seals the frontier without a read. b's row at 01:15Z after the restart continues
-        // its 10-25 run.
+        // transition, which reads 02:10 to 02:20 CET again and stays on 10-26's segment from 00:30Z:
+        // the replay reads from there, and the new frontier 00:25Z sits on 10-25's segment a day
+        // below, so the rebuild folds the base rows from that day's start. b's row at 01:15Z after the
+        // restart starts its own run on 10-26's segment.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
@@ -2896,7 +2916,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             job,
                             () -> replaceBaseRange(ts("2025-10-26T01:10:00.000000Z"), ts("2025-10-26T01:25:00.000000Z"), Double.NaN),
                             "2025-10-26T00:25:00.000000Z",
-                            FRONTIER_STATE_SKIP,
+                            FRONTIER_STATE_WARM_UP,
                             1,
                             55,
                             0,
@@ -2905,7 +2925,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     );
                     capture.drain();
                     capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000Z, "
-                            + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
+                            + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=55]");
                 } finally {
                     capture.stop();
                 }
@@ -2922,19 +2942,19 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     "('2025-10-26T00:25:00.000000Z', 'a', 1.0), ('2025-10-26T01:15:00.000000Z', 'b', 1.0)",
                     rows + """
                             2025-10-26T00:25:00.000000Z\ta\t1.0\t55.0
-                            2025-10-26T01:15:00.000000Z\tb\t1.0\t2.0
+                            2025-10-26T01:15:00.000000Z\tb\t1.0\t1.0
                             """
             );
         });
     }
 
     @Test
-    public void testAMixedViewWhoseRepairSitsInAFallBackRunOpenBelowSealsWithoutAFold() throws Exception {
-        // The open-run skip under a view that also sums a one-minute RANGE frame: the replay's
-        // floor is the view's start, the anchored arm's, and the frontier's floor is the lower of
-        // 00:24Z and 10-25's segment start, still above it, so the rebuild seals without a read.
-        // The rows the replay folded below the frame's floor leave the RANGE sums alone: the tie
-        // at 00:25Z reads 00:25Z and itself.
+    public void testAMixedViewWhoseRepairSitsOnTheFallBackDayWarmsAFrontierOnTheDayBelow() throws Exception {
+        // The departure of testAnEndOfTableRepairOnTheFallBackDayWarmsAFrontierOnTheDayBelow under a
+        // view that also sums a one-minute RANGE frame: the replay reads from 10-26's segment, and the
+        // frontier's floor is the lower of 00:24Z and 10-25's segment start, a day below the replay's,
+        // so the rebuild folds the base rows from 10-25T00:30Z. The tie at 00:25Z reads 00:25Z and
+        // itself on the RANGE frame.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2951,7 +2971,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             job,
                             () -> replaceBaseRange(ts("2025-10-26T00:30:00.000000Z"), ts("2025-10-26T01:00:00.000000Z"), Double.NaN),
                             "2025-10-26T00:25:00.000000Z",
-                            FRONTIER_STATE_SKIP,
+                            FRONTIER_STATE_WARM_UP,
                             1,
                             55,
                             0,
@@ -2960,7 +2980,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     );
                     capture.drain();
                     capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000Z, "
-                            + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
+                            + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=55]");
                 } finally {
                     capture.stop();
                 }
@@ -2977,20 +2997,19 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     "('2025-10-26T00:25:00.000000Z', 'a', 1.0), ('2025-10-26T01:10:00.000000Z', 'b', 1.0)",
                     rows + """
                             2025-10-26T00:25:00.000000Z\ta\t1.0\t2.0\t55.0
-                            2025-10-26T01:10:00.000000Z\tb\t1.0\t1.0\t2.0
+                            2025-10-26T01:10:00.000000Z\tb\t1.0\t1.0\t1.0
                             """
             );
         });
     }
 
     @Test
-    public void testAFrontierInTheRepeatedHalfHourWarmsFromThePreviousDaysStart() throws Exception {
-        // The new frontier 01:10Z sits in the half hour after the fall-back, which carries 10-25's
-        // anchor value again, and the departed rows at 02:00Z on 10-26's own segment, which the
-        // replay warmed from 01:30Z. The frontier's floor is 10-25's segment start, a day below,
-        // and no root sits at or below the frontier, so the rebuild folds every base row from
-        // there. a's 01:05Z row resets the run its 00:40Z row was on, b's 01:20Z row after the
-        // restart continues the run of its 00:20Z row, and a warm-up from 01:00Z would miss it.
+    public void testAFrontierInTheRepeatedHalfHourSharesTheFallBackDaysFloor() throws Exception {
+        // The new frontier 01:10Z sits in the half hour after the fall-back, which reads 02:10 CET
+        // again and stays on 10-26's segment from 00:30Z, as do the departed rows at 02:00Z: the
+        // replay read from that start, the frontier's own floor, and the rebuild seals the frontier
+        // without a read. a's run on 10-26 holds 00:40Z, 01:05Z and 01:10Z, and b's 01:20Z row after
+        // the restart starts its own.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
@@ -3009,16 +3028,16 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             job,
                             () -> replaceBaseRange(ts("2025-10-26T02:00:00.000000Z"), ts("2025-10-26T02:15:00.000000Z"), Double.NaN),
                             "2025-10-26T01:10:00.000000Z",
-                            FRONTIER_STATE_WARM_UP,
+                            FRONTIER_STATE_SKIP,
                             1,
-                            58,
+                            3,
                             0,
                             true,
                             "2025-10-26T01:10:00.000000Z -> 58\n"
                     );
                     capture.drain();
                     capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T01:10:00.000000Z, "
-                            + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=58]");
+                            + "floor=2025-10-26T00:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
                 } finally {
                     capture.stop();
                 }
@@ -3029,29 +3048,28 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     2025-10-26T00:20:00.000000Z\tb\t1.0\t1.0
                     2025-10-26T00:25:00.000000Z\ta\t1.0\t54.0
                     2025-10-26T00:40:00.000000Z\ta\t1.0\t1.0
-                    2025-10-26T01:05:00.000000Z\ta\t1.0\t1.0
-                    2025-10-26T01:10:00.000000Z\ta\t1.0\t2.0
+                    2025-10-26T01:05:00.000000Z\ta\t1.0\t2.0
+                    2025-10-26T01:10:00.000000Z\ta\t1.0\t3.0
                     """;
             assertTieAtTheFrontierFoldsOntoTheRestoredRoot(
                     FALL_BACK_TAIL_SQL,
                     rows,
                     "('2025-10-26T01:10:00.000000Z', 'a', 1.0), ('2025-10-26T01:20:00.000000Z', 'b', 1.0)",
                     rows + """
-                            2025-10-26T01:10:00.000000Z\ta\t1.0\t3.0
-                            2025-10-26T01:20:00.000000Z\tb\t1.0\t2.0
+                            2025-10-26T01:10:00.000000Z\ta\t1.0\t4.0
+                            2025-10-26T01:20:00.000000Z\tb\t1.0\t1.0
                             """
             );
         });
     }
 
     @Test
-    public void testAnEndOfTableRepairOnTheSpringForwardDaySealsWithoutAFold() throws Exception {
-        // The departed rows at 06:00Z on 2025-03-30, the spring-forward day, whose segment starts
-        // at 01:00Z, half an hour below its own anchor value, so it has no start of its own and
-        // the replay read from the view's start. The new frontier 00:50Z sits on 03-29's segment,
-        // which starts at 01:30Z that day, above the replay's floor: the replay already folded
-        // every row the frontier's state holds, and the rebuild seals it without a read. The
-        // 03-29T01:00Z row reads 02:00 CET, below 02:30, and stays on 03-28's run.
+    public void testAnEndOfTableRepairOnTheSpringForwardDayWarmsAFrontierOnTheDayBelow() throws Exception {
+        // The departed rows at 06:00Z on 2025-03-30, the spring-forward day, whose 02:30 never
+        // happens, so its segment opens at the transition, 01:00Z, and the replay reads from there.
+        // The new frontier 00:50Z sits on 03-29's segment, which starts at 01:30Z that day, below the
+        // replay's floor, so the rebuild folds the base rows from that start. The 03-29T01:00Z row
+        // reads 02:00 CET, below 02:30, and stays on 03-28's run.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
@@ -3070,16 +3088,16 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             job,
                             () -> replaceBaseRange(ts("2025-03-30T06:00:00.000000Z"), ts("2025-03-30T07:00:00.000000Z"), Double.NaN),
                             "2025-03-30T00:50:00.000000Z",
-                            FRONTIER_STATE_SKIP,
+                            FRONTIER_STATE_WARM_UP,
                             1,
-                            4,
+                            3,
                             0,
                             true,
                             "2025-03-30T00:50:00.000000Z -> 4\n"
                     );
                     capture.drain();
                     capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-03-30T00:50:00.000000Z, "
-                            + "floor=2025-03-29T01:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
+                            + "floor=2025-03-29T01:30:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=3]");
                 } finally {
                     capture.stop();
                 }
@@ -3100,12 +3118,12 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testAFrontierOnTheSpringForwardDayWarmsFromTheViewStart() throws Exception {
+    public void testAFrontierOnTheSpringForwardDayWarmsFromTheTransition() throws Exception {
         // ANCHOR DAILY '02:30' Europe/Berlin across the 2025-03-30 spring-forward: 02:30 CET never
-        // happens that day, and its run starts at 03:00 CEST, 01:00Z, half an hour below its own
-        // anchor value 01:30Z, so the segment has no start of its own. The new frontier 12:00Z sits
-        // on it and the departed rows on 03-31, which the replay warmed from that day's start: the
-        // rebuild folds every base row up to the frontier, and a's run from 01:00Z counts.
+        // happens that day, so its segment opens at the first instant past it, the transition,
+        // 03:00 CEST, 01:00Z. The new frontier 12:00Z sits on it and the departed rows on 03-31,
+        // which the replay warmed from that day's start: the rebuild folds the base rows from the
+        // transition, and a's run from 01:00Z counts.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
             createBerlinAnchoredView();
@@ -3119,17 +3137,26 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                 + "('2025-03-30T12:00:00.000000Z', 'a', 1.0), ('2025-03-31T06:00:00.000000Z', 'a', 1.0), "
                                 + "('2025-03-31T06:05:00.000000Z', 'a', 1.0)"
                 );
-                assertZeroRowDepartureSealsTheFrontier(
-                        job,
-                        () -> replaceBaseRange(ts("2025-03-31T06:00:00.000000Z"), ts("2025-03-31T07:00:00.000000Z"), Double.NaN),
-                        "2025-03-30T12:00:00.000000Z",
-                        FRONTIER_STATE_WARM_UP,
-                        1,
-                        7,
-                        0,
-                        true,
-                        "2025-03-30T12:00:00.000000Z -> 7\n"
-                );
+                final LogCapture capture = new LogCapture();
+                capture.start();
+                try {
+                    assertZeroRowDepartureSealsTheFrontier(
+                            job,
+                            () -> replaceBaseRange(ts("2025-03-31T06:00:00.000000Z"), ts("2025-03-31T07:00:00.000000Z"), Double.NaN),
+                            "2025-03-30T12:00:00.000000Z",
+                            FRONTIER_STATE_WARM_UP,
+                            1,
+                            4,
+                            0,
+                            true,
+                            "2025-03-30T12:00:00.000000Z -> 7\n"
+                    );
+                    capture.drain();
+                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-03-30T12:00:00.000000Z, "
+                            + "floor=2025-03-30T01:00:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=4]");
+                } finally {
+                    capture.stop();
+                }
             }
             final String rows = """
                     ts\tsym\tx\ts
@@ -3153,11 +3180,11 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testAFrontierOnTheSpringForwardDayOverALostDayRestoresTheRootBelowIt() throws Exception {
-        // The spring-forward departure over a timeline whose only root, on 03-27, counts every row
-        // of the view there, over a base that has since lost that day: the frontier's floor is the
-        // view's start, so that root serves however old it is, and the rebuild restores it and
-        // folds the seven base rows above it. The view keeps the lost day's row through both
+    public void testAFrontierOnTheSpringForwardDayOverALostDayWarmsFromTheTransition() throws Exception {
+        // The spring-forward departure of testAFrontierOnTheSpringForwardDayWarmsFromTheTransition
+        // over a timeline whose only root, on 03-27, sits below the frontier's floor, the transition,
+        // over a base that has since lost that day: the rebuild folds the four base rows from the
+        // transition rather than restoring that root. The view keeps the lost day's row through both
         // restarts.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         assertMemoryLeak(() -> {
@@ -3180,9 +3207,9 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                         job,
                         () -> replaceBaseRange(ts("2025-03-31T06:00:00.000000Z"), ts("2025-03-31T07:00:00.000000Z"), Double.NaN),
                         "2025-03-30T12:00:00.000000Z",
-                        FRONTIER_STATE_RESTORE,
+                        FRONTIER_STATE_WARM_UP,
                         0,
-                        7,
+                        4,
                         2,
                         false,
                         """
@@ -4864,12 +4891,12 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
 
     /**
      * After a departure that left the fall-back fixture's new frontier at 00:45Z, in the half
-     * hour the clocks go back over: every restart restores from the root there, with the view
-     * holding {@code dayRows} below 10-25. a's run of that half hour holds 00:40Z and 00:45Z, so
-     * a row at the frontier reads three; b's row at 01:10Z, in the half hour after it, carries the
-     * anchor value of b's 00:20Z row again and continues its run.
+     * hour before the transition: every restart restores from the root there, with the view
+     * holding {@code dayRows} below 10-25. a's run on 10-26's segment holds 00:40Z and 00:45Z, so
+     * a row at the frontier reads three; b's row at 01:10Z, in the half hour after the transition,
+     * stays on that segment, where b has no row below it, and reads only itself.
      */
-    private void assertTheFallBackOpenRunRestores(String dayRows) throws Exception {
+    private void assertTheFallBackDayRestores(String dayRows) throws Exception {
         final String rows = "ts\tsym\tx\ts\n" + dayRows + """
                 2025-10-26T00:20:00.000000Z\ta\t1.0\t53.0
                 2025-10-26T00:20:00.000000Z\tb\t1.0\t1.0
@@ -4883,7 +4910,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 "('2025-10-26T00:45:00.000000Z', 'a', 1.0), ('2025-10-26T01:10:00.000000Z', 'b', 1.0)",
                 rows + """
                         2025-10-26T00:45:00.000000Z\ta\t1.0\t3.0
-                        2025-10-26T01:10:00.000000Z\tb\t1.0\t2.0
+                        2025-10-26T01:10:00.000000Z\tb\t1.0\t1.0
                         """
         );
     }

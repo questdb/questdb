@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -41,6 +42,11 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
 public final class CastDoubleArrayToDoubleArrayFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.castTarget(argTypes);
+    }
 
     @Override
     public String getSignature() {
@@ -94,8 +100,8 @@ public final class CastDoubleArrayToDoubleArrayFunctionFactory implements Functi
 
         @Override
         public void close() {
-            UnaryFunction.super.close();
             Misc.free(derivedArray);
+            UnaryFunction.super.close();
         }
 
         @Override
@@ -106,6 +112,10 @@ public final class CastDoubleArrayToDoubleArrayFunctionFactory implements Functi
         @Override
         public ArrayView getArray(Record rec) {
             final ArrayView array = arg.getArray(rec);
+            if (array.isNull()) {
+                derivedArray.ofNull();
+                return derivedArray;
+            }
             derivedArray.of(array);
             derivedArray.prependDimensions(dimsToAdd);
             return derivedArray;

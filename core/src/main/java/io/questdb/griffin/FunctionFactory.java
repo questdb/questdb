@@ -28,13 +28,109 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
 public interface FunctionFactory {
+    /**
+     * The value the group by function the factory builds reports over a group of no rows. The planner reads it where
+     * a rewrite loses the empty group: an outer row a decorrelated LATERAL matches no row of, an absent PIVOT cell,
+     * a WINDOW JOIN whose filter is constant false. Every function the factory builds agrees with it, see
+     * {@link io.questdb.griffin.engine.functions.GroupByFunction#hasNonNullEmptyValue()}.
+     *
+     * @return the value of the group by function over no rows
+     */
+    default EmptyGroupValue getEmptyGroupValue() {
+        return EmptyGroupValue.NULL;
+    }
+
+    /**
+     * The argument a comparison of TIMESTAMP or DATE values compares argument {@code index} with, or -1 when the call
+     * compares that argument with no such operand, as any call other than a comparison or BETWEEN. Text, and a value
+     * finer than the operand, reaches the comparison at the operand's precision, read as {@link #getTemporalReading}
+     * says: the binder reads a constant so where it binds the call, and the conversion of any other text, which
+     * {@link FunctionResolver#convertTemporalText} decides for the binder, for a rewrite of a bound call, see
+     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and for a caller that builds the call itself,
+     * reads it so, once or on every row.
+     */
+    default int getComparedTimestampIndex(int index) {
+        return -1;
+    }
+
+    /**
+     * How the constness of a call of the scalar function the factory builds follows from the constness of its
+     * arguments, see {@link Constness}. Every function the factory builds is exactly as constant as its declaration
+     * says of the arguments it receives: a factory that folds its call to a constant declares the constness that
+     * folds, and a function that reads its arguments' state once per execution reports itself runtime constant. A rewrite that puts a
+     * constant or a runtime constant in place of an argument of a bound call reads it, see
+     * {@link io.questdb.griffin.plan.logical.BoundExpressionRewriter}, and plan paranoia checks it against every
+     * function built for a call. The default follows the arguments, or, for a factory that builds runtime-constant
+     * functions, see {@link #isRuntimeConstant}, holds the call runtime constant over them; a random or stateful
+     * function, and one whose value changes from row to row by itself, declares {@link Constness#ROW}.
+     */
+    default Constness getConstness() {
+        return isRuntimeConstant() ? Constness.RUNTIME_CONSTANT : Constness.ARGUMENTS;
+    }
+
+    /**
+     * The row of a group whose argument the group by function the factory builds reports, when the rows of the group
+     * ascend by its only argument and hold no NULL in it. The planner answers such a function from that row alone, e.g.
+     * min() or first() of the designated timestamp from the first row of a table scan, max() or last() from the last.
+     *
+     * @return the row the group by function reads its value from, or {@link EndpointRow#NONE}
+     */
+    default EndpointRow getEndpointRow() {
+        return EndpointRow.NONE;
+    }
+
     default int getExecutionRequirements() {
         return SqlExecutionRequirements.NONE;
+    }
+
+    /**
+     * How the value of the group by function the factory builds depends on the order of its input rows.
+     *
+     * @return the order dependence of the group by function
+     */
+    default OrderDependence getOrderDependence() {
+        return OrderDependence.NONE;
+    }
+
+    /**
+     * How the values of the group by function the factory builds over consecutive parts of a group combine into its
+     * value over the whole group. A PIVOT over a WINDOW JOIN merges the window values of the rows of each cell by it.
+     *
+     * @return how the values over the parts of a group merge, or {@link PartialMerge#NONE} when they do not
+     */
+    default PartialMerge getPartialMerge() {
+        return PartialMerge.NONE;
+    }
+
+    /**
+     * The factory of the calls an EXPIRE ROWS policy states: the binder selects it in place of this factory while it
+     * binds a policy, and records it as the overload of the call. Every read of a materialized view applies its policy,
+     * so a factory whose function parses the text of an argument itself returns one whose function reads text that
+     * spells no value as NULL text, without throwing, and reads any other text as this factory's function does; any
+     * other factory returns itself. A policy converts the text a parameter of another type receives through a
+     * conversion the bound tree records instead, see {@link FunctionResolver#convertPolicyText}.
+     */
+    default FunctionFactory getPolicyVariant() throws SqlException {
+        return this;
+    }
+
+    /**
+     * The type of the function {@link #newInstance} returns for arguments of the given resolved types, known without
+     * building it. It must hold for every argument of these types, constant or not; {@link ColumnType#UNDEFINED}
+     * means only the built function knows its type, e.g. when the type depends on an argument's value. A factory
+     * that {@link #isBoolean() returns booleans} declares BOOLEAN.
+     *
+     * @param argTypes resolved argument types, after implicit casts, in call order
+     * @return the result type, or {@link ColumnType#UNDEFINED} when it is not known statically
+     */
+    default int getResultType(@Transient IntList argTypes) {
+        return isBoolean() ? ColumnType.BOOLEAN : ColumnType.UNDEFINED;
     }
 
     /**
@@ -84,6 +180,52 @@ public interface FunctionFactory {
     String getSignature();
 
     /**
+     * How the function the factory builds over these arguments reads the first, a SYMBOL, see {@link SymbolRead}. The
+     * binder binds a call over the text of a SYMBOL, see {@link #isSymbolText()}, over the SYMBOL itself where the
+     * overload it then selects reads the SYMBOL as its text, see {@link FunctionResolver#resolveCastOrOverload}: the
+     * function compares the SYMBOL's keys where the text would add the hashing of each row's value. Only the types and
+     * the constness of the arguments are read.
+     */
+    default SymbolRead getSymbolRead(@Transient ObjList<Function> args) {
+        return SymbolRead.NONE;
+    }
+
+    /**
+     * How a comparison reads argument {@code index} when it spells an instant finer than the operand the call compares
+     * it with, see {@link #getComparedTimestampIndex}; it reads only an argument the call compares. An argument reads as
+     * itself, as {@code =} and {@code !=} read it, unless the comparison declares otherwise.
+     */
+    default TemporalReading getTemporalReading(int index) {
+        return TemporalReading.EXACT;
+    }
+
+    /**
+     * How the value of the call depends on the precision of its TIMESTAMP argument, so a filter over a set column
+     * whose branches differ in precision may make the call at each branch's precision when it does not depend on it,
+     * see {@code BranchPrecisionRewrite}. A factory whose answer depends on a constant unit reads the unit from the
+     * bound first argument, as the characters of a text or CHAR constant
+     * ({@link io.questdb.griffin.plan.logical.ConstantExpression#getChars()}), and answers
+     * {@link TimestampPrecisionUse#DEPENDENT} for any other argument. The default answers
+     * {@link TimestampPrecisionUse#DEPENDENT}.
+     *
+     * @param firstArgument the call's first argument, never modified
+     */
+    default TimestampPrecisionUse getTimestampPrecisionUse(BoundExpression firstArgument) {
+        return TimestampPrecisionUse.DEPENDENT;
+    }
+
+    /**
+     * Whether the group by function the factory builds sums its only argument over the rows of a group that hold no
+     * NULL in it. The sum of {@code c * k}, {@code c + k} or {@code c - k} then follows from the sum and the count of
+     * {@code c}, so the planner computes several such sums from one.
+     *
+     * @return true when the group by function is the sum of its argument
+     */
+    default boolean isArgumentSum() {
+        return false;
+    }
+
+    /**
      * Returns true if the function returns a boolean type.
      *
      * @return true if the function returns a boolean type
@@ -93,11 +235,47 @@ public interface FunctionFactory {
     }
 
     /**
+     * Vets the arguments of a call that has non-constant arguments, so that its construction can wait for code
+     * generation: raises the errors {@link #newInstance} raises for these arguments, in its order, and answers
+     * whether {@link #newInstance} then builds a non-constant function of the {@link #getResultType declared type}
+     * that does not stand in for one of its arguments. Only the values of constant arguments may be read; the others
+     * can be placeholders. The default answers true only when no argument is a constant value, so a call with
+     * constant arguments is constructed while binding.
+     *
+     * @param position      the position of the call in the SQL statement
+     * @param args          the arguments {@link #newInstance} would receive, never modified
+     * @param argPositions  the positions of the arguments in the SQL statement
+     * @param configuration the configuration {@link #newInstance} would receive
+     * @return true when the call can be constructed later with the same outcome
+     * @throws SqlException the error {@link #newInstance} raises for these arguments
+     */
+    default boolean isConstructionDeferrable(int position, @Transient ObjList<Function> args, @Transient IntList argPositions, CairoConfiguration configuration) throws SqlException {
+        for (int i = 0, n = args.size(); i < n; i++) {
+            final Function arg = args.getQuick(i);
+            if (arg.isConstant() && !(arg instanceof TypeConstant)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Returns true if the function returns a cursor.
      *
      * @return true if the function returns a cursor
      */
     default boolean isCursor() {
+        return false;
+    }
+
+    /**
+     * Returns true if each per-worker clone of the function executes its cursor arguments itself instead of taking
+     * the value its owner computed through {@link Function#offerStateTo}. Such a clone receives its own executable
+     * sub-query.
+     *
+     * @return true if a per-worker clone of the function executes its sub-queries
+     */
+    default boolean isCursorArgumentExecutedPerWorker() {
         return false;
     }
 
@@ -111,6 +289,54 @@ public interface FunctionFactory {
     }
 
     /**
+     * Returns true if a call of the function searches the intervals that text after its TIMESTAMP, TIMESTAMP_NS or DATE
+     * key spells: the only element, of STRING or VARCHAR type, as {@code ts IN '2024-01'} does, or a text element of a
+     * list that spells no instant, as {@code '2024-03#Mon'} in {@code ts IN ('2024-03#Mon', '2024-05-01')} does, see
+     * {@link io.questdb.griffin.model.IntervalSearch#isSingleIntervalText}. The binder parses constant text once, see
+     * {@link io.questdb.griffin.model.IntervalSearch}, and the function reads runtime text by the same rule.
+     *
+     * @return true if a call of the function searches the intervals of its text
+     */
+    default boolean isIntervalSearch() {
+        return false;
+    }
+
+    /**
+     * Returns true if a call of the function holds when its first argument matches any of its other arguments, as IN
+     * does: equals one, or lies in one that is an interval. An argument compared with a TIMESTAMP or DATE first argument,
+     * see {@link #getComparedTimestampIndex}, that spells an instant no value of the first argument equals matches no
+     * row, so the binder drops it from the call, where a comparison of two values compares it as a distinct value; a
+     * call left with no argument that can match holds for no row.
+     *
+     * @return true if a call of the function holds when its first argument matches any other
+     */
+    default boolean isMembershipTest() {
+        return false;
+    }
+
+    /**
+     * Whether the group by or window function the factory builds counts the rows in which no argument is NULL, as
+     * count() does. A call without arguments counts every row of its group, which the planner answers without reading
+     * the rows, see {@link FunctionFactoryDescriptor#isRowCount()}.
+     *
+     * @return true when the group by function counts the rows whose arguments are not NULL
+     */
+    default boolean isNonNullRowCount() {
+        return false;
+    }
+
+    /**
+     * Returns true if the window function ranks a row among its peers, so that a window without ORDER BY, where every
+     * row is a peer of every other, gives every row of a partition the same value whatever order the rows come in:
+     * rank(), dense_rank(), percent_rank() and cume_dist().
+     *
+     * @return true if the window function ranks a row among its peers
+     */
+    default boolean isPeerRanking() {
+        return false;
+    }
+
+    /**
      * @return true if the {@link Function} produced by the factory is guaranteed to be constant for
      * a query such that its result does not depend on any {@link Record} in the result set, i.e. now().
      */
@@ -119,11 +345,33 @@ public interface FunctionFactory {
     }
 
     /**
+     * Whether {@link #newInstance} builds a {@link io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider} for
+     * a call over these bound arguments, known without building it; only the values of constant arguments are read.
+     * The answer holds for arguments {@link #newInstance} accepts. The default answers false.
+     *
+     * @param args                the bound arguments of the call, never modified
+     * @param isSymbolTableStatic whether the first argument reads a static symbol table
+     * @return true when the built function provides the matched symbol keys
+     */
+    default boolean isSymbolKeySetProvider(@Transient ObjList<BoundExpression> args, boolean isSymbolTableStatic) {
+        return false;
+    }
+
+    /**
+     * Whether the function the factory builds is the text of its first argument, a SYMBOL, as a cast to STRING is, and
+     * a {@link io.questdb.griffin.engine.functions.UnaryFunction} over that argument: a call that reads a SYMBOL as its
+     * text, see {@link #getSymbolRead}, binds over the argument in its place.
+     */
+    default boolean isSymbolText() {
+        return false;
+    }
+
+    /**
      * Returns true if the first argument of the function names a table, view, materialized view or
      * live view, whose metadata the function reads, e.g. table_columns(). In a view, such a function
      * reads the object through the view only when the view's definition names it, which is why
      * CREATE VIEW and ALTER VIEW record a constant argument among the dependencies of the view, see
-     * {@link SqlExecutionContext.TableFunctionView#isDependency(io.questdb.cairo.TableToken)}.
+     * {@link SqlExecutionContext.TableFunctionView#isDependency(io.questdb.cairo.TableToken, io.questdb.cairo.CairoEngine)}.
      *
      * @return true if the first argument of the function names a table
      */
@@ -190,7 +438,177 @@ public interface FunctionFactory {
         return true;
     }
 
-    default boolean variadicTypeSupportUndefinedBindVariables(ObjList<Function> args) {
+    default boolean variadicTypeSupportUndefinedBindVariables(int argCount) {
         return true;
+    }
+
+    /**
+     * How the constness of a call follows from the constness of its arguments, see {@link #getConstness}.
+     */
+    enum Constness {
+        /**
+         * Constant over constants, runtime constant over constants and runtime constants one at least, and neither
+         * over any other argument; constant without arguments.
+         */
+        ARGUMENTS,
+        /**
+         * Constant whatever its arguments, as {@code typeOf()} is, and as a function whose arguments do not decide its
+         * value, such as {@code version()} or a catalogue function that answers one value, is.
+         */
+        CONSTANT,
+        /**
+         * Runtime constant over constants and runtime constants, as {@code now()} is, and as a function whose value is
+         * known only once it initializes, such as {@code json_extract()} over a constant document or
+         * {@code wait_wal_table()}, is; neither over any other argument.
+         */
+        RUNTIME_CONSTANT,
+        /**
+         * Neither, whatever its arguments, as {@code rnd_int()} and {@code systimestamp()} are, as a function that acts
+         * on every row it reads, such as {@code cancel_query()}, is, and as one that reads its arguments again on every
+         * row, such as {@code regexp_replace()}, is.
+         */
+        ROW;
+
+        /**
+         * The constness, {@link BoundExpression#CONSTANT}, {@link BoundExpression#RUNTIME_CONSTANT} or neither, of a
+         * call over arguments that are all constant, {@code isEveryArgumentConstant}, or all constant or runtime
+         * constant, {@code isEveryArgumentFixed}.
+         */
+        public int flagsOf(boolean isEveryArgumentConstant, boolean isEveryArgumentFixed) {
+            return switch (this) {
+                case ARGUMENTS -> isEveryArgumentConstant ? BoundExpression.CONSTANT
+                        : isEveryArgumentFixed ? BoundExpression.RUNTIME_CONSTANT : 0;
+                case CONSTANT -> BoundExpression.CONSTANT;
+                case RUNTIME_CONSTANT -> isEveryArgumentFixed ? BoundExpression.RUNTIME_CONSTANT : 0;
+                case ROW -> 0;
+            };
+        }
+    }
+
+    /**
+     * The value a group by function reports over a group of no rows.
+     */
+    enum EmptyGroupValue {
+        /**
+         * NULL, or false for a BOOLEAN function.
+         */
+        NULL,
+        /**
+         * Zero of the function's LONG or DOUBLE type, as count() reports. Over a group of rows the function reports
+         * neither NULL nor a negative value: {@code coalesce(value, 0)} restores the value over no rows where an outer
+         * join has no row, and a comparison that every value from zero up passes keeps every group.
+         */
+        ZERO,
+        /**
+         * True, as isOrdered() reports. The function is BOOLEAN, which an outer join reads as false where it has no
+         * row.
+         */
+        TRUE
+    }
+
+    /**
+     * The row of a group whose argument a group by function reports, over rows that ascend by the argument and hold no
+     * NULL in it.
+     */
+    enum EndpointRow {
+        /**
+         * The function reads more than one row.
+         */
+        NONE,
+        /**
+         * The first row, as min(), first() and first_not_null() report.
+         */
+        FIRST,
+        /**
+         * The last row, as max(), last() and last_not_null() report.
+         */
+        LAST
+    }
+
+    /**
+     * How the value of a group by function depends on the order of its input rows.
+     */
+    enum OrderDependence {
+        /**
+         * The value does not depend on the row order; floating-point rounding does not count.
+         */
+        NONE,
+        /**
+         * The value depends on the order the input delivers, including which of several tied rows it picks, but
+         * without an ORDER BY that order is unspecified: a sort under the aggregate stays, a scan delivers its rows
+         * in any order.
+         */
+        INPUT_ORDER,
+        /**
+         * The value is defined by the table order of the input, as for first(): a sort under the aggregate stays,
+         * and a scan delivers its rows in table order.
+         */
+        TABLE_ORDER
+    }
+
+    /**
+     * How the values of a group by function over consecutive parts of a group give its value over the group.
+     */
+    enum PartialMerge {
+        /**
+         * The values over the parts do not give the value over the group.
+         */
+        NONE,
+        /**
+         * The sum of the values over the parts, as for sum() and count().
+         */
+        SUM,
+        /**
+         * The least of the values over the parts, as for min().
+         */
+        MIN,
+        /**
+         * The greatest of the values over the parts, as for max().
+         */
+        MAX,
+        /**
+         * The sum of the sums of the argument over the parts divided by the sum of its counts, as for avg().
+         */
+        AVERAGE,
+        /**
+         * The value over the first part that has a row, as for first(). The function reports its argument at the first
+         * row of its input, so the planner may read the value from that row alone, as a SAMPLE BY over the index of its
+         * symbol key does.
+         */
+        FIRST,
+        /**
+         * The value over the last part that has a row, as for last(). The function reports its argument at the last
+         * row of its input, so the planner may read the value from that row alone, as a SAMPLE BY over the index of its
+         * symbol key does.
+         */
+        LAST
+    }
+
+    /**
+     * How a function reads a SYMBOL first argument, see {@link #getSymbolRead}.
+     */
+    enum SymbolRead {
+        /**
+         * As any other value of its type; the function declares nothing of its text.
+         */
+        NONE,
+        /**
+         * By its keys when its symbol table is static and by its text otherwise, so its value over any SYMBOL is its
+         * value over the SYMBOL's text, as for IN and {@code <> ALL}.
+         */
+        KEY_OR_TEXT,
+        /**
+         * By its keys, which stand for its values only in a static symbol table: one that is not, as rnd_symbol()'s, may
+         * give one value several keys. As for count_distinct() and string_distinct_agg().
+         */
+        KEY;
+
+        /**
+         * Whether the value of the function over a SYMBOL whose symbol table is static, {@code isSymbolTableStatic}, or
+         * not, is its value over the SYMBOL's text.
+         */
+        public boolean isText(boolean isSymbolTableStatic) {
+            return this == KEY_OR_TEXT || this == KEY && isSymbolTableStatic;
+        }
     }
 }

@@ -25,12 +25,12 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.std.IntList;
@@ -39,7 +39,12 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 
-public class FirstNotNullIPv4GroupByFunctionFactory implements FunctionFactory {
+public class FirstNotNullIPv4GroupByFunctionFactory implements FirstNotNullAggregate {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.IPv4;
+    }
 
     @Override
     public String getSignature() {

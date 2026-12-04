@@ -1985,11 +1985,6 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
-    public boolean isCairoSqlLegacyUnionColumnPropagation() {
-        return getDelegate().isCairoSqlLegacyUnionColumnPropagation();
-    }
-
-    @Override
     public boolean isCheckpointRecoveryEnabled() {
         return getDelegate().isCheckpointRecoveryEnabled();
     }
@@ -2165,16 +2160,6 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
-    public boolean isSqlDistinctGroupByRewriteEnabled() {
-        return getDelegate().isSqlDistinctGroupByRewriteEnabled();
-    }
-
-    @Override
-    public boolean isSqlLatestOnHoistEnabled() {
-        return getDelegate().isSqlLatestOnHoistEnabled();
-    }
-
-    @Override
     public boolean isSqlJitDebugEnabled() {
         return getDelegate().isSqlJitDebugEnabled();
     }
@@ -2182,6 +2167,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean isSqlLatestByJitEnabled() {
         return getDelegate().isSqlLatestByJitEnabled();
+    }
+
+    @Override
+    public boolean isSqlLegacyPlannerEnabled() {
+        return getDelegate().isSqlLegacyPlannerEnabled();
     }
 
     @Override

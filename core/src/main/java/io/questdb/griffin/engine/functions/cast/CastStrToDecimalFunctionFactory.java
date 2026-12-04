@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -46,6 +47,15 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
 public class CastStrToDecimalFunctionFactory implements FunctionFactory {
+    private final boolean isLenient;
+
+    public CastStrToDecimalFunctionFactory() {
+        this(false);
+    }
+
+    private CastStrToDecimalFunctionFactory(boolean isLenient) {
+        this.isLenient = isLenient;
+    }
 
     /**
      * Create a new instance of a Function that can cast a string to a decimal.
@@ -57,16 +67,39 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
      * @return an instance of a function that will handle the parsing
      */
     public static Function newInstance(Decimal256 decimal, int position, int targetType, Function value) {
+        return newInstance(decimal, position, targetType, value, false);
+    }
+
+    /**
+     * {@link #newInstance(Decimal256, int, int, Function)} whose function, when {@code isLenient}, reads text that
+     * spells no decimal as NULL rather than failing, as the cast an EXPIRE ROWS policy states does, see
+     * {@link #getPolicyVariant()}. A constant converts here either way, and text that spells no decimal fails.
+     */
+    public static Function newInstance(Decimal256 decimal, int position, int targetType, Function value, boolean isLenient) {
         if (value.isConstant()) {
             return newConstantInstance(decimal, position, targetType, value);
         }
         final int tag = ColumnType.tagOf(targetType);
         return switch (tag) {
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
-                    new Func64(value, targetType, position);
-            case ColumnType.DECIMAL128 -> new Func128(value, targetType, position);
-            default -> new Func256(value, targetType, position);
+                    new Func64(value, targetType, position, isLenient);
+            case ColumnType.DECIMAL128 -> new Func128(value, targetType, position, isLenient);
+            default -> new Func256(value, targetType, position, isLenient);
         };
+    }
+
+    /**
+     * The factory whose function reads text that spells no decimal as NULL, which an EXPIRE ROWS policy binds, see
+     * {@link FunctionFactory#getPolicyVariant}.
+     */
+    @Override
+    public FunctionFactory getPolicyVariant() {
+        return isLenient ? this : new CastStrToDecimalFunctionFactory(true);
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.castTarget(argTypes);
     }
 
     @Override
@@ -85,7 +118,7 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
         Function value = args.getQuick(0);
         int argPosition = argPositions.getQuick(0);
         int targetType = args.getQuick(1).getType();
-        return newInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value);
+        return newInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value, isLenient);
     }
 
     private static ConstantFunction newConstantInstance(Decimal256 decimal, int position, int targetType, Function value) {
@@ -111,13 +144,15 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
 
     private static class Func128 extends Decimal128Function implements UnaryFunction {
         private final Function arg;
+        private final boolean isLenient;
         private final int position;
         private final int precision;
         private final int scale;
 
-        public Func128(Function value, int targetType, int position) {
+        public Func128(Function value, int targetType, int position, boolean isLenient) {
             super(targetType);
             this.arg = value;
+            this.isLenient = isLenient;
             this.position = position;
             this.precision = ColumnType.getDecimalPrecision(targetType);
             this.scale = ColumnType.getDecimalScale(targetType);
@@ -138,6 +173,10 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
             try {
                 sink.ofString(cs, precision, scale);
             } catch (NumericException e) {
+                if (isLenient) {
+                    sink.ofRawNull();
+                    return;
+                }
                 throw ImplicitCastException.inconvertibleValue(cs, arg.getType(), type).position(position);
             }
         }
@@ -150,13 +189,15 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
 
     private static class Func256 extends Decimal256Function implements UnaryFunction {
         private final Function arg;
+        private final boolean isLenient;
         private final int position;
         private final int precision;
         private final int scale;
 
-        public Func256(Function value, int targetType, int position) {
+        public Func256(Function value, int targetType, int position, boolean isLenient) {
             super(targetType);
             this.arg = value;
+            this.isLenient = isLenient;
             this.position = position;
             this.precision = ColumnType.getDecimalPrecision(targetType);
             this.scale = ColumnType.getDecimalScale(targetType);
@@ -177,6 +218,10 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
             try {
                 sink.ofString(cs, precision, scale);
             } catch (NumericException e) {
+                if (isLenient) {
+                    sink.ofRawNull();
+                    return;
+                }
                 throw ImplicitCastException.inconvertibleValue(cs, arg.getType(), type).position(position);
             }
         }
@@ -188,9 +233,11 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
     }
 
     private static class Func64 extends AbstractCastToDecimal64Function {
+        private final boolean isLenient;
 
-        public Func64(Function value, int targetType, int position) {
+        public Func64(Function value, int targetType, int position, boolean isLenient) {
             super(value, targetType, position);
+            this.isLenient = isLenient;
         }
 
         protected boolean cast(Record rec) {
@@ -201,6 +248,9 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
             try {
                 decimal.ofString(cs, precision, scale);
             } catch (NumericException e) {
+                if (isLenient) {
+                    return false;
+                }
                 throw ImplicitCastException.inconvertibleValue(cs, arg.getType(), type).position(position);
             }
             // NaN and Infinity parse to null

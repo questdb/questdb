@@ -26,12 +26,14 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoTable;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
@@ -40,12 +42,21 @@ import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
+import io.questdb.std.Numbers;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.DayOfWeek;
+import java.time.LocalDate;
+import java.time.temporal.IsoFields;
+import java.util.function.Predicate;
 
 public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     // Rows createRepeatedFloatPartialParquet() writes into the parquet partition. The value is large
@@ -58,6 +69,258 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     public void setUp() {
         ParquetRowGroupFilter.resetRowGroupsSkipped();
         super.setUp();
+    }
+
+    @Test
+    public void testAttachedIntegerSentinelsInNegatedRangeComparison() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE p (id LONG, i INT, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO p VALUES (1, 1, 1, 0), (2, 1, 1, 1), (3, 9, 9, 86_400_000_000)");
+            execute("ALTER TABLE p DETACH PARTITION LIST '1970-01-01'");
+            Path table = Path.of(configuration.getDbRoot().toString(), engine.verifyTableName("p").getDirName());
+            Path attach = table.resolve("1970-01-01" + configuration.getAttachPartitionSuffix());
+            Files.move(table.resolve("1970-01-01.detached"), attach);
+            for (String column : new String[]{"id", "i", "l", "ts"}) {
+                Files.delete(attach.resolve(column + ".d"));
+            }
+            // The external writer stores INT_MIN/LONG_MIN as values and reports null_count=0.
+            Files.copy(Path.of(TestUtils.getTestResourcePath("/parquet/attached_int_sentinels.parquet")), attach.resolve("data.parquet"));
+            execute("ALTER TABLE p ATTACH PARTITION LIST '1970-01-01'");
+            assertQuery("SELECT id, i, l, i = NULL AS ni, l = NULL AS nl FROM p ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ti\tl\tni\tnl
+                            1\tnull\tnull\ttrue\ttrue
+                            2\t1\t1\tfalse\tfalse
+                            3\t9\t9\tfalse\tfalse
+                            """);
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            final boolean isPruningEnabled = sqlExecutionContext.isParquetRowGroupPruningEnabled();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (boolean isPruning : new boolean[]{false, true}) {
+                        sqlExecutionContext.setParquetRowGroupPruningEnabled(isPruning);
+                        for (String column : new String[]{"i", "l"}) {
+                            ParquetRowGroupFilter.resetRowGroupsSkipped();
+                            assertQuery("SELECT p.id FROM long_sequence(2) q JOIN p ON q.x = p.id AND NOT (p." + column + " < 2)")
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .returns("id\n1\n");
+                            Assert.assertEquals(0, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+                            ParquetRowGroupFilter.resetRowGroupsSkipped();
+                            assertQuery("SELECT p.id FROM long_sequence(2) q JOIN p ON q.x = p.id AND p.id > 2 AND NOT (p." + column + " < 2)")
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .returns("id\n");
+                            Assert.assertEquals(isPruning, ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(savedJitMode);
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(isPruningEnabled);
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalInPrunesTemporalColumnsByTheIntervalsItSearches() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            createIntervalInTables();
+            final Predicate<LocalDate> year = day -> day != null && day.getYear() == 2024;
+            final Predicate<LocalDate> march = day -> year.test(day) && day.getMonthValue() == 3;
+            final Predicate<LocalDate> week10 = day -> isIsoWeek(day, 10);
+            final Predicate<LocalDate> march4To6 = day -> march.test(day) && day.getDayOfMonth() >= 4 && day.getDayOfMonth() <= 6;
+            final Predicate<LocalDate> june17To23 = day -> year.test(day) && day.getMonthValue() == 6 && day.getDayOfMonth() >= 17 && day.getDayOfMonth() <= 23;
+            // the predicate, the days the IN keeps, and the row groups of the parquet partition it prunes: the first
+            // holds 2023-07-01 to 2023-10-08, the second 2023-10-09 to 2024-01-16, the third 2024-01-17 to 2024-04-25
+            // and the fourth 2024-04-26 to 2024-08-03; only the first and third hold NULL
+            final Object[][] cases = {
+                    {"? IN '2024'", year, 1},
+                    {"? IN ('2024')", year, 1},
+                    {"? IN '2024'::VARCHAR", year, 1},
+                    {"? IN '2024-03'", march, 3},
+                    {"? IN '2024-W10'", week10, 3},
+                    {"? IN '2024-03#Mon'", (Predicate<LocalDate>) day -> march.test(day) && day.getDayOfWeek() == DayOfWeek.MONDAY, 3},
+                    {"? IN '2024-03-[04..06]'", march4To6, 3},
+                    {"? IN ('2024-02-[01..03]', '2024-06-[17..23]')",
+                            (Predicate<LocalDate>) day -> year.test(day) && day.getMonthValue() == 2 && day.getDayOfMonth() <= 3 || june17To23.test(day), 2},
+                    {"? IN ('2024-03-[04..06]', '2023-08-01T12:00:00.000Z')",
+                            (Predicate<LocalDate>) day -> march4To6.test(day) || LocalDate.of(2023, 8, 1).equals(day), 1},
+                    {"? IN ('2024-03-[04..06]'::SYMBOL)", march4To6, 3},
+                    // in a list, the week is the instant it starts, which no row holds
+                    {"? IN ('2024-W10'::VARCHAR, '2024-03-[04..06]'::VARCHAR)", march4To6, 3},
+                    {"? IN NULL::STRING", (Predicate<LocalDate>) day -> day == null, 2},
+                    {"? IN ('2024-03-[04..06]', NULL)", (Predicate<LocalDate>) day -> day == null || march4To6.test(day), 0},
+                    {"? NOT IN '2024'", year.negate(), 0},
+                    {"? NOT IN ('2024-03-[04..06]', '2024-06-[17..23]')", (Predicate<LocalDate>) day -> !march4To6.test(day) && !june17To23.test(day), 0},
+                    // instants alone prune as points
+                    {"? IN ('2024-03-05T12:00:00.000Z', '2023-08-01T12:00:00.000Z')",
+                            (Predicate<LocalDate>) day -> LocalDate.of(2024, 3, 5).equals(day) || LocalDate.of(2023, 8, 1).equals(day), 2},
+                    // no element holds an instant
+                    {"? IN ('2024-01-06#workday', '2024-01-07#workday')", (Predicate<LocalDate>) day -> false, 0},
+                    // the IN reads text it parses when it runs, which the pruner does not read
+                    {"? IN $1", year, 0},
+                    {"? IN ($2, $1)", (Predicate<LocalDate>) day -> LocalDate.of(2024, 3, 5).equals(day), 0},
+                    // a parameter beside text that spells intervals reads as an instant when the query runs, and the
+                    // list is not pruned by
+                    {"? IN ('2024-03-[04..06]', $1)", march4To6, 0},
+                    {"? IN ('2024-03#Mon', $2)", (Predicate<LocalDate>) day -> march.test(day) && day.getDayOfWeek() == DayOfWeek.MONDAY
+                            || LocalDate.of(2024, 3, 5).equals(day), 0},
+                    {"? IN ('2024-02-[01..03]', '2024-06-[17..23]', $4)",
+                            (Predicate<LocalDate>) day -> year.test(day) && day.getMonthValue() == 2 && day.getDayOfMonth() <= 3 || june17To23.test(day)
+                                    || LocalDate.of(2024, 3, 5).equals(day), 0},
+                    {"? IN ('2024-03-[04..06]', $3)", march4To6, 0},
+                    {"? IN ('2024-03-[04..06]', $5)", (Predicate<LocalDate>) day -> day == null || march4To6.test(day), 0},
+                    {"? NOT IN ('2024-03-[04..06]', $2)", march4To6.negate(), 0}
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String column : new String[]{"d", "t", "n"}) {
+                        for (Object[] c : cases) {
+                            @SuppressWarnings("unchecked") final Predicate<LocalDate> model = (Predicate<LocalDate>) c[1];
+                            assertIntervalInMatchesNative(((String) c[0]).replace("?", column), intervalInIds(model), (int) c[2]);
+                        }
+                        // a date variable spells intervals that depend on when the query runs
+                        assertIntervalInMatchesNative(column + " IN '$today'", null, 0);
+                        // a parameter that spells no timestamp fails at the parameter, on parquet partitions as on
+                        // native ones
+                        for (String table : new String[]{"tn", "tp"}) {
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, "abc");
+                            final String sql = "SELECT id FROM " + table + " WHERE " + column + " IN ('2024-03-[04..06]', $1)";
+                            assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), "inconvertible value: `abc` [STRING -> "
+                                    + (column.equals("n") ? "TIMESTAMP_NS]" : column.equals("d") ? "DATE]" : "TIMESTAMP]"));
+                        }
+                        final String empty = "SELECT id FROM tp WHERE " + column + " IN () ORDER BY id";
+                        assertExceptionNoLeakCheck(empty, empty.indexOf("IN ()"), "too few arguments for 'in'");
+                    }
+                    // a number in a list over a TIMESTAMP column is a value of its precision, which the pruner does not read,
+                    // and over a DATE column it is a DATE in milliseconds, as d = 0 reads it, which bounds the hull: the
+                    // noon of 2024-03-05 is 1709640000000, and 86400000 is 1970-01-02, which no row group holds
+                    assertIntervalInMatchesNative("t IN ('2024-03-[04..06]', 0)", intervalInIds(march4To6), 0);
+                    assertIntervalInMatchesNative("n IN ('2024-03-[04..06]', 0)", intervalInIds(march4To6), 0);
+                    assertIntervalInMatchesNative("d IN ('2024-03-[04..06]', 0)", intervalInIds(march4To6), 1);
+                    assertIntervalInMatchesNative("d IN (1709640000000, 86400000)", intervalInIds(day -> LocalDate.of(2024, 3, 5).equals(day)), 3);
+                    assertIntervalInMatchesNative("d IN (86400000::INT)", "id\n", 4);
+                    assertIntervalInMatchesNative("d NOT IN (1709640000000)",
+                            intervalInIds(day -> !LocalDate.of(2024, 3, 5).equals(day)), 0);
+                    // a DATE column reads an epoch number in milliseconds, also where a day filter or a date list
+                    // rebuilds the text: 1709640000000 is the noon of 2024-03-05, a Tuesday, and 1688212800000 the
+                    // noon of 2023-07-01
+                    final Predicate<LocalDate> march5 = day -> LocalDate.of(2024, 3, 5).equals(day);
+                    assertIntervalInMatchesNative("d IN '1709640000000'", intervalInIds(march5), 3);
+                    assertIntervalInMatchesNative("d IN '1709640000000#Tue'", intervalInIds(march5), 3);
+                    assertIntervalInMatchesNative("d IN '1709640000000#Wed'", "id\n", 0);
+                    assertIntervalInMatchesNative("d IN '[1709640000000,1688212800000]'",
+                            intervalInIds(day -> march5.test(day) || LocalDate.of(2023, 7, 1).equals(day)), 1);
+                    assertIntervalInMatchesNative("d NOT IN '1709640000000#Tue'", intervalInIds(march5.negate()), 0);
+                    // an epoch number in the column's unit and a PostgreSQL date with a zone name read as a comparison
+                    // reads them, alone after IN and in a list, and prune as points
+                    final Predicate<LocalDate> march5OrAugust1 = day -> march5.test(day) || LocalDate.of(2023, 8, 1).equals(day);
+                    for (String column : new String[]{"d", "t", "n"}) {
+                        final String epoch = switch (column) {
+                            case "d" -> "1709640000000";
+                            case "n" -> "1709640000000000000";
+                            default -> "1709640000000000";
+                        };
+                        assertIntervalInMatchesNative(column + " IN '" + epoch + "'", intervalInIds(march5), 3);
+                        assertIntervalInMatchesNative(column + " IN ('" + epoch + "', '2023-08-01T12:00:00.000Z')", intervalInIds(march5OrAugust1), 2);
+                        assertIntervalInMatchesNative(column + " IN '2024-03-05 12:00:00UTC'", intervalInIds(march5), 3);
+                        assertIntervalInMatchesNative(column + " IN ('2024-03-05 12:00:00UTC', '2023-08-01T12:00:00.000Z')",
+                                intervalInIds(march5OrAugust1), 2);
+                        assertIntervalInMatchesNative(column + " NOT IN '" + epoch + "'", intervalInIds(march5.negate()), 0);
+                    }
+                    // an IN over a column of another type prunes by its values
+                    assertIntervalInMatchesNative("id IN (5, 395)", "id\n5\n395\n", 2);
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalInOverTextKeepsEveryRowWithLegacyPlanner() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createIntervalInTables();
+            // the legacy planner compiles each IN element as plain text, which the pruner does not read
+            for (String column : new String[]{"d", "t", "n"}) {
+                assertIntervalInMatchesNative(column + " IN '2024'", intervalInIds(day -> day != null && day.getYear() == 2024), 0);
+                // a number bounds the column in its own unit, which every row group exceeds
+                assertIntervalInMatchesNative(column + " < 1", "id\n", 4);
+                for (String predicate : new String[]{
+                        "? IN ('2024')", "? IN '2024'::VARCHAR", "? IN ('2024', '2025')", "? IN ('2024'::VARCHAR, '2025'::VARCHAR)",
+                        "? IN $1", "? IN ($2, $1)", "? < '2024'", "? >= '2024'"
+                }) {
+                    assertIntervalInMatchesNative(predicate.replace("?", column), null, 0);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeTextBoundsPruneTemporalColumnsAsLiteralsDo() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (t2 TIMESTAMP, tn TIMESTAMP_NS, d DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // a row a second from 2024-01-01 in ten row groups of 100 seconds, and a later partition, which stays native
+            execute("""
+                    INSERT INTO x
+                    SELECT t, t::TIMESTAMP_NS, t::DATE, t FROM (SELECT timestamp_sequence('2024-01-01', 1_000_000) t FROM long_sequence(1_000))
+                    """);
+            execute("INSERT INTO x VALUES ('2025-01-01', '2025-01-01', '2025-01-01', '2025-01-01')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < '2025-01-01'");
+            // every predicate but != pushes a condition down that drops row groups
+            final String[] predicates = {
+                    "? < :s", "? <= :s", "? > :s", "? >= :s", "? = :s", ":s < ?", "NOT (? < :s)", "NOT (? >= :s)",
+                    "? BETWEEN :s AND :e", "? BETWEEN :e AND :s", "? != :s"
+            };
+            // text between two rows, finer than every column, and text at a row
+            final String[][] texts = {
+                    {"2024-01-01T00:02:00.0000005Z", "2024-01-01T00:04:00.000000001Z"},
+                    {"2024-01-01T00:02:00.000Z", "2024-01-01T00:04:00Z"}
+            };
+            final String[] textTypes = {"STRING", "VARCHAR"};
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String column : new String[]{"t2", "tn", "d"}) {
+                        for (String predicate : predicates) {
+                            final String sql = "SELECT count() c, min(ts), max(ts) FROM x WHERE " + predicate.replace("?", column);
+                            for (String[] text : texts) {
+                                printSql(sql.replace(":s", "'" + text[0] + "'").replace(":e", "'" + text[1] + "'"));
+                                final String expected = sink.toString();
+                                for (String textType : textTypes) {
+                                    bindVariableService.clear();
+                                    if (textType.equals("STRING")) {
+                                        bindVariableService.setStr("s", text[0]);
+                                        bindVariableService.setStr("e", text[1]);
+                                    } else {
+                                        bindVariableService.setVarchar("s", new Utf8String(text[0]));
+                                        bindVariableService.setVarchar("e", new Utf8String(text[1]));
+                                    }
+                                    ParquetRowGroupFilter.resetRowGroupsSkipped();
+                                    assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().returns(expected);
+                                    Assert.assertEquals(sql + ' ' + text[0], !predicate.contains("!="), ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
     }
 
     @Test
@@ -367,10 +630,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT val FROM x WHERE val = '2020-06-15T00:00:00.000000001Z'")
                     .noLeakCheck()
-                    .returns("""
-                            val
-                            2020-06-15T00:00:00.000Z
-                            """);
+                    .returns("val\n");
         });
     }
 
@@ -2768,6 +3028,71 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMinMaxPruningDateWithSubMillisecondBound() throws Exception {
+        // A TIMESTAMP bound compares with a DATE row at microsecond precision, so its millisecond bound must round
+        // to the side that keeps every row the comparison keeps, before 1970 too.
+        assertMemoryLeak(() -> {
+            final String rows = """
+                    (1, (-5)::DATE, '2024-01-01T00:00:00.000000Z'),
+                    (2, (-1)::DATE, '2024-01-01T00:00:00.000001Z'),
+                    (3, 0::DATE, '2024-01-02T00:00:00.000000Z'),
+                    (4, 5::DATE, '2024-01-02T00:00:00.000001Z'),
+                    (5, 9::DATE, '2024-01-03T00:00:00.000000Z')
+                    """;
+            execute("CREATE TABLE p (id LONG, d DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE n (id LONG, d DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO p VALUES " + rows);
+            execute("INSERT INTO n VALUES " + rows);
+            execute("ALTER TABLE p CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
+
+            final String[] bounds = {
+                    "-5001", "-5000", "-4999", "-1001", "-1000", "-999", "-1", "0", "1", "4999", "5000", "5001", "NULL"
+            };
+            final String[] comparisons = {
+                    "d < %s", "d <= %s", "d > %s", "d >= %s", "d = %s",
+                    "NOT (d < %s)", "NOT (d <= %s)", "NOT (d > %s)", "NOT (d >= %s)"
+            };
+            for (String comparison : comparisons) {
+                for (String bound : bounds) {
+                    final String predicate = String.format(comparison, "(" + bound + ")::TIMESTAMP");
+                    assertSqlCursors("SELECT id FROM n WHERE " + predicate + " ORDER BY id", "SELECT id FROM p WHERE " + predicate + " ORDER BY id");
+                }
+                for (String bound : new String[]{"-1", "1"}) {
+                    final String predicate = String.format(comparison, "(" + bound + ")::TIMESTAMP_NS");
+                    assertSqlCursors("SELECT id FROM n WHERE " + predicate + " ORDER BY id", "SELECT id FROM p WHERE " + predicate + " ORDER BY id");
+                }
+                for (long bound : new long[]{-1001, -1, 1, 4999}) {
+                    bindVariableService.clear();
+                    bindVariableService.setTimestamp(0, bound);
+                    final String predicate = String.format(comparison, "$1");
+                    assertSqlCursors("SELECT id FROM n WHERE " + predicate + " ORDER BY id", "SELECT id FROM p WHERE " + predicate + " ORDER BY id");
+                }
+            }
+
+            // 0ms is before 1us, so the negated JOIN predicate keeps row 3
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, 1);
+            assertQuery("SELECT p.id FROM long_sequence(5) q JOIN p ON q.x = p.id AND NOT (p.d >= $1) ORDER BY p.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            1
+                            2
+                            3
+                            """);
+
+            ParquetRowGroupFilter.resetRowGroupsSkipped();
+            assertQuery("SELECT id FROM p WHERE d < (-1000)::TIMESTAMP")
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            1
+                            """);
+            Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+        });
+    }
+
+    @Test
     public void testMinMaxPruningDecimal128() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (val DECIMAL(30,2), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -3690,6 +4015,144 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                     .returns("a\tb\n");
 
             Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+        });
+    }
+
+    @Test
+    public void testNegatedDecimalRangeComparisonPrunesOnlyNullFreeRowGroups() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE x AS (
+                        SELECT x id,
+                            (CASE WHEN x = 15 THEN NULL ELSE x END)::DECIMAL(2,0) d2,
+                            (CASE WHEN x = 15 THEN NULL ELSE x END)::DECIMAL(4,0) d4,
+                            (CASE WHEN x = 15 THEN NULL ELSE x END)::DECIMAL(9,0) d9,
+                            (CASE WHEN x = 15 THEN NULL ELSE x END)::DECIMAL(18,0) d18,
+                            (CASE WHEN x = 15 THEN NULL ELSE x END)::DECIMAL(38,0) d38,
+                            (CASE WHEN x = 15 THEN NULL ELSE x END)::DECIMAL(76,0) d76,
+                            timestamp_sequence('2024-01-01', 10_000) ts
+                        FROM long_sequence(90)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("INSERT INTO x VALUES (91, 1, 1, 1, 1, 1, 1, '2024-01-02')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            for (int precision : new int[]{2, 4, 9, 18, 38, 76}) {
+                final String column = "d" + precision;
+                final String boundary = "81::DECIMAL(" + precision + ",0)";
+                final String predicate = "NOT (" + column + " < " + boundary + ")";
+                assertQuery("SELECT id, " + column + " = NULL AS is_null FROM x WHERE " + predicate + " ORDER BY ts")
+                        .noLeakCheck()
+                        .returns("""
+                                id	is_null
+                                15	true
+                                81	false
+                                82	false
+                                83	false
+                                84	false
+                                85	false
+                                86	false
+                                87	false
+                                88	false
+                                89	false
+                                90	false
+                                """);
+                assertPrunedCount(predicate, "count\n11\n", 7);
+                assertPrunedCount(column + " >= " + boundary, "count\n10\n", 8);
+            }
+        });
+    }
+
+    @Test
+    public void testNegatedFloatingPointRangePrunesOnlyQuestDBWrittenFiniteRowGroups() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            // Rows 101-150 hold NULLs, row 250 +Infinity and row 350 -Infinity, which QuestDB also reads as NULL.
+            final String values = """
+                    SELECT
+                        CASE WHEN x BETWEEN 101 AND 150 THEN NULL WHEN x = 250 THEN power(10.0, 400)
+                            WHEN x = 350 THEN -power(10.0, 400) ELSE x::DOUBLE END d,
+                        CASE WHEN x BETWEEN 101 AND 150 THEN NULL WHEN x = 250 THEN power(10.0, 400)::FLOAT
+                            WHEN x = 350 THEN -power(10.0, 400)::FLOAT ELSE x::FLOAT END f,
+                        timestamp_sequence('2024-01-01', 10_000) ts
+                    FROM long_sequence(5_000)
+                    """;
+            execute("CREATE TABLE x AS (" + values + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE oracle AS (" + values + ")");
+            execute("INSERT INTO x VALUES (1.0, 1.0, '2024-01-02')");
+            execute("INSERT INTO oracle VALUES (1.0, 1.0, '2024-01-02')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            final String[] predicates = {"NOT (d < 4901.0)", "NOT (4901.0 > d)", "NOT (f < 4901.0)"};
+            // Every row group below 4901 fails the negation except the three holding NULLs and infinities.
+            for (String predicate : predicates) {
+                Assert.assertEquals(predicate, 46, prunedCountMatchingOracle(predicate));
+            }
+
+            // An O3 write rewrites the parquet partition and keeps the writer QuestDB's.
+            execute("INSERT INTO x VALUES (2.0, 2.0, '2024-01-01T00:00:00.000001Z')");
+            execute("INSERT INTO oracle VALUES (2.0, 2.0, '2024-01-01T00:00:00.000001Z')");
+            for (String predicate : predicates) {
+                Assert.assertTrue(predicate, prunedCountMatchingOracle(predicate) > 0);
+            }
+
+            // ATTACH builds the _pm of a parquet partition from its footer, and trusts NaN to be a Parquet null only
+            // when QuestDB's writer wrote the file.
+            for (boolean isWrittenByQuestDB : new boolean[]{true, false}) {
+                execute("ALTER TABLE x DETACH PARTITION LIST '2024-01-01'");
+                // a pooled reader still maps the detached parquet file, which Windows then refuses to rewrite
+                engine.releaseInactive();
+                final Path table = Path.of(configuration.getDbRoot().toString(), engine.verifyTableName("x").getDirName());
+                final Path attach = table.resolve("2024-01-01" + configuration.getAttachPartitionSuffix());
+                Files.move(table.resolve("2024-01-01.detached"), attach);
+                Files.delete(attach.resolve(TableUtils.PARQUET_METADATA_FILE_NAME));
+                if (!isWrittenByQuestDB) {
+                    TestUtils.rewriteParquetCreatedBy(attach.resolve(TableUtils.PARQUET_PARTITION_NAME).toString());
+                }
+                execute("ALTER TABLE x ATTACH PARTITION LIST '2024-01-01'");
+                for (String predicate : predicates) {
+                    final int pruned = prunedCountMatchingOracle(predicate);
+                    Assert.assertEquals(predicate, isWrittenByQuestDB, pruned > 0);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNegatedRangeComparisonPrunesOnlyNullFreeRowGroups() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (val INT, d DOUBLE, s VARCHAR, c CHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // Rows 101-150 hold NULLs, so the second row group has them and the other 49 do not.
+            execute("""
+                    INSERT INTO x
+                    SELECT
+                        CASE WHEN x BETWEEN 101 AND 150 THEN NULL ELSE x::INT END,
+                        CASE WHEN x BETWEEN 101 AND 150 THEN NULL ELSE x::DOUBLE END,
+                        CASE WHEN x BETWEEN 101 AND 150 THEN NULL ELSE lpad(x::VARCHAR, 4, '0') END,
+                        CASE WHEN x BETWEEN 101 AND 150 THEN NULL ELSE 'a' END,
+                        timestamp_sequence('2024-01-01', 10_000)
+                    FROM long_sequence(5_000)
+                    """);
+            execute("INSERT INTO x VALUES (1, 1.0, '0001', 'a', '2024-01-02')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            // The negation keeps the 100 rows from 4901 up and the 50 NULL rows. Every row group below 4901
+            // fails it, except the one holding NULLs.
+            for (String predicate : new String[]{"NOT (val < 4901)", "NOT (4901 > val)", "NOT (val <= 4900)",
+                    "NOT (s < '4901')"}) {
+                assertPrunedCount(predicate, "count\n150\n", 48);
+            }
+            // QuestDB's writer writes a DOUBLE NULL as a Parquet null, so the null count proves the other groups
+            // NULL-free.
+            assertPrunedCount("NOT (d < 4901.0)", "count\n150\n", 48);
+            assertPrunedCount("val >= 4901", "count\n100\n", 49);
+            // CHAR stores its NULL as a value the null count misses, which keeps the group holding them unpruned.
+            assertPrunedCount("NOT (c < 'b')", "count\n50\n", 49);
+            assertPrunedCount("NOT (val < NULL)", "count\n5001\n", 0);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            assertPrunedCount("NOT (val < $1)", "count\n5001\n", 0);
+            bindVariableService.setInt(0, 4901);
+            assertPrunedCount("NOT (val < $1)", "count\n150\n", 48);
         });
     }
 
@@ -5641,6 +6104,30 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMinMaxPruningMicroTimestampColumnWithNanoBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            createBoundarySaturatedPartialParquetTyped("TIMESTAMP", "0", "5");
+            final String zero = "c6\n1970-01-01T00:00:00.000000Z\n";
+            final String five = "c6\n1970-01-01T00:00:00.000005Z\n";
+            final String both = "c6\n1970-01-01T00:00:00.000000Z\n1970-01-01T00:00:00.000005Z\n";
+            assertNanoBindVarBoundMatchesNative("<", 1, zero);
+            assertNanoBindVarBoundMatchesNative("<=", 1, zero);
+            assertNanoBindVarBoundMatchesNative(">", 1, five);
+            assertNanoBindVarBoundMatchesNative(">=", 1, five);
+            assertNanoBindVarBoundMatchesNative("<", -1, "c6\n");
+            assertNanoBindVarBoundMatchesNative("<=", -1, "c6\n");
+            assertNanoBindVarBoundMatchesNative(">", -1, both);
+            assertNanoBindVarBoundMatchesNative(">=", -1, both);
+            assertNanoBindVarBoundMatchesNative("<", 5_001, both);
+            assertNanoBindVarBoundMatchesNative("<=", 4_999, zero);
+            assertNanoBindVarBoundMatchesNative(">", 4_999, five);
+            assertNanoBindVarBoundMatchesNative(">=", 5_001, "c6\n");
+            assertNanoBindVarBoundMatchesNative("=", 0, zero);
+            assertNanoBindVarBoundMatchesNative("=", 1, "c6\n");
+        });
+    }
+
+    @Test
     public void testMinMaxPruningSkippedAfterAlterColumnTypeTimestampToTimestampNs() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (val TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -6579,6 +7066,67 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
         });
     }
 
+    private static boolean isIsoWeek(LocalDate day, int week) {
+        return day != null && day.get(IsoFields.WEEK_BASED_YEAR) == 2024 && day.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR) == week;
+    }
+
+    // The day the row of the id holds at noon, null for a NULL, see createIntervalInTables.
+    private static LocalDate intervalInDay(int id) {
+        if (id == 401) {
+            return LocalDate.of(2024, 3, 5);
+        }
+        return id % 200 == 51 ? null : LocalDate.of(2023, 7, 1).plusDays(id - 1);
+    }
+
+    // The ids, in order, whose day the model keeps.
+    private static String intervalInIds(Predicate<LocalDate> model) {
+        final StringBuilder ids = new StringBuilder("id\n");
+        for (int id = 1; id <= 401; id++) {
+            if (model.test(intervalInDay(id))) {
+                ids.append(id).append('\n');
+            }
+        }
+        return ids.toString();
+    }
+
+    /**
+     * The rows of the predicate over tp, with $1 bound to '2024', $2, $3 and $4 to the noon of 2024-03-05 as STRING, as
+     * TIMESTAMP and as VARCHAR, and $5 to NULL STRING, match the same rows of the native tn, and the expected ids when
+     * given, and one pass over tp prunes the given number of row groups.
+     */
+    private void assertIntervalInMatchesNative(String predicate, String expected, int rowGroupsSkipped) throws Exception {
+        bindVariableService.clear();
+        bindVariableService.setStr(0, "2024");
+        bindVariableService.setStr(1, "2024-03-05T12:00:00.000Z");
+        bindVariableService.setTimestamp(2, 1_709_640_000_000_000L);
+        bindVariableService.setVarchar(3, new Utf8String("2024-03-05T12:00:00.000Z"));
+        bindVariableService.setStr(4, null);
+        final String nativeSql = "SELECT id FROM tn WHERE " + predicate + " ORDER BY id";
+        final String parquetSql = "SELECT id FROM tp WHERE " + predicate + " ORDER BY id";
+        printSql(nativeSql);
+        final String nativeRows = sink.toString();
+        if (expected != null) {
+            TestUtils.assertEquals(nativeSql, expected, nativeRows);
+        }
+        ParquetRowGroupFilter.resetRowGroupsSkipped();
+        printSql(parquetSql);
+        TestUtils.assertEquals(parquetSql, nativeRows, sink);
+        Assert.assertEquals(parquetSql, rowGroupsSkipped, ParquetRowGroupFilter.getRowGroupsSkipped());
+        assertQuery(parquetSql).noLeakCheck().sizeMayVary().returns(nativeRows);
+    }
+
+    // A row a day at noon from 2023-07-01, NULL in the 51st and 251st, in four row groups of 100 of a parquet
+    // partition, and the noon of 2024-03-05 in a later partition, which stays native; tn keeps every partition native.
+    private void createIntervalInTables() throws Exception {
+        for (String table : new String[]{"tn", "tp"}) {
+            execute("CREATE TABLE " + table + " (id INT, d DATE, t TIMESTAMP, n TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO " + table + " SELECT x::INT, v::DATE, v, v::TIMESTAMP_NS, timestamp_sequence('2024-01-01', 1_000_000) FROM "
+                    + "(SELECT x, CASE WHEN x % 200 = 51 THEN NULL ELSE dateadd('d', x::INT - 1, '2023-07-01T12:00:00'::TIMESTAMP) END v FROM long_sequence(400))");
+            execute("INSERT INTO " + table + " VALUES (401, '2024-03-05T12:00:00.000Z', '2024-03-05T12:00:00.000Z', '2024-03-05T12:00:00.000Z', '2024-01-02')");
+        }
+        execute("ALTER TABLE tp CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+    }
+
     // All-native tn and a partial-parquet sibling tp with identical data: two single-row
     // daily partitions, the first parquet so the row-group pushdown decides to scan it.
     private void createNativeAndPartialParquetNarrowColumn(String columnType) throws Exception {
@@ -6721,6 +7269,19 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
                 .returns(expected);
     }
 
+    private void assertNanoBindVarBoundMatchesNative(String op, long boundNanos, String expected) throws Exception {
+        bindVariableService.clear();
+        bindVariableService.setTimestampWithType(0, ColumnType.TIMESTAMP_NANO, boundNanos);
+        assertQuery("SELECT c6 FROM tn WHERE c6 " + op + " $1 ORDER BY ts")
+                .noLeakCheck()
+                .returns(expected);
+        bindVariableService.clear();
+        bindVariableService.setTimestampWithType(0, ColumnType.TIMESTAMP_NANO, boundNanos);
+        assertQuery("SELECT c6 FROM tp WHERE c6 " + op + " $1 ORDER BY ts")
+                .noLeakCheck()
+                .returns(expected);
+    }
+
     // Reading only the filtered column avoids parquet late materialization and its Java fallback.
     // Check exact per-mode rows with Java, scalar JIT and vector JIT for both storage formats.
     // The partition scan order is deterministic without ORDER BY.
@@ -6789,6 +7350,38 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
         execute("INSERT INTO tn VALUES (" + nativeValue + ", '2024-01-02T00:00:00.000000Z')");
         execute("INSERT INTO tp VALUES (" + nativeValue + ", '2024-01-02T00:00:00.000000Z')");
         execute("ALTER TABLE tp CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+    }
+
+    private void assertPrunedCount(String predicate, String expected, int expectedSkipped) throws Exception {
+        try (RecordCursorFactory factory = select("SELECT count() FROM x WHERE " + predicate)) {
+            ParquetRowGroupFilter.resetRowGroupsSkipped();
+            final StringSink sink = new StringSink();
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+            }
+            TestUtils.assertEquals(expected, sink);
+            Assert.assertEquals(predicate, expectedSkipped, ParquetRowGroupFilter.getRowGroupsSkipped());
+        }
+    }
+
+    private int prunedCountMatchingOracle(String predicate) throws Exception {
+        final StringSink expected = new StringSink();
+        try (
+                RecordCursorFactory factory = select("SELECT count() FROM oracle WHERE " + predicate);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            CursorPrinter.println(cursor, factory.getMetadata(), expected);
+        }
+        assertQuery("SELECT count() FROM x WHERE " + predicate).noLeakCheck().noRandomAccess().expectSize().returns(expected);
+        // returns() reads the cursor more than once; count the row groups one read skips.
+        ParquetRowGroupFilter.resetRowGroupsSkipped();
+        try (
+                RecordCursorFactory factory = select("SELECT count() FROM x WHERE " + predicate);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            CursorPrinter.println(cursor, factory.getMetadata(), new StringSink());
+        }
+        return ParquetRowGroupFilter.getRowGroupsSkipped();
     }
 
     private void assertHasParquetPartitions(String tableName, boolean expected) {

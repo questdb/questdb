@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions;
 import org.jetbrains.annotations.TestOnly;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 
@@ -34,6 +35,7 @@ import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureName;
 
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -48,14 +50,53 @@ public class NegatingFunctionFactory implements FunctionFactory {
         this.delegate = delegate;
     }
 
+    /**
+     * The negation of a comparison compares the same operands.
+     */
+    @Override
+    public int getComparedTimestampIndex(int index) {
+        return delegate.getComparedTimestampIndex(index);
+    }
+
     @TestOnly
     public FunctionFactory getDelegate() {
         return delegate;
     }
 
+    /**
+     * The negation of the policy variant of the delegate, see {@link FunctionFactory#getPolicyVariant}.
+     */
+    @Override
+    public FunctionFactory getPolicyVariant() throws SqlException {
+        final FunctionFactory variant = delegate.getPolicyVariant();
+        return variant == delegate ? this : new NegatingFunctionFactory(signature.substring(0, signature.indexOf('(')), variant);
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
     @Override
     public String getSignature() {
         return signature;
+    }
+
+    /**
+     * The negation reads its arguments as the delegate does: {@code NOT (ts < x)} is {@code ts >= x}, and both read a
+     * finer {@code x} rounded up.
+     */
+    @Override
+    public TemporalReading getTemporalReading(int index) {
+        return delegate.getTemporalReading(index);
+    }
+
+    /**
+     * Every comparison result a delegate defers is a {@link NegatableBooleanFunction}.
+     */
+    @Override
+    public boolean isConstructionDeferrable(int position, @Transient ObjList<Function> args, @Transient IntList argPositions, CairoConfiguration configuration) throws SqlException {
+        return delegate.isConstructionDeferrable(position, args, argPositions, configuration);
     }
 
     @Override
@@ -76,5 +117,10 @@ public class NegatingFunctionFactory implements FunctionFactory {
             return BooleanConstant.of(!function.getBool(null));
         }
         throw SqlException.$(position, "negating operation is not supported for result of function ").put(delegate.getSignature());
+    }
+
+    @Override
+    public boolean supportImplicitCastCharToStr() {
+        return delegate.supportImplicitCastCharToStr();
     }
 }

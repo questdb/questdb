@@ -34,8 +34,10 @@ import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Hash;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NativeMemoryBudget;
@@ -52,6 +54,7 @@ import java.io.Closeable;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.cairo.TableUtils.charFileName;
@@ -66,6 +69,13 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
      * stopped.
      */
     public static final int STOPPED_CACHE_SKIPPED_LOADS = 1024;
+    // Counts the sorts of the symbol keys by their values, see sortNewKeys(). Off by default; a test turns it on
+    // around the queries it measures.
+    @TestOnly
+    public static boolean isKeySortCounterEnabled = false;
+    @TestOnly
+    public static final AtomicLong testKeySorts = new AtomicLong();
+    private static final int INSERTION_SORT_THRESHOLD = 16;
     private static final Log LOG = LogFactory.getLog(SymbolMapReaderImpl.class);
     private static final VarHandle VALUE_HASH = MethodHandles.arrayElementVarHandle(long[].class);
     private static final int VALUE_HASHES_SIZE = 1024;
@@ -75,9 +85,16 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     private final ConcurrentBitmapIndexFwdReader indexReader = new ConcurrentBitmapIndexFwdReader();
     // keyOf() must not rebind the valueOf() flyweight supplied by its caller.
     private final DirectString keyOfView = new DirectString();
+    // The left runs of keys that a sort of the symbol keys merges, freed once the sort ends, see sortNewKeys().
+    private final DirectIntList mergedKeys = new DirectIntList(0, MemoryTag.NATIVE_TABLE_READER, true);
     private final MemoryCMR offsetMem = Vm.getCMRInstance();
     private final SymbolTableView ownView = new SymbolTableView();
     private final Path path = new Path();
+    // The keys of the first sortedKeyCount symbols in the order of their values, see sortNewKeys().
+    private final DirectIntList sortedKeys = new DirectIntList(0, MemoryTag.NATIVE_TABLE_READER, true);
+    // The views of the symbol values that the sort compares, which leave the cache of the symbol values as it is.
+    private final DirectString sortViewA = new DirectString();
+    private final DirectString sortViewB = new DirectString();
     private SymbolMapCachePool.Entry cacheEntry;
     private boolean cached;
     private long columnNameTxn;
@@ -85,6 +102,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     private int maxHash;
     private long maxOffset;
     private boolean nullValue;
+    private int sortedKeyCount;
     private int symbolCapacity;
     private int symbolCount;
     private long symbolTableGeneration;
@@ -143,6 +161,9 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     public void close() {
         Misc.free(indexReader);
         Misc.free(charMem);
+        Misc.free(sortedKeys);
+        Misc.free(mergedKeys);
+        sortedKeyCount = 0;
         releaseCache();
         long fd = offsetMem.getFd();
         Misc.free(offsetMem);
@@ -163,6 +184,29 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     @TestOnly
     public int getCacheSize() {
         return cacheEntry == null ? 0 : cacheEntry.getSegments().size();
+    }
+
+    @Override
+    public void copySortedKeysTo(DirectIntList keys) {
+        sortNewKeys();
+        for (int i = 0; i < symbolCount; i++) {
+            keys.add(sortedKeys.get(i));
+        }
+    }
+
+    /**
+     * Sorts the keys of the symbols that the reader gained since it sorted them last, merges them into the order it
+     * keeps, and adds the keys in that order to the list. The reader drops the order when an existing key may come to
+     * resolve to another value: when it opens the symbol map anew, see {@link #of}, or its symbol count shrinks. A
+     * table reader serves one query at a time, which reads the order on the thread that owns the cursor; the views of
+     * {@link #newSymbolTableView()} that parallel workers read do not reach it.
+     */
+    @Override
+    public void copySortedKeysTo(IntList keys) {
+        sortNewKeys();
+        for (int i = 0; i < symbolCount; i++) {
+            keys.add(sortedKeys.get(i));
+        }
     }
 
     @Override
@@ -329,6 +373,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             if (cached) {
                 this.cachePool.set(cachePool);
             }
+            sortedKeyCount = 0;
             symbolTableGeneration = symbolTableGeneration == Long.MAX_VALUE ? 0 : symbolTableGeneration + 1;
             if (valueHashes != null) {
                 Arrays.fill(valueHashes, 0);
@@ -365,6 +410,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             assert charSize > 0 || symbolCount == 0;
             charMem.extend(charSize);
         } else if (symbolCount < this.symbolCount) {
+            sortedKeyCount = 0;
             this.symbolCount = symbolCount;
             this.maxOffset = SymbolMapWriter.keyToOffset(symbolCount);
         }
@@ -432,6 +478,10 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         cacheEntry = pool.acquire(path, columnNameSink, columnNameTxn, truncateVersion);
     }
 
+    private int compareKeys(int keyA, int keyB) {
+        return Chars.compare(valueOf(keyA, sortViewA), valueOf(keyB, sortViewB));
+    }
+
     private long[] getValueHashes() {
         long[] hashes = valueHashes;
         if (hashes == null) {
@@ -439,6 +489,18 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             valueHashes = hashes = new long[VALUE_HASHES_SIZE];
         }
         return hashes;
+    }
+
+    private void insertionSortKeys(int lo, int hi) {
+        for (int i = lo + 1; i < hi; i++) {
+            final int key = sortedKeys.get(i);
+            int j = i - 1;
+            while (j >= lo && compareKeys(sortedKeys.get(j), key) > 0) {
+                sortedKeys.set(j + 1, sortedKeys.get(j));
+                j--;
+            }
+            sortedKeys.set(j + 1, key);
+        }
     }
 
     private void logCacheStopped(SymbolMapCachePool.Entry entry) {
@@ -451,9 +513,82 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
                 .$(", budgetUsed=").$(budget.getUsedBytes()).$(", budgetLimit=").$(budget.getLimit()).I$();
     }
 
+    /**
+     * Merges the sorted keys from {@code lo} to {@code mid} with the sorted keys from {@code mid} to {@code hi}.
+     */
+    private void mergeKeys(int lo, int mid, int hi) {
+        if (lo == mid || mid == hi || compareKeys(sortedKeys.get(mid - 1), sortedKeys.get(mid)) <= 0) {
+            return;
+        }
+        if (mergedKeys.getCapacity() < mid - lo) {
+            mergedKeys.setCapacity(mid - lo);
+        }
+        mergedKeys.clear();
+        for (int i = lo; i < mid; i++) {
+            mergedKeys.add(sortedKeys.get(i));
+        }
+        int left = 0;
+        int right = mid;
+        int out = lo;
+        final int leftHi = mid - lo;
+        while (left < leftHi && right < hi) {
+            final int rightKey = sortedKeys.get(right);
+            if (compareKeys(rightKey, mergedKeys.get(left)) < 0) {
+                sortedKeys.set(out++, rightKey);
+                right++;
+            } else {
+                sortedKeys.set(out++, mergedKeys.get(left++));
+            }
+        }
+        while (left < leftHi) {
+            sortedKeys.set(out++, mergedKeys.get(left++));
+        }
+    }
+
     private void releaseCache() {
         cachePool.set(null);
         cacheEntry = Misc.free(cacheEntry);
+    }
+
+    /**
+     * Sorts the keys from {@code lo}, inclusive, to {@code hi}, exclusive, by the values of their symbols: a merge sort,
+     * which compares them O(n log n) times whatever their order.
+     */
+    private void sortKeys(int lo, int hi) {
+        if (hi - lo <= INSERTION_SORT_THRESHOLD) {
+            insertionSortKeys(lo, hi);
+            return;
+        }
+        final int mid = (lo + hi) >>> 1;
+        sortKeys(lo, mid);
+        sortKeys(mid, hi);
+        mergeKeys(lo, mid, hi);
+    }
+
+    /**
+     * Sorts the keys of the symbols that the reader gained since it sorted them last and merges them into the order it
+     * keeps, see {@link #copySortedKeysTo(IntList)}.
+     */
+    private void sortNewKeys() {
+        if (sortedKeyCount < symbolCount) {
+            if (isKeySortCounterEnabled) {
+                testKeySorts.incrementAndGet();
+            }
+            if (sortedKeys.getCapacity() < symbolCount) {
+                sortedKeys.setCapacity(symbolCount);
+            }
+            sortedKeys.setPos(sortedKeyCount);
+            for (int key = sortedKeyCount; key < symbolCount; key++) {
+                sortedKeys.add(key);
+            }
+            try {
+                sortKeys(sortedKeyCount, symbolCount);
+                mergeKeys(0, sortedKeyCount, symbolCount);
+            } finally {
+                mergedKeys.close();
+            }
+            sortedKeyCount = symbolCount;
+        }
     }
 
     private class SymbolTableView implements StaticSymbolTable {

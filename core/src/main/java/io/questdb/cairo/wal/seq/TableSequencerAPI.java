@@ -624,6 +624,7 @@ public class TableSequencerAPI implements QuietCloseable {
                         if (writer.isEnrolledAdaptive() && engine.getResolvedCommitMode() == CommitMode.ADAPTIVE) {
                             tracker.setDurableEpochCompletionRequired(true);
                         }
+                        tracker.recordWalSkip(resumeFromTxn - 1);
                         // This _txn-only commit is serialized with other RESUMEs; it does not publish an epoch.
                         writer.skipWalTransactions(resumeFromTxn - 1);
                     }

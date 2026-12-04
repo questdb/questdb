@@ -35,6 +35,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.str.Sinkable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -43,6 +44,8 @@ public class FunctionFactoryCache {
     static final IntHashSet invalidFunctionNameChars = new IntHashSet();
     static final CharSequenceHashSet invalidFunctionNames = new CharSequenceHashSet();
     private static final Log LOG = LogFactory.getLog(FunctionFactoryCache.class);
+    // the cast overload of each cast factory class, see getCastOverload()
+    private final ObjObjHashMap<Class<? extends FunctionFactory>, FunctionFactoryDescriptor> castOverloads = new ObjObjHashMap<>();
     private final LowerCaseCharSequenceHashSet cursorFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = new LowerCaseCharSequenceObjHashMap<>();
     private final LowerCaseCharSequenceHashSet groupByFunctionNames = new LowerCaseCharSequenceHashSet();
@@ -67,32 +70,37 @@ public class FunctionFactoryCache {
                     if (factory.isBoolean()) {
                         switch (name) {
                             case "=":
-                                addFactoryToList(factories, createNegatingFactory("!=", factory));
-                                addFactoryToList(factories, createNegatingFactory("<>", factory));
+                                addFactoryToList(factories, createNegatingFactory("!=", factory), descriptor);
+                                addFactoryToList(factories, createNegatingFactory("<>", factory), descriptor);
                                 if (descriptor.getArgTypeWithFlags(0) != descriptor.getArgTypeWithFlags(1)) {
                                     FunctionFactory swappingFactory = createSwappingFactory("=", factory);
-                                    addFactoryToList(factories, swappingFactory);
-                                    addFactoryToList(factories, createNegatingFactory("!=", swappingFactory));
-                                    addFactoryToList(factories, createNegatingFactory("<>", swappingFactory));
+                                    FunctionFactoryDescriptor swapped = new FunctionFactoryDescriptor(swappingFactory, descriptor);
+                                    descriptor.setCommutedEquality(swapped);
+                                    swapped.setCommutedEquality(descriptor);
+                                    addFactoryToList(factories, swapped);
+                                    addFactoryToList(factories, createNegatingFactory("!=", swappingFactory), descriptor);
+                                    addFactoryToList(factories, createNegatingFactory("<>", swappingFactory), descriptor);
+                                } else {
+                                    descriptor.setCommutedEquality(descriptor);
                                 }
                                 break;
                             case "<":
                                 // `a < b` == `a >= b`
-                                addFactoryToList(factories, createNegatingFactory(">=", factory));
+                                addFactoryToList(factories, createNegatingFactory(">=", factory), descriptor);
                                 FunctionFactory greaterThan = createSwappingFactory(">", factory);
                                 // `a < b` == `b > a`
-                                addFactoryToList(factories, greaterThan);
+                                addFactoryToList(factories, greaterThan, descriptor);
                                 // `b > a` == !(`b <= a`)
-                                addFactoryToList(factories, createNegatingFactory("<=", greaterThan));
+                                addFactoryToList(factories, createNegatingFactory("<=", greaterThan), descriptor);
                                 break;
                             case ">":
                                 // `a > b` == `a <= b`
-                                addFactoryToList(factories, createNegatingFactory("<=", factory));
+                                addFactoryToList(factories, createNegatingFactory("<=", factory), descriptor);
                                 FunctionFactory lessThan = createSwappingFactory("<", factory);
                                 // `a > b` == `b < a`
-                                addFactoryToList(factories, lessThan);
+                                addFactoryToList(factories, lessThan, descriptor);
                                 // `b < a` == !(`b >= a`)
-                                addFactoryToList(factories, createNegatingFactory(">=", lessThan));
+                                addFactoryToList(factories, createNegatingFactory(">=", lessThan), descriptor);
                                 break;
                         }
                     } else if (factory.isGroupBy()) {
@@ -107,7 +115,7 @@ public class FunctionFactoryCache {
                             descriptor.getArgTypeWithFlags(0) != descriptor.getArgTypeWithFlags(1)
                     ) {
                         FunctionFactory swappingFactory = createSwappingFactory(name, factory);
-                        addFactoryToList(factories, swappingFactory);
+                        addFactoryToList(factories, swappingFactory, descriptor);
                     }
                 } catch (SqlException e) {
                     LOG.error().$((Sinkable) e)
@@ -117,6 +125,18 @@ public class FunctionFactoryCache {
                 }
             }
         }
+        final ObjList<FunctionFactoryDescriptor> casts = factories.get("cast");
+        for (int i = 0, n = casts == null ? 0 : casts.size(); i < n; i++) {
+            final FunctionFactoryDescriptor cast = casts.getQuick(i);
+            castOverloads.putIfAbsent(cast.getFactory().getClass(), cast);
+        }
+    }
+
+    /**
+     * The cast overload whose factory is of {@code factoryClass}, the first one the cache registered, or null.
+     */
+    public FunctionFactoryDescriptor getCastOverload(Class<? extends FunctionFactory> factoryClass) {
+        return castOverloads.get(factoryClass);
     }
 
     @TestOnly
@@ -181,8 +201,12 @@ public class FunctionFactoryCache {
         return name != null && windowFunctionNames.contains(name);
     }
 
-    private void addFactoryToList(LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> list, FunctionFactory factory) throws SqlException {
-        addFactoryToList(list, new FunctionFactoryDescriptor(factory));
+    private void addFactoryToList(
+            LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> list,
+            FunctionFactory factory,
+            FunctionFactoryDescriptor source
+    ) throws SqlException {
+        addFactoryToList(list, new FunctionFactoryDescriptor(factory, source));
     }
 
     private void addFactoryToList(LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> list, FunctionFactoryDescriptor descriptor) {

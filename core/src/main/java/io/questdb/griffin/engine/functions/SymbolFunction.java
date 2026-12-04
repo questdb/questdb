@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -84,10 +85,14 @@ public abstract class SymbolFunction implements Function, SymbolTable {
         throw new UnsupportedOperationException();
     }
 
+    /**
+     * The first character of the symbol; 0 for NULL and for an empty symbol, as for empty text, see
+     * {@link io.questdb.griffin.SqlUtil#implicitCastStrAsChar}.
+     */
     @Override
     public char getChar(Record rec) {
-        CharSequence value = getSymbol(rec);
-        return value == null ? 0 : value.charAt(0);
+        final CharSequence value = getSymbol(rec);
+        return value == null || value.isEmpty() ? 0 : value.charAt(0);
     }
 
     @Override
@@ -127,7 +132,7 @@ public abstract class SymbolFunction implements Function, SymbolTable {
 
     @Override
     public final double getDouble(Record rec) {
-        throw new UnsupportedOperationException();
+        return SqlUtil.implicitCastStrAsDouble(getStrA(rec));
     }
 
     @Override
@@ -157,7 +162,7 @@ public abstract class SymbolFunction implements Function, SymbolTable {
 
     @Override
     public final int getIPv4(Record rec) {
-        throw new UnsupportedOperationException();
+        return SqlUtil.implicitCastStrAsIPv4(getSymbol(rec));
     }
 
     @Override
@@ -167,7 +172,7 @@ public abstract class SymbolFunction implements Function, SymbolTable {
 
     @Override
     public final long getLong(Record rec) {
-        throw new UnsupportedOperationException();
+        return SqlUtil.implicitCastStrAsLong(getStrA(rec));
     }
 
     @Override

@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -45,14 +46,58 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         this.delegate = delegate;
     }
 
+    /**
+     * The argument the delegate compares the other argument with, swapped as the arguments are.
+     */
+    @Override
+    public int getComparedTimestampIndex(int index) {
+        final int compared = delegate.getComparedTimestampIndex(1 - index);
+        return compared < 0 ? -1 : 1 - compared;
+    }
+
     @TestOnly
     public FunctionFactory getDelegate() {
         return delegate;
     }
 
+    /**
+     * The policy variant of the delegate with its arguments swapped, see {@link FunctionFactory#getPolicyVariant}.
+     */
+    @Override
+    public FunctionFactory getPolicyVariant() throws SqlException {
+        final FunctionFactory variant = delegate.getPolicyVariant();
+        return variant == delegate ? this : new ArgSwappingFunctionFactory(signature.substring(0, signature.indexOf('(')), variant);
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        swapArgTypes(argTypes);
+        final int type = delegate.getResultType(argTypes);
+        swapArgTypes(argTypes);
+        return type;
+    }
+
     @Override
     public String getSignature() {
         return signature;
+    }
+
+    /**
+     * The reading of the delegate's argument, swapped as the arguments are.
+     */
+    @Override
+    public TemporalReading getTemporalReading(int index) {
+        return delegate.getTemporalReading(1 - index);
+    }
+
+    @Override
+    public boolean isConstructionDeferrable(int position, @Transient ObjList<Function> args, @Transient IntList argPositions, CairoConfiguration configuration) throws SqlException {
+        swapArgs(args, argPositions);
+        try {
+            return delegate.isConstructionDeferrable(position, args, argPositions, configuration);
+        } finally {
+            swapArgs(args, argPositions);
+        }
     }
 
     @Override
@@ -63,17 +108,27 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        Function tmpArg = args.getQuick(0);
-        args.setQuick(0, args.getQuick(1));
-        args.setQuick(1, tmpArg);
-        int tmpPosition = argPositions.getQuick(0);
-        argPositions.setQuick(0, argPositions.getQuick(1));
-        argPositions.setQuick(1, tmpPosition);
+        swapArgs(args, argPositions);
         return delegate.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
     }
 
     @Override
     public boolean supportImplicitCastCharToStr() {
         return delegate.supportImplicitCastCharToStr();
+    }
+
+    private static void swapArgs(ObjList<Function> args, IntList argPositions) {
+        Function tmpArg = args.getQuick(0);
+        args.setQuick(0, args.getQuick(1));
+        args.setQuick(1, tmpArg);
+        int tmpPosition = argPositions.getQuick(0);
+        argPositions.setQuick(0, argPositions.getQuick(1));
+        argPositions.setQuick(1, tmpPosition);
+    }
+
+    private static void swapArgTypes(IntList argTypes) {
+        final int first = argTypes.getQuick(0);
+        argTypes.setQuick(0, argTypes.getQuick(1));
+        argTypes.setQuick(1, first);
     }
 }

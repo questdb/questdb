@@ -24,31 +24,21 @@
 
 package io.questdb.griffin.engine.groupby;
 
-import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ColumnTypes;
-import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.IndexType;
-import io.questdb.cairo.ListColumnFilter;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
-import io.questdb.griffin.engine.functions.SymbolFunction;
-import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.ArrayColumn;
 import io.questdb.griffin.engine.functions.columns.BinColumn;
 import io.questdb.griffin.engine.functions.columns.BooleanColumn;
@@ -74,20 +64,26 @@ import io.questdb.griffin.engine.functions.columns.StrColumn;
 import io.questdb.griffin.engine.functions.columns.TimestampColumn;
 import io.questdb.griffin.engine.functions.columns.UuidColumn;
 import io.questdb.griffin.engine.functions.columns.VarcharColumn;
+import io.questdb.griffin.engine.functions.constants.ByteConstant;
+import io.questdb.griffin.engine.functions.constants.CharConstant;
+import io.questdb.griffin.engine.functions.constants.DateConstant;
+import io.questdb.griffin.engine.functions.constants.DoubleConstant;
+import io.questdb.griffin.engine.functions.constants.FloatConstant;
+import io.questdb.griffin.engine.functions.constants.GeoByteConstant;
+import io.questdb.griffin.engine.functions.constants.GeoIntConstant;
+import io.questdb.griffin.engine.functions.constants.GeoLongConstant;
+import io.questdb.griffin.engine.functions.constants.GeoShortConstant;
+import io.questdb.griffin.engine.functions.constants.IPv4Constant;
+import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.constants.Long256NullConstant;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.engine.functions.constants.NullArrayConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
-import io.questdb.griffin.engine.functions.groupby.GroupingFunction;
-import io.questdb.griffin.engine.functions.groupby.SparklineGroupByFunction;
-import io.questdb.griffin.engine.functions.groupby.TwapGroupByFunction;
-import io.questdb.griffin.engine.functions.rnd.LongSequenceFunctionFactory;
-import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
-import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
-import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
-import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
-import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.griffin.model.QueryColumn;
-import io.questdb.std.Chars;
+import io.questdb.griffin.engine.functions.constants.ShortConstant;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.constants.SymbolConstant;
+import io.questdb.griffin.engine.functions.constants.UuidConstant;
+import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -96,16 +92,10 @@ import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.ArrayDeque;
-
-import static io.questdb.griffin.model.ExpressionNode.LITERAL;
 
 public class GroupByUtils {
     // Grouping sets roll up columns only: a rolled-up key is replaced with NULL by its input column.
     public static final String EXPRESSION_GROUPING_KEY_MESSAGE = "expression keys in ROLLUP, CUBE and GROUPING SETS must be computed in a subquery";
-    public static final int PROJECTION_FUNCTION_FLAG_COLUMN = 0;
-    public static final int PROJECTION_FUNCTION_FLAG_GROUP_BY = 2;
-    public static final int PROJECTION_FUNCTION_FLAG_VIRTUAL = 1;
 
     public static void aggregateKeyedBatch(
             PageFrameMemoryRecord record,
@@ -126,339 +116,6 @@ public class GroupByUtils {
                 : map.probeBatchFiltered(record, sink, rowIdsAddress, lo, hi, batchAddress);
         for (int i = 0, n = functions.size(); i < n; i++) {
             functions.getQuick(i).computeKeyedBatch(record, value, baseAddress, batchAddress, hi - lo, baseRowId);
-        }
-    }
-
-    public static void assembleGroupByFunctions(
-            @NotNull FunctionParser functionParser,
-            @NotNull ArrayDeque<ExpressionNode> sqlNodeStack,
-            IQueryModel model,
-            SqlExecutionContext executionContext,
-            RecordMetadata baseMetadata,
-            int timestampIndex,
-            boolean isBaseTimestampAscending,
-            boolean timestampUnimportant,
-            ObjList<GroupByFunction> outGroupByFunctions,
-            IntList outGroupByFunctionPositions,
-            ObjList<Function> outerProjectionFunctions, // projection presented by the group-by execution, values are typically read from the map
-            ObjList<Function> innerProjectionFunctions, // projection used by the group-by function to build maps
-            IntList projectionFunctionPositions,
-            IntList projectionFunctionFlags,
-            GenericRecordMetadata projectionMetadata,
-            ArrayColumnTypes outValueTypes,
-            ArrayColumnTypes outKeyTypes,
-            ListColumnFilter outColumnFilter,
-            @Nullable ObjList<ExpressionNode> sampleByFill, // fill mode for sample by functions, for validation
-            boolean validateFill,
-            ObjList<QueryColumn> columns,
-            @Nullable ObjList<ObjList<Function>> extraOuterProjectionFunctions
-    ) throws SqlException {
-        try {
-            outGroupByFunctionPositions.clear();
-            projectionFunctionPositions.clear();
-            int fillCount = sampleByFill != null ? sampleByFill.size() : 0;
-
-            int columnKeyCount = 0;
-            int lastIndex = -1;
-
-            // compile functions upfront and assemble the metadata for group-by
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                final QueryColumn column = columns.getQuick(i);
-                final ExpressionNode node = column.getAst();
-                int index = SqlUtil.getColumnIndexQuiet(baseMetadata, node.token);
-                TableColumnMetadata m = null;
-                if (node.type != LITERAL || index != timestampIndex || timestampUnimportant) {
-                    final Function func = functionParser.parseFunction(
-                            node,
-                            baseMetadata,
-                            executionContext
-                    );
-                    if (func instanceof GroupingFunction groupingFunction) {
-                        setGroupingArgKeyPositions(groupingFunction, column);
-                    }
-
-                    outerProjectionFunctions.add(func);
-                    if (extraOuterProjectionFunctions != null) {
-                        for (int d = 0, dn = extraOuterProjectionFunctions.size(); d < dn; d++) {
-                            // Shared projections exist only without grouping sets, where GROUPING() is
-                            // rejected, so these copies never need GROUPING() key positions.
-                            Function extraFunc = functionParser.parseFunction(node, baseMetadata, executionContext);
-                            extraOuterProjectionFunctions.getQuick(d).add(extraFunc);
-                        }
-                    }
-                    innerProjectionFunctions.add(func);
-
-                    index = findColumnKeyIndex(node, func, baseMetadata, model.hasGroupingSets());
-                    if (index != -1) {
-                        // it's a column key
-                        projectionFunctionFlags.add(PROJECTION_FUNCTION_FLAG_COLUMN);
-                    } else {
-                        // it's either a function key or an aggregate function
-                        m = new TableColumnMetadata(
-                                SqlUtil.toColumnName(column.getName()),
-                                func.getType(),
-                                IndexType.NONE,
-                                0,
-                                func instanceof SymbolFunction && (((SymbolFunction) func).isSymbolTableStatic()),
-                                func.getMetadata()
-                        );
-
-                        if (func instanceof GroupByFunction) {
-                            projectionFunctionFlags.add(PROJECTION_FUNCTION_FLAG_GROUP_BY);
-                        } else {
-                            projectionFunctionFlags.add(PROJECTION_FUNCTION_FLAG_VIRTUAL);
-                        }
-                    }
-                } else {
-                    // set this function to null, cursor will replace it with an instance class;
-                    // timestamp function returns value of class member which makes it impossible
-                    // to create these columns in advance of cursor instantiation
-                    outerProjectionFunctions.add(null);
-                    if (extraOuterProjectionFunctions != null) {
-                        for (int d = 0, dn = extraOuterProjectionFunctions.size(); d < dn; d++) {
-                            extraOuterProjectionFunctions.getQuick(d).add(null);
-                        }
-                    }
-                    projectionFunctionFlags.add(PROJECTION_FUNCTION_FLAG_COLUMN);
-
-                    if (projectionMetadata.getTimestampIndex() == -1) {
-                        projectionMetadata.setTimestampIndex(i);
-                    }
-                }
-
-                if (m == null) {
-                    if (column.getAlias() == null) {
-                        m = baseMetadata.getColumnMetadata(index);
-                    } else {
-                        m = new TableColumnMetadata(
-                                SqlUtil.toColumnName(column.getAlias()),
-                                baseMetadata.getColumnType(index),
-                                baseMetadata.getColumnIndexType(index),
-                                baseMetadata.getIndexValueBlockCapacity(index),
-                                baseMetadata.isSymbolTableStatic(index),
-                                baseMetadata.getMetadata(index)
-                        );
-                        // A column key passes its column through, so it keeps the column's PARQUET(...) setting.
-                        // The sampler computes the bucket timestamp of the legacy SAMPLE BY, which keeps the default.
-                        if (index != timestampIndex || timestampUnimportant) {
-                            m.setParquetEncodingConfig(baseMetadata.getColumnMetadata(index).getParquetEncodingConfig());
-                        }
-                    }
-                }
-                projectionMetadata.add(m);
-            }
-
-            // When the user provided more than one FILL entry but fewer than the
-            // aggregate count, reject up front with the precise "not enough fill
-            // values" error. The per-aggregate validator below would otherwise
-            // clamp later aggregates onto fill[fillCount - 1] and could fire a
-            // misleading "support for X fill is not yet implemented" for any
-            // aggregate that does not accept the clamped fill type. The same
-            // count condition is re-checked in SqlCodeGenerator.generateFill as
-            // a backstop for the non-keyed FILL(value) rewrite path. Defer when
-            // FILL(NONE) is mixed with other fills -- that case has a more
-            // specific error ("FILL(NONE) cannot be combined with other fill
-            // values") that fires later in generateFill and should win. Only
-            // outerProjectionFunctions has been populated by this point, so the
-            // count uses GroupByFunction instances from that list (key columns
-            // and CAST-wrapped column functions never report as GroupByFunction
-            // per findColumnKeyIndex).
-            if (validateFill && fillCount > 1) {
-                boolean hasNoneMixed = false;
-                for (int i = 0; i < fillCount; i++) {
-                    if (SqlKeywords.isNoneKeyword(sampleByFill.getQuick(i).token)) {
-                        hasNoneMixed = true;
-                        break;
-                    }
-                }
-                if (!hasNoneMixed) {
-                    int aggregateCount = 0;
-                    for (int i = 0, n = outerProjectionFunctions.size(); i < n; i++) {
-                        // GROUPING() columns are fill keys, so SqlCodeGenerator.generateFill
-                        // assigns them no fill value.
-                        final Function function = outerProjectionFunctions.getQuick(i);
-                        if (function instanceof GroupByFunction && !(function instanceof GroupingFunction)) {
-                            aggregateCount++;
-                        }
-                    }
-                    if (fillCount < aggregateCount) {
-                        throw SqlException.$(sampleByFill.getQuick(0).position, "not enough fill values");
-                    }
-                }
-            }
-
-            // There are two iterations over the model's columns. The first iterations create value
-            // slots for the group-by functions. They are added first because each group-by function is likely
-            // to require several slots. The number of slots for each function is not known upfront and
-            // is effectively evaluated in the first loop.
-            // 0-based index of the current aggregate in the FILL list. GROUPING() columns take no slot.
-            int fillAggregateIndex = 0;
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                final QueryColumn column = columns.getQuick(i);
-                final ExpressionNode node = column.getAst();
-                final Function func = outerProjectionFunctions.getQuick(i);
-
-                final int index = findColumnKeyIndex(node, func, baseMetadata, model.hasGroupingSets());
-                if (index != -1) {
-                    if (index != timestampIndex || timestampUnimportant) {
-                        // when we have the same column several times in a row,
-                        // we only add it once to map keys
-                        if (lastIndex != index) {
-                            columnKeyCount++;
-                            lastIndex = index;
-                        }
-                    }
-                } else {
-                    if (node.type == LITERAL) {
-                        // looks like we failed to find the column by the literal
-                        throw SqlException.invalidColumn(node.position, node.token);
-                    }
-
-                    if (func instanceof GroupByFunction groupByFunc) {
-                        // configure map value columns for group-by functions
-                        // some functions may need more than one column in values,
-                        // so we have them do all the work
-
-                        // insert the function into our function list even before we validate it support a given
-                        // fill type. it's to close the function properly when the validation fails
-                        outGroupByFunctions.add(groupByFunc);
-                        outGroupByFunctionPositions.add(node.position);
-                        if (groupByFunc instanceof TwapGroupByFunction twapFunc) {
-                            twapFunc.validateTimestampArg(timestampIndex, isBaseTimestampAscending, node.position);
-                        } else if (groupByFunc instanceof SparklineGroupByFunction sparklineFunc) {
-                            sparklineFunc.validateScanDirection(isBaseTimestampAscending, node.position);
-                        }
-                        // GROUPING() columns are fill keys and take no fill value.
-                        if (fillCount > 0 && !(groupByFunc instanceof GroupingFunction)) {
-                            // The Math.min clamp below covers only the single-fill broadcast
-                            // case (FILL(NULL) applied to N aggregates -- every iteration
-                            // lands on fill[0]). The multi-fill count mismatch (fillCount > 1,
-                            // fillCount < aggregateCount) is rejected as "not enough fill
-                            // values" up front, so it cannot reach this loop.
-                            int funcIndex = fillAggregateIndex++;
-                            int sampleByFlags = groupByFunc.getSampleByFlags();
-                            ExpressionNode fillNode = sampleByFill.getQuick(Math.min(funcIndex, fillCount - 1));
-                            if (validateFill) {
-                                assert (sampleByFlags & GroupByFunction.SAMPLE_BY_FILL_NONE) != 0 :
-                                        "aggregate must support FILL(NONE): " + groupByFunc.getClass().getName();
-                                if (SqlKeywords.isNullKeyword(fillNode.token) && (sampleByFlags & GroupByFunction.SAMPLE_BY_FILL_NULL) == 0) {
-                                    throw SqlException.$(fillNode.position, "support for NULL fill is not yet implemented [function=").put(node)
-                                            .put(", class=").put(groupByFunc.getClass().getName())
-                                            .put(']');
-                                } else if (SqlKeywords.isPrevKeyword(fillNode.token) && (sampleByFlags & GroupByFunction.SAMPLE_BY_FILL_PREVIOUS) == 0) {
-                                    throw SqlException.$(fillNode.position, "support for PREV fill is not yet implemented [function=").put(node)
-                                            .put(", class=").put(groupByFunc.getClass().getName())
-                                            .put(']');
-                                } else if (SqlKeywords.isLinearKeyword(fillNode.token) && (sampleByFlags & GroupByFunction.SAMPLE_BY_FILL_LINEAR) == 0) {
-                                    throw SqlException.$(fillNode.position, "support for LINEAR fill is not yet implemented [function=").put(node)
-                                            .put(", class=").put(groupByFunc.getClass().getName())
-                                            .put(']');
-                                } else if (
-                                        !SqlKeywords.isNullKeyword(fillNode.token) &&
-                                                !SqlKeywords.isPrevKeyword(fillNode.token) &&
-                                                !SqlKeywords.isLinearKeyword(fillNode.token) &&
-                                                !SqlKeywords.isNoneKeyword(fillNode.token) &&
-                                                (sampleByFlags & GroupByFunction.SAMPLE_BY_FILL_VALUE) == 0
-                                ) {
-                                    throw SqlException.$(fillNode.position, "support for VALUE fill is not yet implemented [function=").put(node)
-                                            .put(", class=").put(groupByFunc.getClass().getName())
-                                            .put(']');
-                                }
-                            }
-                        }
-                        groupByFunc.initValueTypes(outValueTypes);
-                        if (extraOuterProjectionFunctions != null) {
-                            for (int d = 0, dn = extraOuterProjectionFunctions.size(); d < dn; d++) {
-                                Function extraFunc = extraOuterProjectionFunctions.getQuick(d).getQuick(i);
-                                if (extraFunc instanceof GroupByFunction extraGbf) {
-                                    extraGbf.initSharedFrom(groupByFunc);
-                                }
-                            }
-                        }
-                    }
-                }
-                projectionFunctionPositions.add(node.position);
-            }
-
-            int valueCount = outValueTypes.getColumnCount();
-            int keyColumnIndex = valueCount;
-            int functionKeyColumnIndex = valueCount + columnKeyCount;
-            int inferredKeyColumnCount = 0;
-
-            lastIndex = -1;
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                final QueryColumn column = columns.getQuick(i);
-                final ExpressionNode node = column.getAst();
-                final Function func = outerProjectionFunctions.getQuick(i);
-
-                final int index = findColumnKeyIndex(node, func, baseMetadata, model.hasGroupingSets());
-                if (index != -1) {
-                    final int type = baseMetadata.getColumnType(index);
-
-                    if (index != timestampIndex || timestampUnimportant) {
-                        if (lastIndex != index) {
-                            outColumnFilter.add(index + 1);
-                            outKeyTypes.add(keyColumnIndex - valueCount, type);
-                            keyColumnIndex++;
-                            lastIndex = index;
-                        }
-                        outerProjectionFunctions.set(i, createColumnFunction(baseMetadata, keyColumnIndex, type, index));
-                        if (extraOuterProjectionFunctions != null) {
-                            for (int d = 0, dn = extraOuterProjectionFunctions.size(); d < dn; d++) {
-                                extraOuterProjectionFunctions.getQuick(d).set(i, createColumnFunction(baseMetadata, keyColumnIndex, type, index));
-                            }
-                        }
-                    }
-
-                    // and finish with populating metadata for this factory
-                    inferredKeyColumnCount++;
-                } else if (!(func instanceof GroupByFunction)) {
-                    // leave group-by function alone but re-write non-group-by functions as column references
-                    functionKeyColumnIndex++;
-                    Function columnRefFunc = createColumnFunction(null, functionKeyColumnIndex, func.getType(), -1);
-                    outKeyTypes.add(functionKeyColumnIndex - valueCount - 1, columnRefFunc.getType());
-                    if (func.getType() == ColumnType.SYMBOL && columnRefFunc.getType() == ColumnType.STRING) {
-                        // must be a function key, so we need to cast it to symbol
-                        columnRefFunc = new CastStrToSymbolFunctionFactory.Func(columnRefFunc);
-                    }
-                    // override function with column ref function
-                    outerProjectionFunctions.set(i, columnRefFunc);
-
-                    // Currently unreachable: VirtualRecordCursorFactory does not support shared cursors currently.
-                    // This code becomes reachable if VirtualRecordCursorFactory gains supportsSharedCursors() support in the future.
-                    if (extraOuterProjectionFunctions != null) {
-                        for (int d = 0, dn = extraOuterProjectionFunctions.size(); d < dn; d++) {
-                            Function extraRef = createColumnFunction(null, functionKeyColumnIndex, func.getType(), -1);
-                            if (func.getType() == ColumnType.SYMBOL && extraRef.getType() == ColumnType.STRING) {
-                                extraRef = new CastStrToSymbolFunctionFactory.Func(extraRef);
-                            }
-                            extraOuterProjectionFunctions.getQuick(d).set(i, extraRef);
-                        }
-                    }
-                    inferredKeyColumnCount++;
-                }
-            }
-            validateGroupByColumns(sqlNodeStack, model, inferredKeyColumnCount);
-        } catch (Throwable th) {
-            // Best-effort cleanup: attach close() failures to the primary assembly exception
-            // as suppressed instead of letting them mask it or skip the cleanup below.
-            freeAssembledProjectionFunctions(outerProjectionFunctions, innerProjectionFunctions, th);
-            // Every group-by function was also added to outerProjectionFunctions (same
-            // instance) and freed by the call above. Clear the list so callers that free
-            // it on their own error path (the JOIN callsites call
-            // Misc.freeObjList(groupByFunctions)) don't close the same instance twice.
-            outGroupByFunctions.clear();
-            if (extraOuterProjectionFunctions != null) {
-                for (int i = 0, n = extraOuterProjectionFunctions.size(); i < n; i++) {
-                    final ObjList<Function> extra = extraOuterProjectionFunctions.getQuick(i);
-                    if (extra != null) {
-                        Misc.freeObjList(extra, th);
-                        extra.clear();
-                    }
-                }
-                extraOuterProjectionFunctions.clear();
-            }
-            throw th;
         }
     }
 
@@ -532,79 +189,6 @@ public class GroupByUtils {
         return values;
     }
 
-    private static void setGroupingArgKeyPositions(GroupingFunction function, QueryColumn column) {
-        IntList keyPositions = column.getGroupingArgKeyPositions();
-        for (int a = 0, n = keyPositions.size(); a < n; a++) {
-            function.setArgKeyPosition(a, keyPositions.getQuick(a));
-        }
-    }
-
-    public static IntList buildGroupingSetKeyColumnIndices(
-            IQueryModel model,
-            RecordMetadata baseMetadata,
-            ObjList<Function> innerProjectionFunctions,
-            IntList projectionFunctionFlags
-    ) throws SqlException {
-        IntList keyColumnIndices = new IntList(model.getGroupBy().size());
-        boolean hasGroupingFunction = false;
-        for (int i = 0, n = innerProjectionFunctions.size(); i < n; i++) {
-            if (innerProjectionFunctions.getQuick(i) instanceof GroupingFunction) {
-                hasGroupingFunction = true;
-                break;
-            }
-        }
-        for (int k = 0, n = model.getGroupBy().size(); k < n; k++) {
-            ExpressionNode key = model.getGroupBy().getQuick(k);
-            int i = findGroupingKeyColumnIndex(model, k);
-            assert i > -1 : "grouping key has no column: " + key.token;
-            QueryColumn column = model.getColumns().getQuick(i);
-            int baseColumnIndex = findColumnKeyIndex(
-                    column.getAst(),
-                    innerProjectionFunctions.getQuick(i),
-                    baseMetadata,
-                    true
-            );
-            if (baseColumnIndex < 0) {
-                for (int s = 0, sn = model.getGroupingSets().size(); s < sn; s++) {
-                    if (!model.getGroupingSets().getQuick(s).contains(k)) {
-                        throw SqlException.$(key.position, EXPRESSION_GROUPING_KEY_MESSAGE);
-                    }
-                }
-            }
-            if (hasGroupingFunction && key.type == LITERAL && baseColumnIndex >= 0 && keyColumnIndices.contains(baseColumnIndex)) {
-                baseColumnIndex = k;
-            }
-            keyColumnIndices.add(baseColumnIndex);
-        }
-        // Only the model's own columns: SqlCodeGenerator.addGroupingSetFillKey appends a hidden
-        // GROUPING_ID() whose key positions it has already set.
-        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            Function function = innerProjectionFunctions.getQuick(i);
-            if (function instanceof GroupingFunction groupingFunction) {
-                IntList argColumnIndices = groupingFunction.getArgColumnIndices();
-                if (argColumnIndices.size() == keyColumnIndices.size()) {
-                    boolean isAligned = true;
-                    for (int a = 0, an = argColumnIndices.size(); a < an; a++) {
-                        if (argColumnIndices.getQuick(a) != keyColumnIndices.getQuick(a)) {
-                            isAligned = false;
-                            break;
-                        }
-                    }
-                    if (isAligned) {
-                        // A GROUPING() nested in another expression reaches the group-by model
-                        // without resolved key positions, so size the list before filling it.
-                        IntList keyPositions = model.getColumns().getQuick(i).getGroupingArgKeyPositions();
-                        keyPositions.setAll(argColumnIndices.size(), -1);
-                        for (int a = 0, an = argColumnIndices.size(); a < an; a++) {
-                            keyPositions.setQuick(a, a);
-                            groupingFunction.setArgKeyPosition(a, a);
-                        }
-                    }
-                }
-            }
-        }
-        return keyColumnIndices;
-    }
 
     public static Function createColumnFunction(
             @Nullable RecordMetadata metadata,
@@ -759,42 +343,63 @@ public class GroupByUtils {
     }
 
     /**
-     * Returns the AST of the group-by model column that carries the GROUP BY key at the given
-     * index. The GROUP BY list keeps the keys as written, which over a join are table-qualified,
-     * while the column reads the name the nested select-choose model projects.
+     * Folds the constant fill value {@code fn} of {@code fromType} into a constant of the aggregate's
+     * {@code toType} with the conversion INSERT applies, throwing {@link ImplicitCastException} where INSERT rejects
+     * the value; null when no such conversion exists. Text sources convert through their own getters, which are
+     * INSERT's {@code implicitCastStrAs*} and {@code implicitCastVarcharAs*} parsers. Pairs that have an implicit
+     * cast function, such as INT to DECIMAL, convert through that function instead.
      */
-    public static ExpressionNode findGroupingKeyColumnAst(IQueryModel model, int keyIndex) {
-        final int columnIndex = findGroupingKeyColumnIndex(model, keyIndex);
-        assert columnIndex > -1 : "grouping key has no column: " + model.getGroupBy().getQuick(keyIndex).token;
-        return model.getColumns().getQuick(columnIndex).getAst();
+    public static @Nullable Function foldFillConstant(Function fn, int fromType, int toType) {
+        final short fromTag = ColumnType.tagOf(fromType);
+        final boolean isText = isTextType(fromType);
+        final boolean isFloat = fromTag == ColumnType.FLOAT;
+        final boolean isDouble = fromTag == ColumnType.DOUBLE;
+        final boolean isString = fromTag == ColumnType.STRING || fromTag == ColumnType.VARCHAR;
+        // FLOAT and DOUBLE use INSERT's separate helpers, which range-check differently.
+        // Integer sources (BYTE to LONG, DATE, TIMESTAMP) read through getLong, where NULL is
+        // LONG_NULL; BYTE and SHORT have no NULL, so INSERT stores 0 there.
+        return switch (ColumnType.tagOf(toType)) {
+            case ColumnType.BYTE -> ByteConstant.newInstance(isText ? fn.getByte(null)
+                    : isFloat ? SqlUtil.implicitCastFloatAsByte(fn.getFloat(null))
+                      : isDouble ? SqlUtil.implicitCastDoubleAsByte(fn.getDouble(null))
+                        : SqlUtil.implicitCastAsByte(nullAsZero(fn.getLong(null)), fromType));
+            case ColumnType.SHORT -> ShortConstant.newInstance(isText ? fn.getShort(null)
+                    : isFloat ? SqlUtil.implicitCastFloatAsShort(fn.getFloat(null))
+                      : isDouble ? SqlUtil.implicitCastDoubleAsShort(fn.getDouble(null))
+                        : SqlUtil.implicitCastAsShort(nullAsZero(fn.getLong(null)), fromType));
+            case ColumnType.INT -> IntConstant.newInstance(isText ? fn.getInt(null)
+                    : isFloat ? SqlUtil.implicitCastFloatAsInt(fn.getFloat(null))
+                      : isDouble ? SqlUtil.implicitCastDoubleAsInt(fn.getDouble(null))
+                        : longAsInt(fn.getLong(null), fromType));
+            // Integer sources widen to LONG and FLOAT without a fold.
+            case ColumnType.LONG -> LongConstant.newInstance(isText ? fn.getLong(null)
+                    : isFloat ? SqlUtil.implicitCastFloatAsLong(fn.getFloat(null))
+                      : SqlUtil.implicitCastDoubleAsLong(fn.getDouble(null)));
+            case ColumnType.FLOAT -> FloatConstant.newInstance(isText ? fn.getFloat(null)
+                    : SqlUtil.implicitCastDoubleAsFloat(fn.getDouble(null)));
+            case ColumnType.DOUBLE -> DoubleConstant.newInstance(fn.getDouble(null));
+            // Only text folds to CHAR: a SHORT reads as the CHAR of its code point without a fold, and a
+            // BYTE does not fill a CHAR.
+            case ColumnType.CHAR -> isString ? CharConstant.newInstance(fn.getChar(null)) : null;
+            // A FLOAT, a digit CHAR and an integer are milliseconds: '5' is 5 ms. DOUBLE does not
+            // convert to DATE.
+            case ColumnType.DATE -> DateConstant.newInstance(
+                    isString || ColumnType.isTimestamp(fromType) ? fn.getDate(null)
+                            : isFloat ? SqlUtil.implicitCastFloatAsLong(fn.getFloat(null))
+                              : fromTag == ColumnType.CHAR ? SqlUtil.implicitCastCharAsType(fn.getChar(null), toType)
+                                : fn.getLong(null));
+            // Only text converts to IPv4 and LONG256. Only CHAR reaches GEOBYTE: the implicit cast
+            // functions take STRING and VARCHAR.
+            case ColumnType.IPv4 -> IPv4Constant.newInstance(fn.getIPv4(null));
+            case ColumnType.LONG256 -> SqlUtil.implicitCastStrAsLong256(fn.getStrA(null));
+            case ColumnType.GEOBYTE ->
+                    new GeoByteConstant(SqlUtil.implicitCastCharAsGeoHash(fn.getChar(null), toType), toType);
+            default -> null;
+        };
     }
 
     /**
-     * Returns the index of the group-by model column that carries the GROUP BY key at the given
-     * index, or -1 when no column matches. The key and the column AST can name the same input in
-     * different namespaces: in {@code SELECT x, a ... FROM (SELECT a, a AS x FROM t)} key a reads
-     * the sub-query's a while column x translates to a too, and in
-     * {@code SELECT b AS a, a AS b ... GROUP BY ROLLUP(a, b)} key b reads the table's b while column
-     * b reads the projected a. So the alias that SqlOptimiser.rewriteSelectClause0 records for each
-     * key decides, not the expressions.
-     */
-    public static int findGroupingKeyColumnIndex(IQueryModel model, int keyIndex) {
-        final ObjList<CharSequence> keyAliases = model.getGroupingKeyAliases();
-        assert keyAliases.size() == model.getGroupBy().size() : "grouping key aliases are not recorded";
-        final CharSequence alias = keyAliases.getQuick(keyIndex);
-        final ObjList<QueryColumn> columns = model.getColumns();
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            if (Chars.equalsIgnoreCase(columns.getQuick(i).getAlias(), alias)) {
-                return i;
-            }
-        }
-        // rewriteSelectClause0 records the alias of a column it adds to this model.
-        assert false : "grouping key alias is not a column: " + alias;
-        return -1;
-    }
-
-    /**
-     * Frees the projection functions produced by {@link #assembleGroupByFunctions} exactly once
+     * Frees the projection functions the SAMPLE BY generator assembled exactly once
      * when generation fails after assembly, in Theta(outer + inner) time and constant space by
      * walking the producer's positional correspondence. The first assembly loop adds each parsed
      * Function to both lists, so paired slots share references; the timestamp column appends null
@@ -873,59 +478,51 @@ public class GroupByUtils {
         }
     }
 
-    public static Function getGroupByKeyFunction(RecordCursorFactory base, ColumnTypes keyTypes, ListColumnFilter columnFilter, ObjList<Function> keyFunctions, int index) {
-        return index < columnFilter.getColumnCount()
-                ? createColumnFunction(base.getMetadata(), columnFilter.getColumnIndex(index), keyTypes.getColumnType(index), 0)
-                : keyFunctions.getQuick(index - columnFilter.getColumnCount());
-    }
-
-    public static int getStreamGroupByKeyIndex(
-            RecordCursorFactory base,
-            ColumnTypes keyTypes,
-            ListColumnFilter columnFilter,
-            ObjList<Function> keyFunctions,
-            ObjList<GroupByFunction> groupByFunctions
+    /**
+     * Frees the temporal parameter functions of a SAMPLE BY, the timezone, offset, FROM and TO, as
+     * {@link Misc#freeBestEffort} does: a close() failure folds into {@code failure},
+     * which stays the primary when not null, and the remaining functions still close. One function may serve several
+     * parameters and is closed once. The factory owns these functions for its lifetime, and its cursors borrow them
+     * across the executions of the cached factory; a runtime-constant expression among them may own child functions.
+     */
+    public static @Nullable Throwable freeSampleByTemporalFunctionsBestEffort(
+            @Nullable Throwable failure,
+            @Nullable Function timezoneNameFunc,
+            @Nullable Function offsetFunc,
+            @Nullable Function sampleFromFunc,
+            @Nullable Function sampleToFunc
     ) {
-        if (base.getScanDirection() != RecordCursorFactory.SCAN_DIRECTION_FORWARD
-                || keyTypes.getColumnCount() == 0 || !base.isStableWithinExecution()) {
-            return -1;
+        failure = Misc.freeBestEffort(failure, timezoneNameFunc);
+        if (offsetFunc != timezoneNameFunc) {
+            failure = Misc.freeBestEffort(failure, offsetFunc);
         }
-        for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-            final GroupByFunction function = groupByFunctions.getQuick(i);
-            if (!function.isStateSelfContained() || !function.isStableWithinExecution()) {
-                return -1;
-            }
+        if (sampleFromFunc != timezoneNameFunc && sampleFromFunc != offsetFunc) {
+            failure = Misc.freeBestEffort(failure, sampleFromFunc);
         }
-        for (int i = 0, n = keyFunctions.size(); i < n; i++) {
-            if (!keyFunctions.getQuick(i).isStableWithinExecution()) {
-                return -1;
-            }
+        if (sampleToFunc != timezoneNameFunc && sampleToFunc != offsetFunc && sampleToFunc != sampleFromFunc) {
+            failure = Misc.freeBestEffort(failure, sampleToFunc);
         }
-        for (int i = 0, n = keyTypes.getColumnCount(); i < n; i++) {
-            final int keyType = keyTypes.getColumnType(i);
-            if (!ColumnType.isTimestamp(keyType) && keyType != ColumnType.LONG && keyType != ColumnType.INT) {
-                continue;
-            }
-            final Function key = getGroupByKeyFunction(base, keyTypes, columnFilter, keyFunctions, i);
-            final Function arg = key instanceof MonotonicTimestampFunction monotonic && monotonic.preservesTimestampOrder()
-                    ? monotonic.getTimestampArg() : key;
-            if (arg instanceof ColumnFunction column
-                    && arg.getType() == base.getMetadata().getColumnType(column.getColumnIndex())
-                    && isAscendingKey(base, column.getColumnIndex())) {
-                return i;
-            }
-        }
-        return -1;
+        return failure;
     }
 
-    public static int getStreamGroupByTimestampIndex(RecordMetadata metadata, ObjList<Function> functions, int keyIndex) {
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            if (ColumnType.isTimestamp(metadata.getColumnType(i))
-                    && functions.getQuick(i) instanceof ColumnFunction column && column.getColumnIndex() == keyIndex) {
-                return i;
-            }
+    public static CharSequence getUnsupportedSampleByFill(GroupByFunction function, CharSequence token) {
+        final int flags = function.getSampleByFlags();
+        assert (flags & GroupByFunction.SAMPLE_BY_FILL_NONE) != 0 :
+                "aggregate must support FILL(NONE): " + function.getClass().getName();
+        if (SqlKeywords.isNullKeyword(token)) {
+            return (flags & GroupByFunction.SAMPLE_BY_FILL_NULL) == 0 ? "NULL" : null;
         }
-        return -1;
+        if (SqlKeywords.isPrevKeyword(token)) {
+            return (flags & GroupByFunction.SAMPLE_BY_FILL_PREVIOUS) == 0 ? "PREV" : null;
+        }
+        if (SqlKeywords.isLinearKeyword(token)) {
+            return (flags & GroupByFunction.SAMPLE_BY_FILL_LINEAR) == 0 ? "LINEAR" : null;
+        }
+        return !SqlKeywords.isNoneKeyword(token) && (flags & GroupByFunction.SAMPLE_BY_FILL_VALUE) == 0 ? "VALUE" : null;
+    }
+
+    public static SqlException invalidSampleByFillValue(CharSequence fillToken, int fillPosition) {
+        return SqlException.position(fillPosition).put("invalid fill value: ").put(fillToken);
     }
 
     public static boolean isEarlyExitSupported(ObjList<GroupByFunction> functions) {
@@ -937,13 +534,51 @@ public class GroupByUtils {
         return true;
     }
 
-    public static boolean isParallelismSupported(ObjList<GroupByFunction> functions) {
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            if (!functions.getQuick(i).supportsParallelism()) {
-                return false;
+    /**
+     * True when a fill value of {@code fillType} must convert before the fill reads it for an aggregate of
+     * {@code targetType}. The fill reads a value through the target's getter, which handles a numeric widening; a
+     * text getter parses on every read and would fail mid-result on bad input, so text always converts.
+     */
+    public static boolean isFillConversionRequired(int fillType, int targetType) {
+        return fillType != targetType && (!ColumnType.isBuiltInWideningCast(fillType, targetType) || isTextType(fillType));
+    }
+
+    /**
+     * The constant a FILL(NULL) gap row reads for a column of {@code type}, or null when no NULL constant exists.
+     */
+    public static @Nullable Function nullFillConstant(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.INT -> IntConstant.NULL;
+            case ColumnType.IPv4 -> IPv4Constant.NULL;
+            case ColumnType.LONG -> LongConstant.NULL;
+            case ColumnType.FLOAT -> FloatConstant.NULL;
+            case ColumnType.DOUBLE -> DoubleConstant.NULL;
+            case ColumnType.BYTE -> ByteConstant.ZERO;
+            case ColumnType.SHORT -> ShortConstant.ZERO;
+            case ColumnType.GEOBYTE -> GeoByteConstant.NULL;
+            case ColumnType.GEOSHORT -> GeoShortConstant.NULL;
+            case ColumnType.GEOINT -> GeoIntConstant.NULL;
+            case ColumnType.GEOLONG -> GeoLongConstant.NULL;
+            case ColumnType.UUID -> UuidConstant.NULL;
+            case ColumnType.DATE -> DateConstant.NULL;
+            case ColumnType.LONG256 -> Long256NullConstant.INSTANCE;
+            case ColumnType.STRING -> StrConstant.NULL;
+            case ColumnType.VARCHAR -> VarcharConstant.NULL;
+            case ColumnType.SYMBOL -> SymbolConstant.NULL;
+            case ColumnType.TIMESTAMP -> ColumnType.getTimestampDriver(type).getTimestampConstantNull();
+            default -> {
+                if (ColumnType.isArray(type)) {
+                    yield new NullArrayConstant(type);
+                }
+                if (ColumnType.isDecimal(type)) {
+                    yield DecimalUtil.createNullDecimalConstant(
+                            ColumnType.getDecimalPrecision(type),
+                            ColumnType.getDecimalScale(type)
+                    );
+                }
+                yield null;
             }
-        }
-        return true;
+        };
     }
 
     public static void setAllocator(ObjList<GroupByFunction> functions, GroupByAllocator allocator) {
@@ -973,198 +608,16 @@ public class GroupByUtils {
         PerWorkerFunctionList.toTop(args);
     }
 
-    public static void validateGroupByColumns(
-            @NotNull ArrayDeque<ExpressionNode> sqlNodeStack,
-            @NotNull IQueryModel model,
-            int inferredKeyColumnCount
-    ) throws SqlException {
-        final ObjList<ExpressionNode> groupByColumns = model.getGroupBy();
-        int explicitKeyColumnCount = groupByColumns.size();
-        if (explicitKeyColumnCount == 0) {
-            return;
-        }
-
-        IQueryModel chooseModel = model;
-        while (chooseModel != null
-                && chooseModel.getSelectModelType() != IQueryModel.SELECT_MODEL_CHOOSE
-                && chooseModel.getSelectModelType() != IQueryModel.SELECT_MODEL_NONE) {
-            chooseModel = chooseModel.getNestedModel();
-        }
-
-        for (int i = 0; i < explicitKeyColumnCount; i++) {
-            final ExpressionNode key = groupByColumns.getQuick(i);
-            switch (key.type) {
-                case ExpressionNode.LITERAL:
-                    final int dotIndex = Chars.indexOfLastUnquoted(key.token, '.');
-
-                    if (dotIndex > -1) {
-                        int aliasIndex = model.getModelAliasIndex(key.token, 0, dotIndex);
-                        if (aliasIndex > -1) {
-                            // we should now check against the main model
-                            int refColumn = model.getAliasToColumnMap().keyIndex(key.token);
-                            if (refColumn > -1) {
-                                // a.x not found, look for "x"
-                                refColumn = model.getAliasToColumnMap().keyIndex(key.token, dotIndex + 1, key.token.length());
-                            }
-
-                            if (refColumn > -1) {
-                                throw SqlException.$(key.position, "group by column does not match any key column is select statement");
-                            }
-                        } else {
-                            // the table alias could be referencing a join model
-                            // we need to descend to the first NONE model and see if that can resolve columns we are
-                            // looking for
-                            if (chooseModel != null && chooseModel.getColumnNameToAliasMap().keyIndex(key.token) < 0) {
-                                continue;
-                            }
-                            throw SqlException.$(key.position, "invalid column reference");
-                        }
-                    } else {
-                        if (model.hasGroupingSets()) {
-                            // This key came from the GROUP BY list being validated. Do not
-                            // reinterpret it as a SELECT alias while checking grouping sets.
-                            break;
-                        }
-                        int refColumn = model.getAliasToColumnMap().keyIndex(key.token);
-                        if (refColumn > -1) {
-                            throw SqlException.$(key.position, "group by column does not match any key column is select statement");
-                        }
-                        QueryColumn qc = model.getAliasToColumnMap().valueAt(refColumn);
-                        if (qc.getAst().type != ExpressionNode.LITERAL
-                                && qc.getAst().type != ExpressionNode.CONSTANT
-                                && qc.getAst().type != ExpressionNode.BIND_VARIABLE
-                                && qc.getAst().type != ExpressionNode.FUNCTION
-                                && qc.getAst().type != ExpressionNode.OPERATION) {
-                            throw SqlException.$(key.position, "group by column references aggregate expression");
-                        }
-                    }
-                    break;
-                case ExpressionNode.BIND_VARIABLE:
-                    // a bind variable is constant per query, so GROUP BY by one
-                    // collapses to a single bucket - same semantics as a CONSTANT key.
-                    break;
-                case ExpressionNode.FUNCTION:
-                case ExpressionNode.OPERATION:
-                    ObjList<QueryColumn> availableColumns = model.getBottomUpColumns();
-                    boolean invalid = true;
-                    for (int j = 0, n = availableColumns.size(); j < n; j++) {
-                        final QueryColumn qc = availableColumns.getQuick(j);
-                        if (qc.getAst().type == key.type) {
-                            if (ExpressionNode.compareNodesGroupBy(key, qc.getAst(), chooseModel)) {
-                                invalid = false;
-                                break;
-                            }
-                        } else if ( // might be a function or operation key's argument
-                                qc.getAst().type == ExpressionNode.LITERAL
-                                        && compareNodesGroupByFunctionKey(sqlNodeStack, chooseModel, key, qc.getAst())
-                        ) {
-                            invalid = false;
-                            break;
-                        }
-                    }
-                    if (invalid) {
-                        throw SqlException.$(key.position, "group by expression does not match anything select in statement");
-                    }
-                    break;
-                case ExpressionNode.CONSTANT:
-                    // ignore
-                    break;
-                default:
-                    throw SqlException.$(key.position, "unsupported type of expression");
-            }
-        }
-
-        if (explicitKeyColumnCount < inferredKeyColumnCount) {
-            throw SqlException.$(model.getModelPosition(), "not enough columns in group by");
-        }
+    private static boolean isTextType(int columnType) {
+        final short tag = ColumnType.tagOf(columnType);
+        return tag == ColumnType.STRING || tag == ColumnType.VARCHAR || tag == ColumnType.CHAR;
     }
 
-    private static boolean compareNodesGroupByFunctionKey(
-            ArrayDeque<ExpressionNode> sqlNodeStack,
-            IQueryModel chooseModel,
-            ExpressionNode functionKey,
-            ExpressionNode arg
-    ) {
-        sqlNodeStack.clear();
-
-        // pre-order iterative tree traversal
-        // see: http://en.wikipedia.org/wiki/Tree_traversal
-
-        while (!sqlNodeStack.isEmpty() || functionKey != null) {
-            if (functionKey != null) {
-                if (functionKey.paramCount < 3) {
-                    if (functionKey.rhs != null) {
-                        if (ExpressionNode.compareNodesGroupBy(functionKey.rhs, arg, chooseModel)) {
-                            return true;
-                        }
-                        sqlNodeStack.push(functionKey.rhs);
-                    }
-
-                    if (functionKey.lhs != null) {
-                        if (ExpressionNode.compareNodesGroupBy(functionKey.lhs, arg, chooseModel)) {
-                            return true;
-                        }
-                    }
-                    functionKey = functionKey.lhs;
-                } else {
-                    for (int i = 1, k = functionKey.paramCount; i < k; i++) {
-                        ExpressionNode e = functionKey.args.getQuick(i);
-                        if (ExpressionNode.compareNodesGroupBy(e, arg, chooseModel)) {
-                            return true;
-                        }
-                        sqlNodeStack.push(e);
-                    }
-
-                    final ExpressionNode e = functionKey.args.getQuick(0);
-                    if (ExpressionNode.compareNodesGroupBy(e, arg, chooseModel)) {
-                        return true;
-                    }
-                    functionKey = e;
-                }
-            } else {
-                functionKey = sqlNodeStack.poll();
-            }
-        }
-
-        return false;
+    private static int longAsInt(long value, int fromType) {
+        return value == Numbers.LONG_NULL ? Numbers.INT_NULL : SqlUtil.implicitCastAsInt(value, fromType);
     }
 
-    /**
-     * Returns the column index from the given base metadata in two cases:
-     * 1. it's a column literal
-     * 2. cast(a_column as same_type) which is compiled as a_column (the case is no-op)
-     */
-    private static int findColumnKeyIndex(
-            ExpressionNode node,
-            Function func,
-            RecordMetadata baseMetadata,
-            boolean hasGroupingSets
-    ) {
-        if (node.type == LITERAL) {
-            return SqlUtil.getColumnIndexQuiet(baseMetadata, node.token);
-        }
-        // Grouping sets must keep expression keys separate from raw keys that roll up the same input.
-        if (!hasGroupingSets && SqlKeywords.isCastKeyword(node.token) && func instanceof ColumnFunction) {
-            return ((ColumnFunction) func).getColumnIndex();
-        }
-        return -1;
-    }
-
-    private static boolean isAscendingKey(RecordCursorFactory factory, int columnIndex) {
-        if (factory instanceof PageFrameRecordCursorFactory pageFrameFactory) {
-            return pageFrameFactory.isAscendingTimestamp(columnIndex);
-        }
-        if (LongSequenceFunctionFactory.isLongSequence(factory)) {
-            return columnIndex == 0;
-        }
-        if (factory instanceof SelectedRecordCursorFactory) {
-            return isAscendingKey(factory.getBaseFactory(), factory.getColumnCrossIndex().getQuick(columnIndex));
-        }
-        if (factory instanceof FilteredRecordCursorFactory
-                || factory instanceof AsyncFilteredRecordCursorFactory
-                || factory instanceof AsyncJitFilteredRecordCursorFactory) {
-            return isAscendingKey(factory.getBaseFactory(), columnIndex);
-        }
-        return false;
+    private static long nullAsZero(long value) {
+        return value == Numbers.LONG_NULL ? 0 : value;
     }
 }

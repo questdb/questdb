@@ -337,7 +337,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
 
     @Test
     public void testEqualTimestampOrWithNullBindVariable() throws Exception {
-        // End-to-end guard for the OR-anchor union folding in WhereClauseParser: a nullable timestamp
+        // End-to-end guard for the OR-anchor union folding in IntervalExtractor: a nullable timestamp
         // bound in the FIRST disjunct of `ts = $1 or ts = $2` must drop only its own disjunct, not the
         // whole disjunction. The plan assertion pins that the OR group is still consumed as a runtime
         // interval union (no residual filter fallback), so the interval model alone decides the answer -
@@ -669,9 +669,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
             }
             bindVariableService.clear();
             bindVariableService.setStr("p", n2z);
-            assertExceptionNoLeakCheck("SELECT ts FROM t WHERE tm IN :p", 0, overCapError);
-            // the interval scan holds no rows for a bind value it cannot parse
-            assertQuery("SELECT ts FROM t WHERE ts IN :p").noLeakCheck().timestamp("ts").returns("ts\n");
+            // the row filter and the interval scan fail at the bind variable alike
+            assertBindValueError("SELECT ts FROM t WHERE tm IN :p", overCapError);
+            assertBindValueError("SELECT ts FROM t WHERE ts IN :p", overCapError);
             // one factory, run again with new bind values
             try (RecordCursorFactory factory = select("SELECT count() FROM t WHERE tm IN :p")) {
                 bindVariableService.setStr("p", n1);
@@ -680,7 +680,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                 try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
                     Assert.fail("Expected the cap error for " + n2z);
                 } catch (SqlException e) {
-                    Assert.assertEquals(0, e.getPosition());
+                    Assert.assertEquals(34, e.getPosition());
                     TestUtils.assertContains(e.getFlyweightMessage(), overCapError);
                 }
                 bindVariableService.setStr("p", n3);
@@ -965,12 +965,13 @@ public class IntervalFilterTest extends AbstractCairoTest {
             Assert.assertNull(engine.getTableTokenIfExists("mv"));
             Assert.assertNull(engine.getTableTokenIfExists("mv2"));
             // A bind variable string resolves when the cursor opens, and the interval scan of the
-            // designated timestamp swallows the error of parseTickExpr, which keeps the list within
-            // the cap too: IN keeps no row, and NOT IN keeps every row.
+            // designated timestamp raises the error of parseTickExpr, which keeps the list within the
+            // cap too, at the bind variable, as the row filter does.
             bindVariableService.clear();
             bindVariableService.setStr("p", fiveDays.substring(1, fiveDays.length() - 1));
-            assertQuery("SELECT ts FROM t WHERE ts IN :p").noLeakCheck().timestamp("ts").returns("ts\n");
-            assertQuery("SELECT count() FROM t WHERE ts NOT IN :p").noLeakCheck().expectSize().noRandomAccess().returns("count\n4320\n");
+            assertBindValueError("SELECT ts FROM t WHERE ts IN :p", "Bracket expansion produces too many intervals (max 1024)");
+            assertBindValueError("SELECT count() FROM t WHERE ts NOT IN :p", "Bracket expansion produces too many intervals (max 1024)");
+            assertBindValueError("SELECT count() FROM t WHERE tm IN :p", "Bracket expansion produces too many intervals (max 1024)");
 
             // The list stores a repeated date variable once: 2,000 copies of $today next to
             // $yesterday x 300 minutes two minutes apart, from 00:00 to 09:58, and $today twice x
@@ -1142,20 +1143,11 @@ public class IntervalFilterTest extends AbstractCairoTest {
             assertOverMaxIntervalsError("SELECT k FROM x WHERE ts IN '[$today,20[03..24]-[01..12]-[01..28]]#mon'");
             // the monotonic chain falls back to the row filter, which parses the string again
             assertOverMaxIntervalsError("SELECT k FROM x WHERE dateadd('h', 1, ts) IN " + overCap);
-            // a bind variable on the designated timestamp swallows the error: IN keeps no row, and
-            // NOT IN keeps every row
+            // a bind variable on the designated timestamp fails at the bind variable, as the row filter does
             bindVariableService.clear();
             bindVariableService.setStr("p", "[2003..2024]-[01..12]-[01..28]#mon");
-            assertQuery("SELECT k FROM x WHERE ts IN :p").noLeakCheck().returns("k\n");
-            assertQuery("SELECT k FROM x WHERE ts NOT IN :p").noLeakCheck().returns("""
-                    k
-                    1
-                    2
-                    3
-                    4
-                    5
-                    6
-                    """);
+            assertBindValueError("SELECT k FROM x WHERE ts IN :p", "Bracket expansion produces too many intervals (max 1024)");
+            assertBindValueError("SELECT k FROM x WHERE ts NOT IN :p", "Bracket expansion produces too many intervals (max 1024)");
             final String mondays = """
                     k
                     3
@@ -1862,11 +1854,11 @@ public class IntervalFilterTest extends AbstractCairoTest {
             Assert.assertNull(engine.getTableTokenIfExists("v"));
             Assert.assertNull(engine.getTableTokenIfExists("mv"));
             // A bind variable string resolves when the cursor opens, and the interval scan of the
-            // designated timestamp swallows its error: IN keeps no row, and NOT IN keeps every row.
+            // designated timestamp raises its error at the bind variable, as the row filter does.
             bindVariableService.clear();
             bindVariableService.setStr("p", "[$today,[1980..1999]]#workday");
-            assertQuery("SELECT ts FROM t WHERE ts IN :p").noLeakCheck().timestamp("ts").returns("ts\n");
-            assertQuery("SELECT count() FROM t WHERE ts NOT IN :p").noLeakCheck().expectSize().noRandomAccess().returns("count\n208\n");
+            assertBindValueError("SELECT ts FROM t WHERE ts IN :p", "Bracket expansion produces too many intervals (max 1024)");
+            assertBindValueError("SELECT count() FROM t WHERE ts NOT IN :p", "Bracket expansion produces too many intervals (max 1024)");
 
             // Lists whose static intervals exceed the cap only before their union, against plain SQL:
             // the static intervals end before 2000, and $today adds the Monday 2024-01-08.
@@ -2295,8 +2287,8 @@ public class IntervalFilterTest extends AbstractCairoTest {
             for (String column : new String[]{"ts", "tm"}) {
                 assertOverMaxIntervalsError("SELECT ts FROM t WHERE " + column + " IN '" + overCap + "'");
             }
-            // one factory, run again with new bind values: the row filter fails on the bind value
-            // over the cap, and the interval scan holds no rows for a bind value it cannot parse
+            // one factory each for the row filter and the interval scan, run again with new bind
+            // values: both fail at the bind variable on the bind value over the cap
             try (RecordCursorFactory factory = select("SELECT count() FROM t WHERE tm IN :p")) {
                 bindVariableService.setStr("p", tick);
                 assertFactory(factory).withContext(sqlExecutionContext).expectSize().noRandomAccess().returns("count\n3420\n");
@@ -2304,7 +2296,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                 try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
                     Assert.fail("Expected the cap error for " + overCap);
                 } catch (SqlException e) {
-                    Assert.assertEquals(0, e.getPosition());
+                    Assert.assertEquals(34, e.getPosition());
                     TestUtils.assertContains(e.getFlyweightMessage(), "Bracket expansion produces too many intervals (max 1024)");
                 }
                 bindVariableService.setStr("p", tick);
@@ -2314,7 +2306,12 @@ public class IntervalFilterTest extends AbstractCairoTest {
                 bindVariableService.setStr("p", tick);
                 assertFactory(factory).withContext(sqlExecutionContext).expectSize().noRandomAccess().returns("count\n3420\n");
                 bindVariableService.setStr("p", overCap);
-                assertFactory(factory).withContext(sqlExecutionContext).expectSize().noRandomAccess().returns("count\n0\n");
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("Expected the cap error for " + overCap);
+                } catch (SqlException e) {
+                    Assert.assertEquals(34, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Bracket expansion produces too many intervals (max 1024)");
+                }
                 bindVariableService.setStr("p", tick);
                 assertFactory(factory).withContext(sqlExecutionContext).expectSize().noRandomAccess().returns("count\n3420\n");
             }
@@ -2655,19 +2652,65 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             5
                             """
             );
-            // WhereClauseParser subtracts a not-equals string the same way as NOT IN.
-            assertInBothOrders(
-                    "ts != '2024-09#workday'",
-                    "ts NOT IN :i",
-                    """
-                            k
-                            1
-                            2
-                            3
-                            4
-                            5
-                            """
-            );
+            // A not-equals comparison rejects interval text, which NOT IN reads.
+            final String notEquals = "SELECT k FROM x WHERE ts != '2024-09#workday' AND ts NOT IN :i";
+            assertExceptionNoLeakCheck(notEquals, notEquals.indexOf('\''), "invalid timestamp");
+        });
+    }
+
+    @Test
+    public void testIntervalInOverNullTextOrBindVariableOrExpressionKey() throws Exception {
+        // The binding folds an interval IN to false only for constant text that holds no instant: NULL text matches the
+        // NULL keys, and a bind variable resolves its text at execution, where an interval that holds no instant matches
+        // no row. An interval IN over an expression key runs on the Java filter.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE n (k INT, tm #TIMESTAMP, ts #TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", timestampType.getTypeName());
+            execute("""
+                    INSERT INTO n VALUES
+                    (1, '2024-01-05T10:00:00.000000Z', '2024-01-05T10:00:00.000000Z'),
+                    (2, NULL, '2024-01-06T10:00:00.000000Z'),
+                    (3, '2024-01-06T10:00:00.000000Z', '2024-01-06T11:00:00.000000Z')
+                    """);
+            assertQuery("SELECT k FROM n WHERE tm IN NULL::VARCHAR").noLeakCheck().returns("k\n2\n");
+            bindVariableService.clear();
+            bindVariableService.setStr("i", "2024-01-06#workday");
+            assertQuery("SELECT k FROM n WHERE tm IN :i").noLeakCheck().returns("k\n");
+            bindVariableService.setStr("i", "2024-01-05");
+            assertQuery("SELECT k FROM n WHERE tm IN :i").noLeakCheck().returns("k\n1\n");
+            bindVariableService.clear();
+            final String expressionKey = "SELECT k FROM n WHERE dateadd('d', 1, tm) IN '2024-01-06'";
+            assertQuery(expressionKey).noLeakCheck().returns("k\n1\n");
+            try (RecordCursorFactory factory = select(expressionKey)) {
+                Assert.assertFalse(expressionKey, factory.usesCompiledFilter());
+            }
+        });
+    }
+
+    @Test
+    public void testMonotonicInSearchesTheIntervalsOfFoldedText() throws Exception {
+        // text a monotonic function of the designated timestamp is searched in reads as the intervals the binder
+        // parsed, whatever text type it folds to, and the scan reads them; NULL text matches no row of the function,
+        // which is never NULL, so the scan leaves it to the filter
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE x (k INT, ts #TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", timestampType.getTypeName());
+            execute("""
+                    INSERT INTO x VALUES
+                    (1, '2024-01-04T12:00:00.000000Z'),
+                    (2, '2024-01-05T12:00:00.000000Z'),
+                    (3, '2024-01-06T12:00:00.000000Z')
+                    """);
+            for (String text : new String[]{"'2024-01-06'", "'2024-01-06'::VARCHAR", "('2024-01-' || '06')", "(('2024-01-' || '06')::VARCHAR)"}) {
+                assertQuery("SELECT k FROM x WHERE dateadd('d', 1, ts) IN " + text)
+                        .noLeakCheck()
+                        .withPlanContaining("Interval forward scan on: x")
+                        .returns("k\n2\n");
+            }
+            for (String text : new String[]{"NULL::STRING", "NULL::VARCHAR"}) {
+                assertQuery("SELECT k FROM x WHERE dateadd('d', 1, ts) IN " + text)
+                        .noLeakCheck()
+                        .withPlanContaining("Frame forward scan on: x")
+                        .returns("k\n");
+            }
         });
     }
 
@@ -2692,9 +2735,13 @@ public class IntervalFilterTest extends AbstractCairoTest {
                     2
                     3
                     """;
+            // The binding folds the IN over no instant to false, so NOT IN keeps every row and the scan reads the
+            // table whole.
             assertQuery("SELECT k FROM x WHERE ts NOT IN '2024-01-06#workday'")
                     .noLeakCheck()
-                    .withPlanContaining("intervals: [(\"MIN\",\"MAX\")]")
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: x")
+                    .withPlanNotContaining("intervals")
                     .returns(all);
             assertQuery("SELECT k FROM x WHERE ts NOT IN '$today#workday'").noLeakCheck().returns(all);
             assertQuery("SELECT k FROM x WHERE NOT ts IN '$today#workday'").noLeakCheck().returns(all);
@@ -2730,7 +2777,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setStr("d8", "2024-01-08");
             assertInBothOrders("ts NOT IN '2024-01-[05,09]'", "ts < now()", "k\n2\n");
-            assertInBothOrders("ts != '2024-01-[05,09]'", "ts < now()", "k\n2\n");
+            // a not-equals comparison rejects interval text, which NOT IN reads
+            final String notEquals = "SELECT k FROM x WHERE ts != '2024-01-[05,09]' AND ts < now()";
+            assertExceptionNoLeakCheck(notEquals, notEquals.indexOf('\''), "invalid timestamp");
             assertInBothOrders("ts NOT IN '[2024-01-05,2024-01-09]'", "ts < now()", "k\n2\n");
             assertInBothOrders("ts NOT IN '2024-01-[05,06]'", "ts IN '$today'", "k\n3\n");
             assertInBothOrders("ts NOT IN '2024-01-[08,09]'", "ts IN '$today'", "k\n");
@@ -3058,6 +3107,10 @@ public class IntervalFilterTest extends AbstractCairoTest {
     }
 
     // The error points at the tick string literal.
+    private static void assertBindValueError(String sql, String message) throws Exception {
+        assertExceptionNoLeakCheck(sql, sql.indexOf(":p"), message);
+    }
+
     private static void assertOverMaxIntervalsError(String sql) throws Exception {
         assertExceptionNoLeakCheck(sql, sql.indexOf("'["), "Bracket expansion produces too many intervals (max 1024)");
     }

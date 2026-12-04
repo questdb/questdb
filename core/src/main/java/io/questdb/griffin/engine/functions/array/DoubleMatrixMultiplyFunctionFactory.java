@@ -48,6 +48,11 @@ import io.questdb.std.Transient;
 public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.encodeArrayType(ColumnType.DOUBLE, 2);
+    }
+
+    @Override
     public String getSignature() {
         return "matmul(D[]D[])";
     }
@@ -60,13 +65,20 @@ public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return new Func(
-                configuration,
-                args.getQuick(0),
-                args.getQuick(1),
-                argPositions.getQuick(0),
-                argPositions.getQuick(1)
-        );
+        final Function leftArg = args.getQuick(0);
+        final Function rightArg = args.getQuick(1);
+        final int leftArgPos = argPositions.getQuick(0);
+        final int rightArgPos = argPositions.getQuick(1);
+        validateDimensionality(leftArg, leftArgPos, "left");
+        validateDimensionality(rightArg, rightArgPos, "right");
+        return new Func(configuration, leftArg, rightArg, leftArgPos, rightArgPos);
+    }
+
+    // A bind variable, or a column that carries one, has no known dimensionality; getArray() checks each row's array.
+    private static void validateDimensionality(Function arg, int argPos, String side) throws SqlException {
+        if (ColumnType.decodeKnownArrayDimensionality(arg.getType()) > 2) {
+            throw SqlException.position(argPos).put(side).put(" array is not one or two-dimensional");
+        }
     }
 
     private static class Func extends ArrayFunction implements BinaryFunction {
@@ -100,8 +112,8 @@ public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            BinaryFunction.super.close();
             Misc.free(arrayOut);
+            BinaryFunction.super.close();
         }
 
         @Override
@@ -178,15 +190,8 @@ public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             BinaryFunction.super.init(symbolTableSource, executionContext);
-
-            // left/right argument may be a bind var, i.e. have weak dimensionality,
-            // so that the number of dimensions is only available at init() time
-            if (ColumnType.decodeKnownArrayDimensionality(leftArg.getType()) > 2) {
-                throw SqlException.position(leftArgPos).put("left array is not one or two-dimensional");
-            }
-            if (ColumnType.decodeKnownArrayDimensionality(rightArg.getType()) > 2) {
-                throw SqlException.position(rightArgPos).put("right array is not one or two-dimensional");
-            }
+            validateDimensionality(leftArg, leftArgPos, "left");
+            validateDimensionality(rightArg, rightArgPos, "right");
         }
 
         @Override

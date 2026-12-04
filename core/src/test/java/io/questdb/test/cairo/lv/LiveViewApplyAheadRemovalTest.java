@@ -26,15 +26,23 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.griffin.SqlException;
+import io.questdb.std.Misc;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static io.questdb.cairo.lv.LiveViewRefreshStats.SEGMENT_CLASSIFY_WALKED_ROWS;
 import static io.questdb.cairo.lv.LiveViewRefreshStats.SEGMENT_REPAIR_COUNT;
 
 /**
@@ -48,11 +56,18 @@ import static io.questdb.cairo.lv.LiveViewRefreshStats.SEGMENT_REPAIR_COUNT;
  * its siblings). The repair keeps that contract when it lags. Every view row below the lower of
  * the lowest row the repair re-derives and the trigger's own timestamp keeps its emitted value;
  * the rows from there up equal the view's query recomputed over the repaired base from START FROM.
- * A DATA commit applied ahead of the trigger does not lower that floor, whichever order it and the
- * removal came in, and whether or not the refresh walked past the removal before the trigger. A
- * row such a commit carries into a removed day, below START FROM or outside the view's filter has
- * no view row to replace, and a replace commit over a removed day deletes no base row, so a floor
- * taken from either would only reach rows the removal froze.
+ * The trigger's timestamp is that of its lowest row at or above START FROM: the view reads no row
+ * below its boundary, so a trigger row there changes no view row, and a trigger with no row at or
+ * above it is no trigger at all. A DATA commit applied ahead of the trigger does not lower that
+ * floor, whichever order it and the removal came in, and whether or not the refresh walked past
+ * the removal before the trigger. A row such a commit carries into a removed day, below START
+ * FROM or outside the view's filter has no view row to replace, and a replace commit over a
+ * removed day deletes no base row, so a floor taken from either would only reach rows the removal
+ * froze.
+ * <p>
+ * The rows the view emitted include an un-flushed lead that readers have seen: a repair keeps it
+ * as it keeps the rows on disk. A restart loses such a lead, and the view keeps only what it
+ * serves again before the trigger.
  * <p>
  * The same holds when the removed partition shares the view's open anchor segment with partitions
  * that survive it: an hourly TTL base under a daily anchor, or a daily one under an anchor offset
@@ -70,6 +85,12 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
             2026-01-02T00:00:02.000000Z\t12
             2026-01-02T00:00:03.000000Z\t13
             """;
+    // BASE_DAY2 without the trigger: day 2 at 01/03.
+    private static final String BASE_DAY2_WITHOUT_TRIGGER = """
+            ts\tx
+            2026-01-02T00:00:01.000000Z\t11
+            2026-01-02T00:00:03.000000Z\t13
+            """;
     private static final String BASE_DDL = "CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL";
     private static final String COUNT_VIEW = "SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts " +
             "ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM base";
@@ -77,7 +98,27 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     // view keeps its indexed key, so a repair's walk places each row of the change set.
     private static final String DAILY_ANCHOR_VIEW = "SELECT ts, g, x, sum(x) OVER w AS rn FROM base " +
             "WINDOW w AS (PARTITION BY g ORDER BY ts ANCHOR DAILY '00:00')";
+    // An in-order row above every row of EMITTED_ROWS.
+    private static final String DAY2_IN_ORDER_INSERT = "INSERT INTO base (ts, x) VALUES ('2026-01-02T00:00:04.000000Z', 14)";
+    // The base rows insertThreeAndFailTheThirdRead adds.
+    private static final String DAY2_IN_ORDER_ROWS = """
+            2026-01-02T00:00:04.000000Z\t14
+            2026-01-02T00:00:05.000000Z\t15
+            2026-01-02T00:00:06.000000Z\t16
+            """;
+    // A day-4 row whose apply evicts day 1 of a TTL_BASE_DDL base, once the clock passes day 4.
+    private static final String DAY4_ROW_EVICTING_DAY1_INSERT = "INSERT INTO base (ts, x) VALUES ('2026-01-04T00:00:01.000000Z', 41)";
+    private static final String DEDUP_ENABLE = "ALTER TABLE base DEDUP ENABLE UPSERT KEYS(ts)";
     private static final String DROP_DAY1 = "ALTER TABLE base DROP PARTITION LIST '2026-01-01'";
+    // COUNT_VIEW after a removal of day 1 behind a lead that a restart lost: the view keeps the
+    // day-1 row it flushed and re-derives day 2 from the base.
+    private static final String DURABLE_ROW_REDERIVED_DAY2 = """
+            ts\tx\trn
+            2026-01-01T00:00:00.000000Z\t7\t1
+            2026-01-02T00:00:01.000000Z\t11\t1
+            2026-01-02T00:00:02.000000Z\t12\t2
+            2026-01-02T00:00:03.000000Z\t13\t3
+            """;
     // COUNT_VIEW over EMITTED_ROWS.
     private static final String EMITTED_COUNT = """
             ts\tx\trn
@@ -193,6 +234,70 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
             """;
     private static final String RANGE_VIEW = "SELECT ts, x, sum(x) OVER (PARTITION BY g ORDER BY ts " +
             "RANGE BETWEEN '1' SECOND PRECEDING AND CURRENT ROW) AS rn FROM base";
+    // COUNT_VIEW over the 00:00 row and EMITTED_ROWS, as a lead or flushed.
+    // COUNT_VIEW over the 2025-12-31 row serveLeadAboveADay0Row stores and EMITTED_ROWS.
+    private static final String SERVED_ABOVE_DAY0 = """
+            ts\tx\trn
+            2025-12-31T00:00:00.000000Z\t7\t1
+            2026-01-01T00:00:01.000000Z\t1\t2
+            2026-01-01T00:00:03.000000Z\t3\t3
+            2026-01-01T00:00:05.000000Z\t5\t4
+            2026-01-02T00:00:01.000000Z\t11\t5
+            2026-01-02T00:00:03.000000Z\t13\t6
+            """;
+    private static final String SERVED_COUNT = """
+            ts\tx\trn
+            2026-01-01T00:00:00.000000Z\t7\t1
+            2026-01-01T00:00:01.000000Z\t1\t2
+            2026-01-01T00:00:03.000000Z\t3\t3
+            2026-01-01T00:00:05.000000Z\t5\t4
+            2026-01-02T00:00:01.000000Z\t11\t5
+            2026-01-02T00:00:03.000000Z\t13\t6
+            """;
+    // COUNT_VIEW after a removal of day 1 around the trigger: the day-1 rows keep the values the
+    // view served, and day 2 is re-derived from the base, which no longer holds day 1.
+    private static final String SERVED_DAY1_REDERIVED_DAY2 = """
+            ts\tx\trn
+            2026-01-01T00:00:00.000000Z\t7\t1
+            2026-01-01T00:00:01.000000Z\t1\t2
+            2026-01-01T00:00:03.000000Z\t3\t3
+            2026-01-01T00:00:05.000000Z\t5\t4
+            2026-01-02T00:00:01.000000Z\t11\t1
+            2026-01-02T00:00:02.000000Z\t12\t2
+            2026-01-02T00:00:03.000000Z\t13\t3
+            """;
+    // A trigger holding a row at 00:05, below START FROM 00:12, and one at 00:25, under the first
+    // root, both in the evicted hour 0.
+    private static final String STRADDLING_TRIGGER = """
+            INSERT INTO base (ts, x, g) VALUES
+            ('2026-01-01T00:05:00.000000Z', 5, 'a'),
+            ('2026-01-01T00:25:00.000000Z', 15, 'a')""";
+    // DAILY_ANCHOR_VIEW from START FROM 00:12 after STRADDLING_TRIGGER: the row at 00:20 sits below
+    // the trigger's lowest view row and keeps its emitted value, the base no longer holds 00:30, and
+    // the rest is the running daily sum over hours 1 and 2.
+    private static final String STRADDLING_TRIGGER_LV = """
+            ts\tx\trn
+            2026-01-01T00:20:00.000000Z\t2\t2.0
+            2026-01-01T01:10:00.000000Z\t10\t10.0
+            2026-01-01T01:20:00.000000Z\t20\t30.0
+            2026-01-01T02:10:00.000000Z\t100\t130.0
+            2026-01-01T02:20:00.000000Z\t200\t330.0
+            2026-01-01T02:30:00.000000Z\t1000\t1330.0
+            """;
+    // A trigger whose only row sits below START FROM 00:12.
+    private static final String SUB_START_FROM_TRIGGER = "INSERT INTO base (ts, x, g) VALUES ('2026-01-01T00:05:00.000000Z', 5, 'a')";
+    // DAILY_ANCHOR_VIEW from START FROM 00:12 after SUB_START_FROM_TRIGGER: the view never reads the
+    // trigger, keeps every row it emitted, and the in-order row at 02:30 continues its running sum.
+    private static final String SUB_START_FROM_TRIGGER_LV = """
+            ts\tx\trn
+            2026-01-01T00:20:00.000000Z\t2\t2.0
+            2026-01-01T00:30:00.000000Z\t3\t5.0
+            2026-01-01T01:10:00.000000Z\t10\t15.0
+            2026-01-01T01:20:00.000000Z\t20\t35.0
+            2026-01-01T02:10:00.000000Z\t100\t135.0
+            2026-01-01T02:20:00.000000Z\t200\t335.0
+            2026-01-01T02:30:00.000000Z\t1000\t1335.0
+            """;
     // An out-of-order row below the view's frontier (day-2 00:00:03): the repair's trigger.
     private static final String TRIGGER = "INSERT INTO base (ts, x) VALUES ('2026-01-02T00:00:02.000000Z', 12)";
     private static final String TTL_BASE_DDL = "CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY TTL 2 DAYS WAL";
@@ -201,6 +306,325 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     public void pinClockBelowTestData() {
         // START FROM NOW resolves the clock at CREATE, so it must sit below the data.
         setCurrentMicros(0L);
+    }
+
+    @Test
+    public void testCommitsWhollyBelowStartFromAheadOfTheFirstViewRowRepairNothing() throws Exception {
+        // Neither commit below START FROM is late, as the view holds no row yet: the in-order one
+        // counts below the lower bound, and the one out of order within itself as an O3 rejection.
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL, "'2026-01-01T00:00:02.000000Z'", COUNT_VIEW);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (ts, x) VALUES ('2026-01-01T00:00:00.000000Z', 7)");
+                execute("""
+                        INSERT INTO base (ts, x) VALUES
+                        ('2026-01-01T00:00:01.000000Z', 1),
+                        ('2026-01-01T00:00:00.500000Z', 6)""");
+                execute("""
+                        INSERT INTO base (ts, x) VALUES
+                        ('2026-01-01T00:00:03.000000Z', 3),
+                        ('2026-01-01T00:00:05.000000Z', 5)""");
+                refreshAll(job);
+            }
+            assertLv("""
+                    ts\tx\trn
+                    2026-01-01T00:00:03.000000Z\t3\t1
+                    2026-01-01T00:00:05.000000Z\t5\t2
+                    """);
+            assertQuery("SELECT o3_rejected_count, below_lower_bound_count FROM live_views() WHERE view_name = 'lv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("o3_rejected_count\tbelow_lower_bound_count\n2\t1\n");
+            assertViewActive();
+        });
+    }
+
+    @Test
+    public void testDedupFlipBehindALeadFlushesItBeforeADroppedDay() throws Exception {
+        // The coupled path re-derives the view from the applied base, which no longer holds day 1,
+        // so the view flushes the lead first, and every row keeps the value the view served.
+        assertDedupFlipBehindALead(
+                BASE_DDL,
+                job -> {
+                    execute(DROP_DAY1);
+                    execute(DEDUP_ENABLE);
+                },
+                SERVED_COUNT,
+                BASE_DAY2_WITHOUT_TRIGGER,
+                SERVED_COUNT,
+                null
+        );
+    }
+
+    @Test
+    public void testDedupFlipBehindALeadFlushesItBeforeADroppedDayAndALateCommit() throws Exception {
+        // The flushed lead keeps day 1 as served, and the late row re-derives day 2 from the base.
+        assertDedupFlipBehindALead(
+                BASE_DDL,
+                job -> {
+                    execute(DROP_DAY1);
+                    execute(TRIGGER);
+                    execute(DEDUP_ENABLE);
+                },
+                SERVED_COUNT,
+                BASE_DAY2,
+                SERVED_DAY1_REDERIVED_DAY2,
+                "2026-01-02T00:00:01.000000Z"
+        );
+    }
+
+    @Test
+    public void testDedupFlipBehindALeadFlushesItBeforeAnEvictedDay() throws Exception {
+        // The day-4 row evicts day 1 under TTL. The flushed lead keeps day 1 as served, and the
+        // day-4 row continues the count.
+        assertDedupFlipBehindALead(
+                TTL_BASE_DDL,
+                job -> {
+                    insertRowEvictingDay1();
+                    execute(DEDUP_ENABLE);
+                },
+                SERVED_COUNT,
+                """
+                        ts\tx
+                        2026-01-02T00:00:01.000000Z\t11
+                        2026-01-02T00:00:03.000000Z\t13
+                        2026-01-04T00:00:01.000000Z\t41
+                        """,
+                SERVED_COUNT + "2026-01-04T00:00:01.000000Z\t41\t7\n",
+                null
+        );
+    }
+
+    @Test
+    public void testDedupFlipAfterARestoreDiscardedALeadKeepsItsRowsOverADroppedDay() throws Exception {
+        assertDedupFlipAfterARestoreDiscardedALeadKeepsItsRows(64);
+    }
+
+    @Test
+    public void testDedupFlipAfterARestoreDiscardedALeadKeepsItsRowsOverTurnsOfOneCommit() throws Exception {
+        // The drain that derives the discarded lead again takes one of its two commits a turn, and
+        // the coupled refresh stores what it derived before it stops for the turn.
+        assertDedupFlipAfterARestoreDiscardedALeadKeepsItsRows(1);
+    }
+
+    @Test
+    public void testDedupFlipBehindALeadOverADroppedDayRetriesAFlushThatFailed() throws Exception {
+        // The refresh on the coupled path waits for FLUSH EVERY, then stores the lead, which holds
+        // rows of the day the base dropped, and the open of the view's WAL writer for that flush
+        // fails. The lead stays published, and the retry stores it, faults on DEDUP ENABLE, as in
+        // assertDedupFlipBehindALead, and the view ends as when the flush does not fail.
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                execute(DROP_DAY1);
+                execute(TRIGGER);
+                execute(DEDUP_ENABLE);
+                refreshAll(job);
+                assertLv(SERVED_COUNT);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                Assert.assertEquals(5, instance.getLeadRowCount());
+                engine.clearWalWriterPool();
+                fault.armViewWalOpen(instance.getLiveViewToken().getDirName());
+                setCurrentMicros(ts("2026-01-05T00:11:00.000000Z"));
+                drainJob(job);
+                Assert.assertTrue(fault.hasViewWalOpenFired());
+                Assert.assertEquals(1, instance.getRefreshFaultCount());
+                Assert.assertEquals(5, instance.getLeadRowCount());
+                assertLv(SERVED_COUNT);
+                refreshAll(job);
+            }
+            assertBase(BASE_DAY2);
+            assertLv(SERVED_DAY1_REDERIVED_DAY2);
+            assertSqlCursors(
+                    "SELECT * FROM (" + COUNT_VIEW + ") WHERE ts >= '2026-01-02T00:00:01.000000Z'",
+                    "lv WHERE ts >= '2026-01-02T00:00:01.000000Z'"
+            );
+            assertViewActiveAfterFaults(2);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testDedupFlipBehindALeadRederivesItFromTheDeduplicatedBase() throws Exception {
+        // The lead drains a row at its own frontier before the base applies DEDUP ENABLE, and the
+        // apply then replaces the row it duplicates. Nothing removed a row the lead served, and a
+        // structural change removes none, so the view discards the lead and re-derives it from
+        // the applied base, which holds one row at 00:00:03 of day 2.
+        assertDedupFlipBehindALead(
+                BASE_DDL,
+                job -> {
+                    execute(DEDUP_ENABLE);
+                    execute("INSERT INTO base (ts, x) VALUES ('2026-01-02T00:00:03.000000Z', 133)");
+                    drainJob(job);
+                    Assert.assertEquals(6, engine.getLiveViewRegistry().getViewInstance("lv").getLeadRowCount());
+                },
+                SERVED_COUNT + "2026-01-02T00:00:03.000000Z\t133\t7\n",
+                """
+                        ts\tx
+                        2026-01-01T00:00:00.000000Z\t7
+                        2026-01-01T00:00:01.000000Z\t1
+                        2026-01-01T00:00:03.000000Z\t3
+                        2026-01-01T00:00:05.000000Z\t5
+                        2026-01-02T00:00:01.000000Z\t11
+                        2026-01-02T00:00:03.000000Z\t133
+                        """,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:00.000000Z\t7\t1
+                        2026-01-01T00:00:01.000000Z\t1\t2
+                        2026-01-01T00:00:03.000000Z\t3\t3
+                        2026-01-01T00:00:05.000000Z\t5\t4
+                        2026-01-02T00:00:01.000000Z\t11\t5
+                        2026-01-02T00:00:03.000000Z\t133\t6
+                        """,
+                "2026-01-01T00:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDedupFlipBehindALeadOverAnUnchangedBaseRederivesIt() throws Exception {
+        // Nothing removed or replaced a row: the in-order row after the flip extends the view.
+        assertDedupFlipBehindALead(
+                BASE_DDL,
+                job -> {
+                    execute(DEDUP_ENABLE);
+                    execute(DAY2_IN_ORDER_INSERT);
+                },
+                SERVED_COUNT,
+                """
+                        ts\tx
+                        2026-01-01T00:00:00.000000Z\t7
+                        2026-01-01T00:00:01.000000Z\t1
+                        2026-01-01T00:00:03.000000Z\t3
+                        2026-01-01T00:00:05.000000Z\t5
+                        2026-01-02T00:00:01.000000Z\t11
+                        2026-01-02T00:00:03.000000Z\t13
+                        2026-01-02T00:00:04.000000Z\t14
+                        """,
+                SERVED_COUNT + "2026-01-02T00:00:04.000000Z\t14\t7\n",
+                "2026-01-01T00:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDedupFlipBehindALeadOverAnUnchangedTtlBaseRederivesIt() throws Exception {
+        // The recovery from the flip's metadata change asks whether the TTL took the lead's rows
+        // after it freed the view's compiled plan. The TTL evicted nothing, so the lead goes and
+        // the in-order row after the flip extends the view.
+        assertDedupFlipBehindALead(
+                TTL_BASE_DDL,
+                job -> {
+                    execute(DEDUP_ENABLE);
+                    execute(DAY2_IN_ORDER_INSERT);
+                },
+                SERVED_COUNT,
+                """
+                        ts\tx
+                        2026-01-01T00:00:00.000000Z\t7
+                        2026-01-01T00:00:01.000000Z\t1
+                        2026-01-01T00:00:03.000000Z\t3
+                        2026-01-01T00:00:05.000000Z\t5
+                        2026-01-02T00:00:01.000000Z\t11
+                        2026-01-02T00:00:03.000000Z\t13
+                        2026-01-02T00:00:04.000000Z\t14
+                        """,
+                SERVED_COUNT + "2026-01-02T00:00:04.000000Z\t14\t7\n",
+                "2026-01-01T00:00:00.000000Z"
+        );
+    }
+
+    @Test
+    public void testDetachPartitionAheadOfTheTriggerKeepsServedRows() throws Exception {
+        assertRemovalAroundTheTriggerKeepsServedRows(
+                BASE_DDL,
+                job -> {
+                    execute(TRIGGER);
+                    execute("ALTER TABLE base DETACH PARTITION LIST '2026-01-01'");
+                },
+                BASE_DAY2,
+                SERVED_DAY1_REDERIVED_DAY2,
+                DURABLE_ROW_REDERIVED_DAY2,
+                "2026-01-02"
+        );
+    }
+
+    @Test
+    public void testDropPartitionAfterAFaultedFirstDrainFollowsTheBaseCount() throws Exception {
+        assertDropPartitionAfterAFaultedFirstDrainFollowsTheBase(COUNT_VIEW, """
+                ts\tx\trn
+                2026-01-02T00:00:01.000000Z\t11\t1
+                2026-01-02T00:00:02.000000Z\t12\t2
+                2026-01-02T00:00:03.000000Z\t13\t3
+                """);
+    }
+
+    @Test
+    public void testDropPartitionAfterAFaultedFirstDrainFollowsTheBaseRange() throws Exception {
+        assertDropPartitionAfterAFaultedFirstDrainFollowsTheBase(RANGE_VIEW, """
+                ts\tx\trn
+                2026-01-02T00:00:01.000000Z\t11\t11.0
+                2026-01-02T00:00:02.000000Z\t12\t23.0
+                2026-01-02T00:00:03.000000Z\t13\t25.0
+                """);
+    }
+
+    @Test
+    public void testDropPartitionAfterTheRebuildSettledTheLeadKeepsItsRows() throws Exception {
+        assertRemovalAfterTheRebuildSettledTheLeadKeepsItsRows(
+                BASE_DDL,
+                DROP_DAY1,
+                """
+                        ts\tx
+                        2025-12-31T00:00:00.000000Z\t7
+                        2026-01-02T00:00:01.000000Z\t11
+                        2026-01-02T00:00:03.000000Z\t13
+                        """ + DAY2_IN_ORDER_ROWS,
+                ""
+        );
+    }
+
+    @Test
+    public void testDropPartitionAheadOfTheTriggerKeepsServedRows() throws Exception {
+        assertRemovalAroundTheTriggerKeepsServedRows(
+                BASE_DDL,
+                job -> {
+                    execute(TRIGGER);
+                    execute(DROP_DAY1);
+                },
+                BASE_DAY2,
+                SERVED_DAY1_REDERIVED_DAY2,
+                DURABLE_ROW_REDERIVED_DAY2,
+                "2026-01-02"
+        );
+    }
+
+    @Test
+    public void testDropPartitionBehindAnUnflushedLeadKeepsItsRowsRange() throws Exception {
+        assertDropPartitionBehindAnUnflushedLeadKeepsItsRows(
+                RANGE_VIEW,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:00.000000Z\t7\t7.0
+                        2026-01-01T00:00:01.000000Z\t1\t8.0
+                        2026-01-01T00:00:03.000000Z\t3\t3.0
+                        2026-01-01T00:00:05.000000Z\t5\t5.0
+                        2026-01-02T00:00:01.000000Z\t11\t11.0
+                        2026-01-02T00:00:03.000000Z\t13\t13.0
+                        """,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:00.000000Z\t7\t7.0
+                        2026-01-01T00:00:01.000000Z\t1\t8.0
+                        2026-01-01T00:00:03.000000Z\t3\t3.0
+                        2026-01-01T00:00:05.000000Z\t5\t5.0
+                        2026-01-02T00:00:01.000000Z\t11\t11.0
+                        2026-01-02T00:00:02.000000Z\t12\t23.0
+                        2026-01-02T00:00:03.000000Z\t13\t25.0
+                        """
+        );
     }
 
     @Test
@@ -330,6 +754,34 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testDropPartitionAndALateCommitOverADedupBaseKeepStoredRows() throws Exception {
+        // The base deduplicates, so the view refreshes on the coupled path, which reads the applied
+        // base. The view stores day 1 and day 2, then the base drops day 1 and takes a late row in
+        // day 2. An upsert keeps its row's timestamp, so the base minimum above the repair's floor
+        // says the drop retired day 1: the view keeps the day-1 rows it stored, and re-derives day 2
+        // from the base, as over a base without dedup keys.
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL + " DEDUP UPSERT KEYS(ts)", "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, false);
+                execute(DROP_DAY1);
+                execute(TRIGGER);
+                setCurrentMicros(ts("2026-01-05T00:22:00.000000Z"));
+                refreshAll(job);
+            }
+            assertBase(BASE_DAY2);
+            assertLv(SERVED_DAY1_REDERIVED_DAY2);
+            assertSqlCursors(
+                    "SELECT * FROM (" + COUNT_VIEW + ") WHERE ts >= '2026-01-02T00:00:01.000000Z'",
+                    "lv WHERE ts >= '2026-01-02T00:00:01.000000Z'"
+            );
+            assertViewActive();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
     public void testDropPartitionThenLateInsertBelowStartFromKeepsEmittedRows() throws Exception {
         // The late row re-creates the dropped day below the view's START FROM, so the view
         // never holds it.
@@ -400,6 +852,56 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
             assertViewActive();
             execute("DROP LIVE VIEW lv");
         });
+    }
+
+    @Test
+    public void testDropPartitionThenLateInsertRederivesRowsAboveTheDroppedDayCount() throws Exception {
+        assertDropPartitionThenLateInsertRederivesRowsAboveTheDroppedDay(COUNT_VIEW, EMITTED_COUNT, FROZEN_DAY1_REDERIVED_DAY2);
+    }
+
+    @Test
+    public void testDropPartitionThenLateInsertRederivesRowsAboveTheDroppedDayLag() throws Exception {
+        // lag() over a ROWS frame, as the suspension fuzz runs it: the day-2 row below the trigger
+        // loses its day-1 predecessor.
+        assertDropPartitionThenLateInsertRederivesRowsAboveTheDroppedDay(
+                "SELECT ts, x, lag(x) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS rn FROM base",
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:01.000000Z\t1\tnull
+                        2026-01-01T00:00:03.000000Z\t3\t1
+                        2026-01-01T00:00:05.000000Z\t5\t3
+                        2026-01-02T00:00:01.000000Z\t11\t5
+                        2026-01-02T00:00:03.000000Z\t13\t11
+                        """,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:01.000000Z\t1\tnull
+                        2026-01-01T00:00:03.000000Z\t3\t1
+                        2026-01-01T00:00:05.000000Z\t5\t3
+                        2026-01-02T00:00:01.000000Z\t11\tnull
+                        2026-01-02T00:00:02.000000Z\t12\t11
+                        2026-01-02T00:00:03.000000Z\t13\t12
+                        """
+        );
+    }
+
+    @Test
+    public void testDropPartitionWalkedBeforeTheTriggerKeepsServedRows() throws Exception {
+        // The view walks past the drop on a refresh of its own before the trigger arrives. A
+        // restarted view flushes on its first refresh, so it makes day 1 durable again there.
+        assertRemovalAroundTheTriggerKeepsServedRows(
+                BASE_DDL,
+                job -> {
+                    execute(DROP_DAY1);
+                    drainWalQueue();
+                    drainJob(job);
+                    execute(TRIGGER);
+                },
+                BASE_DAY2,
+                SERVED_DAY1_REDERIVED_DAY2,
+                SERVED_DAY1_REDERIVED_DAY2,
+                "2026-01-02"
+        );
     }
 
     @Test
@@ -515,6 +1017,148 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
                     """);
             assertViewActive();
             execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testLateCommitBehindALeadCommitsOnlyItsRepair() throws Exception {
+        // Nothing removes a base row, so the repair re-derives the lead in its own replacement, and
+        // the view commits nothing else.
+        assertLateCommitBehindALead(
+                job -> execute(TRIGGER),
+                1,
+                0,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:00.000000Z\t7\t1
+                        2026-01-01T00:00:01.000000Z\t1\t2
+                        2026-01-01T00:00:03.000000Z\t3\t3
+                        2026-01-01T00:00:05.000000Z\t5\t4
+                        2026-01-02T00:00:01.000000Z\t11\t5
+                        2026-01-02T00:00:02.000000Z\t12\t6
+                        2026-01-02T00:00:03.000000Z\t13\t7
+                        """
+        );
+    }
+
+    @Test
+    public void testLateCommitBehindALeadFlushesTheLeadBeforeARemoval() throws Exception {
+        // The drop may have taken rows the lead served, so the view flushes the lead first: one
+        // commit more than the repair alone.
+        assertLateCommitBehindALead(
+                job -> {
+                    execute(TRIGGER);
+                    execute(DROP_DAY1);
+                },
+                2,
+                0,
+                SERVED_DAY1_REDERIVED_DAY2
+        );
+    }
+
+    @Test
+    public void testLateCommitBehindALeadFlushesTheLeadBeforeAStructuralChange() throws Exception {
+        // The drain does not look into a structural change above the late commit, so it flushes
+        // the lead as it would before a removal. Nothing removed a row, so the repair derives
+        // every row from the base. The repair reads the base past the change, which the view's
+        // compiled plan predates, so that one refresh faults and recovers by recompiling.
+        assertLateCommitBehindALead(
+                job -> {
+                    execute(TRIGGER);
+                    execute("ALTER TABLE base ADD COLUMN y INT");
+                },
+                2,
+                1,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:00.000000Z\t7\t1
+                        2026-01-01T00:00:01.000000Z\t1\t2
+                        2026-01-01T00:00:03.000000Z\t3\t3
+                        2026-01-01T00:00:05.000000Z\t5\t4
+                        2026-01-02T00:00:01.000000Z\t11\t5
+                        2026-01-02T00:00:02.000000Z\t12\t6
+                        2026-01-02T00:00:03.000000Z\t13\t7
+                        """
+        );
+    }
+
+    @Test
+    public void testLateCommitBehindALeadFlushesTheLeadBeforeAWalkedStructuralChange() throws Exception {
+        // A structural change the drain walked past counts as one above the late commit does.
+        assertLateCommitBehindALead(
+                job -> {
+                    execute("ALTER TABLE base ADD COLUMN y INT");
+                    drainWalQueue();
+                    drainJob(job);
+                    Assert.assertEquals(5, engine.getLiveViewRegistry().getViewInstance("lv").getLeadRowCount());
+                    execute(TRIGGER);
+                },
+                2,
+                1,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:00.000000Z\t7\t1
+                        2026-01-01T00:00:01.000000Z\t1\t2
+                        2026-01-01T00:00:03.000000Z\t3\t3
+                        2026-01-01T00:00:05.000000Z\t5\t4
+                        2026-01-02T00:00:01.000000Z\t11\t5
+                        2026-01-02T00:00:02.000000Z\t12\t6
+                        2026-01-02T00:00:03.000000Z\t13\t7
+                        """
+        );
+    }
+
+    @Test
+    public void testLateCommitBehindALeadOfAViewWithoutCheckpointStateSkipsTheRepair() throws Exception {
+        // A view whose window functions carry no checkpoint state skips the repair of a late
+        // commit, as o3Replay documents, and releases the base reader the drain pinned for it.
+        assertMemoryLeak(() -> {
+            pinClockBelowTestData();
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                engine.getLiveViewRegistry().getViewInstance("lv").setSnapshotCapability(false);
+                execute(TRIGGER);
+                refreshAll(job);
+            }
+            Assert.assertEquals(0, engine.getBusyReaderCount());
+            assertLv(SERVED_COUNT);
+            assertViewActive();
+        });
+    }
+
+    @Test
+    public void testLateCommitBehindALeadWaitsForTheBaseToApplyIt() throws Exception {
+        // The drain meets the trigger before the base applies it, so it cannot check that the base
+        // still holds the lead's rows. The view keeps serving the lead and repairs on a later turn.
+        assertMemoryLeak(() -> {
+            pinClockBelowTestData();
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final long processedSeqTxn = instance.getLastProcessedSeqTxn();
+                execute(TRIGGER);
+                drainJob(job);
+                Assert.assertEquals(5, instance.getLeadRowCount());
+                Assert.assertEquals(processedSeqTxn, instance.getLastProcessedSeqTxn());
+                Assert.assertFalse(instance.isInvalid());
+                assertLv(SERVED_COUNT);
+                refreshAll(job);
+            }
+            assertLv("""
+                    ts\tx\trn
+                    2026-01-01T00:00:00.000000Z\t7\t1
+                    2026-01-01T00:00:01.000000Z\t1\t2
+                    2026-01-01T00:00:03.000000Z\t3\t3
+                    2026-01-01T00:00:05.000000Z\t5\t4
+                    2026-01-02T00:00:01.000000Z\t11\t5
+                    2026-01-02T00:00:02.000000Z\t12\t6
+                    2026-01-02T00:00:03.000000Z\t13\t7
+                    """);
+            assertViewActive();
         });
     }
 
@@ -1282,6 +1926,354 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testMidDrainFaultBehindALeadOverADroppedDayFlushesItBeforeTheRestore() throws Exception {
+        // The drop of day 1 and the late row land ahead of the drain that fails. The restore that
+        // recovers it would discard the lead, so the recovery flushes it first: the base no longer
+        // holds day 1. The restore replays the base WAL up to the flushed point, and the late row's
+        // repair finds the lead's rows stored, so they keep the values the view served.
+        assertMidDrainFaultBehindALeadKeepsItsRows(BASE_DDL, true, DROP_DAY1, "", "");
+    }
+
+    @Test
+    public void testMidDrainFaultBehindALeadThenAnEvictedDayKeepsTheLeadTheRestoreDiscarded() throws Exception {
+        // The restore discards the lead, and the day-4 row evicts day 1 under TTL. The drain after
+        // derives the discarded lead again in one pass and meets the late row with no lead held,
+        // so only the restore's record of the discarded lead tells the check that the eviction
+        // took rows readers have seen.
+        assertMidDrainFaultBehindALeadKeepsItsRows(
+                TTL_BASE_DDL,
+                false,
+                DAY4_ROW_EVICTING_DAY1_INSERT,
+                "2026-01-04T00:00:01.000000Z\t41\n",
+                "2026-01-04T00:00:01.000000Z\t41\t7\n"
+        );
+    }
+
+    @Test
+    public void testMidDrainFaultBehindALeadOverADroppedDayRecoversFromARecoveryFlushThatFailedAfterItsCommit() throws Exception {
+        // The recovery from the mid-drain fault stores the lead, which holds rows of the day the
+        // base dropped, and the open of the view's WAL writer for that flush fails, so the view
+        // owes the recovery on the next turn. That turn's flush commits the lead, and both writes
+        // of the view's state behind the commit fail. The commit settled the window-state debt,
+        // but the runtime is still the one the failed pass fed the 00:05 row to, so the view owes
+        // the recovery again, and the turn after restores the runtime at the flushed point and
+        // counts every row once.
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            fault.of(engine.verifyTableName("base").getDirName());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final long servedSeqTxn = instance.getLastProcessedSeqTxn();
+                engine.clearWalWriterPool();
+                fault.armViewWalOpen(instance.getLiveViewToken().getDirName());
+                insertThreeAndFailTheThirdRead(job, fault, DROP_DAY1);
+                Assert.assertTrue(fault.hasViewWalOpenFired());
+                Assert.assertTrue(instance.isWindowStateDirty());
+                Assert.assertEquals(servedSeqTxn, instance.getLastProcessedSeqTxn());
+                Assert.assertEquals(6, instance.getLeadRowCount());
+
+                fault.armViewStateOpens(2);
+                advanceClockToNextRefreshPass();
+                drainJob(job);
+                Assert.assertTrue(fault.hasViewStateOpenFired());
+                Assert.assertTrue(instance.isWindowStateDirty());
+                Assert.assertEquals(0, instance.getLeadRowCount());
+                Assert.assertTrue(instance.getLastProcessedSeqTxn() > servedSeqTxn);
+                Assert.assertEquals(instance.getRefreshedUpToSeqTxn(), instance.getLastProcessedSeqTxn());
+                Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
+                assertLv(SERVED_COUNT + "2026-01-02T00:00:04.000000Z\t14\t7\n");
+
+                refreshAll(job);
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+            }
+            assertBase(BASE_DAY2_WITHOUT_TRIGGER + DAY2_IN_ORDER_ROWS);
+            assertLv(SERVED_COUNT + """
+                    2026-01-02T00:00:04.000000Z\t14\t7
+                    2026-01-02T00:00:05.000000Z\t15\t8
+                    2026-01-02T00:00:06.000000Z\t16\t9
+                    """);
+            assertViewActiveAfterFaults(2);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testMidDrainFaultBehindALeadOverADroppedDayRetriesARecoveryFlushThatFailed() throws Exception {
+        // The recovery from the mid-drain fault stores the lead, which holds rows of the day the
+        // base dropped, and the open of the view's WAL writer for that flush fails. The lead stays
+        // published, nothing restores, and the view owes the recovery, which the next turn runs
+        // again: it stores the lead and restores, and the view ends as when the flush does not
+        // fail. A failed recovery faults no turn of its own.
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            fault.of(engine.verifyTableName("base").getDirName());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final long servedSeqTxn = instance.getLastProcessedSeqTxn();
+                engine.clearWalWriterPool();
+                fault.armViewWalOpen(instance.getLiveViewToken().getDirName());
+                insertThreeAndFailTheThirdRead(job, fault, DROP_DAY1, TRIGGER);
+                Assert.assertTrue(fault.hasViewWalOpenFired());
+                Assert.assertTrue(instance.isWindowStateDirty());
+                Assert.assertEquals(servedSeqTxn, instance.getLastProcessedSeqTxn());
+                Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
+                // The lead holds EMITTED_ROWS and the row of the first in-order commit, which
+                // drained on its own ahead of the failed pass.
+                Assert.assertEquals(6, instance.getLeadRowCount());
+                assertLv(SERVED_COUNT + "2026-01-02T00:00:04.000000Z\t14\t7\n");
+                refreshAll(job);
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+            }
+            assertBase(BASE_DAY2 + DAY2_IN_ORDER_ROWS);
+            assertLv(SERVED_DAY1_REDERIVED_DAY2 + """
+                    2026-01-02T00:00:04.000000Z\t14\t4
+                    2026-01-02T00:00:05.000000Z\t15\t5
+                    2026-01-02T00:00:06.000000Z\t16\t6
+                    """);
+            assertSqlCursors(
+                    "SELECT * FROM (" + COUNT_VIEW + ") WHERE ts >= '2026-01-02T00:00:01.000000Z'",
+                    "lv WHERE ts >= '2026-01-02T00:00:01.000000Z'"
+            );
+            assertViewActiveAfterFaults(1);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testMidDrainFaultBehindALeadThenADropAheadOfAFailedRestoreRetriesARebuildFlushThatFailed() throws Exception {
+        // As testMidDrainFaultBehindALeadThenADropAheadOfAFailedRestoreStopsTheViewWithItsRows,
+        // and the open of the view's WAL writer fails for the flush of the rebuild the recovery
+        // falls back to. The rebuild releases the snapshot it pinned, the lead stays published,
+        // and the view owes the recovery, which the next turn runs again: it finds the drop ahead
+        // of the restore, stores the lead and restores, so the view keeps the values it served.
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            fault.of(engine.verifyTableName("base").getDirName());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveLeadAboveADay0Row(job);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final long servedSeqTxn = instance.getLastProcessedSeqTxn();
+                final AtomicBoolean isDropped = new AtomicBoolean();
+                fault.armRuntimeRestore(() -> {
+                    executeUnchecked(DROP_DAY1);
+                    drainWalQueue();
+                    isDropped.set(true);
+                });
+                fault.armTimelineOpen();
+                engine.clearWalWriterPool();
+                fault.armViewWalOpen(instance.getLiveViewToken().getDirName());
+                insertThreeAndFailTheThirdRead(job, fault);
+                Assert.assertTrue(isDropped.get());
+                Assert.assertEquals(1, fault.getTimelineOpenFailures());
+                Assert.assertTrue(fault.hasViewWalOpenFired());
+                Assert.assertTrue(instance.isWindowStateDirty());
+                Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+                Assert.assertEquals(servedSeqTxn, instance.getLastProcessedSeqTxn());
+                Assert.assertEquals(6, instance.getLeadRowCount());
+                assertLv(SERVED_ABOVE_DAY0 + "2026-01-02T00:00:04.000000Z\t14\t7\n");
+                refreshAll(job);
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+            }
+            assertBase("""
+                    ts\tx
+                    2025-12-31T00:00:00.000000Z\t7
+                    2026-01-02T00:00:01.000000Z\t11
+                    2026-01-02T00:00:03.000000Z\t13
+                    """ + DAY2_IN_ORDER_ROWS);
+            assertLv(SERVED_ABOVE_DAY0 + """
+                    2026-01-02T00:00:04.000000Z\t14\t7
+                    2026-01-02T00:00:05.000000Z\t15\t8
+                    2026-01-02T00:00:06.000000Z\t16\t9
+                    """);
+            assertViewActiveAfterFaults(1);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testMidDrainFaultBehindALeadThenADropAheadOfAFailedRestoreStopsTheViewWithItsRows() throws Exception {
+        // The recovery from the mid-drain fault finds the base holding every row of the lead, and
+        // the drop of day 1 lands right after, ahead of the restore, which discards the lead and
+        // then cannot open the timeline. The lead goes back to the view, since the restore changed
+        // neither the view's table nor what readers see, and the rebuild the recovery falls back to
+        // finds the drop. It stores the lead, and its restatement guard refuses to take the rows of
+        // the dropped day away, so the view stops with the values it served.
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            fault.of(engine.verifyTableName("base").getDirName());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveLeadAboveADay0Row(job);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final AtomicBoolean isDropped = new AtomicBoolean();
+                fault.armRuntimeRestore(() -> {
+                    executeUnchecked(DROP_DAY1);
+                    drainWalQueue();
+                    isDropped.set(true);
+                });
+                fault.armTimelineOpen();
+                insertThreeAndFailTheThirdRead(job, fault);
+                Assert.assertTrue(isDropped.get());
+                Assert.assertEquals(1, fault.getTimelineOpenFailures());
+                Assert.assertTrue(instance.isCheckpointRecoveryBlocked());
+                Assert.assertEquals(0, instance.getLeadRowCount());
+                refreshAll(job);
+            }
+            assertBase("""
+                    ts\tx
+                    2025-12-31T00:00:00.000000Z\t7
+                    2026-01-02T00:00:01.000000Z\t11
+                    2026-01-02T00:00:03.000000Z\t13
+                    """ + DAY2_IN_ORDER_ROWS);
+            assertLv(SERVED_ABOVE_DAY0 + "2026-01-02T00:00:04.000000Z\t14\t7\n");
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testMidDrainFaultBehindALeadThenADroppedDayKeepsTheLeadTheRestoreDiscarded() throws Exception {
+        // A late row and the drop of day 1 land after the restore, which discarded the lead. The
+        // drain after it derives the lead's rows again from the base WAL and meets the late row
+        // before it has published them. Readers saw those rows, and the base no longer holds day 1,
+        // so the drain stops before the late row as it does behind a published lead and flushes
+        // them: the repair finds them stored, and they keep the values the view served.
+        assertMidDrainFaultBehindALeadKeepsItsRows(BASE_DDL, false, DROP_DAY1, "", "");
+    }
+
+    @Test
+    public void testMidDrainFaultBehindALeadOverADroppedDayStopsTheViewWithItsRows() throws Exception {
+        // The lead walks past the drop of its own day 1, and the restore after a mid-drain fault
+        // cannot open the timeline, so the recovery rebuilds the view from the applied base. The
+        // view stores its 2025-12-31 row alone, which the base keeps. The recovery flushes the lead
+        // first, and the rebuild treats its rows as it treats every stored row: rebuilding would
+        // take the rows of the dropped day away, so the restatement guard refuses, and the view
+        // stops with the values it served.
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            fault.of(engine.verifyTableName("base").getDirName());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveLeadAboveADay0Row(job);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                execute(DROP_DAY1);
+                drainWalQueue();
+                drainJob(job);
+                Assert.assertEquals(5, instance.getLeadRowCount());
+                fault.armTimelineOpen();
+                insertThreeAndFailTheThirdRead(job, fault);
+                Assert.assertTrue(instance.isCheckpointRecoveryBlocked());
+                Assert.assertEquals(0, instance.getLeadRowCount());
+            }
+            assertBase("""
+                    ts\tx
+                    2025-12-31T00:00:00.000000Z\t7
+                    2026-01-02T00:00:01.000000Z\t11
+                    2026-01-02T00:00:03.000000Z\t13
+                    """ + DAY2_IN_ORDER_ROWS);
+            assertLv(SERVED_ABOVE_DAY0 + "2026-01-02T00:00:04.000000Z\t14\t7\n");
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testRebuildBehindALeadTheBaseHasNotAppliedStoresItAndWaitsForTheApply() throws Exception {
+        // The lead drains commits from the base WAL ahead of the apply, and a drain of two more
+        // fails. The restore declines without a timeline, and the drop of day 1 reaches the base
+        // WAL right then, so the rebuild the recovery falls back to finds it over the snapshot it
+        // pinned, below the lead's top, and stores the lead. The rebuild can no longer read that
+        // snapshot, which lacks commits the view's table now holds the output of, so it waits for
+        // the base to apply them. Once it has, the rebuild would take the rows of the dropped day
+        // away, so its restatement guard refuses, and the view stops with the values it served.
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            fault.of(engine.verifyTableName("base").getDirName());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveLeadAboveADay0Row(job);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final SeqTxnTracker baseTracker = engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("base"));
+                final long appliedSeqTxn = baseTracker.getWriterTxn();
+                Assert.assertEquals(appliedSeqTxn, instance.getRefreshedUpToSeqTxn());
+                removeTimeline(instance);
+                // As insertThreeAndFailTheThirdRead, with the base applying none of the commits:
+                // the view drains the 00:04 row alone, from the base WAL, into the lead.
+                execute(DAY2_IN_ORDER_INSERT);
+                execute("INSERT INTO base (ts, x) VALUES ('2026-01-02T00:00:05.000000Z', 15)");
+                execute("INSERT INTO base (ts, x) VALUES ('2026-01-02T00:00:06.000000Z', 16)");
+                fault.armRuntimeRestore(() -> executeUnchecked(DROP_DAY1));
+                fault.arm(2);
+                drainJob(job);
+                Assert.assertTrue(fault.hasFired());
+                Assert.assertEquals(appliedSeqTxn, baseTracker.getWriterTxn());
+                Assert.assertTrue(instance.isCheckpointRebuildDeferred());
+                Assert.assertTrue(instance.isWindowStateDirty());
+                Assert.assertEquals(0, instance.getLeadRowCount());
+                Assert.assertEquals(appliedSeqTxn + 1, instance.getLastProcessedSeqTxn());
+                assertLv(SERVED_ABOVE_DAY0 + "2026-01-02T00:00:04.000000Z\t14\t7\n");
+                refreshAll(job);
+                Assert.assertTrue(instance.isCheckpointRecoveryBlocked());
+            }
+            assertBase("""
+                    ts\tx
+                    2025-12-31T00:00:00.000000Z\t7
+                    2026-01-02T00:00:01.000000Z\t11
+                    2026-01-02T00:00:03.000000Z\t13
+                    """ + DAY2_IN_ORDER_ROWS);
+            assertLv(SERVED_ABOVE_DAY0 + "2026-01-02T00:00:04.000000Z\t14\t7\n");
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testRederiveAfterWalLossBehindALeadOverADroppedDayStopsTheViewWithItsRows() throws Exception {
+        // The base loses the WAL the view still has to read, after it dropped day 1 of the lead,
+        // so the view re-derives from the applied base. It stores its 2025-12-31 row alone, which
+        // the base keeps. The re-derive flushes the lead first, and treats its rows as it treats
+        // every stored row: re-deriving would take the rows of the dropped day away, so the
+        // restatement guard refuses, and the view stops with the values it served.
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveLeadAboveADay0Row(job);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                execute(DROP_DAY1);
+                execute(DAY2_IN_ORDER_INSERT);
+                drainWalQueue();
+                engine.releaseInactive();
+                try (Path path = new Path()) {
+                    path.of(engine.getConfiguration().getDbRoot()).concat(engine.verifyTableName("base")).concat(WalUtils.WAL_NAME_BASE + "1");
+                    Assert.assertTrue(engine.getConfiguration().getFilesFacade().rmdir(path));
+                }
+                drainJobThroughRetryBackoff(job);
+                Assert.assertTrue(instance.isCheckpointRecoveryBlocked());
+                Assert.assertFalse(instance.isInvalid());
+                Assert.assertEquals(0, instance.getLeadRowCount());
+            }
+            assertBase("""
+                    ts\tx
+                    2025-12-31T00:00:00.000000Z\t7
+                    2026-01-02T00:00:01.000000Z\t11
+                    2026-01-02T00:00:03.000000Z\t13
+                    2026-01-02T00:00:04.000000Z\t14
+                    """);
+            assertLv(SERVED_ABOVE_DAY0);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
     public void testReplaceCommitThenTtlEvictionKeepsEmittedRows() throws Exception {
         // The replace commit deletes the base row at day-1 00:00:01, then the apply of the
         // day-4 row evicts the rest of day 1. The query starts above the replace commit's range:
@@ -1308,6 +2300,192 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
                             2026-01-02T00:00:03.000000Z\t13\t3
                             2026-01-04T00:00:01.000000Z\t41\t4
                             """);
+            assertViewActive();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testReplaceCommitAheadOfTheTriggerConvergesServedRows() throws Exception {
+        // A replace commit is a change to the base rather than a removal, so the view follows it:
+        // the rows at 03 and 05 go whether the lead held them or not, and every row equals the
+        // view's query over the base.
+        final String converged = """
+                ts\tx\trn
+                2026-01-01T00:00:00.000000Z\t7\t1
+                2026-01-01T00:00:01.000000Z\t1\t2
+                2026-01-02T00:00:01.000000Z\t11\t3
+                2026-01-02T00:00:02.000000Z\t12\t4
+                2026-01-02T00:00:03.000000Z\t13\t5
+                """;
+        assertRemovalAroundTheTriggerKeepsServedRows(
+                BASE_DDL,
+                job -> {
+                    execute(TRIGGER);
+                    pureDelete("2026-01-01T00:00:02.000000Z", "2026-01-01T00:00:06.000000Z");
+                },
+                """
+                        ts\tx
+                        2026-01-01T00:00:00.000000Z\t7
+                        2026-01-01T00:00:01.000000Z\t1
+                        2026-01-02T00:00:01.000000Z\t11
+                        2026-01-02T00:00:02.000000Z\t12
+                        2026-01-02T00:00:03.000000Z\t13
+                        """,
+                converged,
+                converged,
+                "2026-01-01"
+        );
+    }
+
+    @Test
+    public void testReplaceCommitOverADedupBaseConvergesStoredRows() throws Exception {
+        // The coupled refresh over a deduplicating base repairs from the applied base. A replace
+        // commit is a change to the base rather than a removal, there as on the lead path, so the
+        // view follows it below the rows it stored and equals its query over the base.
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL + " DEDUP UPSERT KEYS(ts)", "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, false);
+                pureDelete("2026-01-01T00:00:00.000000Z", "2026-01-01T00:00:04.000000Z");
+                setCurrentMicros(ts("2026-01-05T00:22:00.000000Z"));
+                refreshAll(job);
+            }
+            assertBase("""
+                    ts\tx
+                    2026-01-01T00:00:05.000000Z\t5
+                    2026-01-02T00:00:01.000000Z\t11
+                    2026-01-02T00:00:03.000000Z\t13
+                    """);
+            assertLv("""
+                    ts\tx\trn
+                    2026-01-01T00:00:05.000000Z\t5\t1
+                    2026-01-02T00:00:01.000000Z\t11\t2
+                    2026-01-02T00:00:03.000000Z\t13\t3
+                    """);
+            assertSqlCursors(COUNT_VIEW, "lv");
+            assertViewActive();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testResumeWalSkipOverADedupBaseFollowsTheAppliedBase() throws Exception {
+        // A view over a deduplicating base refreshes from the raw WAL only over a range the apply
+        // proved equal to it. The base never applies the skipped commit, and the view never served
+        // its rows, so the view follows the applied base.
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL + " DEDUP UPSERT KEYS(ts)", "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (ts, x) VALUES ('2026-01-01T00:00:00.000000Z', 7)");
+                refreshAll(job);
+                execute("ALTER TABLE base SUSPEND WAL");
+                execute(EMITTED_ROWS);
+                execute(DAY2_IN_ORDER_INSERT);
+                execute("ALTER TABLE base RESUME WAL FROM TXN 3");
+                setCurrentMicros(ts("2026-01-05T00:11:00.000000Z"));
+                refreshAll(job);
+            }
+            assertBase("""
+                    ts\tx
+                    2026-01-01T00:00:00.000000Z\t7
+                    2026-01-02T00:00:04.000000Z\t14
+                    """);
+            assertLv("""
+                    ts\tx\trn
+                    2026-01-01T00:00:00.000000Z\t7\t1
+                    2026-01-02T00:00:04.000000Z\t14\t2
+                    """);
+            assertSqlCursors(COUNT_VIEW, "lv");
+            assertViewActive();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testResumeWalSkipAboveAKeptBaseRowRederivesTheViewOverTheBase() throws Exception {
+        // RESUME WAL FROM TXN skips the commit of the lead's rows, which all sit above the 00:00
+        // row the base keeps. A skip removes base rows as DROP PARTITION does: the view flushes
+        // the lead before the repair of the late row, and the repair re-derives the view from the
+        // lowest row it re-derives, 00:00, which takes the skipped rows away, as it does those of
+        // a dropped day above a kept one. The view equals its query over the base.
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (ts, x) VALUES ('2026-01-01T00:00:00.000000Z', 7)");
+                refreshAll(job);
+                execute("ALTER TABLE base SUSPEND WAL");
+                execute(EMITTED_ROWS);
+                drainWalQueue();
+                drainJob(job);
+                assertLv(SERVED_COUNT);
+                Assert.assertEquals(5, engine.getLiveViewRegistry().getViewInstance("lv").getLeadRowCount());
+                execute(TRIGGER);
+                execute("ALTER TABLE base RESUME WAL FROM TXN 3");
+                refreshAll(job);
+            }
+            assertBase("""
+                    ts\tx
+                    2026-01-01T00:00:00.000000Z\t7
+                    2026-01-02T00:00:02.000000Z\t12
+                    """);
+            assertLv("""
+                    ts\tx\trn
+                    2026-01-01T00:00:00.000000Z\t7\t1
+                    2026-01-02T00:00:02.000000Z\t12\t2
+                    """);
+            assertSqlCursors(COUNT_VIEW, "lv");
+            assertViewActive();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testResumeWalSkippingTheCommitOfALeadKeepsItsRows() throws Exception {
+        // The view drains the 00:00 row and EMITTED_ROWS from the base WAL while the base is
+        // suspended. It stores the first and holds the rest in its lead, and RESUME WAL FROM TXN
+        // skips both commits, so the base never holds a row the view served. A skip removes base
+        // rows as DROP PARTITION does: the view flushes the lead before the repair of the late
+        // row, the rows below the late row keep their served values, and the rows from it up
+        // equal the view's query over the base, which holds the late row alone. 00:03 of day 2
+        // sits above it, so the repair takes it away.
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("ALTER TABLE base SUSPEND WAL");
+                execute("INSERT INTO base (ts, x) VALUES ('2026-01-01T00:00:00.000000Z', 7)");
+                drainWalQueue();
+                drainJob(job);
+                execute(EMITTED_ROWS);
+                drainWalQueue();
+                drainJob(job);
+                assertLv(SERVED_COUNT);
+                Assert.assertEquals(5, engine.getLiveViewRegistry().getViewInstance("lv").getLeadRowCount());
+                execute(TRIGGER);
+                execute("ALTER TABLE base RESUME WAL FROM TXN 3");
+                refreshAll(job);
+            }
+            assertBase("""
+                    ts\tx
+                    2026-01-02T00:00:02.000000Z\t12
+                    """);
+            assertLv("""
+                    ts\tx\trn
+                    2026-01-01T00:00:00.000000Z\t7\t1
+                    2026-01-01T00:00:01.000000Z\t1\t2
+                    2026-01-01T00:00:03.000000Z\t3\t3
+                    2026-01-01T00:00:05.000000Z\t5\t4
+                    2026-01-02T00:00:01.000000Z\t11\t5
+                    2026-01-02T00:00:02.000000Z\t12\t1
+                    """);
+            assertSqlCursors(
+                    "SELECT * FROM (" + COUNT_VIEW + ") WHERE ts >= '2026-01-02T00:00:02.000000Z'",
+                    "lv WHERE ts >= '2026-01-02T00:00:02.000000Z'"
+            );
             assertViewActive();
             execute("DROP LIVE VIEW lv");
         });
@@ -1353,19 +2531,165 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testTriggerStraddlingStartFromReplacesFrozenRowsFromStartFrom() throws Exception {
-        // The walk drops the row below START FROM, so the open segment's residual takes its floor from
-        // the trigger commit's row at 00:25, above the frozen row at 00:20. The lead denies the
-        // anchored repair its bound, and the boundary rebuild still replaces from START FROM.
-        assertTriggerStraddlingStartFromReplacesFrozenRows("unflushed output");
+    public void testTriggerStraddlingStartFromKeepsFrozenRowsOverADedupBase() throws Exception {
+        // A deduplicating base refreshes from the applied base, which places the trigger by the
+        // same rule as the raw-WAL drain: the repair keeps the rows the drop froze below the
+        // trigger's row at day-2 00:00:02 and re-derives day 2 from the base.
+        assertDedupBaseTriggerAroundStartFrom(
+                """
+                        INSERT INTO base (ts, x) VALUES
+                        ('2026-01-01T00:00:01.000000Z', 1),
+                        ('2026-01-02T00:00:02.000000Z', 12)""",
+                """
+                        ts\tx
+                        2026-01-01T00:00:01.000000Z\t1
+                        2026-01-02T00:00:01.000000Z\t11
+                        2026-01-02T00:00:02.000000Z\t12
+                        2026-01-02T00:00:03.000000Z\t13
+                        """,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:03.000000Z\t3\t1
+                        2026-01-01T00:00:05.000000Z\t5\t2
+                        2026-01-02T00:00:01.000000Z\t11\t1
+                        2026-01-02T00:00:02.000000Z\t12\t2
+                        2026-01-02T00:00:03.000000Z\t13\t3
+                        """,
+                "2026-01-02"
+        );
     }
 
     @Test
-    public void testTriggerStraddlingStartFromReplacesFrozenRowsFromStartFromOverTheUnionRange() throws Exception {
-        // The union range plans from the trigger's own timestamp, which START FROM clamps, so its
-        // output floor lands on the view's boundary.
+    public void testTriggerStraddlingStartFromKeepsTheFrozenRowBelowItsLowestViewRow() throws Exception {
+        assertTriggerBelowStartFrom(true, STRADDLING_TRIGGER, STRADDLING_TRIGGER_LV, "2026-01-01T00:25:00.000000Z");
+    }
+
+    @Test
+    public void testTriggerStraddlingStartFromKeepsTheFrozenRowBelowItsLowestViewRowOverTheUnionRange() throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_PER_SEGMENT_ENABLED, "false");
-        assertTriggerStraddlingStartFromReplacesFrozenRows("view start floor");
+        assertTriggerBelowStartFrom(true, STRADDLING_TRIGGER, STRADDLING_TRIGGER_LV, "2026-01-01T00:25:00.000000Z");
+    }
+
+    @Test
+    public void testTriggerStraddlingStartFromKeepsTheFrozenRowBelowItsLowestViewRowOverTheUnionRangeWithoutALead() throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_PER_SEGMENT_ENABLED, "false");
+        assertTriggerBelowStartFrom(false, STRADDLING_TRIGGER, STRADDLING_TRIGGER_LV, "2026-01-01T00:25:00.000000Z");
+    }
+
+    @Test
+    public void testTriggerStraddlingStartFromKeepsTheFrozenRowBelowItsLowestViewRowWithoutALead() throws Exception {
+        assertTriggerBelowStartFrom(false, STRADDLING_TRIGGER, STRADDLING_TRIGGER_LV, "2026-01-01T00:25:00.000000Z");
+    }
+
+    @Test
+    public void testTriggerWhollyBelowStartFromKeepsEveryEmittedRow() throws Exception {
+        assertTriggerBelowStartFrom(true, SUB_START_FROM_TRIGGER, SUB_START_FROM_TRIGGER_LV, null);
+    }
+
+    @Test
+    public void testTriggerWhollyBelowStartFromKeepsEveryEmittedRowOverADedupBase() throws Exception {
+        assertDedupBaseTriggerAroundStartFrom(
+                "INSERT INTO base (ts, x) VALUES ('2026-01-01T00:00:01.000000Z', 1)",
+                """
+                        ts\tx
+                        2026-01-01T00:00:01.000000Z\t1
+                        2026-01-02T00:00:01.000000Z\t11
+                        2026-01-02T00:00:03.000000Z\t13
+                        """,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:03.000000Z\t3\t1
+                        2026-01-01T00:00:05.000000Z\t5\t2
+                        2026-01-02T00:00:01.000000Z\t11\t3
+                        2026-01-02T00:00:03.000000Z\t13\t4
+                        """,
+                null
+        );
+    }
+
+    @Test
+    public void testTriggerWhollyBelowStartFromKeepsEveryEmittedRowOverTheUnionRange() throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_PER_SEGMENT_ENABLED, "false");
+        assertTriggerBelowStartFrom(false, SUB_START_FROM_TRIGGER, SUB_START_FROM_TRIGGER_LV, null);
+    }
+
+    @Test
+    public void testTriggerWhollyBelowStartFromKeepsEveryEmittedRowWithoutALead() throws Exception {
+        assertTriggerBelowStartFrom(false, SUB_START_FROM_TRIGGER, SUB_START_FROM_TRIGGER_LV, null);
+    }
+
+    @Test
+    public void testTruncateAfterTheRebuildSettledTheLeadKeepsItsRows() throws Exception {
+        assertRemovalAfterTheRebuildSettledTheLeadKeepsItsRows(BASE_DDL, "TRUNCATE TABLE base", "ts\tx\n", "");
+    }
+
+    @Test
+    public void testTruncateAheadOfTheTriggerKeepsServedRowsBelowIt() throws Exception {
+        assertRemovalAroundTheTriggerKeepsServedRows(
+                BASE_DDL,
+                job -> {
+                    execute(TRIGGER);
+                    execute("TRUNCATE TABLE base");
+                },
+                "ts\tx\n",
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:00.000000Z\t7\t1
+                        2026-01-01T00:00:01.000000Z\t1\t2
+                        2026-01-01T00:00:03.000000Z\t3\t3
+                        2026-01-01T00:00:05.000000Z\t5\t4
+                        2026-01-02T00:00:01.000000Z\t11\t5
+                        """,
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:00.000000Z\t7\t1
+                        """,
+                "2026-01-02T00:00:02"
+        );
+    }
+
+    @Test
+    public void testTtlEvictionAfterTheRebuildSettledTheLeadKeepsItsRows() throws Exception {
+        // The day-4 row evicts the stored day-0 row along with day 1, and the view serves it from
+        // a lead of its own once the rebuild stored the rest.
+        assertRemovalAfterTheRebuildSettledTheLeadKeepsItsRows(
+                TTL_BASE_DDL,
+                DAY4_ROW_EVICTING_DAY1_INSERT,
+                """
+                        ts\tx
+                        2026-01-02T00:00:01.000000Z\t11
+                        2026-01-02T00:00:03.000000Z\t13
+                        """ + DAY2_IN_ORDER_ROWS + "2026-01-04T00:00:01.000000Z\t41\n",
+                "2026-01-04T00:00:01.000000Z\t41\t10\n"
+        );
+    }
+
+    @Test
+    public void testTtlEvictionAheadOfTheTriggerKeepsServedRows() throws Exception {
+        // The day-4 row's apply evicts day 1, which ends more than 2 days before it. After a
+        // restart lost the lead, the view's only root stands on its durable 00:00 row, and the
+        // repair resumes from it: the count goes on from that row over the rows the base still
+        // holds, as a resume over a day the base lost does (OWED_ROOT_ROWS in
+        // LiveViewCheckpointLogicalRetentionTest).
+        assertRemovalAroundTheTriggerKeepsServedRows(
+                TTL_BASE_DDL,
+                job -> {
+                    execute(TRIGGER);
+                    execute("INSERT INTO base (ts, x) VALUES ('2026-01-04T00:00:01.000000Z', 41)");
+                },
+                BASE_DAY2 + "2026-01-04T00:00:01.000000Z\t41\n",
+                SERVED_DAY1_REDERIVED_DAY2 + "2026-01-04T00:00:01.000000Z\t41\t4\n",
+                """
+                        ts\tx\trn
+                        2026-01-01T00:00:00.000000Z\t7\t1
+                        2026-01-02T00:00:01.000000Z\t11\t2
+                        2026-01-02T00:00:02.000000Z\t12\t3
+                        2026-01-02T00:00:03.000000Z\t13\t4
+                        2026-01-04T00:00:01.000000Z\t41\t5
+                        """,
+                "2026-01-02",
+                null
+        );
     }
 
     @Test
@@ -1397,6 +2721,15 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
         });
     }
 
+    // execute() for an action a hook or a fault runs, which may throw no checked exception.
+    private static void executeUnchecked(String sql) {
+        try {
+            execute(sql);
+        } catch (SqlException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     // The rows a microsecond base prints, at a nanosecond base's precision.
     private static String nanos(String microsRows) {
         return microsRows.replace(".000000Z", ".000000000Z");
@@ -1410,12 +2743,288 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
         }
     }
 
+    // Removes the view's checkpoint timeline, so a restore declines and the recovery rebuilds.
+    private static void removeTimeline(LiveViewInstance instance) {
+        try (
+                Path dir = new Path().of(configuration.getDbRoot())
+                        .concat(instance.getLiveViewToken())
+                        .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+                Path timelinePath = new Path()
+        ) {
+            LiveViewCheckpointLayout.timelinePath(timelinePath, dir);
+            Assert.assertTrue(configuration.getFilesFacade().removeQuiet(timelinePath.$()));
+        }
+    }
+
     private void assertBase(String expected) throws Exception {
         assertQuery("SELECT ts, x FROM base ORDER BY ts")
                 .noLeakCheck()
                 .timestamp("ts")
                 .expectSize()
                 .returns(expected);
+    }
+
+    // Emits EMITTED_ROWS into COUNT_VIEW from START FROM 00:00:02 over a deduplicating base, drops
+    // day 1, and refreshes the drop together with a trigger that holds a row below START FROM. The
+    // rows from rederivedFromTs up, when given, equal COUNT_VIEW over the base from START FROM.
+    private void assertDedupBaseTriggerAroundStartFrom(
+            String triggerInsert,
+            String expectedBase,
+            String expectedLv,
+            String rederivedFromTs
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView(
+                    "CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)",
+                    "'2026-01-01T00:00:02.000000Z'",
+                    COUNT_VIEW
+            );
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                emit(job, EMITTED_ROWS, """
+                        ts\tx\trn
+                        2026-01-01T00:00:03.000000Z\t3\t1
+                        2026-01-01T00:00:05.000000Z\t5\t2
+                        2026-01-02T00:00:01.000000Z\t11\t3
+                        2026-01-02T00:00:03.000000Z\t13\t4
+                        """);
+                execute(DROP_DAY1);
+                execute(triggerInsert);
+                refreshAll(job);
+            }
+            assertBase(expectedBase);
+            assertLv(expectedLv);
+            if (rederivedFromTs != null) {
+                assertSqlCursors(
+                        "SELECT * FROM (SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn "
+                                + "FROM base WHERE ts >= '2026-01-01T00:00:02') WHERE ts >= '" + rederivedFromTs + "'",
+                        "lv WHERE ts >= '" + rederivedFromTs + "'"
+                );
+            }
+            assertViewActive();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    // Serves EMITTED_ROWS from an un-flushed lead, runs statements, which turn the base
+    // deduplicating, and refreshes. The view refreshes on the coupled path from then on, which
+    // reads the applied base and waits for FLUSH EVERY, so it serves expectedServed until the
+    // clock moves past the interval. The rows from rederivedFromTs up, when given, equal
+    // COUNT_VIEW over the base. DEDUP ENABLE is a structural change, which the view's compiled
+    // plan predates, so one refresh faults and recovers by recompiling.
+    private void assertDedupFlipBehindALead(
+            String baseDdl,
+            RefreshStep statements,
+            String expectedServed,
+            String expectedBase,
+            String expectedLv,
+            String rederivedFromTs
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView(baseDdl, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                statements.run(job);
+                refreshAll(job);
+                assertLv(expectedServed);
+                setCurrentMicros(ts("2026-01-05T00:11:00.000000Z"));
+                refreshAll(job);
+            }
+            assertBase(expectedBase);
+            assertLv(expectedLv);
+            if (rederivedFromTs != null) {
+                assertSqlCursors(
+                        "SELECT * FROM (" + COUNT_VIEW + ") WHERE ts >= '" + rederivedFromTs + "'",
+                        "lv WHERE ts >= '" + rederivedFromTs + "'"
+                );
+            }
+            assertViewActiveAfterFaults(1);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    // A mid-drain fault's restore discards the lead, and the base turns deduplicating and drops
+    // day 1 before a lead drain derives the lead again. The refresh on the coupled path would
+    // derive its rows from the applied base, which no longer holds day 1, so it derives them again
+    // from the base WAL, as the lead drain would have, and stores them as readers saw them. The
+    // rows above continue the count. DEDUP ENABLE faults the coupled refresh once, as in
+    // assertDedupFlipBehindALead, on top of the injected fault.
+    private void assertDedupFlipAfterARestoreDiscardedALeadKeepsItsRows(int turnMaxCommits) throws Exception {
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            fault.of(engine.verifyTableName("base").getDirName());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final long servedSeqTxn = instance.getLastProcessedSeqTxn();
+                insertThreeAndFailTheThirdRead(job, fault);
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+                Assert.assertEquals(0, instance.getLeadRowCount());
+                Assert.assertEquals(servedSeqTxn, instance.getLastProcessedSeqTxn());
+                execute(DEDUP_ENABLE);
+                execute(DROP_DAY1);
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_TURN_MAX_COMMITS, turnMaxCommits);
+                setCurrentMicros(ts("2026-01-05T00:11:00.000000Z"));
+                refreshAll(job);
+                if (turnMaxCommits == 1) {
+                    // The coupled refresh stored the lead's first commit, and waits out FLUSH
+                    // EVERY before it goes on.
+                    assertLv(SERVED_COUNT);
+                    Assert.assertEquals(servedSeqTxn + 1, instance.getLastProcessedSeqTxn());
+                    setCurrentMicros(ts("2026-01-05T00:22:00.000000Z"));
+                    refreshAll(job);
+                }
+            }
+            assertBase(BASE_DAY2_WITHOUT_TRIGGER + DAY2_IN_ORDER_ROWS);
+            assertLv(SERVED_COUNT + """
+                    2026-01-02T00:00:04.000000Z\t14\t7
+                    2026-01-02T00:00:05.000000Z\t15\t8
+                    2026-01-02T00:00:06.000000Z\t16\t9
+                    """);
+            assertViewActiveAfterFaults(2);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    // Serves EMITTED_ROWS from an un-flushed lead and fails a drain of three in-order commits,
+    // which the view recovers by restoring its runtime from the timeline. The removal of day 1
+    // and a late row land either ahead of the failed drain or, in the other order, after the
+    // restore. The base and the view end with the given rows above the in-order ones.
+    private void assertMidDrainFaultBehindALeadKeepsItsRows(
+            String baseDdl,
+            boolean isRemovalAheadOfTheFault,
+            String removal,
+            String baseRowsAbove,
+            String lvRowsAbove
+    ) throws Exception {
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(baseDdl, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            fault.of(engine.verifyTableName("base").getDirName());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final long servedSeqTxn = instance.getLastProcessedSeqTxn();
+                if (isRemovalAheadOfTheFault) {
+                    insertThreeAndFailTheThirdRead(job, fault, removal, TRIGGER);
+                    Assert.assertTrue(instance.getLastProcessedSeqTxn() > servedSeqTxn);
+                } else {
+                    insertThreeAndFailTheThirdRead(job, fault);
+                    Assert.assertEquals(servedSeqTxn, instance.getLastProcessedSeqTxn());
+                    Assert.assertEquals(0, instance.getLeadRowCount());
+                    execute(TRIGGER);
+                    execute(removal);
+                }
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+                refreshAll(job);
+            }
+            assertBase(BASE_DAY2 + DAY2_IN_ORDER_ROWS + baseRowsAbove);
+            assertLv(SERVED_DAY1_REDERIVED_DAY2 + """
+                    2026-01-02T00:00:04.000000Z\t14\t4
+                    2026-01-02T00:00:05.000000Z\t15\t5
+                    2026-01-02T00:00:06.000000Z\t16\t6
+                    """ + lvRowsAbove);
+            assertSqlCursors(
+                    "SELECT * FROM (" + COUNT_VIEW + ") WHERE ts >= '2026-01-02T00:00:01.000000Z'",
+                    "lv WHERE ts >= '2026-01-02T00:00:01.000000Z'"
+            );
+            assertViewActiveAfterFaults(1);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    // The view's first drain faults, so the view emits nothing and waits out its retry backoff
+    // while the base takes the trigger and drops day 1. The retry drains both commits in one pass,
+    // meets the trigger below the day-2 rows, discards what the pass drained and repairs over the
+    // base, which no longer holds day 1. A removal freezes only the rows a view emitted, and this
+    // view emitted none, so it equals its query over the base.
+    private void assertDropPartitionAfterAFaultedFirstDrainFollowsTheBase(String viewSql, String expectedLv) throws Exception {
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(BASE_DDL, "NOW", viewSql);
+            fault.of(engine.verifyTableName("base").getDirName());
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute(EMITTED_ROWS);
+                drainWalQueue();
+                fault.arm(0);
+                setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                drainJob(job);
+                fault.disarm();
+                Assert.assertEquals(1, instance.getRefreshFaultCount());
+                assertLv("ts\tx\trn\n");
+
+                execute(TRIGGER);
+                execute(DROP_DAY1);
+                refreshAll(job);
+            }
+            assertBase(BASE_DAY2);
+            assertLv(expectedLv);
+            assertSqlCursors(viewSql, "lv");
+            Assert.assertEquals(1, instance.getRefreshFaultCount());
+            assertQuery("SELECT view_status FROM live_views() WHERE view_name = 'lv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("view_status\nactive\n");
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    // The view flushes a day-1 row, then serves EMITTED_ROWS from an un-flushed lead, as FLUSH
+    // EVERY 10m holds them in memory. The base then takes the trigger and drops day 1 before the
+    // next refresh. The view keeps the rows it served: day 1 keeps them, and day 2 equals the
+    // view's query over the base, which no longer holds day 1.
+    private void assertDropPartitionBehindAnUnflushedLeadKeepsItsRows(String viewSql, String expectedLead, String expectedLv) throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", viewSql);
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (ts, x) VALUES ('2026-01-01T00:00:00.000000Z', 7)");
+                refreshAll(job);
+                execute(EMITTED_ROWS);
+                drainWalQueue();
+                drainJob(job);
+                assertLv(expectedLead);
+                Assert.assertEquals(5, instance.getLeadRowCount());
+
+                execute(TRIGGER);
+                execute(DROP_DAY1);
+                refreshAll(job);
+            }
+            assertBase(BASE_DAY2);
+            assertLv(expectedLv);
+            assertSqlCursors(viewSql, "lv WHERE ts >= '2026-01-02'");
+            assertViewActive();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    // The view emits EMITTED_ROWS, then lags over DROP PARTITION and the trigger, which one refresh
+    // drains together. The repair re-derives the view from the base above the dropped day, so the
+    // day-2 row below the trigger loses its day-1 predecessors, while the day-1 rows keep their
+    // emitted values.
+    private void assertDropPartitionThenLateInsertRederivesRowsAboveTheDroppedDay(
+            String viewSql,
+            String expectedEmitted,
+            String expectedLv
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL, "NOW", viewSql);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                emit(job, EMITTED_ROWS, expectedEmitted);
+                execute(DROP_DAY1);
+                execute(TRIGGER);
+                refreshAll(job);
+            }
+            assertBase(BASE_DAY2);
+            assertLv(expectedLv);
+            assertSqlCursors("SELECT * FROM (" + viewSql + ") WHERE ts >= '2026-01-02'", "lv WHERE ts >= '2026-01-02'");
+            assertViewActive();
+            execute("DROP LIVE VIEW lv");
+        });
     }
 
     // The lagging pass over HOUR_TTL_BASE_DDL's rows, with the late row lateRow: the rows the
@@ -1432,6 +3041,36 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
             assertLv(HOUR_TTL_KEPT);
             assertRepairOutcome("boundary rebuild", "removed output floor");
             assertViewActive();
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    // Serves EMITTED_ROWS as an un-flushed lead, runs statements, which put a late commit behind
+    // it, and refreshes. Checks how many blocks the view committed to its table, how many refresh
+    // cycles faulted and what the view holds.
+    private void assertLateCommitBehindALead(
+            RefreshStep statements,
+            long expectedLvCommits,
+            long expectedRefreshFaults,
+            String expectedLv
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView(BASE_DDL, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveEmittedRows(job, true);
+                final TableToken lvToken = engine.verifyTableName("lv");
+                final long lvSeqTxn = engine.getTableSequencerAPI().getTxnTracker(lvToken).getSeqTxn();
+                statements.run(job);
+                refreshAll(job);
+                Assert.assertEquals(expectedLvCommits, engine.getTableSequencerAPI().getTxnTracker(lvToken).getSeqTxn() - lvSeqTxn);
+            }
+            assertLv(expectedLv);
+            assertQuery("SELECT view_status FROM live_views() WHERE view_name = 'lv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("view_status\nactive\n");
+            Assert.assertEquals(expectedRefreshFaults, engine.getLiveViewRegistry().getViewInstance("lv").getRefreshFaultCount());
             execute("DROP LIVE VIEW lv");
         });
     }
@@ -1513,6 +3152,133 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
                 .returns(expected);
     }
 
+    // Serves EMITTED_ROWS above a stored day-0 row from an un-flushed lead and fails a drain of
+    // three in-order commits with no timeline to restore from, so the recovery rebuilds the view
+    // from the applied base behind the lead, which the base still holds the rows of. The removal
+    // lands once the rebuild has settled the lead and before its replay reads the base. The replay
+    // reads the snapshot the rebuild checked the lead against, which holds day 1, so the view
+    // stores the rows it served with their values, and the removal reaches it after that as it
+    // reaches any view whose rows are stored. lvRowsAbove are the rows above the in-order ones.
+    private void assertRemovalAfterTheRebuildSettledTheLeadKeepsItsRows(
+            String baseDdl,
+            String removal,
+            String baseRows,
+            String lvRowsAbove
+    ) throws Exception {
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "x", "g");
+        assertMemoryLeak(fault.facade(), () -> {
+            createBaseAndView(baseDdl, "10m", "NOW", COUNT_VIEW);
+            setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+            fault.of(engine.verifyTableName("base").getDirName());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                serveLeadAboveADay0Row(job);
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                removeTimeline(instance);
+                final AtomicBoolean isRemoved = new AtomicBoolean();
+                hooks(job).setSimulateRecoveryBaseReadStart(() -> {
+                    executeUnchecked(removal);
+                    drainWalQueue();
+                    isRemoved.set(true);
+                });
+                insertThreeAndFailTheThirdRead(job, fault);
+                Assert.assertTrue(isRemoved.get());
+                Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+                Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
+                refreshAll(job);
+            }
+            assertBase(baseRows);
+            assertLv(SERVED_ABOVE_DAY0 + """
+                    2026-01-02T00:00:04.000000Z\t14\t7
+                    2026-01-02T00:00:05.000000Z\t15\t8
+                    2026-01-02T00:00:06.000000Z\t16\t9
+                    """ + lvRowsAbove);
+            assertViewActiveAfterFaults(1);
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    // COUNT_VIEW at FLUSH EVERY 10m under a clock that moves only when a step says so. For each way
+    // the view can hold the rows it served, removalAndTrigger then removes base rows around the
+    // trigger before one refresh. The view keeps the rows it served below what the repair
+    // re-derives, rederivedFromTs, and the rows from there up equal its query over the base. A
+    // restart loses an un-flushed lead; when the removal comes before the restarted view drains
+    // the lead's rows again, the view never serves them again, which expectedLvAfterLostLead holds.
+    private void assertRemovalAroundTheTriggerKeepsServedRows(
+            String baseDdl,
+            RefreshStep removalAndTrigger,
+            String expectedBase,
+            String expectedLv,
+            String expectedLvAfterLostLead,
+            String rederivedFromTs
+    ) throws Exception {
+        assertRemovalAroundTheTriggerKeepsServedRows(
+                baseDdl,
+                removalAndTrigger,
+                expectedBase,
+                expectedLv,
+                expectedLvAfterLostLead,
+                rederivedFromTs,
+                rederivedFromTs
+        );
+    }
+
+    // As above, where the rows the view holds after a restart lost its lead equal its query over
+    // the base from rederivedFromTsAfterLostLead up, or, when that is null, from no row up.
+    private void assertRemovalAroundTheTriggerKeepsServedRows(
+            String baseDdl,
+            RefreshStep removalAndTrigger,
+            String expectedBase,
+            String expectedLv,
+            String expectedLvAfterLostLead,
+            String rederivedFromTs,
+            String rederivedFromTsAfterLostLead
+    ) throws Exception {
+        for (ServedRows served : ServedRows.values()) {
+            try {
+                assertMemoryLeak(() -> {
+                    pinClockBelowTestData();
+                    createBaseAndView(baseDdl, "10m", "NOW", COUNT_VIEW);
+                    setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
+                    LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+                    try {
+                        serveEmittedRows(job, served != ServedRows.FLUSHED && served != ServedRows.FLUSHED_ACROSS_RESTART);
+                        if (served != ServedRows.LEAD && served != ServedRows.FLUSHED) {
+                            job = Misc.free(job);
+                            engine.getLiveViewRegistry().clear();
+                            engine.buildViewGraphs();
+                            job = new LiveViewRefreshJob(0, engine, 1);
+                            if (served == ServedRows.LEAD_DRAINED_AGAIN_AFTER_RESTART) {
+                                // The restarted view drains the lead's rows again and commits them.
+                                refreshAll(job);
+                                assertLv(SERVED_COUNT);
+                                Assert.assertEquals(0, engine.getLiveViewRegistry().getViewInstance("lv").getLeadRowCount());
+                            }
+                        }
+                        removalAndTrigger.run(job);
+                        refreshAll(job);
+                    } finally {
+                        Misc.free(job);
+                    }
+                    assertBase(expectedBase);
+                    final boolean isLeadLost = served == ServedRows.LEAD_LOST_TO_RESTART;
+                    assertLv(isLeadLost ? expectedLvAfterLostLead : expectedLv);
+                    final String oracleFromTs = isLeadLost ? rederivedFromTsAfterLostLead : rederivedFromTs;
+                    if (oracleFromTs != null) {
+                        assertSqlCursors(
+                                "SELECT * FROM (" + COUNT_VIEW + ") WHERE ts >= '" + oracleFromTs + "'",
+                                "lv WHERE ts >= '" + oracleFromTs + "'"
+                        );
+                    }
+                    assertViewActive();
+                    execute("DROP LIVE VIEW lv");
+                    execute("DROP TABLE base");
+                });
+            } catch (AssertionError e) {
+                throw new AssertionError("served=" + served + ": " + e.getMessage(), e);
+            }
+        }
+    }
+
     // The last repair's disposition and the reason it did not localize, empty when nothing
     // denied it.
     private void assertRepairOutcome(String expectedDisposition, String expectedDenial) throws Exception {
@@ -1523,25 +3289,47 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
                         + expectedDisposition + "\t" + expectedDenial + "\n");
     }
 
-    // START FROM 00:12, so the view holds hour 0 from 00:20 and seals its first root at 00:30, and an
-    // un-flushed lead at 02:20 when the lagging pass lands. The trigger commit holds a row at 00:05,
-    // below START FROM, and one at 00:25, under the first root, and the apply evicts both with hour
-    // 0. The repair replaces from START FROM, the trigger's own timestamp clamped to the view's
-    // boundary, and the base no longer holds the rows the view emitted for 00:20 and 00:30, so they
-    // go.
-    private void assertTriggerStraddlingStartFromReplacesFrozenRows(String expectedDenial) throws Exception {
+    // START FROM 00:12, so the view holds hour 0 from 00:20 and seals its first root at 00:30, and
+    // the row at 02:20 when the lagging pass lands, in an un-flushed lead when isLeadHeld. The
+    // trigger commit, triggerInsert, holds rows in hour 0, which the apply evicts again. A row below
+    // START FROM is none of the view's input, so the frozen rows keep their emitted values up to the
+    // trigger's lowest row at or above START FROM, rederivedFromTs, and the rows from there up equal
+    // the view's query over the repaired base. A trigger with no such row, rederivedFromTs null,
+    // changes no view row, so the view counts its rows as O3 rejections and repairs nothing.
+    private void assertTriggerBelowStartFrom(
+            boolean isLeadHeld,
+            String triggerInsert,
+            String expectedLv,
+            String rederivedFromTs
+    ) throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(ts("2026-01-01T00:00:00.000000Z"));
             createBaseAndView(HOUR_TTL_BASE_DDL, "10m", "'2026-01-01T00:12:00.000000Z'", DAILY_ANCHOR_VIEW);
+            final String emittedLv = HOUR_TTL_EMITTED_FROM_0012 + "2026-01-01T02:20:00.000000Z\t200\t335.0\n";
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 emitAndEvictHour0(job, HOUR0_INSERT, HOUR1_INSERT, HOUR_TTL_EMITTED_FROM_0012);
-                emitHour2Lead(job, HOUR_TTL_EMITTED_FROM_0012 + "2026-01-01T02:20:00.000000Z\t200\t335.0\n");
-                execute("""
-                        INSERT INTO base (ts, x, g) VALUES
-                        ('2026-01-01T00:05:00.000000Z', 5, 'a'),
-                        ('2026-01-01T00:25:00.000000Z', 15, 'a')""");
+                if (isLeadHeld) {
+                    emitHour2Lead(job, emittedLv);
+                    Assert.assertEquals(1, engine.getLiveViewRegistry().getViewInstance("lv").getLeadRowCount());
+                } else {
+                    setCurrentMicros(ts("2026-01-01T02:21:00.000000Z"));
+                    execute("INSERT INTO base (ts, x, g) VALUES ('2026-01-01T02:20:00.000000Z', 200, 'a')");
+                    refreshAll(job);
+                    assertLv(emittedLv);
+                    Assert.assertEquals(0, engine.getLiveViewRegistry().getViewInstance("lv").getLeadRowCount());
+                }
+                execute(triggerInsert);
                 execute(HOUR2_IN_ORDER_INSERT);
                 refreshAll(job);
+                // Which route repaired: the per-segment one walks the trigger commit's rows, both of
+                // which sit below the open segment's floor at START FROM, and the union range walks
+                // none. Nothing walks a trigger the view never reads.
+                final long walkedRows = job.getStatsForTest().get(SEGMENT_CLASSIFY_WALKED_ROWS);
+                if (rederivedFromTs != null && engine.getConfiguration().isLiveViewCheckpointRepairPerSegmentEnabled()) {
+                    Assert.assertTrue("walked rows: " + walkedRows, walkedRows >= 2);
+                } else {
+                    Assert.assertEquals(0, walkedRows);
+                }
             }
             assertBase("""
                     ts\tx
@@ -1551,18 +3339,33 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
                     2026-01-01T02:20:00.000000Z\t200
                     2026-01-01T02:30:00.000000Z\t1000
                     """);
-            assertLv("""
-                    ts\tx\trn
-                    2026-01-01T01:10:00.000000Z\t10\t10.0
-                    2026-01-01T01:20:00.000000Z\t20\t30.0
-                    2026-01-01T02:10:00.000000Z\t100\t130.0
-                    2026-01-01T02:20:00.000000Z\t200\t330.0
-                    2026-01-01T02:30:00.000000Z\t1000\t1330.0
-                    """);
-            assertRepairOutcome("boundary rebuild", expectedDenial);
+            assertLv(expectedLv);
+            if (rederivedFromTs != null) {
+                // DAILY_ANCHOR_VIEW's running sum, reset at each day, over a base that holds no row
+                // below START FROM.
+                assertSqlCursors(
+                        "SELECT ts, x, sum(xd) OVER (PARTITION BY g, d ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn "
+                                + "FROM (SELECT ts, g, x, x::DOUBLE AS xd, timestamp_floor('1d', ts) AS d FROM base) "
+                                + "WHERE ts >= '" + rederivedFromTs + "'",
+                        "SELECT ts, x, rn FROM lv WHERE ts >= '" + rederivedFromTs + "'"
+                );
+            } else {
+                assertQuery("SELECT o3_rejected_count FROM live_views() WHERE view_name = 'lv'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("o3_rejected_count\n1\n");
+            }
             assertViewActive();
             execute("DROP LIVE VIEW lv");
         });
+    }
+
+    private void assertViewActiveAfterFaults(long expectedRefreshFaults) throws Exception {
+        assertQuery("SELECT view_status FROM live_views() WHERE view_name = 'lv'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("view_status\nactive\n");
+        Assert.assertEquals(expectedRefreshFaults, engine.getLiveViewRegistry().getViewInstance("lv").getRefreshFaultCount());
     }
 
     private void assertViewActive() throws Exception {
@@ -1620,7 +3423,7 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     // more than 2 days before it; day 2 stays.
     private void insertRowEvictingDay1() throws Exception {
         setCurrentMicros(ts("2026-01-05T00:00:00.000000Z"));
-        execute("INSERT INTO base (ts, x) VALUES ('2026-01-04T00:00:01.000000Z', 41)");
+        execute(DAY4_ROW_EVICTING_DAY1_INSERT);
     }
 
     // The lagging pass: the base applies the trigger, the late row and the in-order row at 02:30,
@@ -1638,6 +3441,24 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
         driveRefreshToQuiescence(job);
     }
 
+    // Inserts DAY2_IN_ORDER_ROWS in three commits, followed by statementsAfter. The view drains
+    // the first alone and the rest in one pass, which fails reading the third after it fed the
+    // second to the window functions: the runtime then holds a row the view never stored, which a
+    // recovery replaces.
+    private void insertThreeAndFailTheThirdRead(LiveViewRefreshJob job, LiveViewMidDrainFault fault, String... statementsAfter) throws Exception {
+        execute(DAY2_IN_ORDER_INSERT);
+        drainWalQueue();
+        execute("INSERT INTO base (ts, x) VALUES ('2026-01-02T00:00:05.000000Z', 15)");
+        execute("INSERT INTO base (ts, x) VALUES ('2026-01-02T00:00:06.000000Z', 16)");
+        for (String statement : statementsAfter) {
+            execute(statement);
+        }
+        drainWalQueue();
+        fault.arm(2);
+        drainJob(job);
+        Assert.assertTrue(fault.hasFired());
+    }
+
     // Stops every live view the way a process stop does, registers them again from disk and
     // refreshes them to quiescence.
     private void restartAndRefresh() {
@@ -1646,5 +3467,49 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
         try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
             refreshAll(job);
         }
+    }
+
+    // Stores a row a day below EMITTED_ROWS, and serves EMITTED_ROWS above it from an un-flushed
+    // lead.
+    private void serveLeadAboveADay0Row(LiveViewRefreshJob job) throws Exception {
+        execute("INSERT INTO base (ts, x) VALUES ('2025-12-31T00:00:00.000000Z', 7)");
+        refreshAll(job);
+        execute(EMITTED_ROWS);
+        drainWalQueue();
+        drainJob(job);
+        assertLv(SERVED_ABOVE_DAY0);
+        Assert.assertEquals(5, engine.getLiveViewRegistry().getViewInstance("lv").getLeadRowCount());
+    }
+
+    // Flushes the 00:00 row, then serves EMITTED_ROWS: from an un-flushed lead when isLeadHeld, as
+    // FLUSH EVERY 10m holds them while the clock stands still, and flushed otherwise.
+    private void serveEmittedRows(LiveViewRefreshJob job, boolean isLeadHeld) throws Exception {
+        execute("INSERT INTO base (ts, x) VALUES ('2026-01-01T00:00:00.000000Z', 7)");
+        refreshAll(job);
+        execute(EMITTED_ROWS);
+        if (isLeadHeld) {
+            drainWalQueue();
+            drainJob(job);
+        } else {
+            setCurrentMicros(ts("2026-01-05T00:11:00.000000Z"));
+            refreshAll(job);
+        }
+        assertLv(SERVED_COUNT);
+        Assert.assertEquals(isLeadHeld ? 5 : 0, engine.getLiveViewRegistry().getViewInstance("lv").getLeadRowCount());
+    }
+
+    @FunctionalInterface
+    private interface RefreshStep {
+        void run(LiveViewRefreshJob job) throws Exception;
+    }
+
+    // How the view holds the rows it served when the removal lands, and whether a restart comes
+    // first.
+    private enum ServedRows {
+        LEAD,
+        FLUSHED,
+        LEAD_DRAINED_AGAIN_AFTER_RESTART,
+        LEAD_LOST_TO_RESTART,
+        FLUSHED_ACROSS_RESTART
     }
 }

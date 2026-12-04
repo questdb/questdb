@@ -453,6 +453,11 @@ public class SubsampleSdtDiagnosticTest extends AbstractCairoTest {
             ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
             descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
                 @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
+                }
+
+                @Override
                 public String getSignature() {
                     return name + "()";
                 }

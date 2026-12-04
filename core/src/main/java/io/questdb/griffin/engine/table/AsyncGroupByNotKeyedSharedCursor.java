@@ -66,7 +66,11 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
 
     @Override
     public void close() {
+        Function.cursorClosed(groupByFunctions);
         Misc.clearObjList(groupByFunctions);
+        if (primaryCursor.getHandover().release(this)) {
+            primaryCursor.close();
+        }
     }
 
     @Override

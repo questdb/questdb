@@ -25,7 +25,22 @@
 package io.questdb.test.cairo.view;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8s;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class AlterViewTest extends AbstractViewTest {
 
@@ -119,7 +134,7 @@ public class AlterViewTest extends AbstractViewTest {
                             1970-01-01T00:01:10.000000Z\t7
                             1970-01-01T00:01:20.000000Z\t8
                             """,
-                    VIEW1, "ts", false, false,
+                    VIEW1, null, false, false,
                     """
                             QUERY PLAN
                             SelectedRecord
@@ -144,28 +159,79 @@ public class AlterViewTest extends AbstractViewTest {
                     "{\"index\":0,\"name\":\"ts\",\"type\":\"TIMESTAMP\"}," +
                     "{\"index\":1,\"name\":\"v\",\"type\":\"LONG\"}" +
                     "]," +
-                    "\"timestampIndex\":0" +
+                    "\"timestampIndex\":-1" +
                     "}");
         });
     }
 
     @Test
+    public void testAlterViewFailingToWriteTheDefinitionKeepsTheStorageError() throws Exception {
+        // A failure to write the definition file reaches the caller as the storage error it is, not as an error in
+        // the statement. ALTER VIEW recorded the definition in the view's WAL before, and the WAL apply writes it.
+        final AtomicBoolean isWriteFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.endsWithAscii(name, ViewDefinition.VIEW_DEFINITION_FILE_NAME) && isWriteFailing.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        // the engine pools a compiler under the default facade first, as a test that ran before this one does, and a
+        // compiler writes the definition through the facade it was built with, so ALTER VIEW runs on one of its own
+        assertMemoryLeak(() -> createTableWithRows("x"));
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE VIEW v AS (SELECT a FROM x)");
+            drainWalAndViewQueues();
+            final String viewSql = "SELECT a, a * 2 b FROM x";
+            isWriteFailing.set(true);
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                execute(compiler, "ALTER VIEW v AS (" + viewSql + ")");
+                Assert.fail("expected the write of the definition to fail");
+            } catch (SqlException e) {
+                Assert.fail("the storage error became an error in the statement: " + e.getFlyweightMessage());
+            } catch (CairoException e) {
+                Assert.assertFalse(e.isAuthorizationError());
+                TestUtils.assertContains(e.getFlyweightMessage(), "could not open read-write [file=");
+                TestUtils.assertContains(e.getFlyweightMessage(), ViewDefinition.VIEW_DEFINITION_FILE_NAME + ']');
+            }
+            Assert.assertFalse(isWriteFailing.get());
+            assertViewDefinition("v", "SELECT a FROM x", "x");
+
+            drainWalAndViewQueues();
+            assertViewDefinition("v", viewSql, "x");
+            assertViewDefinitionFile("v", viewSql);
+            assertQuery("SELECT * FROM v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            1\t2
+                            2\t4
+                            """);
+        });
+    }
+
+    @Test
     public void testAlterViewReadsNoRowOfTheBody() throws Exception {
-        // A read of the view keeps the ORDER BY of the sub-query under the aggregate, and the sort holds every row of
-        // x, more than the sort memory allows. ALTER VIEW and CREATE OR REPLACE VIEW, like CREATE VIEW, open no cursor
-        // of the plan of the body, so they record the body, which a read then runs out of memory for.
+        // A read of the view keeps the ORDER BY of the sub-query under the aggregate, whose result depends on the
+        // order, and the sort holds every row of x, more than the sort memory allows. ALTER VIEW and CREATE OR REPLACE
+        // VIEW, like CREATE VIEW, open no cursor of the plan of the body, so they record the body, which a read then
+        // runs out of memory for. The new planner drops an ORDER BY under an aggregate whose result does not depend on
+        // the order, such as sum(), so the body aggregates with first().
         setProperty(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES, 16_384);
         setProperty(PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES, 16_384);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT x a, x * 7 % 10_000 b, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
             drainWalQueue();
-            final String viewSql = "SELECT sum(a) s FROM (SELECT * FROM x ORDER BY b)";
-            execute("CREATE VIEW v AS (SELECT sum(a) s FROM x)");
+            final String viewSql = "SELECT first(a) s FROM (SELECT * FROM x ORDER BY b)";
+            execute("CREATE VIEW v AS (SELECT first(a) s FROM x)");
             drainWalAndViewQueues();
             execute("ALTER VIEW v AS (" + viewSql + ")");
             drainWalAndViewQueues();
             assertViewDefinition("v", viewSql, "x");
-            execute("ALTER VIEW v AS (SELECT sum(a) s FROM x)");
+            execute("ALTER VIEW v AS (SELECT first(a) s FROM x)");
             drainWalAndViewQueues();
             execute("CREATE OR REPLACE VIEW v AS (" + viewSql + ")");
             drainWalAndViewQueues();
@@ -188,11 +254,91 @@ public class AlterViewTest extends AbstractViewTest {
             drainWalAndViewQueues();
 
             // when altering the view then column names must still be valid - the same as for table creation
-            assertExceptionNoLeakCheck(
-                    "CREATE OR REPLACE VIEW " + VIEW1 + " AS (SELECT v * 10 FROM " + TABLE1 + ")",
-                    32,
-                    "invalid column name [name=v * 10"
-            );
+            final String sql = "CREATE OR REPLACE VIEW " + VIEW1 + " AS (SELECT v * 10 FROM " + TABLE1 + ")";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("* 10"), "invalid column name [name=v * 10");
+        });
+    }
+
+    @Test
+    public void testAlterViewReportsErrorsAtTheirPositionInTheStatement() throws Exception {
+        assertMemoryLeak(() -> {
+            createTableWithRows("x");
+            execute("CREATE VIEW v AS (SELECT a FROM x)");
+            drainWalAndViewQueues();
+            final String[] sqls = {
+                    "ALTER VIEW v AS (SELECT a, nope FROM x)",
+                    "ALTER VIEW v AS SELECT a, nope FROM x",
+                    "ALTER VIEW v AS  (  SELECT a, nope FROM x  )",
+                    "CREATE OR REPLACE VIEW v AS (SELECT a, nope FROM x)",
+                    "CREATE OR REPLACE VIEW v AS SELECT a, nope FROM x"
+            };
+            for (String sql : sqls) {
+                assertExceptionNoLeakCheck(sql, sql.indexOf("nope"), "Invalid column: nope");
+            }
+            assertViewDefinition("v", "SELECT a FROM x", "x");
+        });
+    }
+
+    @Test
+    public void testViewColumnNameLengthLimitIsTheSameForEveryViewStatement() throws Exception {
+        // A view keeps a column name of up to 255 characters, the limit of CREATE TABLE AS SELECT, whichever statement
+        // records it, and every view statement rejects a longer one at the position of its column.
+        assertMemoryLeak(() -> {
+            createTableWithRows("x");
+            for (int length : new int[]{128, 255}) {
+                final String name = "c".repeat(length);
+                final String viewSql = "SELECT a " + name + " FROM x";
+                execute("CREATE VIEW v AS (" + viewSql + ")");
+                drainWalAndViewQueues();
+                execute("ALTER VIEW v AS (SELECT a * 2 " + name + " FROM x)");
+                drainWalAndViewQueues();
+                assertQuery("SELECT * FROM v").noLeakCheck().expectSize().returns(name + "\n2\n4\n");
+                execute("CREATE OR REPLACE VIEW v AS (" + viewSql + ")");
+                drainWalAndViewQueues();
+                assertViewDefinition("v", viewSql, "x");
+                assertQuery("SELECT * FROM v").noLeakCheck().expectSize().returns(name + "\n1\n2\n");
+                execute("DROP VIEW v");
+                drainWalAndViewQueues();
+            }
+            final String name = "c".repeat(256);
+            final String viewSql = "SELECT a, a " + name + " FROM x";
+            final String message = "invalid column name [name=" + name + ", position=1]";
+            final String createSql = "CREATE VIEW v AS (" + viewSql + ")";
+            assertExceptionNoLeakCheck(createSql, createSql.indexOf("a " + name), message);
+            Assert.assertNull(engine.getTableTokenIfExists("v"));
+            execute("CREATE VIEW v AS (SELECT a FROM x)");
+            drainWalAndViewQueues();
+            for (String sql : new String[]{"ALTER VIEW v AS (" + viewSql + ")", "CREATE OR REPLACE " + createSql.substring(7)}) {
+                assertExceptionNoLeakCheck(sql, sql.indexOf("a " + name), message);
+            }
+            assertViewDefinition("v", "SELECT a FROM x", "x");
+        });
+    }
+
+    @Test
+    public void testViewDefinitionCompiledAgainKeepsTheColumnNamesCreateViewKeeps() throws Exception {
+        // When the row-expiry policy epoch moves as CREATE VIEW records the view, CREATE VIEW compiles the SELECT once
+        // more for the definition the view keeps, and that compile accepts every column name the first one accepts.
+        assertMemoryLeak(() -> {
+            createTableWithRows("x");
+            final String name = "c".repeat(255);
+            final AtomicBoolean isPublished = new AtomicBoolean();
+            final AllowAllSecurityContext securityContext = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeViewCreate() {
+                    if (isPublished.compareAndSet(false, true)) {
+                        engine.getMetadataCache().publishExpiryPolicyUpdate();
+                    }
+                }
+            };
+            final String viewSql = "SELECT a " + name + " FROM x";
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext)) {
+                execute("CREATE VIEW v AS (" + viewSql + ")", context);
+            }
+            Assert.assertTrue(isPublished.get());
+            drainWalAndViewQueues();
+            assertViewDefinition("v", viewSql, "x");
+            assertQuery("SELECT * FROM v").noLeakCheck().expectSize().returns(name + "\n1\n2\n");
         });
     }
 
@@ -286,7 +432,7 @@ public class AlterViewTest extends AbstractViewTest {
                             1970-01-01T00:01:10.000000Z\t7
                             1970-01-01T00:01:20.000000Z\t8
                             """,
-                    VIEW1, "ts", false, false,
+                    VIEW1, null, false, false,
                     """
                             QUERY PLAN
                             SelectedRecord
@@ -311,7 +457,7 @@ public class AlterViewTest extends AbstractViewTest {
                     "{\"index\":0,\"name\":\"ts\",\"type\":\"TIMESTAMP\"}," +
                     "{\"index\":1,\"name\":\"v\",\"type\":\"LONG\"}" +
                     "]," +
-                    "\"timestampIndex\":0" +
+                    "\"timestampIndex\":-1" +
                     "}");
         });
     }

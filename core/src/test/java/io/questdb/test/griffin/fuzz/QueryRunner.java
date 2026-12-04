@@ -74,9 +74,12 @@ import io.questdb.test.griffin.fuzz.FuzzTableFactory.ParquetMode;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -123,6 +126,12 @@ import java.util.regex.Pattern;
  *       answer, or a fused operator that answers it wrong: either returns the
  *       same wrong rows on every other axis, because every other axis runs
  *       the fused plan on both sides.</li>
+ *   <li>A query that carries a {@link GeneratedQuery#fencedSql()} runs it on
+ *       the primary at JIT-off and compares it with the pivot. The fenced
+ *       form keeps its filters above a set operation, so this catches a
+ *       filter the planner pushed into the set's branches where it means
+ *       something else than over the column the set returns: every other
+ *       axis runs the pushed plan on both sides.</li>
  *   <li>the map page axis, on when the runner gets the engine's
  *       {@link Overrides}, runs every query on the primary at JIT-off once
  *       more, and an equi-join GROUP BY query several more times, with
@@ -1133,7 +1142,7 @@ public class QueryRunner {
      * into the async filter (those two factories are the only ones that render it).
      * <p>
      * The optimiser introduces this limit not only for an explicit {@code LIMIT}
-     * but also implicitly: {@code SqlOptimiser.rewriteSingleFirstLastGroupBy}
+     * but also implicitly: {@code TimestampEndpointLimit.limitEndpointInputs}
      * rewrites a lone {@code min} / {@code max} / {@code first} / {@code last} over
      * the designated timestamp (e.g. {@code SELECT max(ts) FROM t WHERE ...}) into
      * an {@code ORDER BY ts [DESC] LIMIT 1} scan, whose SQL text carries no
@@ -1554,6 +1563,45 @@ public class QueryRunner {
      * accepts always share this key, so it narrows the candidates for a row
      * without changing which rows match.
      */
+    private static boolean groupEqualsWithFpTolerance(ArrayList<FpLine> a, ArrayList<FpLine> b, boolean[] fpColumnMask) {
+        a.sort(FpLine.BY_FP_CELLS);
+        b.sort(FpLine.BY_FP_CELLS);
+        boolean isPaired = true;
+        for (int i = 0, n = a.size(); i < n; i++) {
+            if (!rowEqualsWithFpTolerance(a.get(i).line, b.get(i).line, fpColumnMask)) {
+                isPaired = false;
+                break;
+            }
+        }
+        if (isPaired) {
+            return true;
+        }
+        final ArrayDeque<FpLine> unpairedB = new ArrayDeque<>(b);
+        for (int i = 0, n = a.size(); i < n; i++) {
+            final String lineA = a.get(i).line;
+            boolean isMatched = false;
+            for (Iterator<FpLine> it = unpairedB.iterator(); it.hasNext(); ) {
+                if (rowEqualsWithFpTolerance(lineA, it.next().line, fpColumnMask)) {
+                    it.remove();
+                    isMatched = true;
+                    break;
+                }
+            }
+            if (!isMatched) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static HashMap<String, ArrayList<FpLine>> groupByExactCells(String[] lines, boolean[] fpColumnMask) {
+        final HashMap<String, ArrayList<FpLine>> groups = new HashMap<>();
+        for (String line : lines) {
+            groups.computeIfAbsent(exactCellsOf(line, fpColumnMask), k -> new ArrayList<>()).add(new FpLine(line, fpColumnMask));
+        }
+        return groups;
+    }
+
     private static String exactCellsOf(String line, boolean[] fpColumnMask) {
         final String[] tokens = line.split("\t", -1);
         final StringBuilder key = new StringBuilder();
@@ -1576,11 +1624,15 @@ public class QueryRunner {
      * drift in {@code SUM}/{@code AVG} aggregates whose last digits depend
      * on the access path the planner picks.
      * <p>
-     * Each line of {@code a} takes the first unmatched line of {@code b} that
-     * matches it. Only lines with the same exact cells can match, so the
-     * lines of {@code b} are grouped by those cells and a line of {@code a}
-     * searches its own group alone. Comparing every line with every other
-     * took over a minute on a 125k-row result and stalled the concurrent test.
+     * Only lines with the same exact cells can match, so both sides are grouped
+     * by those cells and each group pairs with its own. Comparing every line
+     * with every other took over a minute on a 125k-row result and stalled the
+     * concurrent test. A group pairs its lines in the order of their FP cells,
+     * which finds a pairing whenever one exists for one FP column: taking the
+     * first line that matches does not, when two values lie beyond the
+     * tolerance of each other and within it of a third. When the ordered
+     * pairing fails, as it can for several FP columns, each line takes the
+     * first unpaired line that matches it.
      */
     static boolean rowsetEqualsWithFpTolerance(CharSequence a, CharSequence b, boolean[] fpColumnMask) {
         String[] linesA = a.toString().split("\n", -1);
@@ -1588,24 +1640,15 @@ public class QueryRunner {
         if (linesA.length != linesB.length) {
             return false;
         }
-        final HashMap<String, ArrayDeque<String>> unmatchedB = new HashMap<>();
-        for (String lineB : linesB) {
-            unmatchedB.computeIfAbsent(exactCellsOf(lineB, fpColumnMask), k -> new ArrayDeque<>()).add(lineB);
+        final HashMap<String, ArrayList<FpLine>> groupsA = groupByExactCells(linesA, fpColumnMask);
+        final HashMap<String, ArrayList<FpLine>> groupsB = groupByExactCells(linesB, fpColumnMask);
+        if (groupsA.size() != groupsB.size()) {
+            return false;
         }
-        for (String lineA : linesA) {
-            final ArrayDeque<String> candidates = unmatchedB.get(exactCellsOf(lineA, fpColumnMask));
-            if (candidates == null) {
-                return false;
-            }
-            boolean matched = false;
-            for (Iterator<String> it = candidates.iterator(); it.hasNext(); ) {
-                if (rowEqualsWithFpTolerance(lineA, it.next(), fpColumnMask)) {
-                    it.remove();
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) {
+        for (Map.Entry<String, ArrayList<FpLine>> groupA : groupsA.entrySet()) {
+            final ArrayList<FpLine> groupB = groupsB.get(groupA.getKey());
+            if (groupB == null || groupB.size() != groupA.getValue().size()
+                    || !groupEqualsWithFpTolerance(groupA.getValue(), groupB, fpColumnMask)) {
                 return false;
             }
         }
@@ -1712,7 +1755,7 @@ public class QueryRunner {
         }
         // One side returned an empty result, the other threw an allowlisted
         // cast error. The succeeding side's WHERE was statically
-        // satisfiable-as-empty (e.g. WhereClauseParser folded a contradiction
+        // satisfiable-as-empty (e.g. the planner folded a contradiction
         // like 'c IS NOT NULL AND c IS NULL' to FALSE), so its compiler short
         // -circuited before reaching a constant subtree that contains an
         // out-of-range cast literal. The erroring side's compiler reached
@@ -1770,6 +1813,26 @@ public class QueryRunner {
         } catch (SqlException e) {
             return false;
         }
+    }
+
+    /**
+     * Runs the query's fenced form on the primary at JIT-off and reconciles it against the pivot
+     * {@code bJ}. The failure message carries the fenced SQL beside the query's own.
+     */
+    private Result runFencedVariant(GeneratedQuery query, Outcome bJ) {
+        executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+        Outcome fenced = runOnce(query.fencedSql(), rowsE, primaryHasAnyParquet, query.deterministic());
+        return reconcilePair(
+                query.sql(),
+                bJ,
+                fenced,
+                rowsB,
+                rowsE,
+                query.deterministic(),
+                "set operation fence divergence, fenced sql: " + query.fencedSql(),
+                "pushed",
+                "fenced"
+        );
     }
 
     /**
@@ -2051,7 +2114,7 @@ public class QueryRunner {
     private Result runQuery(GeneratedQuery query) {
         String sql = query.sql();
         if (!diffJit && !diffShadow && !diffStream && !isFusedAxisApplicable(query) && mapPageOverrides == null && !query.hasBind()
-                && query.referenceSql() == null && query.spellingSql() == null) {
+                && query.fencedSql() == null && query.referenceSql() == null && query.spellingSql() == null) {
             Outcome outcome = runOnce(sql, rowsA, primaryHasAnyParquet, query.deterministic());
             return toResult(sql, outcome);
         }
@@ -2059,8 +2122,8 @@ public class QueryRunner {
         try {
             // Pivot: primary at JIT-off. The pivot is the right-hand side of
             // the JIT comparison and the left-hand side of the storage,
-            // fused, map page and bind-variable comparisons, so it runs whenever
-            // any of the five diffs is on.
+            // fused, map page, fence and bind-variable comparisons, so it runs whenever
+            // any of the six diffs is on.
             executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             Outcome bJ = runOnce(sql, rowsB, primaryHasAnyParquet, query.deterministic());
 
@@ -2126,6 +2189,13 @@ public class QueryRunner {
                             return pageResult;
                         }
                     }
+                }
+            }
+
+            if (query.fencedSql() != null) {
+                Result fenceResult = runFencedVariant(query, bJ);
+                if (fenceResult.isFailed()) {
+                    return fenceResult;
                 }
             }
 
@@ -2343,6 +2413,30 @@ public class QueryRunner {
      * the outcome rather than on the runner so a reconcile always intersects the
      * masks of the two runs it is actually comparing.
      */
+    // A line and the values of its FP cells, NaN for a cell that is not a number, such as null.
+    private record FpLine(String line, double[] fpCells) {
+        static final Comparator<FpLine> BY_FP_CELLS = (l, r) -> Arrays.compare(l.fpCells, r.fpCells);
+
+        FpLine(String line, boolean[] fpColumnMask) {
+            this(line, parseFpCells(line, fpColumnMask));
+        }
+
+        private static double[] parseFpCells(String line, boolean[] fpColumnMask) {
+            final String[] tokens = line.split("\t", -1);
+            final double[] values = new double[fpColumnMask.length];
+            for (int i = 0; i < fpColumnMask.length; i++) {
+                values[i] = Double.NaN;
+                if (fpColumnMask[i] && i < tokens.length) {
+                    try {
+                        values[i] = Double.parseDouble(tokens[i]);
+                    } catch (NumberFormatException ignore) {
+                    }
+                }
+            }
+            return values;
+        }
+    }
+
     private record Outcome(
             int rowsRead,
             boolean hasIndex,

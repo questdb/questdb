@@ -40,6 +40,16 @@ public class RndTimestampNanoFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = NAME + "(nni)";
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.TIMESTAMP_NANO;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }

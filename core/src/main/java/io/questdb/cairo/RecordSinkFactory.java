@@ -36,6 +36,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.ex.BytecodeException;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -444,12 +445,31 @@ public class RecordSinkFactory {
     }
 
     /**
-     * Widens a TIMESTAMP (micros) key to TIMESTAMP_NS (nanos) for the generated sinks and
-     * {@link LoopingRecordSink}. NULL stays NULL: multiplying it overflows to 0, the epoch, so a
-     * NULL key would miss the NULL keys of the other side and match its epoch keys instead.
+     * Reports whether the sinks a record sink writes into, map keys and row copies, hold a column of this type: every
+     * type the sink writes but RECORD, which those sinks skip, so two records would compare equal and a copy would
+     * lose the value. Mirrors the switch in getSingleInstanceClass() - keep in sync. A planner keys a map or copies
+     * rows only on types it accepts, rather than hit the switch's throwing default.
      */
-    public static long widenMicrosToNanos(long micros) {
-        return micros == Numbers.LONG_NULL ? Numbers.LONG_NULL : micros * 1000L;
+    public static boolean isSupportedColumnType(int columnType) {
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.IPv4, ColumnType.SYMBOL, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.BINARY,
+                 ColumnType.LONG256, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                 ColumnType.LONG128, ColumnType.UUID, ColumnType.INTERVAL, ColumnType.ARRAY, ColumnType.DECIMAL8,
+                 ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128,
+                 ColumnType.DECIMAL256, ColumnType.NULL -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Reports whether getInstance() builds a sink over a column of this type: every type whose values the sinks hold,
+     * see {@link #isSupportedColumnType}, and RECORD, whose value they skip. A copy of rows with a RECORD column holds
+     * none of its values, so only a copy that receives no rows keeps it.
+     */
+    public static boolean isWritableColumnType(int columnType) {
+        return isSupportedColumnType(columnType) || ColumnType.tagOf(columnType) == ColumnType.RECORD;
     }
 
     /**
@@ -843,7 +863,7 @@ public class RecordSinkFactory {
         final int wPutDecimal128 = asm.poolInterfaceMethod(RecordSinkSPI.class, "putDecimal128", "(Lio/questdb/std/Decimal128;)V");
         final int wPutDecimal256 = asm.poolInterfaceMethod(RecordSinkSPI.class, "putDecimal256", "(Lio/questdb/std/Decimal256;)V");
 
-        final int widenMicrosToNanosIndex = asm.poolMethod(RecordSinkFactory.class, "widenMicrosToNanos", "(J)J");
+        final int microsToNanosIndex = asm.poolMethod(CommonUtils.class, "microsToNanos", "(J)J");
         final int copyNameIndex = asm.poolUtf8("copy");
         final int copySigIndex = asm.poolUtf8("(Lio/questdb/cairo/sql/Record;Lio/questdb/cairo/RecordSinkSPI;)V");
         final int setFunctionsIndex = asm.poolUtf8("setFunctions");
@@ -1267,7 +1287,7 @@ public class RecordSinkFactory {
                         asm.iconst(skewedIdx);
                         asm.invokeInterface(rGetTimestamp, 1);
                         if (timestampAsNanos) {
-                            asm.invokeStatic(widenMicrosToNanosIndex);
+                            asm.invokeStatic(microsToNanosIndex);
                         }
                         asm.invokeInterface(wPutTimestamp, 2);
                         break;
@@ -1650,7 +1670,7 @@ public class RecordSinkFactory {
         final int wPutDecimal128 = asm.poolInterfaceMethod(RecordSinkSPI.class, "putDecimal128", "(Lio/questdb/std/Decimal128;)V");
         final int wPutDecimal256 = asm.poolInterfaceMethod(RecordSinkSPI.class, "putDecimal256", "(Lio/questdb/std/Decimal256;)V");
 
-        final int widenMicrosToNanosIndex = asm.poolMethod(RecordSinkFactory.class, "widenMicrosToNanos", "(J)J");
+        final int microsToNanosIndex = asm.poolMethod(CommonUtils.class, "microsToNanos", "(J)J");
         final int copyNameIndex = asm.poolUtf8("copy");
         final int copySigIndex = asm.poolUtf8("(Lio/questdb/cairo/sql/Record;Lio/questdb/cairo/RecordSinkSPI;)V");
         final int setFunctionsIndex = asm.poolUtf8("setFunctions");
@@ -1788,7 +1808,7 @@ public class RecordSinkFactory {
                     asm.iconst(getSkewedIndex(index, skewIndex));
                     asm.invokeInterface(rGetTimestamp, 1);
                     if (timestampAsNanos) {
-                        asm.invokeStatic(widenMicrosToNanosIndex);
+                        asm.invokeStatic(microsToNanosIndex);
                     }
                     asm.invokeInterface(wPutTimestamp, 2);
                     break;

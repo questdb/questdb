@@ -122,6 +122,26 @@ public class CopyImportTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopyOptionWithoutValueNamesTheValue() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[][] cases = {
+                    {"COPY x FROM 'f.csv' WITH TIMESTAMP", "timestamp column name expected"},
+                    {"COPY x FROM 'f.csv' WITH FORMAT", "timestamp format expected"},
+                    {"COPY x FROM 'f.csv' WITH DELIMITER", "delimiter character expected"},
+            };
+            for (String[] c : cases) {
+                try {
+                    execute(c[0]);
+                    Assert.fail(c[0]);
+                } catch (SqlException e) {
+                    TestUtils.assertEquals(c[0], c[1], e.getFlyweightMessage());
+                    Assert.assertEquals(c[0], c[0].length(), e.getPosition());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCopyThrowsExceptionOnEmptyDelimiter() throws Exception {
         assertMemoryLeak(() -> {
             try {

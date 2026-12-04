@@ -71,116 +71,57 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
     private static final String ZONE = "Europe/Berlin";
 
     @Test
-    public void testADayLineSkipReportsNoEndInsideTheSkippedDay() throws Exception {
+    public void testADayLineSkipStartsTheMissingDaysSegmentAtTheJump() throws Exception {
         // Pacific/Apia jumped from UTC-10 to UTC+14 at 2011-12-30T10:00Z, so its civil 30
-        // December never happened. The 00:30 grid point of that missing day is an anchor value
-        // all the same: the runtime converts it to 2011-12-30T10:30Z and hands it to every row
-        // from the jump instant up to 2011-12-31T10:30Z - the first half hour of them BELOW the
-        // value itself.
-        //
-        // The arithmetic end for a probe in that half hour is 10:30Z again, the missing day's
-        // own start, and it passes the self-checks at its own two instants: the runtime reports
-        // 10:30Z at the end and one tick below it. But the anchor does not change there, so the
-        // end is no wall - the rows above it carry on the run the rows below it opened, and a
-        // replacement stopping at 10:30Z would leave them with stale output.
+        // December never happened. A bucket starts at the first instant whose wall clock reads
+        // its line or later: the missing day's 00:30 starts at the jump itself, and 31
+        // December's at 10:30Z. The day below ends at the jump.
         assertMemoryLeak(() -> forBothPrecisions(timestampType -> {
             final String zone = "Pacific/Apia";
-            final LiveViewCheckpointAnchorPlan plan = plan("00:30", zone, timestampType);
-            final long jump = ts("2011-12-30T10:00:00.000000Z", timestampType);
-            final long probe = ts("2011-12-30T10:15:00.000000Z", timestampType);
-            final long arithmeticEnd = ts("2011-12-30T10:30:00.000000Z", timestampType);
-            final long trueEnd = ts("2011-12-31T10:30:00.000000Z", timestampType);
-
-            // One anchor value from the jump instant to the true end, straight across the
-            // arithmetic one.
-            Assert.assertEquals(arithmeticEnd, runtimeAnchor("00:30", zone, jump, timestampType));
-            Assert.assertEquals(arithmeticEnd, runtimeAnchor("00:30", zone, probe, timestampType));
-            Assert.assertEquals(arithmeticEnd, runtimeAnchor("00:30", zone, arithmeticEnd - 1, timestampType));
-            Assert.assertEquals(arithmeticEnd, runtimeAnchor("00:30", zone, arithmeticEnd, timestampType));
-            Assert.assertEquals(arithmeticEnd, runtimeAnchor("00:30", zone, trueEnd - 1, timestampType));
-            Assert.assertEquals(trueEnd, runtimeAnchor("00:30", zone, trueEnd, timestampType));
-
-            // So the probe gets no end. Its start was refused already: the value sits above it.
-            Assert.assertEquals(Numbers.LONG_NULL, plan.getSegmentEndExclusive(probe));
-            Assert.assertEquals(Long.MIN_VALUE, plan.getSegmentStart(probe));
-            // A probe at or above the value reads the true end, which is a wall.
-            Assert.assertEquals(trueEnd, plan.getSegmentEndExclusive(arithmeticEnd));
+            assertSegmentMatchesRuntime("00:30", zone, "2011-12-30T09:00:00.000000Z",
+                    "2011-12-29T10:30:00.000000Z", "2011-12-30T10:00:00.000000Z", timestampType);
+            assertSegmentMatchesRuntime("00:30", zone, "2011-12-30T10:00:00.000000Z",
+                    "2011-12-30T10:00:00.000000Z", "2011-12-30T10:30:00.000000Z", timestampType);
+            assertSegmentMatchesRuntime("00:30", zone, "2011-12-30T10:15:00.000000Z",
+                    "2011-12-30T10:00:00.000000Z", "2011-12-30T10:30:00.000000Z", timestampType);
+            assertSegmentMatchesRuntime("00:30", zone, "2011-12-30T10:30:00.000000Z",
+                    "2011-12-30T10:30:00.000000Z", "2011-12-31T10:30:00.000000Z", timestampType);
         }));
     }
 
     @Test
-    public void testAFallBackRunInsideTheRepeatedHourReportsNoStart() throws Exception {
-        // 02:30 local happens twice on 27 October, and the first time is 00:30Z under CEST. The
-        // anchor value 2024-10-27T00:30Z opens there and holds only until the 01:00Z fall-back
-        // instant, where local time winds back to 02:00 CET - below the day's own 02:30 - and
-        // the rows up to 01:30Z floor back onto 26 October's 02:30, a value BELOW that start.
-        //
-        // The start passes the self-checks at its own two instants: the runtime reports 00:30Z
-        // there and a lower value one tick below it. But it is no wall. A replay floored there
-        // starts every key from a reset, and a key whose 26 October run carries on in the
-        // upper interval would have that run cut in two - so the plan reports the segment open
-        // below.
+    public void testAFallBackKeepsTheRepeatedHourInTheDaysSegment() throws Exception {
+        // 02:30 local happens twice on 27 October: at 00:30Z under CEST and again at 01:30Z
+        // under CET. The floor reads the wall clock's highest reading, so the hour the fall-back
+        // repeats, from 01:00Z, stays in the bucket the first 02:30 opened: one segment from
+        // 00:30Z to 28 October's 02:30 CET, 01:30Z, whichever instant of it the probe is.
         assertMemoryLeak(() -> forBothPrecisions(timestampType -> {
-            final LiveViewCheckpointAnchorPlan plan = plan("02:30", ZONE, timestampType);
-            final long dayBelowStart = ts("2024-10-26T00:30:00.000000Z", timestampType);
-            final long start = ts("2024-10-27T00:30:00.000000Z", timestampType);
-            final long probe = ts("2024-10-27T00:45:00.000000Z", timestampType);
-            final long fallBack = ts("2024-10-27T01:00:00.000000Z", timestampType);
-
-            Assert.assertEquals(start, runtimeAnchor("02:30", ZONE, probe, timestampType));
-            Assert.assertEquals(start, runtimeAnchor("02:30", ZONE, start, timestampType));
-            Assert.assertEquals(dayBelowStart, runtimeAnchor("02:30", ZONE, start - 1, timestampType));
-            // Above the start, the value from below it again.
-            Assert.assertTrue(fallBack > start);
-            Assert.assertEquals(dayBelowStart, runtimeAnchor("02:30", ZONE, fallBack, timestampType));
-
-            Assert.assertEquals(Long.MIN_VALUE, plan.getSegmentStart(start));
-            Assert.assertEquals(Long.MIN_VALUE, plan.getSegmentStart(probe));
-            // The end was refused already: the value's run stops at the fall-back instant, well
-            // below the arithmetic end.
-            Assert.assertEquals(Numbers.LONG_NULL, plan.getSegmentEndExclusive(probe));
-
-            // The refusal belongs to the run inside the repeated hour, not to the day. The day
-            // below has the same fall-back above its start, but the rows there carry its own
-            // value, so a probe in the upper interval keeps that start.
-            Assert.assertEquals(dayBelowStart, plan.getSegmentStart(fallBack));
+            for (String probe : new String[]{
+                    "2024-10-27T00:30:00.000000Z",
+                    "2024-10-27T00:45:00.000000Z",
+                    "2024-10-27T01:00:00.000000Z",
+                    "2024-10-27T01:30:00.000000Z",
+                    "2024-10-27T01:59:00.000000Z",
+                    "2024-10-28T01:29:00.000000Z"
+            }) {
+                assertSegmentMatchesRuntime("02:30", ZONE, probe,
+                        "2024-10-27T00:30:00.000000Z", "2024-10-28T01:30:00.000000Z", timestampType);
+            }
         }));
     }
 
     @Test
-    public void testAFallBackThatSplitsASegmentReportsNoEnd() throws Exception {
-        // 02:30 local happens TWICE on 27 October: once at 00:30Z under CEST and again at
-        // 01:30Z under CET. The hour between them reads 02:00..02:59 CEST and then
-        // 02:00..02:29 CET, so the rows from the 01:00Z transition instant to 01:30Z floor
-        // back onto 26 October's 02:30 - the anchor value the whole of 26 October carries.
-        //
-        // That anchor value therefore spans two disjoint intervals of the timestamp with a
-        // different value in between, and the arithmetic end names only the lower one. A
-        // repair bounded by it would stop below the upper interval and leave it holding
-        // stale output, so the plan reports no finite end for the segment.
+    public void testTheDayBelowAFallBackEndsAtTheFirstOccurrenceOfTheLine() throws Exception {
+        // 02:30 local happens twice on 27 October, and the segment of 26 October ends at the
+        // first of them, 00:30Z under CEST: the rows of the repeated hour above it carry 27
+        // October's value, so no instant above that end carries 26 October's.
         assertMemoryLeak(() -> forBothPrecisions(timestampType -> {
-            final LiveViewCheckpointAnchorPlan plan = plan("02:30", ZONE, timestampType);
-            final long belowFallBack = ts("2024-10-26T20:00:00.000000Z", timestampType);
-            final long segmentStart = ts("2024-10-26T00:30:00.000000Z", timestampType);
-            final long arithmeticEnd = ts("2024-10-27T00:30:00.000000Z", timestampType);
-            final long repeated = ts("2024-10-27T01:00:00.000000Z", timestampType);
-
-            // The start is sound and still reported: it is the lowest instant carrying the
-            // value, and the runtime agrees on the value itself.
-            Assert.assertEquals(segmentStart, plan.getSegmentStart(belowFallBack));
-            Assert.assertEquals(segmentStart, runtimeAnchor("02:30", ZONE, belowFallBack, timestampType));
-
-            // The end the arithmetic names does bound the value's lower interval - the
-            // runtime has moved on at it and has not one tick below it - which is exactly
-            // why the two checks that look only there are not enough.
-            Assert.assertEquals(arithmeticEnd, runtimeAnchor("02:30", ZONE, arithmeticEnd, timestampType));
-            Assert.assertEquals(segmentStart, runtimeAnchor("02:30", ZONE, arithmeticEnd - 1, timestampType));
-
-            // And here is the upper interval, half an hour above that end.
-            Assert.assertTrue(repeated > arithmeticEnd);
-            Assert.assertEquals(segmentStart, runtimeAnchor("02:30", ZONE, repeated, timestampType));
-
-            Assert.assertEquals(Numbers.LONG_NULL, plan.getSegmentEndExclusive(belowFallBack));
+            assertSegmentMatchesRuntime("02:30", ZONE, "2024-10-26T20:00:00.000000Z",
+                    "2024-10-26T00:30:00.000000Z", "2024-10-27T00:30:00.000000Z", timestampType);
+            Assert.assertEquals(
+                    ts("2024-10-27T00:30:00.000000Z", timestampType),
+                    runtimeAnchor("02:30", ZONE, ts("2024-10-27T01:00:00.000000Z", timestampType), timestampType)
+            );
         }));
     }
 
@@ -260,47 +201,27 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
     }
 
     @Test
-    public void testAnOriginInsideTheSpringForwardGapKeepsTheSegmentOpenBelow() throws Exception {
-        // 02:30 local does not exist on 31 March: the clocks jump from 02:00 to 03:00. The
-        // runtime floors 03:00 local back onto the missing 02:30 anyway and converts it to
-        // 01:30Z, so rows from the transition instant onward all carry that anchor - the
-        // floor lands ABOVE some of the rows it describes.
+    public void testAnOriginInsideTheSpringForwardGapStartsTheSegmentAtTheTransition() throws Exception {
+        // 02:30 local does not exist on 31 March: the clocks jump from 02:00 CET to 03:00 CEST
+        // at 01:00Z. The bucket of that day's 02:30 starts at the first instant whose wall clock
+        // reads it or later, the transition, so the row at the transition instant opens it.
         assertMemoryLeak(() -> forBothPrecisions(timestampType -> {
-            final LiveViewCheckpointAnchorPlan plan = plan("02:30", ZONE, timestampType);
-            final long inGapDay = ts("2024-03-31T10:00:00.000000Z", timestampType);
-            final long transition = ts("2024-03-31T01:00:00.000000Z", timestampType);
-            final long naiveStart = ts("2024-03-31T01:30:00.000000Z", timestampType);
-
-            // The runtime's own answer, and the reason the naive floor is not a floor: the
-            // row at the transition instant sits below it and carries it all the same.
-            Assert.assertEquals(naiveStart, runtimeAnchor("02:30", ZONE, inGapDay, timestampType));
-            Assert.assertEquals(naiveStart, runtimeAnchor("02:30", ZONE, transition, timestampType));
-            Assert.assertTrue(transition < naiveStart);
-
-            // So the plan reports the segment open below rather than a floor that would
-            // leave the transition row outside a repair bounded by it.
-            Assert.assertEquals(Long.MIN_VALUE, plan.getSegmentStart(inGapDay));
+            assertSegmentMatchesRuntime("02:30", ZONE, "2024-03-31T01:00:00.000000Z",
+                    "2024-03-31T01:00:00.000000Z", "2024-04-01T00:30:00.000000Z", timestampType);
+            assertSegmentMatchesRuntime("02:30", ZONE, "2024-03-31T10:00:00.000000Z",
+                    "2024-03-31T01:00:00.000000Z", "2024-04-01T00:30:00.000000Z", timestampType);
         }));
     }
 
     @Test
-    public void testAnOriginInsideTheSpringForwardGapReportsNoEndForTheDayBelowIt() throws Exception {
-        // The other half of the same hole, one day lower. Advancing the local grid names
-        // 2024-03-31T02:30 as the next boundary, and the local time it names never happens,
-        // so the anchor does not change there: a row half an hour past that "end" still
-        // carries the segment's own value. An H below the true one would cut the segment
-        // short, so the plan reports none.
+    public void testAnOriginInsideTheSpringForwardGapEndsTheDayBelowAtTheTransition() throws Exception {
+        // The other side of the same gap, one day lower. The local 02:30 the grid names next
+        // never happens, and the day below ends where the next bucket starts, at the transition.
         assertMemoryLeak(() -> forBothPrecisions(timestampType -> {
-            final LiveViewCheckpointAnchorPlan plan = plan("02:30", ZONE, timestampType);
-            final long inSegment = ts("2024-03-30T10:00:00.000000Z", timestampType);
-            final long segmentStart = ts("2024-03-30T01:30:00.000000Z", timestampType);
-            final long naiveEnd = ts("2024-03-31T00:30:00.000000Z", timestampType);
-
-            Assert.assertEquals(segmentStart, plan.getSegmentStart(inSegment));
-            Assert.assertEquals(segmentStart, runtimeAnchor("02:30", ZONE, inSegment, timestampType));
-            // Still the same anchor at the boundary the arithmetic would have claimed.
-            Assert.assertEquals(segmentStart, runtimeAnchor("02:30", ZONE, naiveEnd, timestampType));
-            Assert.assertEquals(Numbers.LONG_NULL, plan.getSegmentEndExclusive(inSegment));
+            assertSegmentMatchesRuntime("02:30", ZONE, "2024-03-30T10:00:00.000000Z",
+                    "2024-03-30T01:30:00.000000Z", "2024-03-31T01:00:00.000000Z", timestampType);
+            assertSegmentMatchesRuntime("02:30", ZONE, "2024-03-31T00:59:00.000000Z",
+                    "2024-03-30T01:30:00.000000Z", "2024-03-31T01:00:00.000000Z", timestampType);
         }));
     }
 
@@ -319,39 +240,19 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
     }
 
     @Test
-    public void testATransitionDayRefusesOneBoundAndReportsTheOther() throws Exception {
-        // Both bounds off ONE probe, which is the part the cases above split. Each bound
-        // carries a self-check of its own, over its own instants, so the probes below each get
-        // one finite bound and one refusal rather than two refusals - and each refusal widens
-        // the repair on its own side. Not every transition-day probe does: a probe in the run
-        // that opens inside a fall-back's repeated hour gets two refusals.
+    public void testATransitionDayReportsBothBounds() throws Exception {
+        // Both bounds off ONE probe, on each side of each transition: every bucket starts at
+        // the first instant of its value and ends where the next one starts, so a probe gets
+        // two finite bounds and the repair never widens past the probe's own day.
         assertMemoryLeak(() -> forBothPrecisions(timestampType -> {
-            final LiveViewCheckpointAnchorPlan plan = plan("02:30", ZONE, timestampType);
-
-            // The day the gap ends a segment: a start the runtime agrees with, and no end.
-            final long belowGap = ts("2024-03-30T10:00:00.000000Z", timestampType);
-            final long belowGapStart = ts("2024-03-30T01:30:00.000000Z", timestampType);
-            Assert.assertEquals(belowGapStart, plan.getSegmentStart(belowGap));
-            Assert.assertEquals(belowGapStart, runtimeAnchor("02:30", ZONE, belowGap, timestampType));
-            Assert.assertEquals(Numbers.LONG_NULL, plan.getSegmentEndExclusive(belowGap));
-
-            // The day the gap starts one: no start, and an end the runtime agrees with.
-            final long inGap = ts("2024-03-31T10:00:00.000000Z", timestampType);
-            final long inGapEnd = ts("2024-04-01T00:30:00.000000Z", timestampType);
-            Assert.assertEquals(Long.MIN_VALUE, plan.getSegmentStart(inGap));
-            Assert.assertEquals(inGapEnd, plan.getSegmentEndExclusive(inGap));
-            Assert.assertEquals(inGapEnd, runtimeAnchor("02:30", ZONE, inGapEnd, timestampType));
-            Assert.assertNotEquals(inGapEnd, runtimeAnchor("02:30", ZONE, inGapEnd - 1, timestampType));
-
-            // Fall back splits the pair the same way, one bound at a time: the day below it keeps
-            // its start and loses its end to the second interval the repeated hour gives it. The
-            // run inside the repeated hour loses both, which
-            // testAFallBackRunInsideTheRepeatedHourReportsNoStart covers.
-            final long belowFallBack = ts("2024-10-26T20:00:00.000000Z", timestampType);
-            final long belowFallBackStart = ts("2024-10-26T00:30:00.000000Z", timestampType);
-            Assert.assertEquals(belowFallBackStart, plan.getSegmentStart(belowFallBack));
-            Assert.assertEquals(belowFallBackStart, runtimeAnchor("02:30", ZONE, belowFallBack, timestampType));
-            Assert.assertEquals(Numbers.LONG_NULL, plan.getSegmentEndExclusive(belowFallBack));
+            assertSegmentMatchesRuntime("02:30", ZONE, "2024-03-30T10:00:00.000000Z",
+                    "2024-03-30T01:30:00.000000Z", "2024-03-31T01:00:00.000000Z", timestampType);
+            assertSegmentMatchesRuntime("02:30", ZONE, "2024-03-31T10:00:00.000000Z",
+                    "2024-03-31T01:00:00.000000Z", "2024-04-01T00:30:00.000000Z", timestampType);
+            assertSegmentMatchesRuntime("02:30", ZONE, "2024-10-26T20:00:00.000000Z",
+                    "2024-10-26T00:30:00.000000Z", "2024-10-27T00:30:00.000000Z", timestampType);
+            assertSegmentMatchesRuntime("02:30", ZONE, "2024-10-27T10:00:00.000000Z",
+                    "2024-10-27T00:30:00.000000Z", "2024-10-28T01:30:00.000000Z", timestampType);
         }));
     }
 
@@ -393,75 +294,37 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
     @Test
     public void testEveryReportedSegmentCoversItsWholeAnchorValue() throws Exception {
         // The property the two bounds exist to carry, swept rather than spot-checked: every
-        // bound the plan reports finite is a wall, and together they cover every instant the
-        // runtime gives the anchor value start - no fewer. A segment that held fewer would let a
-        // repair bounded by it leave rows behind.
+        // probe gets two finite bounds, both are walls, and together they cover every instant
+        // the runtime gives the anchor value start - no fewer. A segment that held fewer would
+        // let a repair bounded by it leave rows behind.
         //
-        // Each bound is held to that on its own, whatever the plan says about the other one. A
-        // caller reads them separately - the repair plan floors a replay on the start of one
-        // probe's segment and stops the replacement at the end of another's - so a finite start
-        // beside a refused end still has to be a wall. The fall-back run inside the repeated
-        // hour is where a start fails that while its end is refused anyway, and Pacific/Apia's
-        // skipped day is the mirror image: an end that fails it beside a refused start.
-        //
-        // It may hold MORE, and that is sound. A fall-back gives one anchor value two runs,
-        // and the pair a probe in the upper one gets starts at the lower one's start, so it
-        // spans the run of whatever value sits between them - the shape
-        // LiveViewCheckpointSegmentChangeSetTest pins for Berlin '02:30'. Both ends are still
-        // walls, so the interval is a union of whole runs and a replacement bounded by it
-        // reconstructs every row it re-emits. assertSegmentIsAWall() below asserts that wall
-        // property rather than an upper extent.
+        // The floor never decreases: a fall-back keeps the wall clock's highest reading through
+        // the hour it repeats, and a bucket whose line a gap or a skipped day removes starts at
+        // the first instant past the line. So no transition gives one anchor value two runs.
         //
         // The sweep runs every quarter-hour wall time of the day against a three-day window
         // around each of the seven transitions below, which is what makes it a general check
         // rather than one instant's: it covers both directions, the 30-minute shift
         // Lord Howe uses as well as the usual hour, a whole skipped day, and zones on both
         // sides of UTC. The return value is how many anchor values the window found split
-        // across more than one interval, and the assertions on it are what keep the sweep
-        // from passing vacuously.
+        // across more than one interval.
         assertMemoryLeak(() -> {
-            // Fall back: the direction that splits an anchor value in two.
-            Assert.assertTrue(
-                    "Europe/Berlin fall-back must produce split anchor values",
-                    assertSegmentsCoverTheirAnchorValues(ZONE, "2024-10-26T00:00:00.000000Z") > 0
-            );
-            Assert.assertTrue(
-                    "America/New_York fall-back must produce split anchor values",
-                    assertSegmentsCoverTheirAnchorValues("America/New_York", "2024-11-02T00:00:00.000000Z") > 0
-            );
-            Assert.assertTrue(
-                    "Australia/Lord_Howe fall-back must produce split anchor values",
-                    assertSegmentsCoverTheirAnchorValues("Australia/Lord_Howe", "2024-04-06T00:00:00.000000Z") > 0
-            );
-
-            // Spring forward: it skips a local window rather than repeating one, so it
-            // splits nothing. The existing cases above cover what it does instead - an
-            // origin inside the gap keeps its segment open below and its neighbour below
-            // reports no end - and the assertion here is that the sweep agrees.
-            Assert.assertEquals(
-                    "spring forward must split no anchor value in Europe/Berlin",
-                    0,
-                    assertSegmentsCoverTheirAnchorValues(ZONE, "2024-03-30T00:00:00.000000Z")
-            );
-            Assert.assertEquals(
-                    "spring forward must split no anchor value in America/New_York",
-                    0,
-                    assertSegmentsCoverTheirAnchorValues("America/New_York", "2024-03-09T00:00:00.000000Z")
-            );
-            Assert.assertEquals(
-                    "spring forward must split no anchor value in Australia/Lord_Howe",
-                    0,
-                    assertSegmentsCoverTheirAnchorValues("Australia/Lord_Howe", "2024-10-05T00:00:00.000000Z")
-            );
-
-            // A whole skipped day: Pacific/Apia crossed the date line from UTC-10 to UTC+14 at
-            // 2011-12-30T10:00Z. It splits nothing either, but the missing day's anchor value
-            // holds from the jump instant, below the value itself, to a day above it.
-            Assert.assertEquals(
-                    "the skipped day must split no anchor value in Pacific/Apia",
-                    0,
-                    assertSegmentsCoverTheirAnchorValues("Pacific/Apia", "2011-12-29T00:00:00.000000Z")
-            );
+            final String[][] windows = {
+                    {ZONE, "2024-10-26T00:00:00.000000Z"},
+                    {"America/New_York", "2024-11-02T00:00:00.000000Z"},
+                    {"Australia/Lord_Howe", "2024-04-06T00:00:00.000000Z"},
+                    {ZONE, "2024-03-30T00:00:00.000000Z"},
+                    {"America/New_York", "2024-03-09T00:00:00.000000Z"},
+                    {"Australia/Lord_Howe", "2024-10-05T00:00:00.000000Z"},
+                    {"Pacific/Apia", "2011-12-29T00:00:00.000000Z"}
+            };
+            for (String[] window : windows) {
+                Assert.assertEquals(
+                        "the transition must split no anchor value in " + window[0] + " from " + window[1],
+                        0,
+                        assertSegmentsCoverTheirAnchorValues(window[0], window[1])
+                );
+            }
         });
     }
 
@@ -663,10 +526,8 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
 
     /**
      * Sweeps every quarter-hour {@code ANCHOR DAILY} wall time over a three-day window of
-     * {@code zone} at one-minute resolution, and asserts of every bound the plan reports
-     * finite that it is a wall - see {@link #assertSegmentIsAWall} for the parts of that. A
-     * refused bound asserts nothing: a refusal costs the view only the localized path and is
-     * always available.
+     * {@code zone} at one-minute resolution, and asserts of every probe that the plan reports
+     * both of its bounds and that each is a wall - see {@link #assertSegmentIsAWall}.
      * <p>
      * The anchor values come from {@code timestamp_floor_utc} rather than from a second
      * copy of the plan's own arithmetic, so the grid the assertions are made against is the
@@ -674,8 +535,8 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
      * skipped, since the window rather than the zone would be bounding them.
      * <p>
      * The sweep runs on the microsecond precision alone. The bounds are the same zone
-     * arithmetic on both, and the cases that pin them across precisions - including the
-     * split-segment refusal this exists to generalize - run {@code forBothPrecisions}.
+     * arithmetic on both, and the cases that pin them across precisions run
+     * {@code forBothPrecisions}.
      *
      * @param windowLo the first instant of the window, a day below the transition's own
      * @return how many anchor values the window carried in more than one interval
@@ -775,9 +636,8 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
     }
 
     /**
-     * One probe of the sweep. Each bound the plan reports finite has to be a wall on its own,
-     * whatever the plan reports for the other one, which is the whole of what a localized
-     * repair rests on:
+     * One probe of the sweep. The plan reports both bounds finite, and each is a wall on its
+     * own, which is the whole of what a localized repair rests on:
      * <ul>
      *     <li>{@code start} is the lowest instant carrying the probe's own anchor value, and
      *     no instant at or above it carries an anchor value from below it - so a replay from
@@ -788,15 +648,6 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
      *     <li>and for either bound, no instant below it carries an anchor value from at or
      *     above it, so no run reaches across it from below either.</li>
      * </ul>
-     * A fall-back breaks the first two from above, since it winds local time back and the
-     * rows it repeats floor below a boundary they sit above; a skipped day breaks the last,
-     * since the rows after the jump carry an anchor value above themselves.
-     * <p>
-     * The pair may be WIDER than the probe's own run: a fall-back gives one anchor value
-     * two intervals, and the pair a probe in the upper one gets runs from the lower one's
-     * start. That is sound - both ends are still walls, so the interval is a union of whole
-     * runs - and the assertions here are the wall property rather than a single run's
-     * extent.
      */
     private void assertSegmentIsAWall(
             LiveViewCheckpointAnchorPlan plan,
@@ -811,21 +662,19 @@ public class LiveViewCheckpointTimeZoneAnchorPlanTest extends AbstractLiveViewTe
     ) {
         final String where = "ANCHOR DAILY '" + anchorTime + "' '" + zone + "' at " + Micros.toUSecString(probe);
         final long start = plan.getSegmentStart(probe);
-        if (start != Long.MIN_VALUE) {
-            final String startWhere = where + ", segment start " + Micros.toUSecString(start);
-            Assert.assertEquals("the reported start must be an anchor value the runtime gives, " + startWhere,
-                    value, start);
-            Assert.assertEquals("the segment must start where its anchor value does, " + startWhere,
-                    valueLo, start);
-            assertIsAWall(timestamps, anchors, start, startWhere);
-        }
+        Assert.assertNotEquals("the plan must report a start, " + where, Long.MIN_VALUE, start);
+        final String startWhere = where + ", segment start " + Micros.toUSecString(start);
+        Assert.assertEquals("the reported start must be an anchor value the runtime gives, " + startWhere,
+                value, start);
+        Assert.assertEquals("the segment must start where its anchor value does, " + startWhere,
+                valueLo, start);
+        assertIsAWall(timestamps, anchors, start, startWhere);
         final long end = plan.getSegmentEndExclusive(probe);
-        if (end != Numbers.LONG_NULL) {
-            final String endWhere = where + ", segment end " + Micros.toUSecString(end);
-            Assert.assertTrue("the segment must reach its anchor value's top instant "
-                    + Micros.toUSecString(valueHi) + ", " + endWhere, valueHi < end);
-            assertIsAWall(timestamps, anchors, end, endWhere);
-        }
+        Assert.assertNotEquals("the plan must report an end, " + where, Numbers.LONG_NULL, end);
+        final String endWhere = where + ", segment end " + Micros.toUSecString(end);
+        Assert.assertTrue("the segment must reach its anchor value's top instant "
+                + Micros.toUSecString(valueHi) + ", " + endWhere, valueHi < end);
+        assertIsAWall(timestamps, anchors, end, endWhere);
     }
 
     /**

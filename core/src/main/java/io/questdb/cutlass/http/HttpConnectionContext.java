@@ -474,17 +474,16 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return selectCache;
     }
 
-    public CharSequence getSelectCacheKey(
-            SecurityContext securityContext,
-            CharSequence sqlText,
-            CharSequence variables,
-            StringSink sink
-    ) {
+    /**
+     * Returns the select cache key of the SQL text and the variables the client declared outside it, in the scope and
+     * for the planner the key holds, see {@link SelectCacheKey#key(CharSequence, CharSequence)}.
+     */
+    public CharSequence getSelectCacheKey(SelectCacheKey key, CharSequence sqlText, CharSequence variables) {
         if (getSelectCache() == HttpServer.NO_OP_CACHE) {
             // The disabled cache ignores the key but still closes the factory on put().
             return sqlText;
         }
-        return SelectCacheKey.of(securityContext.getSelectCacheScope(), sqlText, variables, sink);
+        return key.key(sqlText, variables);
     }
 
     public @NotNull StringSink getSessionIdSink() {

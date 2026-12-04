@@ -54,6 +54,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
@@ -4229,11 +4230,9 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                         new FullPartitionFrameCursorFactory(
                                 instance.getLiveViewToken(),
                                 metadata.getMetadataVersion(),
-                                GenericRecordMetadata.copyOfNew(metadata),
+                                TableDescriptor.of(metadata),
                                 PartitionFrameCursorFactory.ORDER_ASC,
                                 null,
-                                0,
-                                false,
                                 false
                         ),
                         columnIndexes,
@@ -4373,6 +4372,7 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
                     true,
                     columnIndexes,
                     columnSizeShifts,
+                    true,
                     true,
                     false
             );

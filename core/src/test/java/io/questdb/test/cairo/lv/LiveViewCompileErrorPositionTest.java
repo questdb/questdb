@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -69,11 +70,11 @@ import java.util.function.Supplier;
  * reader pool throws carry no position in the text, and some of them are objects every throw shares,
  * so they keep their own.
  * <p>
- * createLiveView then compiles the anchor from a text the parser renders from the typed ANCHOR
- * EXPRESSION, or synthesizes from ANCHOR DAILY. The statement does not contain that text, so an error
- * that compile positions points at the root token of the typed expression instead, or at the ANCHOR
- * keyword for ANCHOR DAILY. An anchor that compiles but fails the anchor checks (its type, a constant,
- * a non-deterministic or aggregate function) is refused at the ANCHOR keyword.
+ * The ANCHOR clause binds with the rest of the SELECT, against the input of its window, so an error in
+ * an ANCHOR EXPRESSION points at the offending token, as the same expression in a plain SELECT does. An
+ * ANCHOR DAILY binds as the timestamp_floor call it stands for, which the statement does not contain, so
+ * its errors point at the ANCHOR keyword. A non-deterministic call is refused at the call; an anchor that
+ * binds but fails the other anchor checks (its type, a constant, an aggregate) at the ANCHOR keyword.
  *
  * @see LiveViewProjectionRejectTest
  */
@@ -84,16 +85,16 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     private static final String PREFIX = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS ";
     private static final String W = "sum(x) OVER (PARTITION BY sym ORDER BY ts ROWS 10 PRECEDING)";
     // What failing_constant() throws when a compile folds it, while a test arms it.
-    private static volatile Supplier<CairoException> anchorConstantFailure;
+    private static volatile Supplier<CairoException> constantFailure;
     // What the engine throws instead of opening a reader of the base table, while a test arms it.
     private static volatile Supplier<CairoException> baseReaderFailure;
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
         // Installed before the engine is built; AbstractCairoTest.tearDownStatic resets the factory for
-        // the next class. On the CREATE path only the code generator opens a reader through this
-        // overload, after the optimiser has read the base's metadata, so an armed failure leaves the
-        // compile the way the reader pool's own does: a locked entry, a closed pool or a failed open.
+        // the next class. On the CREATE path the planner opens the base's reader through this overload
+        // once, to read the table's facts for the plan, so an armed failure meets the compile where the
+        // reader pool's own does: a locked entry, a closed pool or a failed open.
         AbstractCairoTest.engineFactory = conf -> new CairoEngine(conf) {
             @Override
             public TableReader getReader(
@@ -109,7 +110,7 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
             }
 
             @Override
-            protected Iterable<FunctionFactory> getFunctionFactories() {
+            public Iterable<FunctionFactory> getFunctionFactories() {
                 final ArrayList<FunctionFactory> factories = new ArrayList<>();
                 super.getFunctionFactories().forEach(factories::add);
                 factories.add(new FailingConstantFunctionFactory());
@@ -121,7 +122,7 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
 
     @After
     public void disarmFailures() {
-        anchorConstantFailure = null;
+        constantFailure = null;
         baseReaderFailure = null;
     }
 
@@ -132,13 +133,13 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             createBase();
             final String badColumn = anchored("timestamp_floor('1d', nope)");
-            assertCreateRejected(badColumn, SqlException.class, positionOf(badColumn, "timestamp_floor"), "Invalid column: nope");
+            assertCreateRejected(badColumn, SqlException.class, positionOf(badColumn, "nope"), "Invalid column: nope");
             final String cast = anchored("ts::long + 'a'::int");
-            assertCreateRejected(cast, ImplicitCastException.class, positionOf(cast, "+"), "inconvertible value: a [CHAR -> INT]");
+            assertCreateRejected(cast, ImplicitCastException.class, positionOf(cast, "::int"), "inconvertible value: a [CHAR -> INT]");
             final String division = anchored("ts::long + (1.00m / 0.00m)::long");
-            assertCreateRejected(division, CairoException.class, positionOf(division, "+"), "'/' operation failed: Division by zero");
+            assertCreateRejected(division, CairoException.class, positionOf(division, "/"), "'/' operation failed: Division by zero");
             final String daily = anchoredBy("ANCHOR DAILY '00:00' 'Not/AZone'");
-            assertCreateRejected(daily, SqlException.class, positionOf(daily, "ANCHOR"), "invalid timezone: Not/AZone");
+            assertCreateRejected(daily, SqlException.class, positionOf(daily, "'Not/AZone'"), "invalid timezone: Not/AZone");
             assertNoLiveViewDirectory();
             assertQuery("SELECT count() FROM live_views()")
                     .noLeakCheck()
@@ -168,14 +169,21 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
 
     @Test
     public void testAnchorCompileErrorMatchesThePlainSelect() throws Exception {
-        // The same expression in a plain SELECT fails with the same kind and message. Where the offending
-        // token is the expression's root, the plain SELECT points at it too, so the CREATE reports it at
-        // the plain SELECT's offset into the expression. Where a nested token offends, the plain SELECT
-        // points at that token and the CREATE at the root.
+        // The same expression in a plain SELECT fails with the same kind, message and offset into the
+        // expression, whether the offending token is the expression's root or nested in it.
         assertMemoryLeak(() -> {
             createBase();
-            final String[] rootErrors = {"no_such_fn(ts)", "timestamp_floor(sym, ts)", "nope", "\"nope\""};
-            for (String expression : rootErrors) {
+            final String[] expressions = {
+                    "no_such_fn(ts)",
+                    "timestamp_floor(sym, ts)",
+                    "nope",
+                    "\"nope\"",
+                    "timestamp_floor('1d', nope)",
+                    "ts::long / no_such_fn(ts)",
+                    "ts::long + 'a'::int",
+                    "ts::long + (1.00m / 0.00m)::long"
+            };
+            for (String expression : expressions) {
                 final String sql = anchored(expression);
                 final Rejection create = executeRejected(sql);
                 Assert.assertNull(engine.getTableTokenIfExists("lv"));
@@ -187,26 +195,12 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                         select.message
                 );
             }
-            // {the expression, its root token}
-            final String[][] nestedErrors = {
-                    {"timestamp_floor('1d', nope)", "timestamp_floor"},
-                    {"ts::long / no_such_fn(ts)", "/"},
-                    {"ts::long + 'a'::int", "+"},
-                    {"ts::long + (1.00m / 0.00m)::long", "+"}
-            };
-            for (String[] c : nestedErrors) {
-                final String sql = anchored(c[0]);
-                final Rejection create = executeRejected(sql);
-                Assert.assertNull(engine.getTableTokenIfExists("lv"));
-                final Rejection select = compileRejected("SELECT " + c[0] + " FROM base");
-                create.assertEquals(sql, select.type, positionOf(sql, c[1]), select.message);
-            }
         });
     }
 
     @Test
     public void testAnchorCompileErrorPositionWhateverPrecedesIt() throws Exception {
-        // The anchor's root token sits wherever the statement leaves it: behind lower case, newlines, a
+        // The anchor's offending token sits wherever the statement leaves it: behind lower case, newlines, a
         // parenthesised body, the optional clauses, multi-byte characters, a DECLARE, a quoted view name,
         // another named window or a long comment.
         assertMemoryLeak(() -> {
@@ -241,49 +235,46 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                     PREFIX + "SELECT ts, sym, sum(x) OVER w a FROM base_ns WINDOW w AS (PARTITION BY sym ORDER BY ts " + anchor + ")"
             };
             for (String sql : statements) {
-                assertCreateRejected(sql, SqlException.class, positionOf(sql, "timestamp_floor"), "Invalid column: nope");
+                assertCreateRejected(sql, SqlException.class, positionOf(sql, "nope"), "Invalid column: nope");
             }
             // a keyword as the view name, quoted
             final String quotedName = "CREATE LIVE VIEW \"select\" FLUSH EVERY 1s START FROM BEGINNING AS " + ANCHORED_SELECT + anchor + ")";
-            assertCreateRejected("select", quotedName, SqlException.class, positionOf(quotedName, "timestamp_floor"), "Invalid column: nope");
+            assertCreateRejected("select", quotedName, SqlException.class, positionOf(quotedName, "nope"), "Invalid column: nope");
         });
     }
 
     @Test
-    public void testAnchorDailyCompileErrorReportsTheAnchorKeyword() throws Exception {
-        // createLiveView compiles ANCHOR DAILY as the timestamp_floor call it stands for, a text the
-        // statement does not contain. An invalid time zone, the one error that call raises, points at the
-        // ANCHOR keyword. Left out: a designated timestamp whose name needs quotes, which the synthesized
-        // call drops (a PRE-EXISTING bug), so its CREATE fails for that reason.
+    public void testAnchorDailyCompileErrorReportsTheTimeZone() throws Exception {
+        // ANCHOR DAILY binds as the timestamp_floor call it stands for, a call the statement does not
+        // contain. An invalid time zone, the one error that call raises, points at the time zone literal.
         assertMemoryLeak(() -> {
             createBase();
-            // {the anchor clause, the message}
+            // {the anchor clause, the time zone literal, the message}
             final String[][] cases = {
-                    {"ANCHOR DAILY '00:00' 'Not/AZone'", "invalid timezone: Not/AZone"},
-                    {"ANCHOR DAILY '08:30' 'Not/AZone'", "invalid timezone: Not/AZone"},
-                    {"ANCHOR DAILY '00:00' '+25:00'", "invalid timezone: +25:00"},
-                    {"ANCHOR DAILY '00:00' ''", "invalid timezone: "}
+                    {"ANCHOR DAILY '00:00' 'Not/AZone'", "'Not/AZone'", "invalid timezone: Not/AZone"},
+                    {"ANCHOR DAILY '08:30' 'Not/AZone'", "'Not/AZone'", "invalid timezone: Not/AZone"},
+                    {"ANCHOR DAILY '00:00' '+25:00'", "'+25:00'", "invalid timezone: +25:00"},
+                    {"ANCHOR DAILY '00:00' ''", "''", "invalid timezone: "}
             };
             for (String[] c : cases) {
                 final String sql = anchoredBy(c[0]);
-                assertCreateRejected(sql, SqlException.class, positionOf(sql, "ANCHOR"), c[1]);
+                assertCreateRejected(sql, SqlException.class, positionOf(sql, c[1]), c[2]);
             }
             final String lowerCase = "create live view lv flush every 1s start from beginning as select ts, sym, sum(x) over w a from base "
                     + "window w as (partition by sym order by ts anchor daily '00:00' 'Not/AZone')";
-            assertCreateRejected(lowerCase, SqlException.class, positionOf(lowerCase, "anchor"), "invalid timezone: Not/AZone");
+            assertCreateRejected(lowerCase, SqlException.class, positionOf(lowerCase, "'Not/AZone'"), "invalid timezone: Not/AZone");
             execute("CREATE TABLE base_ns (ts TIMESTAMP_NS, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final String nanos = PREFIX + "SELECT ts, sym, sum(x) OVER w a FROM base_ns "
                     + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00' 'Not/AZone')";
-            assertCreateRejected(nanos, SqlException.class, positionOf(nanos, "ANCHOR"), "invalid timezone: Not/AZone");
+            assertCreateRejected(nanos, SqlException.class, positionOf(nanos, "'Not/AZone'"), "invalid timezone: Not/AZone");
         });
     }
 
     @Test
-    public void testAnchorErrorAfterBaseColumnChangeReportsItsRootToken() throws Exception {
-        // A compiled CREATE LIVE VIEW executed after the column its anchor reads changed type. The SELECT
-        // still compiles, and the anchor compile fails the way the plain SELECT of the expression does, at
-        // the root token; a type no view anchors on is refused at the ANCHOR keyword. The base takes a valid
-        // view afterwards.
+    public void testAnchorErrorAfterBaseColumnChangeReportsTheOffendingToken() throws Exception {
+        // A compiled CREATE LIVE VIEW executed after the column its anchor reads changed type. The anchor
+        // fails the way the plain SELECT of the expression does, at the operator; a type no view anchors on
+        // is refused at the ANCHOR keyword. The base takes a valid view afterwards.
         assertMemoryLeak(() -> {
             final String sql = PREFIX + "SELECT ts, sym, l, sum(x) OVER w a FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION l + 0)";
             final String plainSelect = "SELECT l + 0 FROM base";
@@ -308,28 +299,28 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testAnchorExpressionCastAndCairoErrorsReportItsRootToken() throws Exception {
-        // Constant folding in the anchor compile raises an ImplicitCastException for a failing cast,
-        // positioned in the rendered text or not at all, and a CairoException for failing DECIMAL
-        // arithmetic. Each points at the root token of the typed expression.
+    public void testAnchorExpressionCastAndCairoErrorsReportTheOffendingToken() throws Exception {
+        // Constant folding the anchor raises an ImplicitCastException for a failing cast and a
+        // CairoException for failing DECIMAL arithmetic, each where the plain SELECT of the expression
+        // reports it: the value or the cast, the operator.
         assertMemoryLeak(() -> {
             createBase();
+            // {the expression, its offending token, the message}
             final String[][] casts = {
-                    {"ts::long + 12345::DECIMAL(4,2)::long", "inconvertible value: 12345 [INT -> DECIMAL(4,2)]"},
-                    // the cast sets no position
-                    {"ts::long + 'a'::int", "inconvertible value: a [CHAR -> INT]"}
+                    {"ts::long + 12345::DECIMAL(4,2)::long", "12345", "inconvertible value: 12345 [INT -> DECIMAL(4,2)]"},
+                    {"ts::long + 'a'::int", "::int", "inconvertible value: a [CHAR -> INT]"}
             };
             for (String[] c : casts) {
                 final String sql = anchored(c[0]);
-                assertCreateRejected(sql, ImplicitCastException.class, positionOf(sql, "+"), c[1]);
+                assertCreateRejected(sql, ImplicitCastException.class, positionOf(sql, c[1]), c[2]);
                 assertLiveViewCompileFlagReset();
             }
-            // {the expression, its root token, the message}
+            // {the expression, its offending operator, the message}
             final String[][] arithmetic = {
-                    {"ts::long + (1.00m / 0.00m)::long", "+", "'/' operation failed: Division by zero"},
+                    {"ts::long + (1.00m / 0.00m)::long", "/", "'/' operation failed: Division by zero"},
                     {
                             "ts::long * (" + "9".repeat(76) + "m * 10m)::long",
-                            "* (",
+                            "* 10m",
                             "'*' operation failed: Overflow in multiplication (256-bit \u00d7 64-bit): product exceeds 256-bit capacity"
                     }
             };
@@ -342,17 +333,13 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testAnchorExpressionCompileErrorReportsItsRootToken() throws Exception {
-        // createLiveView compiles the anchor from a text the parser renders from the typed expression, so
-        // the compile positions its errors in that text. Each error points at the root token of the typed
-        // ANCHOR EXPRESSION instead: the outermost call, the operator applied last, or the column.
-        // Parentheses and comments are not tokens of the expression. Left out: shapes the rendering does
-        // not carry over faithfully (CASE, BETWEEN, a cast of a parenthesised IN, a DECLARE variable, a
-        // quoted name that is a keyword or holds blanks; PRE-EXISTING bugs), whose CREATE fails or
-        // succeeds for reasons of its own.
+    public void testAnchorExpressionCompileErrorReportsTheOffendingToken() throws Exception {
+        // The anchor binds as the same expression in a plain SELECT does, so each error points at the
+        // token that offends: the call or the column, wherever it sits in the expression. Parentheses and
+        // comments are not tokens of the expression.
         assertMemoryLeak(() -> {
             createBase();
-            // {the expression, its root token, the message}
+            // {the expression, its offending token, the message}
             final String[][] cases = {
                     {"no_such_fn(ts)", "no_such_fn", "unknown function name: no_such_fn(TIMESTAMP)"},
                     {
@@ -360,24 +347,20 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                             "timestamp_floor",
                             "there is no matching function `timestamp_floor` with the argument types: (SYMBOL, TIMESTAMP)"
                     },
-                    {"timestamp_floor('1d', nope)", "timestamp_floor", "Invalid column: nope"},
-                    {"timestamp_floor('1x', ts)", "timestamp_floor", "invalid unit '1x'"},
-                    {"ts::long / no_such_fn(ts)", "/", "unknown function name: no_such_fn(TIMESTAMP)"},
-                    {"-no_such_fn(ts)", "-no_such_fn", "unknown function name: no_such_fn(TIMESTAMP)"},
+                    {"timestamp_floor('1d', nope)", "nope", "Invalid column: nope"},
+                    {"timestamp_floor('1x', ts)", "'1x'", "invalid unit '1x'"},
+                    {"ts::long / no_such_fn(ts)", "no_such_fn", "unknown function name: no_such_fn(TIMESTAMP)"},
+                    {"-no_such_fn(ts)", "no_such_fn", "unknown function name: no_such_fn(TIMESTAMP)"},
                     {"(no_such_fn(ts))", "no_such_fn", "unknown function name: no_such_fn(TIMESTAMP)"},
-                    {"nope::long", "::", "Invalid column: nope"},
-                    {"CAST(nope AS LONG)", "CAST", "Invalid column: nope"},
-                    // left-associative: the second minus applies last
-                    {"ts::long - 1 - nope", "- nope", "Invalid column: nope"},
-                    // the plus binds weaker than the multiplication, so it applies last
-                    {"ts::long + 2 * nope", "+", "Invalid column: nope"},
+                    {"nope::long", "nope", "Invalid column: nope"},
+                    {"CAST(nope AS LONG)", "nope", "Invalid column: nope"},
+                    {"ts::long - 1 - nope", "nope", "Invalid column: nope"},
+                    {"ts::long + 2 * nope", "nope", "Invalid column: nope"},
                     {"nope", "nope", "Invalid column: nope"},
                     {"/* c */ no_such_fn(ts)", "no_such_fn", "unknown function name: no_such_fn(TIMESTAMP)"},
-                    {"length('a' || nope)", "length", "Invalid column: nope"},
-                    {"ts::long + count()", "+", "Aggregate function cannot be passed as an argument"},
-                    // the anchor reads the base columns the SELECT reads, and the SELECT does not read v
-                    {"v::long", "::", "Invalid column: v"},
-                    {"timestamp_floor(\n    '1d',\n    nope\n  )", "timestamp_floor", "Invalid column: nope"},
+                    {"length('a' || nope)", "nope", "Invalid column: nope"},
+                    {"ts::long + count()", "count", "Aggregate function cannot be passed as an argument"},
+                    {"timestamp_floor(\n    '1d',\n    nope\n  )", "nope", "Invalid column: nope"},
                     // a quoted name starts at its opening quote, as the plain SELECT reports it
                     {"\"nope\"", "\"nope\"", "Invalid column: nope"}
             };
@@ -413,12 +396,26 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAnchorOnANameTheLexerSplitsCompiles() throws Exception {
+        // The definition stores the rendered anchor text, which the legacy planner's fallback parses again.
+        // The rendering keeps the quotes of a name that does not lex without them, so that parse reads the
+        // name back.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, \"l[\" LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute(PREFIX + "SELECT ts, sym, \"l[\", sum(x) OVER w a FROM base "
+                    + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION ts::long + \"l[\")");
+            Assert.assertEquals(
+                    "ts::long + \"l[\"",
+                    engine.getLiveViewRegistry().getViewInstance("lv").getDefinition().getAnchorSpec().anchorExpressionSql
+            );
+            assertLiveViewCompileFlagReset();
+        });
+    }
+
+    @Test
     public void testAnchorOnBlankNamedColumnIsAccepted() throws Exception {
-        // A LONG column the SELECT reads is a valid anchor, whatever its name. The parser renders a quoted
-        // name without its quotes, so the anchor text of a column named " " holds no token and
-        // createLiveView has nothing to compile: the CREATE goes on. The refresh cannot compile that text
-        // (a PRE-EXISTING bug of the rendering), so only the CREATE outcome is pinned, which stays right
-        // once the rendering keeps the quotes.
+        // A LONG column the SELECT reads is a valid anchor, whatever its name. LiveViewAnchorQuotedNameTest
+        // checks what the view computes over such a name.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, \" \" LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final String select = "SELECT ts, sym, \" \", sum(x) OVER w a FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION \" \")";
@@ -444,9 +441,9 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
 
     @Test
     public void testAnchorPurityRejectStaysAtTheAnchorKeyword() throws Exception {
-        // An anchor that compiles but returns a type no view anchors on, folds to a constant or aggregates
-        // is refused at the ANCHOR keyword, not at the expression's root token. The refusal comes after the
-        // anchor compile returned, which must have reset the live-view-compile flag all the same.
+        // An anchor that binds but returns a type no view anchors on, folds to a constant or aggregates is
+        // refused at the ANCHOR keyword, not at a token of the expression. The refusal comes after the
+        // anchor bound, which must have reset the live-view-compile flag all the same.
         assertMemoryLeak(() -> {
             createBase();
             final String[][] cases = {
@@ -467,20 +464,6 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                     "ANCHOR EXPRESSION must return TIMESTAMP, LONG, or INT; got DOUBLE"
             );
             assertLiveViewCompileFlagReset();
-        });
-    }
-
-    @Test
-    public void testAnchorReparseErrorReportsItsRootToken() throws Exception {
-        // createLiveView parses the rendered anchor text again before it compiles it, and that parse fails
-        // on its own for a searched CASE, whose rendering does not parse back (a PRE-EXISTING bug: the
-        // valid CASE anchor is refused). Its error points at the root token too. Once the rendering is
-        // fixed this CREATE succeeds, and the test needs another input that fails the parse.
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, l LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final String sql = anchored("CASE WHEN x > 0 THEN ts::long ELSE l END");
-            assertCreateRejected(sql, SqlException.class, positionOf(sql, "CASE"), "missing arguments");
-            assertNoLiveViewDirectory();
         });
     }
 
@@ -658,12 +641,13 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                 final String sql = PREFIX + c[0];
                 assertCreateRejected(sql, SqlException.class, positionOf(sql, c[1]), c[2]);
             }
-            // createLiveView's own checks after the compile point into the statement already, and keep
-            // doing so: a missing designated timestamp at the view name, a column no table stores at the column
+            // the plan check points into the statement as well: a missing designated timestamp at the SELECT
+            // that lacks it, and createLiveView's own check after the compile, a column no table stores, at the column
+            final String noTimestamp = PREFIX + "SELECT sym, " + W + " s FROM base";
             assertCreateRejected(
-                    PREFIX + "SELECT sym, " + W + " s FROM base",
+                    noTimestamp,
                     SqlException.class,
-                    "CREATE LIVE VIEW ".length(),
+                    positionOf(noTimestamp, "SELECT"),
                     "live view select must project the base table's designated timestamp 'ts' as a plain column"
             );
             final String nullColumn = PREFIX + "SELECT ts, sym, NULL n, " + W + " s FROM base";
@@ -679,16 +663,16 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     @Test
     public void testCompileImplicitCastErrorReportsTheCreateStatementPosition() throws Exception {
         // A constant cast that fails while the compile folds it raises an ImplicitCastException at the
-        // cast's argument or at the cast. A cast that sets no position leaves 0, the start of the SELECT text.
+        // cast's argument or at the cast. The fold positions a cast that sets no position at the cast.
         assertMemoryLeak(() -> {
             createBase();
             final String[][] cases = {
                     {"SELECT ts, sym, 12345::DECIMAL(4,2) d, " + W + " s FROM base", "12345", "inconvertible value: 12345 [INT -> DECIMAL(4,2)]"},
                     {"SELECT ts, sym, (-1234567L)::DECIMAL(4,2) d, " + W + " s FROM base", "-1234567L", "inconvertible value: -1234567 [LONG -> DECIMAL(4,2)]"},
                     {"SELECT ts, sym, CAST(99.99m AS DECIMAL(3,2)) d, " + W + " s FROM base", "CAST", "inconvertible value: 99.99 [DECIMAL(4,2) -> DECIMAL(3,2)]"},
-                    {"SELECT ts, sym, 'a'::INT i, " + W + " s FROM base", "SELECT", "inconvertible value: a [CHAR -> INT]"},
+                    {"SELECT ts, sym, 'a'::INT i, " + W + " s FROM base", "::", "inconvertible value: a [CHAR -> INT]"},
                     // the stored text of a parenthesised body starts at the comment after the parenthesis
-                    {"( /* c */ SELECT ts, sym, 'a'::INT i, " + W + " s FROM base )", "/* c */", "inconvertible value: a [CHAR -> INT]"}
+                    {"( /* c */ SELECT ts, sym, 'a'::INT i, " + W + " s FROM base )", "::", "inconvertible value: a [CHAR -> INT]"}
             };
             for (String[] c : cases) {
                 final String sql = PREFIX + c[0];
@@ -718,7 +702,7 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                         rejection = Rejection.of(e);
                     }
                     Assert.assertNotNull("the first operation must reject its anchor", rejection);
-                    rejection.assertEquals(sqlA, SqlException.class, positionOf(sqlA, "timestamp_floor"), "Invalid column: nope");
+                    rejection.assertEquals(sqlA, SqlException.class, positionOf(sqlA, "nope"), "Invalid column: nope");
                 }
             }
             Assert.assertNull(engine.getTableTokenIfExists("lv"));
@@ -754,18 +738,93 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testNonDeterministicAnchorCallIsRefusedAtTheCall() throws Exception {
+        // A call whose value can differ between two evaluations of the same row is refused at the call, by
+        // the name of the function it binds to, wherever it sits in the expression and whatever type the
+        // anchor returns.
+        assertMemoryLeak(() -> {
+            createBase();
+            // {the expression, the call, the function's name}
+            final String[][] cases = {
+                    {"rnd_long()", "rnd_long", "rnd_long"},
+                    {"ts::long + RND_LONG()", "RND_LONG", "rnd_long"},
+                    {"rnd_double()", "rnd_double", "rnd_double"},
+                    {"now()", "now", "now"},
+                    {"timestamp_floor('1d', now())", "now", "now"},
+                    {"systimestamp()", "systimestamp", "systimestamp"},
+                    {"ts::long + sysdate()::long", "sysdate", "sysdate"}
+            };
+            for (String[] c : cases) {
+                final String sql = anchored(c[0]);
+                assertCreateRejected(sql, SqlException.class, positionOf(sql, c[1]), "ANCHOR EXPRESSION must be deterministic; " + c[2] + "() is not allowed");
+                assertLiveViewCompileFlagReset();
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantAnchorCallIsRefusedAtTheCall() throws Exception {
+        // A runtime constant is the same for every row of one run, not across runs. The parser refuses the
+        // sub-queries and bind variables an anchor could take one from, and the functions that make one are
+        // non-deterministic too; the test function of dev mode is a runtime constant alone.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+            createBase();
+            final String sql = anchored("ts::long + test_rt_const_ts_counter('2024-01-01T00:00:00.000000Z')::long");
+            assertCreateRejected(sql, SqlException.class, positionOf(sql, "test_rt_const_ts_counter"),
+                    "ANCHOR EXPRESSION must be deterministic; test_rt_const_ts_counter() is not allowed");
+            assertLiveViewCompileFlagReset();
+        });
+    }
+
+    @Test
+    public void testAnchorOnASelectAliasReportsTheAlias() throws Exception {
+        // An anchor naming a SELECT alias reads the value the alias names, as a PARTITION BY key does, and is
+        // refused by the type of that value. The alias of a window, the one the anchor resets or another, names
+        // no value of the window's input.
+        assertMemoryLeak(() -> {
+            createBase();
+            final String own = PREFIX + "SELECT ts, sym, sum(x) OVER w a FROM base "
+                    + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION a)";
+            assertCreateRejected(own, SqlException.class, own.lastIndexOf(" a)") + 1, "Invalid column: a");
+            assertLiveViewCompileFlagReset();
+            final String other = PREFIX + "SELECT ts, sym, count() OVER (PARTITION BY sym ORDER BY ts ROWS 3 PRECEDING) b, sum(x) OVER w a "
+                    + "FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION b + 1)";
+            assertCreateRejected(other, SqlException.class, positionOf(other, "b + 1"), "Invalid column: b");
+            assertLiveViewCompileFlagReset();
+            final String text = PREFIX + "SELECT ts, sym AS s, sym::string AS t, sum(x) OVER w a FROM base "
+                    + "WINDOW w AS (PARTITION BY s ORDER BY ts ANCHOR EXPRESSION t)";
+            assertCreateRejected(text, SqlException.class, positionOf(text, "ANCHOR"), "ANCHOR EXPRESSION must return TIMESTAMP, LONG, or INT; got STRING");
+            assertLiveViewCompileFlagReset();
+            assertBaseTakesAnchoredView();
+        });
+    }
+
+    @Test
+    public void testWindowFunctionInTheAnchorIsRefusedAtTheWindowFunction() throws Exception {
+        // The anchor resets its window by a value of the window's input, which no window function computes.
+        assertMemoryLeak(() -> {
+            createBase();
+            final String direct = anchored("ts::long + max(x) OVER ()");
+            assertCreateRejected(direct, SqlException.class, positionOf(direct, "max"), "window function is not allowed in ANCHOR EXPRESSION");
+            assertLiveViewCompileFlagReset();
+            assertBaseTakesAnchoredView();
+        });
+    }
+
+    @Test
     public void testPooledCairoExceptionFromTheAnchorCompileKeepsItsPosition() throws Exception {
         // Constant folding lets out what evaluating a constant throws, as it is: failing_constant() throws
-        // the armed exception when the anchor compile folds it. A locked entry's flyweight of the thread and
+        // the armed exception when binding the anchor folds it. A locked entry's flyweight of the thread and
         // a closed pool's one instance carry no position in the anchor and never reset theirs, so CREATE
         // must not write one into them, on any execution. A CairoException created for the throw points at
-        // the root token like any other.
+        // the SELECT, as one the fold of any other expression of the SELECT throws does.
         assertMemoryLeak(() -> {
             createBase();
             final String sql = anchored("ts::long + failing_constant()");
 
             final int lockedPosition = EntryLockedException.instance("anchor").getPosition();
-            anchorConstantFailure = () -> EntryLockedException.instance("anchor");
+            constantFailure = () -> EntryLockedException.instance("anchor");
             for (int i = 0; i < 2; i++) {
                 final CairoException e = executeRejectedWithCairoException(sql);
                 Assert.assertSame(EntryLockedException.class, e.getClass());
@@ -773,12 +832,12 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                 Assert.assertEquals(lockedPosition, e.getPosition());
                 Assert.assertNull(engine.getTableTokenIfExists("lv"));
             }
-            anchorConstantFailure = null;
+            constantFailure = null;
             Assert.assertEquals(lockedPosition, EntryLockedException.instance("x").getPosition());
             assertLiveViewCompileFlagReset();
 
             final int closedPosition = PoolClosedException.INSTANCE.getPosition();
-            anchorConstantFailure = () -> PoolClosedException.INSTANCE;
+            constantFailure = () -> PoolClosedException.INSTANCE;
             for (int i = 0; i < 2; i++) {
                 final CairoException e = executeRejectedWithCairoException(sql);
                 Assert.assertSame(PoolClosedException.INSTANCE, e);
@@ -786,12 +845,50 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                 Assert.assertEquals(closedPosition, e.getPosition());
                 Assert.assertNull(engine.getTableTokenIfExists("lv"));
             }
-            anchorConstantFailure = null;
+            constantFailure = null;
             Assert.assertEquals(closedPosition, PoolClosedException.INSTANCE.getPosition());
 
-            anchorConstantFailure = () -> CairoException.critical(0).put("anchor fold failed");
-            assertCreateRejected(sql, CairoException.class, positionOf(sql, "+"), "anchor fold failed");
-            anchorConstantFailure = null;
+            constantFailure = () -> CairoException.critical(0).put("anchor fold failed");
+            assertCreateRejected(sql, CairoException.class, positionOf(sql, "SELECT"), "anchor fold failed");
+            constantFailure = null;
+
+            execute(sql);
+            Assert.assertNotNull(engine.getTableTokenIfExists("lv"));
+        });
+    }
+
+    @Test
+    public void testBaseReaderFailureReportsTheBaseTable() throws Exception {
+        // The planner opens the base's reader to read the table's facts and reports the reader pool's
+        // failure as a SqlException of its own at the table's name: "table is locked" for a locked entry,
+        // the failure's errno and message for any other. The pool's flyweights, a locked entry's of the
+        // thread and a closed pool's one instance, never leave the compile, so their positions stay.
+        assertMemoryLeak(() -> {
+            createBase();
+            final String sql = PREFIX + "SELECT ts, sym, " + W + " s FROM base";
+            final int basePosition = positionOf(sql, "base");
+
+            final int lockedPosition = EntryLockedException.instance("p35").getPosition();
+            baseReaderFailure = () -> EntryLockedException.instance("p35");
+            for (int i = 0; i < 2; i++) {
+                assertCreateRejected(sql, SqlException.class, basePosition, "table is locked: base");
+            }
+            baseReaderFailure = null;
+            Assert.assertEquals(lockedPosition, EntryLockedException.instance("p35").getPosition());
+
+            final int closedPosition = PoolClosedException.INSTANCE.getPosition();
+            final String closedMessage = "[" + PoolClosedException.INSTANCE.getErrno() + "]: ";
+            baseReaderFailure = () -> PoolClosedException.INSTANCE;
+            for (int i = 0; i < 2; i++) {
+                assertCreateRejected(sql, SqlException.class, basePosition, closedMessage);
+            }
+            baseReaderFailure = null;
+            Assert.assertEquals(closedPosition, PoolClosedException.INSTANCE.getPosition());
+
+            baseReaderFailure = () -> CairoException.critical(5).put("p35 reader failed");
+            assertCreateRejected(sql, SqlException.class, basePosition, "[5]: p35 reader failed");
+            baseReaderFailure = null;
+            assertNoLiveViewDirectory();
 
             execute(sql);
             Assert.assertNotNull(engine.getTableTokenIfExists("lv"));
@@ -800,17 +897,17 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
 
     @Test
     public void testPooledCairoExceptionFromTheCompileKeepsItsPosition() throws Exception {
-        // The code generator opens the base's reader and lets the reader pool's failure out of the compile
-        // as it is. A locked entry throws a flyweight of the thread and a closed pool the one instance every
-        // thread shares; neither resets its position, and neither carries a position in the SELECT text,
-        // so CREATE must not write one into them, on any execution. A failed open throws a CairoException
-        // of its own, created for the throw, and that one points at the SELECT like any error at 0.
+        // Constant folding lets out what evaluating a constant throws, as it is: failing_constant() throws
+        // the armed exception when the SELECT compile folds it. A locked entry throws a flyweight of the
+        // thread and a closed pool the one instance every thread shares; neither resets its position, and
+        // neither carries a position in the SELECT text, so CREATE must not write one into them, on any
+        // execution. A CairoException created for the throw points at the SELECT like any error at 0.
         assertMemoryLeak(() -> {
             createBase();
-            final String sql = PREFIX + "SELECT ts, sym, " + W + " s FROM base";
+            final String sql = PREFIX + "SELECT ts, sym, failing_constant() f, " + W + " s FROM base";
 
             final int lockedPosition = EntryLockedException.instance("p35").getPosition();
-            baseReaderFailure = () -> EntryLockedException.instance("p35");
+            constantFailure = () -> EntryLockedException.instance("p35");
             for (int i = 0; i < 2; i++) {
                 final CairoException e = executeRejectedWithCairoException(sql);
                 Assert.assertSame(EntryLockedException.class, e.getClass());
@@ -818,11 +915,12 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                 Assert.assertEquals(lockedPosition, e.getPosition());
                 Assert.assertNull(engine.getTableTokenIfExists("lv"));
             }
-            baseReaderFailure = null;
+            constantFailure = null;
             Assert.assertEquals(lockedPosition, EntryLockedException.instance("p35").getPosition());
+            assertLiveViewCompileFlagReset();
 
             final int closedPosition = PoolClosedException.INSTANCE.getPosition();
-            baseReaderFailure = () -> PoolClosedException.INSTANCE;
+            constantFailure = () -> PoolClosedException.INSTANCE;
             for (int i = 0; i < 2; i++) {
                 final CairoException e = executeRejectedWithCairoException(sql);
                 Assert.assertSame(PoolClosedException.INSTANCE, e);
@@ -830,12 +928,13 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
                 Assert.assertEquals(closedPosition, e.getPosition());
                 Assert.assertNull(engine.getTableTokenIfExists("lv"));
             }
-            baseReaderFailure = null;
+            constantFailure = null;
             Assert.assertEquals(closedPosition, PoolClosedException.INSTANCE.getPosition());
 
-            baseReaderFailure = () -> CairoException.critical(0).put("p35 reader failed");
-            assertCreateRejected(sql, CairoException.class, positionOf(sql, "SELECT"), "p35 reader failed");
-            baseReaderFailure = null;
+            constantFailure = () -> CairoException.critical(0).put("select fold failed");
+            assertCreateRejected(sql, CairoException.class, positionOf(sql, "SELECT"), "select fold failed");
+            constantFailure = null;
+            assertNoLiveViewDirectory();
 
             execute(sql);
             Assert.assertNotNull(engine.getTableTokenIfExists("lv"));
@@ -958,7 +1057,7 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
         return position;
     }
 
-    // failing_constant(): a LONG constant, 0 unless a test arms anchorConstantFailure. A compile folds a
+    // failing_constant(): a LONG constant, 0 unless a test arms constantFailure. A compile folds a
     // constant by evaluating it, so the armed exception leaves the compile as it is thrown.
     private static class FailingConstantFunctionFactory implements FunctionFactory {
 
@@ -978,7 +1077,7 @@ public class LiveViewCompileErrorPositionTest extends AbstractLiveViewTest {
             return new LongFunction() {
                 @Override
                 public long getLong(Record rec) {
-                    final Supplier<CairoException> failure = anchorConstantFailure;
+                    final Supplier<CairoException> failure = constantFailure;
                     if (failure != null) {
                         throw failure.get();
                     }

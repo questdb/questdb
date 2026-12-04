@@ -29,11 +29,15 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.sql.TableRowCountProbe;
+import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
@@ -115,7 +119,7 @@ public class FullPartitionFrameCursorFactoryTest extends AbstractCairoTest {
                 execute("alter table x convert partition to parquet where timestamp >= 0;");
             }
 
-            try (FullPartitionFrameCursorFactory factory = new FullPartitionFrameCursorFactory(tableToken, 0, metadata, ORDER_ASC, null, 0, false, false)) {
+            try (FullPartitionFrameCursorFactory factory = new FullPartitionFrameCursorFactory(tableToken, 0, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, false)) {
                 long count = 0;
                 try (PartitionFrameCursor cursor = factory.getCursor(new SqlExecutionContextStub(engine), new IntList(), ORDER_ASC)) {
                     PartitionFrame frame;
@@ -137,6 +141,43 @@ public class FullPartitionFrameCursorFactoryTest extends AbstractCairoTest {
                         Assert.fail();
                     } catch (TableReferenceOutOfDateException ignored) {
                     }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRowCountProbe() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT x::INT i, timestamp_sequence(0, 3_600_000_000) ts FROM long_sequence(30)) TIMESTAMP(ts) PARTITION BY DAY");
+            if (convertToParquet) {
+                execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            }
+            final TableToken tableToken = engine.verifyTableName("x");
+            final GenericRecordMetadata metadata;
+            try (TableReader reader = engine.getReader(tableToken)) {
+                metadata = GenericRecordMetadata.copyOf(reader.getMetadata());
+            }
+            final TableRowCountProbe probe = new TableRowCountProbe();
+            try (FullPartitionFrameCursorFactory factory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, false)) {
+                // the view a symbol pattern scan reads the frames through hands the probe on to them
+                new AdaptiveSymbolPatternRecordCursorFactory.NonOwningPartitionFrameCursorFactory(factory).setRowCountProbe(probe);
+                Assert.assertEquals(-1, probe.getRowCount());
+                try (PartitionFrameCursor ignore = factory.getCursor(new SqlExecutionContextStub(engine), new IntList(), ORDER_ASC)) {
+                    Assert.assertEquals(30, probe.getRowCount());
+                }
+                execute("INSERT INTO x SELECT x::INT, timestamp_sequence(108_000_000_000, 1) FROM long_sequence(5)");
+                try (PartitionFrameCursor ignore = factory.getCursor(new SqlExecutionContextStub(engine), new IntList(), ORDER_ASC)) {
+                    Assert.assertEquals(35, probe.getRowCount());
+                }
+                execute("TRUNCATE TABLE x");
+                try (PartitionFrameCursor ignore = factory.getCursor(new SqlExecutionContextStub(engine), new IntList(), ORDER_ASC)) {
+                    Assert.assertEquals(0, probe.getRowCount());
+                }
+                factory.setRowCountProbe(null);
+                execute("INSERT INTO x SELECT x::INT, timestamp_sequence(108_000_000_000, 1) FROM long_sequence(5)");
+                try (PartitionFrameCursor ignore = factory.getCursor(new SqlExecutionContextStub(engine), new IntList(), ORDER_ASC)) {
+                    Assert.assertEquals(0, probe.getRowCount());
                 }
             }
         });

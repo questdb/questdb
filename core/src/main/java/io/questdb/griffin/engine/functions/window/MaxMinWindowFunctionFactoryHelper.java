@@ -290,6 +290,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                     }
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return currentRowConstructor.newFunction(args.get(0), name);
                 } // whole partition
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
@@ -729,9 +730,9 @@ public class MaxMinWindowFunctionFactoryHelper {
             // one needs none: CREATE refuses every route to it, so that arm keeps the
             // plain layout and reports no checkpoint support.
             //
-            // Three of those routes SqlParser refuses. An unanchored unbounded frame
-            // start trips the finite-influence rules (rejectUnboundedFrameStart /
-            // rejectBareUnboundedWindows), and an anchored window spelling the frame out
+            // Three of those routes CREATE refuses before any factory. An unanchored unbounded
+            // frame start trips the finite-influence and bare-unbounded rules
+            // (LiveViewCheckpointFunctionCompiler.validateCall), and an anchored window spelling the frame out
             // - ROWS BETWEEN UNBOUNDED PRECEDING AND anything, or RANGE ... AND k
             // PRECEDING - trips validateLiveViewAnchors, which refuses an ANCHOR on a
             // non-default frame.

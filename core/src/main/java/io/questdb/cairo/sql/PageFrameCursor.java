@@ -172,6 +172,14 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     PageFrame next(long skipTarget);
 
     /**
+     * Lets each page frame the cursor computes from here on hold up to {@code maxRows} rows, until {@code of()} binds
+     * the cursor to a read again. A cursor that does not split partition frames by row count ignores it.
+     */
+    default void setPageFrameMaxRows(int maxRows) {
+        // no-op by default
+    }
+
+    /**
      * Tells the cursor that the caller holds no pointer into the memory of any frame
      * {@link #next(long)} has returned so far, the most recent one included, and never
      * reads those frames again. A cursor that materializes frames into native memory it

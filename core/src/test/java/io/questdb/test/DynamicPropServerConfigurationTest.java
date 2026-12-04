@@ -2281,6 +2281,30 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
     }
 
     @Test
+    public void testSqlLegacyPlannerEnabled() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+                Assert.assertFalse(serverMain.getConfiguration().getCairoConfiguration().isSqlLegacyPlannerEnabled());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("cairo.sql.legacy.planner.enabled=true\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertTrue(serverMain.getConfiguration().getCairoConfiguration().isSqlLegacyPlannerEnabled());
+                // the engine, whose configuration its compilers read, sees the reloaded value
+                Assert.assertTrue(serverMain.getEngine().getConfiguration().isSqlLegacyPlannerEnabled());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("cairo.sql.legacy.planner.enabled=false\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertFalse(serverMain.getEngine().getConfiguration().isSqlLegacyPlannerEnabled());
+            }
+        });
+    }
+
+    @Test
     public void testTableStorageCacheTtlReload() throws Exception {
         // The cache reads the TTL on every table_storage() call, so what the reload has to reach
         // is the next call: a zero TTL bypasses the cache and releases the sizes it holds.

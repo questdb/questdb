@@ -25,11 +25,13 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
@@ -38,11 +40,26 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
-public class SubIntFunctionFactory implements FunctionFactory {
+public class SubIntFunctionFactory implements FunctionFactory, ArithmeticFunctionFactory {
+
+    @Override
+    public Operation getArithmeticOperation() {
+        return Operation.SUBTRACT;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.INT;
+    }
 
     @Override
     public String getSignature() {
         return "-(II)";
+    }
+
+    @Override
+    public boolean isConstructionDeferrable(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration) {
+        return !args.getQuick(0).isNullConstant() && !args.getQuick(1).isNullConstant();
     }
 
     @Override
@@ -57,7 +74,7 @@ public class SubIntFunctionFactory implements FunctionFactory {
         final Function right = args.getQuick(1);
         // null - x and x - null always evaluate to null. Fold at construction time so the
         // non-null operand (potentially a column reference) is never evaluated with a null
-        // record via FunctionParser.functionToConstant().
+        // record via FunctionResolver.functionToConstant().
         if (left.isNullConstant()) {
             Misc.free(right);
             return IntConstant.NULL;

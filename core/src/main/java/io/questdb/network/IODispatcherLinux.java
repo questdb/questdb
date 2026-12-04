@@ -36,8 +36,13 @@ public class IODispatcherLinux<C extends IOContext<C>> extends AbstractIODispatc
             boolean isPortShared
     ) {
         super(configuration, ioContextFactory, isPortShared);
-        this.epoll = new Epoll(configuration.getEpollFacade(), configuration.getEventCapacity());
-        registerListenerFd();
+        try {
+            this.epoll = new Epoll(configuration.getEpollFacade(), configuration.getEventCapacity());
+            registerListenerFd();
+        } catch (Throwable th) {
+            close();
+            throw th;
+        }
     }
 
     @Override

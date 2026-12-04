@@ -92,9 +92,9 @@ public class EqSymFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            super.close();
             Misc.free(lookupCache);
             leftView = Misc.freeIfCloseable(leftView);
+            super.close();
         }
 
         @Override

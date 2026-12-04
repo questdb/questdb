@@ -41,6 +41,11 @@ public class TomorrowWithTimezoneFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = "tomorrow(S)";
 
     @Override
+    public Constness getConstness() {
+        return Constness.RUNTIME_CONSTANT;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }
