@@ -766,6 +766,8 @@ public class TableVisibilityTest extends AbstractCairoTest {
             // there reads its argument through the view, and so does a scan of a table
             execute("CREATE VIEW visible_in AS (SELECT name FROM visible_names WHERE name IN (SELECT \"column\" FROM table_columns('secret_t')))");
             execute("CREATE VIEW visible_table_in AS (SELECT name FROM visible_names WHERE name IN (SELECT 'secret_col' FROM secret_t))");
+            // secret_t has a row, so the series ends at 2
+            execute("CREATE VIEW visible_series AS (SELECT * FROM generate_series(1, (SELECT count() > 0 FROM secret_t)::long + 1, 1))");
             drainWalAndViewQueues();
             try (SqlExecutionContext hidingContext = newHidingContext()) {
                 assertQuery("SELECT * FROM visible_in")
@@ -776,6 +778,12 @@ public class TableVisibilityTest extends AbstractCairoTest {
                         .withContext(hidingContext)
                         .noLeakCheck()
                         .returns("name\nsecret_col\n");
+                // and so does one in an argument of a table function the view reads
+                assertQuery("SELECT * FROM visible_series")
+                        .withContext(hidingContext)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("generate_series\n1\n2\n");
                 // the principal's own sub-queries still hide the objects
                 assertMaskedLikeMissing("SELECT name FROM visible_names WHERE name IN (SELECT \"column\" FROM table_columns('%s'))", "secret_t", hidingContext);
                 assertMaskedLikeMissing("SELECT name FROM visible_table_in WHERE name IN (SELECT 'secret_col' FROM %s)", "secret_t", hidingContext);

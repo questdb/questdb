@@ -1537,6 +1537,11 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertDependencies("DECLARE @s := (SELECT k FROM y WHERE d > 0) SELECT a, k IN @s f FROM x WHERE k IN @s", "{x=[a, k], y=[d, k]}");
             // a sub-query a variable of the view holds and no read takes lends nothing
             assertDependencies("DECLARE @s := (SELECT d FROM y) SELECT a FROM x", "{x=[a]}");
+            // A sub-query in an argument of a table function the view reads, in its FROM clause or in a join, where
+            // only a BOOLEAN one cast to a number compiles: generate_series() runs it as its cursor opens. The
+            // largest c of y is 7, so the end of the series is 2.
+            assertViewResult("SELECT * FROM generate_series(1, (SELECT max(c) > 5 FROM y)::long + 1, 1)", "{y=[c]}", "generate_series\n1\n2\n");
+            assertDependencies("SELECT x.a, g.generate_series FROM x CROSS JOIN generate_series(1, (SELECT max(c) > 5 FROM y)::long + 1, 1) g", "{x=[a], y=[c]}");
             // A sub-query whose values a scan looks up in the index of a symbol reads its tables through the view as
             // well, also for a read that requires the timestamp of the view.
             execute("CREATE TABLE xi (ts TIMESTAMP, k SYMBOL INDEX, a LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -1654,6 +1659,24 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                             .withContext(context)
                             .noLeakCheck()
                             .failsWith("permission denied [view=v_inner]");
+                }
+            });
+            // so does a sub-query in an argument of a table function the view reads
+            final String seriesViewSql = "SELECT * FROM generate_series(1, (SELECT max(c) > 5 FROM v_inner)::long + 1, 1)";
+            assertDependencies(seriesViewSql, "{v_inner=[], y=[c]}");
+            forEachViewStatement(seriesViewSql, statement -> {
+                try (SqlExecutionContext context = denyBaseTableAndViewSelectContext("v_inner")) {
+                    assertQuery("SELECT * FROM v")
+                            .withContext(context)
+                            .noLeakCheck()
+                            .inferTimestamp()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    generate_series
+                                    1
+                                    2
+                                    """);
                 }
             });
         });
@@ -3131,7 +3154,8 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             final String[] viewSqls = {
                     "SELECT a, a < (SELECT max(c) FROM y) f FROM x",
                     "SELECT a FROM x WHERE a < (SELECT max(c) FROM y)",
-                    "WITH s AS (SELECT a, k FROM x WHERE a < (SELECT max(c) FROM y)) SELECT a FROM s"
+                    "WITH s AS (SELECT a, k FROM x WHERE a < (SELECT max(c) FROM y)) SELECT a FROM s",
+                    "SELECT * FROM generate_series(1, (SELECT max(c) > 5 FROM y)::long + 1, 1)"
             };
             final String accessDenied = "permission denied [table=y, column=c]";
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(new ColumnDenyingSecurityContext("y", "c"), bindVariableService, null, -1, null)) {

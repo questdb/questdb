@@ -2555,14 +2555,15 @@ public class SqlUtil {
                 collectExpressionReferences(engine, orderBy.getQuick(i), depMap);
             }
 
-            // Tables directly referenced, a SHOW statement's object included, and the tables that
-            // table-name functions in the FROM clause name
+            // Tables directly referenced, a SHOW statement's object included, the tables that table-name
+            // functions in the FROM clause name, and the objects the sub-queries in the arguments of a
+            // table function there read
             final ExpressionNode tableNameExpr = m.getTableNameExpr();
             if (tableNameExpr != null) {
                 if (tableNameExpr.type == ExpressionNode.LITERAL) {
                     addTableDependency(depMap, unquote(tableNameExpr.token));
                 } else {
-                    collectTableNameFunctionReference(engine, tableNameExpr, depMap);
+                    collectExpressionReferences(engine, tableNameExpr, depMap);
                 }
             }
 
@@ -2623,13 +2624,17 @@ public class SqlUtil {
     }
 
     // Collects the columns the sub-queries in the expressions of an optimised model read, see
-    // collectTableColumnReads(): those in the SELECT list the plan computes and in the clauses of the model.
+    // collectTableColumnReads(): those in the arguments of the table function the model reads, those in the
+    // SELECT list the plan computes, and those in the clauses of the model.
     private static void collectSubQueryColumnReads(
             @NotNull CairoEngine engine,
             @NotNull IQueryModel model,
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> depMap,
             @NotNull ViewWildcardSources wildcardSources
     ) {
+        // A table function in the FROM clause, such as generate_series(), runs the sub-queries in its arguments, which
+        // read through the view as those of the other expressions do, see SqlOptimiser.optimiseExpressionModels().
+        collectSubQueryColumnReads(engine, model.getTableNameExpr(), depMap, wildcardSources);
         final ObjList<QueryColumn> columns = model.getColumns();
         for (int i = 0, n = columns.size(); i < n; i++) {
             collectSubQueryColumnReads(engine, columns.getQuick(i).getAst(), depMap, wildcardSources);
