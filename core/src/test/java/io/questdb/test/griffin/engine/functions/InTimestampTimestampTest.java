@@ -37,9 +37,11 @@ import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
@@ -55,6 +57,7 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TestTickCalendarService;
+import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.BindVarTuple;
@@ -65,6 +68,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.time.LocalDate;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -3759,38 +3763,15 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     public void testPointInTimeRangeWithMalformedDurationInRowFailsWithParallelFilterOnAndOff() throws Exception {
         // A value of a row, a range between two points in time with a duration that does not parse,
         // fails the query at the column, whether the filter runs in parallel, on a copy of the
-        // function for each worker, or on the thread of the query. The row is in the last of four
-        // partitions, and the table keeps answering after the query fails.
-        assertMemoryLeak(() -> {
-            execute("""
-                    CREATE TABLE t AS (
-                        SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts,
-                               (CASE WHEN x = 80 THEN '$now - 1h..$now;1h#Tue' ELSE '$now - 1h..$now;1h' END) s,
-                               (CASE WHEN x = 80 THEN '$now - 1h..$now;1h#Tue' ELSE '$now - 1h..$now;1h' END)::VARCHAR vc
-                        FROM long_sequence(96)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """);
-            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T10:00:00.000000Z"));
-            final boolean isParallelFilterEnabled = sqlExecutionContext.isParallelFilterEnabled();
-            try {
-                for (boolean isParallel : new boolean[]{true, false}) {
-                    sqlExecutionContext.setParallelFilterEnabled(isParallel);
-                    for (String column : new String[]{"s", "vc"}) {
-                        final String sql = "SELECT ts FROM t WHERE ts IN " + column;
-                        assertQuery(sql)
-                                .noLeakCheck()
-                                .assertsPlanContaining(isParallel ? "Async Filter" : "Filter filter: ts in " + column);
-                        assertExceptionNoLeakCheck(sql, sql.lastIndexOf(' ') + 1, "Expected number before unit '#'");
-                        final String count = "SELECT count() FROM t WHERE ts IN " + column;
-                        assertExceptionNoLeakCheck(count, count.lastIndexOf(' ') + 1, "Expected number before unit '#'");
-                    }
-                }
-                assertIntrinsicRows("ts IN '$now - 1h..$now;1h'", "2\t2024-01-02T09:00:00.000000Z\t2024-01-02T10:00:00.000000Z");
-            } finally {
-                sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
-                setCurrentMicros(-1);
-            }
-        });
+        // function for each worker, or on the thread of the query. The row sits in the last of
+        // four partitions, and also in a single-partition table where SlotGatedWorkStealingStrategy
+        // holds the owner until a worker takes the sole frame. The table keeps answering after the
+        // query fails.
+        assertMalformedRowTickExprFailsWithParallelFilterOnAndOff(
+                "$now - 1h..$now;1h",
+                "$now - 1h..$now;1h#Tue",
+                "Expected number before unit '#'"
+        );
     }
 
     @Test
@@ -3969,38 +3950,15 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     public void testPointInTimeWithMalformedTimeInRowFailsWithParallelFilterOnAndOff() throws Exception {
         // A value of a row, a range between two points in time with a time part that does not parse,
         // fails the query at the column, whether the filter runs in parallel, on a copy of the
-        // function for each worker, or on the thread of the query. The row is in the last of four
-        // partitions, and the table keeps answering after the query fails.
-        assertMemoryLeak(() -> {
-            execute("""
-                    CREATE TABLE t AS (
-                        SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts,
-                               (CASE WHEN x = 80 THEN '[$now - 1h..$now]T[25:00]' ELSE '[$now - 1h..$now]T[09:00]' END) s,
-                               (CASE WHEN x = 80 THEN '[$now - 1h..$now]T[25:00]' ELSE '[$now - 1h..$now]T[09:00]' END)::VARCHAR vc
-                        FROM long_sequence(96)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """);
-            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T10:00:00.000000Z"));
-            final boolean isParallelFilterEnabled = sqlExecutionContext.isParallelFilterEnabled();
-            try {
-                for (boolean isParallel : new boolean[]{true, false}) {
-                    sqlExecutionContext.setParallelFilterEnabled(isParallel);
-                    for (String column : new String[]{"s", "vc"}) {
-                        final String sql = "SELECT ts FROM t WHERE ts IN " + column;
-                        assertQuery(sql)
-                                .noLeakCheck()
-                                .assertsPlanContaining(isParallel ? "Async Filter" : "Filter filter: ts in " + column);
-                        assertExceptionNoLeakCheck(sql, sql.lastIndexOf(' ') + 1, "Invalid date: 2024-01-02T25:00");
-                        final String count = "SELECT count() FROM t WHERE ts IN " + column;
-                        assertExceptionNoLeakCheck(count, count.lastIndexOf(' ') + 1, "Invalid date: 2024-01-02T25:00");
-                    }
-                }
-                assertIntrinsicRows("ts IN '[$now - 1h..$now]T[09:00]'", "2\t2024-01-02T09:00:00.000000Z\t2024-01-02T10:00:00.000000Z");
-            } finally {
-                sqlExecutionContext.setParallelFilterEnabled(isParallelFilterEnabled);
-                setCurrentMicros(-1);
-            }
-        });
+        // function for each worker, or on the thread of the query. The row sits in the last of
+        // four partitions, and also in a single-partition table where SlotGatedWorkStealingStrategy
+        // holds the owner until a worker takes the sole frame. The table keeps answering after the
+        // query fails.
+        assertMalformedRowTickExprFailsWithParallelFilterOnAndOff(
+                "[$now - 1h..$now]T[09:00]",
+                "[$now - 1h..$now]T[25:00]",
+                "Invalid date: 2024-01-02T25:00"
+        );
     }
 
     @Test
@@ -6658,6 +6616,44 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         ));
     }
 
+    private static void assertRowFilterQueryFails(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            String expectedError,
+            boolean isParallel
+    ) throws SqlException {
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            final PerWorkerLocks locks = isParallel ? TestUtils.findPerWorkerLocks(factory, sql) : null;
+            // Execute the compiled factory twice so we also verify clean recovery and reuse
+            // after a worker or owner filter failure.
+            for (int run = 0; run < 2; run++) {
+                final CountDownLatch acquired = isParallel ? new CountDownLatch(1) : null;
+                if (locks != null) {
+                    locks.setTestAcquireLatch(acquired);
+                }
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                        // Drain rows until the malformed row fails the filter.
+                    }
+                    Assert.fail("expected error for: " + sql);
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(sql, expectedError, e.getFlyweightMessage());
+                    Assert.assertEquals(sql, sql.lastIndexOf(' ') + 1, e.getPosition());
+                } finally {
+                    if (locks != null) {
+                        locks.setTestAcquireLatch(null);
+                    }
+                }
+                if (isParallel) {
+                    Assert.assertEquals("worker must acquire a per-worker filter slot for: " + sql, 0, acquired.getCount());
+                    TestUtils.assertNoSlotLeak(factory, sql);
+                }
+            }
+        }
+    }
+
     private static void assertFactoryNonDeterministic(String sql, boolean expected, int jitMode) throws SqlException {
         try (RecordCursorFactory factory = select(sql)) {
             final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
@@ -7158,6 +7154,102 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             }
         } finally {
             bindVariableService.clear();
+        }
+    }
+
+    /**
+     * Asserts that a malformed tick expression stored in a STRING or VARCHAR column fails the
+     * query at the column position both with parallel filtering on (on a started worker pool, with
+     * a worker copy of the filter executing) and off, across row-filter, count-only, and fused
+     * group-by paths. Runs against both a four-partition table with the malformed row in the last
+     * partition and a single-partition table where {@link SlotGatedWorkStealingStrategy} holds the
+     * owner until a worker takes the sole frame, and verifies that no per-worker slots leak and
+     * the table keeps answering after the failures.
+     */
+    private void assertMalformedRowTickExprFailsWithParallelFilterOnAndOff(
+            String validExpr,
+            String malformedExpr,
+            String expectedError
+    ) throws Exception {
+        final FactoryProvider previousFactoryProvider = factoryProvider;
+        factoryProvider = SlotGatedWorkStealingStrategy.newFactoryProvider();
+        try {
+            assertMemoryLeak(() -> {
+                final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+                TestUtils.execute(
+                        pool,
+                        (engine, compiler, context) -> {
+                            engine.execute(
+                                    "CREATE TABLE t AS ("
+                                            + " SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts,"
+                                            + " (CASE WHEN x = 80 THEN '" + malformedExpr + "' ELSE '" + validExpr + "' END) s,"
+                                            + " (CASE WHEN x = 80 THEN '" + malformedExpr + "' ELSE '" + validExpr + "' END)::VARCHAR vc"
+                                            + " FROM long_sequence(96)"
+                                            + ") TIMESTAMP(ts) PARTITION BY DAY",
+                                    context
+                            );
+                            engine.execute(
+                                    "CREATE TABLE t_single AS ("
+                                            + " SELECT timestamp_sequence('2024-01-02T00:00:00.000000Z', 3_600_000_000L) ts,"
+                                            + " (CASE WHEN x = 12 THEN '" + malformedExpr + "' ELSE '" + validExpr + "' END) s,"
+                                            + " (CASE WHEN x = 12 THEN '" + malformedExpr + "' ELSE '" + validExpr + "' END)::VARCHAR vc"
+                                            + " FROM long_sequence(24)"
+                                            + ") TIMESTAMP(ts) PARTITION BY DAY",
+                                    context
+                            );
+                            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T10:00:00.000000Z"));
+                            final boolean isParallelFilterEnabled = context.isParallelFilterEnabled();
+                            try {
+                                context.initNow();
+                                for (boolean isParallel : new boolean[]{true, false}) {
+                                    context.setParallelFilterEnabled(isParallel);
+                                    for (String table : new String[]{"t", "t_single"}) {
+                                        for (String column : new String[]{"s", "vc"}) {
+                                            final String selectSql = "SELECT ts FROM " + table + " WHERE ts IN " + column;
+                                            final String countSql = "SELECT count() FROM " + table + " WHERE ts IN " + column;
+                                            final String aggSql = "SELECT count(), min(ts), max(ts) FROM " + table + " WHERE ts IN " + column;
+
+                                            assertQuery(selectSql)
+                                                    .withEngine(engine)
+                                                    .withContext(context)
+                                                    .noLeakCheck()
+                                                    .assertsPlanContaining(isParallel ? "Async Filter workers: 4" : "Filter filter: ts in " + column);
+                                            assertQuery(countSql)
+                                                    .withEngine(engine)
+                                                    .withContext(context)
+                                                    .noLeakCheck()
+                                                    .assertsPlanContaining(isParallel ? "Async Filter workers: 4" : "Filter filter: ts in " + column);
+                                            assertQuery(aggSql)
+                                                    .withEngine(engine)
+                                                    .withContext(context)
+                                                    .noLeakCheck()
+                                                    .assertsPlanContaining(isParallel ? "Async Group By workers: 4" : "Filter filter: ts in " + column);
+
+                                            for (String sql : new String[]{selectSql, countSql, aggSql}) {
+                                                assertRowFilterQueryFails(compiler, context, sql, expectedError, isParallel);
+                                            }
+                                        }
+                                    }
+                                }
+                                assertQuery("SELECT count(), min(ts), max(ts) FROM t WHERE ts IN '" + validExpr + "'")
+                                        .withEngine(engine)
+                                        .withContext(context)
+                                        .noLeakCheck()
+                                        .noRandomAccess()
+                                        .expectSize()
+                                        .withPlanContaining("Interval forward scan")
+                                        .returns("count\tmin\tmax\n2\t2024-01-02T09:00:00.000000Z\t2024-01-02T10:00:00.000000Z\n");
+                            } finally {
+                                context.setParallelFilterEnabled(isParallelFilterEnabled);
+                                setCurrentMicros(-1);
+                            }
+                        },
+                        configuration,
+                        LOG
+                );
+            });
+        } finally {
+            factoryProvider = previousFactoryProvider;
         }
     }
 
