@@ -10182,6 +10182,206 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariablePointInTimeDurationAnyFormatTimeSuffix() throws SqlException {
+        // Point-in-time lists/bare expressions and empty repeating day-range fallbacks must validate
+        // ignored list-level time parts with the same parseAnyFormat() grammar that an active day uses
+        // when a duration suffix is present (accepting UTC/GMT/EST/z spellings and rejecting
+        // parseFloor()-only spellings like 9-digit fractional seconds on TIMESTAMP), without applying
+        // duration arithmetic, expanding repeat counts, or regressing interval caps and error order.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long friday = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        final String expectedNow1h = forTimestampType("[{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:59:59.999999Z}]");
+        final String expectedNowRange = forTimestampType("[{lo=2025-01-24T11:00:00.000000Z, hi=2025-01-24T12:00:00.000000Z}]");
+        final String expectedStatic10 = forTimestampType("[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z}]");
+        final String expectedTwoStatic = forTimestampType(
+                "[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z},"
+                        + "{lo=2025-01-25T11:00:00.000000Z, hi=2025-01-25T11:59:59.999999Z}]"
+        );
+        final String expectedBracketedStatic = forTimestampType(
+                "[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z},"
+                        + "{lo=2025-01-25T10:00:00.000000Z, hi=2025-01-25T10:59:59.999999Z}]"
+        );
+        final String expectedNowAndTodayMinus1h = forTimestampType(
+                "[{lo=2025-01-23T23:00:00.000000Z, hi=2025-01-23T23:59:59.999999Z},"
+                        + "{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:59:59.999999Z}]"
+        );
+
+        final String[] anyFormatTimeParts = {
+                "T15:00:00UTC",
+                "T15:00:00z",
+                "T15:00:00GMT",
+                "T15:00:00EST",
+                "T[15:00:00UTC,16:00:00z]",
+                "T[15:00:00UTC@Europe/London,16:00:00z]",
+                "T[15..16]:00:00UTC"
+        };
+        final String[][] noDayShapes = {
+                {"[$now]?;1h", expectedNow1h},
+                {"$now?;1h", expectedNow1h},
+                {"[$now - 1h..$now]?;1h", expectedNowRange},
+                {"$now - 1h..$now?;1h", expectedNowRange},
+                {"[2025-01-24T10:00]?;1h", expectedStatic10},
+                {"[2025-01-24T10:00, 2025-01-25T11:00]?;1h", expectedTwoStatic},
+                {"[2025-01-[24..25]T10:00]?;1h", expectedBracketedStatic},
+                {"[$now, $today - 1h]?;1h", expectedNowAndTodayMinus1h}
+        };
+        for (String[] shape : noDayShapes) {
+            for (String timePart : anyFormatTimeParts) {
+                final String expr = shape[0].replace("?", timePart);
+                final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, out, sink, friday);
+                TestUtils.assertEquals(expr, shape[1], intervalToString(timestampDriver, out));
+                Assert.assertEquals(expr, 1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+                assertParsedAtEveryCheckLevel(shape[1], expr, friday);
+                if (expr.contains("$")) {
+                    assertCompiledEvaluatesTo(shape[1], expr, friday, false);
+                }
+            }
+        }
+
+        // Global timezone + duration and repeating duration on no-day lists.
+        final String expectedNowNy1h = forTimestampType("[{lo=2025-01-24T17:00:00.000000Z, hi=2025-01-24T17:59:59.999999Z}]");
+        assertParsedAtEveryCheckLevel(expectedNowNy1h, "[$now]T15:00:00UTC@America/New_York;1h", friday);
+        assertCompiledEvaluatesTo(expectedNowNy1h, "[$now]T15:00:00UTC@America/New_York;1h", friday, false);
+        final String expectedStaticRepeat = forTimestampType(
+                "[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z},"
+                        + "{lo=2025-01-25T10:00:00.000000Z, hi=2025-01-25T10:59:59.999999Z}]"
+        );
+        assertParsedAtEveryCheckLevel(expectedStaticRepeat, "[2025-01-24T10:00]T15:00:00UTC;1h;1d;2", friday);
+        assertParsedAtEveryCheckLevel(expectedNowRange, "[$now - 1h..$now]T15:00:00UTC;1h;1d;1000000", friday);
+        assertCompiledEvaluatesTo(expectedNowRange, "[$now - 1h..$now]T15:00:00UTC;1h;1d;1000000", friday, false);
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // Mixed lists containing a day element keep deferring to the day element (vCalls = 0 on active days).
+        final String expectedMixedStatic = forTimestampType(
+                "[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:59:59.999999Z},"
+                        + "{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T15:59:59.999999Z}]"
+        );
+        final String expectedMixedNowToday = forTimestampType(
+                "[{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:59:59.999999Z},"
+                        + "{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z}]"
+        );
+        long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParsedAtEveryCheckLevel(expectedMixedStatic, "[2025-01-24T10:00, 2025-01-25]T15:00:00UTC;1h", friday);
+        assertParsedAtEveryCheckLevel(expectedMixedNowToday, "[$now, $today]T15:00:00UTC;1h", friday);
+        Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+        assertCompiledEvaluatesTo(expectedMixedNowToday, "[$now, $today]T15:00:00UTC;1h", friday, false);
+
+        // Without a duration, UTC/z spellings stay rejected everywhere, matching a day.
+        for (String[] c : new String[][]{
+                {"[$now]T15:00:00UTC", "Invalid date: 2025-01-24T15:00:00UTC", "Invalid time override: 15:00:00UTC"},
+                {"$nowT15:00:00z", "Invalid date: 2025-01-24T15:00:00z", "Invalid time override: 15:00:00z"},
+                {"[$now - 1h..$now]T15:00:00UTC", "Invalid date: 2025-01-24T15:00:00UTC", "Invalid time override: 15:00:00UTC"},
+                {"[2025-01-24T10:00]T15:00:00UTC", "Invalid date: 2025-01-24T15:00:00UTC", null},
+                {"[2025-01-24T10:00]T[15:00:00UTC,16:00:00z]", "Invalid date: 2025-01-24T15:00:00UTC", null},
+                {"[2025-01-24T10:00]T[16:00:00z,15:00:00UTC]", "Invalid date: 2025-01-24T16:00:00z", null}
+        }) {
+            assertParseFailsAtEveryCheckLevel(c[0], friday, c[1]);
+            if (c[2] != null) {
+                assertCompileError(c[0], c[2]);
+            }
+        }
+
+        // Reverse direction (TIMESTAMP_MICRO only): parseFloor()-only 9-digit fractions fail with a
+        // duration (matching a day and compileTickExpr) and still pass without a duration.
+        if (timestampType == TestTimestampType.MICRO) {
+            final String expectedNowPoint = forTimestampType("[{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:00:00.000000Z}]");
+            final String expectedStaticMin = forTimestampType("[{lo=2025-01-24T10:00:00.000000Z, hi=2025-01-24T10:00:59.999999Z}]");
+            assertParsedAtEveryCheckLevel(expectedNowPoint, "[$now]T15:00:00.123456789Z", friday);
+            assertParsedAtEveryCheckLevel(expectedStaticMin, "[2025-01-24T10:00]T15:00:00.123456789Z", friday);
+            for (String expr : new String[]{
+                    "[$today]T15:00:00.123456789Z;1h",
+                    "[$now]T15:00:00.123456789Z;1h",
+                    "$nowT15:00:00.123456789Z;1h",
+                    "[$now - 1h..$now]T15:00:00.123456789Z;1h",
+                    "[2025-01-24T10:00]T15:00:00.123456789Z;1h"
+            }) {
+                assertParseFailsAtEveryCheckLevel(expr, friday, "Invalid date: 2025-01-24T15:00:00.123456789Z");
+                if (expr.contains("$")) {
+                    assertCompileError(expr, "Invalid time override: 15:00:00.123456789Z");
+                }
+            }
+        }
+
+        // Empty repeating day-range fallbacks (weekend and reversed without range-order check) accept
+        // UTC/z spellings consistently with active days without expanding repeat counts.
+        final String expectedRepeatFri = forTimestampType(
+                "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z},"
+                        + "{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T15:59:59.999999Z}]"
+        );
+        final String expectedMixedRepeatFri = forTimestampType(
+                "[{lo=2025-01-24T12:00:00.000000Z, hi=2025-01-24T12:59:59.999999Z},"
+                        + "{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:59:59.999999Z},"
+                        + "{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T12:59:59.999999Z},"
+                        + "{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T15:59:59.999999Z}]"
+        );
+        final String expectedMixedRepeatSat = forTimestampType(
+                "[{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T12:59:59.999999Z},"
+                        + "{lo=2025-01-26T12:00:00.000000Z, hi=2025-01-26T12:59:59.999999Z}]"
+        );
+        for (String[] c : new String[][]{
+                {"[$today..$today + 0bd]T15:00:00UTC;1h;1d;2", expectedRepeatFri, "[]"},
+                {"[$today..$today + 0bd]T15:00:00z;1h;1d;2", expectedRepeatFri, "[]"},
+                {"$today..$today + 0bdT15:00:00UTC;1h;1d;2", expectedRepeatFri, "[]"},
+                {"[$today..$today + 0bd]T[15:00:00UTC,16:00:00z];1h;1d;2", forTimestampType(
+                        "[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:59:59.999999Z},"
+                                + "{lo=2025-01-25T15:00:00.000000Z, hi=2025-01-25T16:59:59.999999Z}]"
+                ), "[]"},
+                {"[$now, $today..$today + 0bd]T15:00:00UTC;1h;1d;2", expectedMixedRepeatFri, expectedMixedRepeatSat}
+        }) {
+            assertParsedAtEveryCheckLevel(c[1], c[0], friday);
+            assertCompiledEvaluatesTo(c[1], c[0], friday, false);
+            assertParsedAtEveryCheckLevel(c[2], c[0], saturday);
+            assertCompiledEvaluatesTo(c[2], c[0], saturday, false);
+        }
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today + 0bd]T15:00:00UTC;1h;1d;1000000", saturday);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, "[$today..$today + 0bd]T15:00:00UTC;1h;1d;1000000", 0,
+                "[$today..$today + 0bd]T15:00:00UTC;1h;1d;1000000".length(), 7
+        )) {
+            compiled.validate(saturday);
+        }
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+
+        // Reversed repeating day range (below TICK_CHECK_RANGE_ORDER) passes validate() and LIMIT checks.
+        final String reversedRepeat = "[$today + 1d..$today]T15:00:00UTC;1h;1d;2";
+        assertParsed("[]", reversedRepeat, friday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, reversedRepeat, 0, reversedRepeat.length(), 7
+        )) {
+            compiled.validate(friday);
+        }
+
+        // No spurious duration overflow on ignored point-in-time suffixes.
+        assertParsedAtEveryCheckLevel(expectedNowRange, "[$now - 1h..$now]T15:00:00UTC;1000y", friday);
+        assertCompiledEvaluatesTo(expectedNowRange, "[$now - 1h..$now]T15:00:00UTC;1000y", friday, false);
+        if (timestampType == TestTimestampType.NANO) {
+            final long nanoLastDay = timestampDriver.parseFloorLiteral("2262-04-11T10:00:00.000000000Z");
+            final String expectedBoundary = "[{lo=2262-04-11T10:00:00.000000000Z, hi=2262-04-11T10:59:59.999999999Z}]";
+            assertParsedAtEveryCheckLevel(expectedBoundary, "[$now]T23:00:00UTC;1h", nanoLastDay);
+            assertCompiledEvaluatesTo(expectedBoundary, "[$now]T23:00:00UTC;1h", nanoLastDay, false);
+        }
+
+        // Error precedence and cap preservation.
+        assertParseFailsAtEveryCheckLevel("[$now - 1h..$now]T25:00:00UTC;1x", friday, "Invalid date: 2025-01-24T25:00:00UTC");
+        assertParseFailsAtEveryCheckLevel("[$now - 1h..$now]T15:00:00UTC;1x", friday, "Invalid duration unit: x");
+        assertParseFailsAtEveryCheckLevel("[$now]T15:00:00UTC;1x", friday, "Invalid duration unit: x");
+        assertParseFailsAtEveryCheckLevel("[2025-01-24;1hT10:00]T15:00:00UTC;1h", friday, "Expected number before unit 'T'");
+        assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T15:00:00UTC;1h;1d", saturday, "Invalid interval format: ;1h;1d");
+        assertParseFailsAtEveryCheckLevel("[$today..$today + 0bd]T15:00:00UTC;1x;bad;1", saturday, "Period not a number");
+        assertParseFails("$nowT[00..23]:[00..59]:00;1h", friday, IntervalUtils.TICK_CHECK_ALL, 7,
+                "Bracket expansion produces too many intervals (max 1024)");
+        assertValidateFailsWith("$nowT[00..23]:[00..59]:00;1h", friday,
+                "Bracket expansion produces too many intervals (max 1024)");
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDateVariablePointInTimeWithMalformedTimeFails() {
         // A point in time keeps its own time and ignores the time part of the expression, but a
         // malformed time part still fails the expression, the same as when a day takes it. The parser,

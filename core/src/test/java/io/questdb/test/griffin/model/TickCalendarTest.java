@@ -358,8 +358,16 @@ public class TickCalendarTest {
             // a ';' in a bracket leaves the bracket unclosed before the time part
             Assert.assertEquals("error: Unclosed '[' in interval", parseTickExpr(driver, "$todayT[15:00;1h,16:00]#XNYS", friday));
             Assert.assertEquals("error: Unclosed '[' in interval", parseTickExpr(driver, "$todayT[15;16]:00#XNYS", friday));
-            // $now keeps its own time, and the time part of the list still has to parse
-            Assert.assertEquals("error: Invalid date: 2025-01-24T15:00:00UTC", parseTickExpr(driver, "$nowT15:00:00UTC#XNYS;1h", friday));
+            // $now keeps its own time, while the list's time part still parses as a day with the
+            // same duration does: UTC/z parses with ';1h', fails without ';1h', and bad times fail.
+            final long fridayTrading = driver.parseFloorLiteral("2025-01-24T15:30:00.000000Z");
+            Assert.assertEquals("[]", parseTickExpr(driver, "$nowT15:00:00UTC#XNYS;1h", friday));
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T15:30:00.000000Z, hi=2025-01-24T16:30:00.000000Z}]", timestampType),
+                    parseTickExpr(driver, "$nowT15:00:00UTC#XNYS;1h", fridayTrading)
+            );
+            Assert.assertEquals("error: Invalid date: 2025-01-24T15:00:00UTC", parseTickExpr(driver, "$nowT15:00:00UTC#XNYS", friday));
+            Assert.assertEquals("error: Invalid date: 2025-01-24T25:00", parseTickExpr(driver, "$nowT25:00#XNYS;1h", friday));
             if (timestampType == ColumnType.TIMESTAMP_MICRO) {
                 // nine digits of a second are more than microseconds hold
                 Assert.assertEquals(
@@ -5696,6 +5704,100 @@ public class TickCalendarTest {
                     parseTickExpr(driver, "$nowT15:00#XNYS;1h", fridayTrading)
             );
             Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
+    public void testEmptyBareCalendarAndPointInTimeAnyFormatTimeSuffix() throws SqlException {
+        // Bare global-calendar empty day ranges and point-in-time expressions keep ';duration' when
+        // parsing their time suffix, so UTC/z spellings must succeed on empty days (weekends and
+        // reversed ranges) identically to active days while preserving single duration validation and
+        // the unmerged interval cap. Bracketed global-calendar and per-element calendar day ranges
+        // strip ';duration' before parsing date+time and must stay rejected on empty days too.
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final LongList out = new LongList();
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+            final long fridayTrading = driver.parseFloorLiteral("2025-01-24T15:30:00.000000Z");
+            final long saturday = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+            final String expectedFri15 = forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T16:00:00.000000Z}]", timestampType);
+            final String expectedFri15To17 = forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T17:00:00.000000Z}]", timestampType);
+            final String expectedNow1530 = forTimestampType("[{lo=2025-01-24T15:30:00.000000Z, hi=2025-01-24T16:30:00.000000Z}]", timestampType);
+            final String expectedNowRange = forTimestampType("[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T16:30:00.000000Z}]", timestampType);
+
+            // 1. Bare global calendar empty weekend ranges accept UTC/z and match compiled evaluation.
+            for (String[] c : new String[][]{
+                    {"$today..$today + 0bdT15:00:00UTC#XNYS;1h", expectedFri15},
+                    {"$today..$today + 0bdT15:00:00z#XNYS;1h", expectedFri15},
+                    {"$today..$today + 0bdT[15:00:00UTC,16:00:00z]#XNYS;1h", expectedFri15To17}
+            }) {
+                Assert.assertEquals(c[0] + " (fri)", c[1], parseTickExpr(driver, c[0], friday));
+                final long callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                Assert.assertEquals(c[0] + " (sat)", "[]", parseTickExpr(driver, c[0], saturday));
+                Assert.assertEquals(c[0] + " (sat duration calls)", 1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, c[0], 0, c[0].length(), 0)) {
+                    out.clear();
+                    compiled.evaluate(out, friday);
+                    Assert.assertEquals(c[0] + " compiled (fri)", c[1], intervalToString(driver, out));
+                    out.clear();
+                    compiled.evaluate(out, saturday);
+                    Assert.assertEquals(c[0] + " compiled (sat)", "[]", intervalToString(driver, out));
+                }
+            }
+
+            // Reversed bare global calendar range below TICK_CHECK_RANGE_ORDER.
+            final String reversedBareCal = "$today + 1d..$todayT15:00:00UTC#XNYS;1h";
+            Assert.assertEquals("[]", parseTickExpr(driver, reversedBareCal, friday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT));
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, reversedBareCal, 0, reversedBareCal.length(), 0)) {
+                compiled.validate(friday);
+            }
+
+            // 2. Bare point-in-time with global calendar keeps duration validation at 1 call.
+            long callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals(expectedNow1530, parseTickExpr(driver, "$nowT15:00:00UTC#XNYS;1h", fridayTrading));
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(expectedNow1530, parseTickExpr(driver, "$nowT15:00:00z#XNYS;1h", fridayTrading));
+            Assert.assertEquals(expectedNowRange, parseTickExpr(driver, "$now - 1h..$nowT15:00:00UTC#XNYS;1h", fridayTrading));
+
+            // 3. Unmerged 1,024-interval cap and malformed-duration error precedence still hold on Saturday.
+            final String overCapBareCal = "$today..$today + 0bdT[00..23]:[00..59]:00#XNYS;1h";
+            Assert.assertEquals("error: " + OVER_CAP_ERROR, parseTickExpr(driver, overCapBareCal, friday));
+            Assert.assertEquals("error: " + OVER_CAP_ERROR, parseTickExpr(driver, overCapBareCal, saturday));
+
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, "$today..$today + 0bdT15:00:00UTC#XNYS;1x", saturday));
+            Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            Assert.assertEquals("error: Invalid date: 2025-01-25T25:00:00UTC", parseTickExpr(driver, "$today..$today + 0bdT25:00:00UTC#XNYS;1x", saturday));
+            Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+            // 4. Negative controls: bracketed global calendar and per-element calendar day ranges strip
+            // ';duration' before parsing date+time and stay rejected on both Friday and Saturday.
+            for (String expr : new String[]{
+                    "[$now]T15:00:00UTC#XNYS;1h",
+                    "[$today..$today + 0bd]T15:00:00UTC#XNYS;1h",
+                    "[$today..$today + 0bd#XNYS]T15:00:00UTC;1h",
+                    "[$today, $today..$today + 0bd#XNYS]T15:00:00UTC;1h",
+                    "[$now, $today..$today + 0bd#XNYS]T15:00:00UTC;1h"
+            }) {
+                Assert.assertEquals(expr + " (fri)", "error: Invalid date: 2025-01-24T15:00:00UTC", parseTickExpr(driver, expr, friday));
+                Assert.assertEquals(expr + " (sat)", "error: Invalid date: 2025-01-25T15:00:00UTC", parseTickExpr(driver, expr, saturday));
+            }
+
+            // 5. Point-in-time elements with per-element calendar stay order-independent.
+            for (String expr : new String[]{
+                    "[$now#XNYS]T15:00:00UTC;1h",
+                    "[$now, $now#XNYS]T15:00:00UTC;1h",
+                    "[$now#XNYS, $now]T15:00:00UTC;1h",
+                    "[$today, $now#XNYS]T15:00:00UTC;1h",
+                    "[$now#XNYS, $today]T15:00:00UTC;1h"
+            }) {
+                final String res = parseTickExpr(driver, expr, fridayTrading);
+                Assert.assertFalse(expr + " failed: " + res, res.startsWith("error: "));
+            }
         }
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }

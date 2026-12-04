@@ -6542,6 +6542,114 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPointInTimeAndEmptyRangeDurationAnyFormatTimeSuffixSql() throws Exception {
+        // Point-in-time TICK expressions (no day element) and empty repeating or bare-calendar day
+        // ranges must accept UTC/z time-suffix spellings when a duration is present and reject them
+        // without one, agreeing across SQL literals, STRING/VARCHAR bind variables, row-value filters,
+        // JIT on/off, CTEs, NOT IN, and both TIMESTAMP and TIMESTAMP_NS tables.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            final long fridayNoon = MicrosFormatUtils.parseTimestamp("2025-01-24T12:00:00.000000Z");
+            final long fridayTrading = MicrosFormatUtils.parseTimestamp("2025-01-24T15:30:00.000000Z");
+            final long saturdayNoon = MicrosFormatUtils.parseTimestamp("2025-01-25T12:00:00.000000Z");
+            execute("CREATE TABLE tm (ts TIMESTAMP, ts2 TIMESTAMP, expr STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tm VALUES
+                        ('2025-01-24T10:30:00.000000Z', '2025-01-24T10:30:00.000000Z', '[2025-01-24T10:00]T15:00:00UTC;1h'),
+                        ('2025-01-24T11:30:00.000000Z', '2025-01-24T11:30:00.000000Z', '[$now - 1h..$now]T15:00:00UTC;1h'),
+                        ('2025-01-24T12:00:00.000000Z', '2025-01-24T12:00:00.000000Z', '[$now]T15:00:00UTC;1h'),
+                        ('2025-01-24T15:30:00.000000Z', '2025-01-24T15:30:00.000000Z', '$nowT15:00:00z;1h'),
+                        ('2025-01-25T15:30:00.000000Z', '2025-01-25T15:30:00.000000Z', '[$today..$today + 0bd]T15:00:00UTC;1h;1d;2')
+                    """);
+            execute("CREATE TABLE tn (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, expr VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tn VALUES
+                        ('2025-01-24T10:30:00.000000000Z', '2025-01-24T10:30:00.000000000Z', '[2025-01-24T10:00]T15:00:00UTC;1h'),
+                        ('2025-01-24T11:30:00.000000000Z', '2025-01-24T11:30:00.000000000Z', '[$now - 1h..$now]T15:00:00UTC;1h'),
+                        ('2025-01-24T12:00:00.000000000Z', '2025-01-24T12:00:00.000000000Z', '[$now]T15:00:00UTC;1h'),
+                        ('2025-01-24T15:30:00.000000000Z', '2025-01-24T15:30:00.000000000Z', '$nowT15:00:00z;1h'),
+                        ('2025-01-25T15:30:00.000000000Z', '2025-01-25T15:30:00.000000000Z', '[$today..$today + 0bd]T15:00:00UTC;1h;1d;2')
+                    """);
+            try {
+                final String[][] cases = {
+                        // {clock, expr, expectedCount}
+                        {"fri", "[$now]T15:00:00UTC;1h", "1"},
+                        {"fri", "$nowT15:00:00UTC;1h", "1"},
+                        {"fri", "$nowT15:00:00z;1h", "1"},
+                        {"fri", "[$now - 1h..$now]T15:00:00UTC;1h", "2"},
+                        {"fri", "[2025-01-24T10:00]T15:00:00UTC;1h", "1"},
+                        {"fri", "[2025-01-24T10:00]T[15:00:00UTC,16:00:00z];1h", "1"},
+                        {"fri", "[2025-01-24T10:00, 2025-01-25]T15:00:00UTC;1h", "2"},
+                        {"fri", "[$now, $today]T15:00:00UTC;1h", "2"},
+                        {"fri", "[$today..$today + 0bd]T15:00:00UTC;1h;1d;2", "2"},
+                        {"sat", "[$today..$today + 0bd]T15:00:00UTC;1h;1d;2", "0"},
+                        {"sat", "[$now, $today..$today + 0bd]T15:00:00UTC;1h;1d;2", "0"},
+                        {"fri", "$today..$today + 0bdT15:00:00UTC#XNYS;1h", "1"},
+                        {"sat", "$today..$today + 0bdT15:00:00UTC#XNYS;1h", "0"},
+                        {"trade", "$nowT15:00:00UTC#XNYS;1h", "1"}
+                };
+                for (String table : new String[]{"tm", "tn"}) {
+                    for (String[] c : cases) {
+                        final long now = switch (c[0]) {
+                            case "fri" -> fridayNoon;
+                            case "trade" -> fridayTrading;
+                            default -> saturdayNoon;
+                        };
+                        setCurrentMicros(now);
+                        final String expr = c[1];
+                        final int expectedCount = Integer.parseInt(c[2]);
+                        final String expectedIn = "count\n" + expectedCount + "\n";
+                        final String expectedNotIn = "count\n" + (5 - expectedCount) + "\n";
+                        for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                            sqlExecutionContext.setJitMode(jitMode);
+                            for (String col : new String[]{"ts", "ts2"}) {
+                                assertQuery("SELECT count() FROM " + table + " WHERE " + col + " IN '" + expr + "'")
+                                        .noLeakCheck().noRandomAccess().expectSize().returns(expectedIn);
+                                assertQuery("SELECT count() FROM " + table + " WHERE " + col + " NOT IN '" + expr + "'")
+                                        .noLeakCheck().noRandomAccess().expectSize().returns(expectedNotIn);
+                                for (boolean isVarchar : new boolean[]{false, true}) {
+                                    setTickExprBindVariable(expr, isVarchar);
+                                    assertQuery("SELECT count() FROM " + table + " WHERE " + col + " IN $1")
+                                            .noLeakCheck().noRandomAccess().expectSize().returns(expectedIn);
+                                }
+                            }
+                        }
+                    }
+
+                    // Row-value filter and CTE evaluation.
+                    setCurrentMicros(fridayNoon);
+                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                    assertQuery("SELECT count() FROM " + table + " WHERE ts2 IN expr")
+                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n4\n");
+                    assertQuery("WITH q AS (SELECT ts FROM " + table + " WHERE ts IN '[$now]T15:00:00UTC;1h') SELECT count() FROM q")
+                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+
+                    // Without duration, UTC suffix stays rejected across literal and bind variable.
+                    final String noDurLit = "SELECT count() FROM " + table + " WHERE ts IN '[$now]T15:00:00UTC'";
+                    assertExceptionNoLeakCheck(noDurLit, noDurLit.indexOf('\''), "Invalid time override: 15:00:00UTC");
+                    setTickExprBindVariable("[$now]T15:00:00UTC", false);
+                    final String noDurBind = "SELECT count() FROM " + table + " WHERE ts IN $1";
+                    assertExceptionNoLeakCheck(noDurBind, noDurBind.indexOf("$1"), "Invalid date: 2025-01-24T15:00:00UTC");
+                }
+
+                // On TIMESTAMP (micros), 9-digit fractional seconds with a duration stay rejected on both
+                // literal and bind variable (matching a day).
+                setCurrentMicros(fridayNoon);
+                final String nanoFracLit = "SELECT count() FROM tm WHERE ts IN '[$now]T15:00:00.123456789Z;1h'";
+                assertExceptionNoLeakCheck(nanoFracLit, nanoFracLit.indexOf('\''), "Invalid time override: 15:00:00.123456789Z");
+                setTickExprBindVariable("[$now]T15:00:00.123456789Z;1h", false);
+                final String nanoFracBind = "SELECT count() FROM tm WHERE ts IN $1";
+                assertExceptionNoLeakCheck(nanoFracBind, nanoFracBind.indexOf("$1"), "Invalid date: 2025-01-24T15:00:00.123456789Z");
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     private static void addTickExprBindCase(ObjList<BindVarTuple> cases, String tickExpr, String expectedRow) {
         cases.add(BindVarTuple.ok(
                 tickExpr,

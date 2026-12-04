@@ -89,6 +89,7 @@ public final class IntervalUtils {
     private static final int COMPILE_NONE = 0;
     private static final int COMPILE_OWN_EXTENT_OVERFLOW = -2;
     // Duration handling modes for parseIntervalSuffix() / parseRange()
+    private static final int DURATION_ANY_FORMAT_ONLY = 3;
     private static final int DURATION_APPLY = 0;
     private static final int DURATION_SKIP = 2;
     private static final int DURATION_VALIDATE_ONLY = 1;
@@ -4673,6 +4674,7 @@ public final class IntervalUtils {
                                         seq,
                                         suffixStart,
                                         suffixTimeEnd,
+                                        globalDurationSemicolon >= 0,
                                         errorPos
                                 );
                                 suffixTimeUsed = true;
@@ -4940,6 +4942,7 @@ public final class IntervalUtils {
                             suffixHeadEnd,
                             globalDurationSemicolon,
                             lim,
+                            false,
                             errorPos
                     );
                     suffixDurationUsed = true;
@@ -4955,8 +4958,7 @@ public final class IntervalUtils {
                             seq,
                             suffixStart,
                             suffixHeadEnd,
-                            -1,
-                            -1,
+                            globalDurationSemicolon >= 0 && !hasEmptyCalendarDayRange,
                             errorPos
                     );
                 }
@@ -4977,8 +4979,7 @@ public final class IntervalUtils {
                         seq,
                         suffixStart,
                         suffixHeadEnd,
-                        -1,
-                        -1,
+                        false,
                         errorPos
                 );
             }
@@ -5149,7 +5150,19 @@ public final class IntervalUtils {
                 if (validatePointInTimeSuffixNow) {
                     sink.clear();
                     appendDate(timestampDriver, startTimestamp, sink);
-                    validateTimeSuffix(timestampDriver, configuration, checks, sink, 0, sink.length(), seq, suffixStart, suffixTimeEnd, errorPos);
+                    validateTimeSuffix(
+                            timestampDriver,
+                            configuration,
+                            checks,
+                            sink,
+                            0,
+                            sink.length(),
+                            seq,
+                            suffixStart,
+                            suffixTimeEnd,
+                            durationSemicolon >= 0,
+                            errorPos
+                    );
                     suffixTimeHandled = true;
                 } else if (timeSuffixDateSink != null && timeSuffixDateSink.isEmpty()) {
                     appendDate(timestampDriver, startTimestamp, timeSuffixDateSink);
@@ -6953,15 +6966,28 @@ public final class IntervalUtils {
             int errorPos,
             LongList out,
             boolean isDurationAfterCalendar,
-            @Nullable MergeRange mergeRange
+            MergeRange mergeRange
     ) throws SqlException {
+        assert mergeRange != null;
         final int durationMode;
         if (!isDurationAfterCalendar) {
-            durationMode = DURATION_APPLY;
+            durationMode = mergeRange.isAnyFormatDateOnly
+                    ? DURATION_ANY_FORMAT_ONLY
+                    : DURATION_APPLY;
         } else {
-            assert mergeRange != null;
             durationMode = mergeRange.isDurationValidated ? DURATION_SKIP : DURATION_VALIDATE_ONLY;
         }
+        parseExpandedInterval(timestampDriver, seq, errorPos, out, durationMode, mergeRange);
+    }
+
+    private static void parseExpandedInterval(
+            TimestampDriver timestampDriver,
+            CharSequence seq,
+            int errorPos,
+            LongList out,
+            int durationMode,
+            @Nullable MergeRange mergeRange
+    ) throws SqlException {
         if (parseIntervalSuffix(
                 timestampDriver,
                 seq,
@@ -7006,6 +7032,13 @@ public final class IntervalUtils {
 
         switch (p) {
             case -1:
+                if (durationMode == DURATION_ANY_FORMAT_ONLY) {
+                    // Date+time validated in the context of a list duration handled separately
+                    // (point-in-time list, bare calendar, or repeating fallback): reuse parseRange()
+                    // with DURATION_SKIP so the date+time grammar matches an active day with a
+                    // duration (parseInterval -> parseAnyFormat) without applying duration arithmetic.
+                    return parseRange(timestampDriver, seq, lo, lim, lim, position, operation, out, DURATION_SKIP);
+                }
                 // no semicolons, just date part, which can be the interval in itself
                 try {
                     timestampDriver.parseInterval(seq, lo, lim, operation, out);
@@ -7029,7 +7062,17 @@ public final class IntervalUtils {
                 }
             case 0:
                 // single semicolon, expect a period format after date
-                return parseRange(timestampDriver, seq, lo, pos0, lim, position, operation, out, durationMode);
+                return parseRange(
+                        timestampDriver,
+                        seq,
+                        lo,
+                        pos0,
+                        lim,
+                        position,
+                        operation,
+                        out,
+                        durationMode == DURATION_ANY_FORMAT_ONLY ? DURATION_APPLY : durationMode
+                );
             case 2:
                 // 2018-01-10T10:30:00.000Z;30m;2d;2
                 // means 10:30-11:00 every second day starting 2018-01-10
@@ -7621,8 +7664,11 @@ public final class IntervalUtils {
      * brackets, so date brackets neither multiply against time-suffix brackets nor consume their
      * bracket-depth budget) followed by the time part the way {@link #expandDateList} parses a day
      * of the list with it, with the same errors and interval limit checks, into a scratch list that
-     * it then drops, so it appends nothing to the intervals of the caller. The timezone and the text
-     * after the first ';' of the list are not part of the time part.
+     * it then drops, so it appends nothing to the intervals of the caller. When
+     * {@code isAnyFormatDateOnly} is true, the list carries a duration suffix handled separately
+     * (point-in-time list, bare tick calendar, or repeating fallback), so each leaf parses with
+     * {@link #parseRange}'s {@code parseInterval -> parseAnyFormat} grammar without applying or
+     * validating the duration.
      */
     private static void validateTimeSuffix(
             TimestampDriver timestampDriver,
@@ -7634,9 +7680,24 @@ public final class IntervalUtils {
             CharSequence seq,
             int timeLo,
             int timeHi,
+            boolean isAnyFormatDateOnly,
             int errorPos
     ) throws SqlException {
-        validateTimeSuffix(timestampDriver, configuration, checks, date, dateLo, dateHi, seq, timeLo, timeHi, -1, -1, errorPos);
+        validateTimeSuffix(
+                timestampDriver,
+                configuration,
+                checks,
+                date,
+                dateLo,
+                dateHi,
+                seq,
+                timeLo,
+                timeHi,
+                -1,
+                -1,
+                isAnyFormatDateOnly,
+                errorPos
+        );
     }
 
     private static void validateTimeSuffix(
@@ -7651,8 +7712,10 @@ public final class IntervalUtils {
             int timeHi,
             int durationLo,
             int durationLim,
+            boolean isAnyFormatDateOnly,
             int errorPos
     ) throws SqlException {
+        assert !(durationLo >= 0 && isAnyFormatDateOnly);
         assert recordTimeSuffixValidateCallForTesting();
         final ObjectStackPool<StringSink> sinks = tlExpansionSinks.get();
         final StringSink timeSink = sinks.next();
@@ -7674,7 +7737,14 @@ public final class IntervalUtils {
             }
             intervals.clear();
             if (Chars.indexOf(timeSink, timeStartInSink, dateLim, '[') < 0) {
-                parseExpandedInterval(timestampDriver, timeSink, errorPos, intervals, false, null);
+                parseExpandedInterval(
+                        timestampDriver,
+                        timeSink,
+                        errorPos,
+                        intervals,
+                        isAnyFormatDateOnly ? DURATION_ANY_FORMAT_ONLY : DURATION_APPLY,
+                        null
+                );
                 return;
             }
             final StringSink expansionSink = sinks.next();
@@ -7682,6 +7752,7 @@ public final class IntervalUtils {
             final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
             final MergeRange mergeRange = mergeRanges.next().of(0);
             final boolean isLimitChecked = (checks & TICK_CHECK_INTERVAL_LIMIT) != 0;
+            mergeRange.isAnyFormatDateOnly = isAnyFormatDateOnly;
             mergeRange.isDiscardOnly = !isLimitChecked;
             try {
                 expandBracketsRecursive(
@@ -8359,6 +8430,7 @@ public final class IntervalUtils {
         // expandDateList() so post-loop duration validation can run addDuration() without formatting
         // or extra allocations.
         private long emptyRangeFallbackDay = Numbers.LONG_NULL;
+        private boolean isAnyFormatDateOnly;
         // Drops intervals in [mergeBase, size) on each incremental merge instead of sorting/merging
         // them; validateTimeSuffix() sets this only when TICK_CHECK_INTERVAL_LIMIT is off.
         private boolean isDiscardOnly;
@@ -8379,6 +8451,7 @@ public final class IntervalUtils {
         @Override
         public void clear() {
             emptyRangeFallbackDay = Numbers.LONG_NULL;
+            isAnyFormatDateOnly = false;
             isDiscardOnly = false;
             isDurationValidated = false;
             isInRangeTimeListSlot = false;
@@ -8411,6 +8484,7 @@ public final class IntervalUtils {
         // Starts an expansion, or a date list, whose intervals begin at base.
         MergeRange of(int base) {
             this.emptyRangeFallbackDay = Numbers.LONG_NULL;
+            this.isAnyFormatDateOnly = false;
             this.isDiscardOnly = false;
             this.isDurationValidated = false;
             this.isInRangeTimeListSlot = false;
