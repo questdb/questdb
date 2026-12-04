@@ -237,6 +237,12 @@ public class MatchSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            UnaryFunction.super.cursorClosed();
+            pattern.cursorClosed();
+        }
+
+        @Override
         public Function getArg() {
             return symbolFun;
         }

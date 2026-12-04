@@ -115,6 +115,13 @@ public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            UnaryFunction.super.cursorClosed();
+            pattern.cursorClosed();
+            replacement.cursorClosed();
+        }
+
+        @Override
         public Function getArg() {
             return value;
         }

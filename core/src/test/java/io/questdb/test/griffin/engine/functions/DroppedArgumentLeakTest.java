@@ -115,12 +115,15 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
                         true
                         false
                         """,
+                true,
                 true
         );
     }
 
     @Test
     public void testMatchSymbolBindVariablePatternFilter() throws Exception {
+        // the filter keeps the result buffers of json_extract() after the cursor closes, see
+        // https://github.com/questdb/questdb/issues/8730
         assertSymbolMatchNoLeak(
                 "SELECT s FROM t WHERE s ~ json_extract($1, '$.p')",
                 """
@@ -128,6 +131,7 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
                         abc
                         zabcz
                         """,
+                false,
                 false
         );
     }
@@ -265,17 +269,21 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
         });
     }
 
-    // json_extract() over the bind variable $1 is a runtime constant that owns native memory. It
-    // allocates its result buffers in init() and keeps them until the factory closes, which is more
-    // than the cursor may keep after it closes.
+    // json_extract() over the bind variable $1 is a runtime constant that allocates its result
+    // buffers in init() and frees them in cursorClosed(). The cursor memory check confirms that the
+    // function that keeps it passes cursorClosed() on.
     private void assertNoLeakWithBindVariable(String expression, String bindValue, String expectedValue) throws Exception {
-        assertNoLeak(expression, bindValue, expectedValue, true, false);
+        assertNoLeak(expression, bindValue, expectedValue, true, true);
     }
 
     // A symbol column with a static symbol table matches a runtime-constant pattern through the
-    // pattern function that scans the symbol keys, which the scan counter confirms. The cursor
-    // memory check is off for the reason given at assertNoLeakWithBindVariable().
-    private void assertSymbolMatchNoLeak(String query, String expected, boolean isSizeExpected) throws Exception {
+    // pattern function that scans the symbol keys, which the scan counter confirms.
+    private void assertSymbolMatchNoLeak(
+            String query,
+            String expected,
+            boolean isSizeExpected,
+            boolean isCursorMemoryChecked
+    ) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL)");
             execute("INSERT INTO t VALUES ('abc'), ('xyz'), ('zabcz'), (NULL)");
@@ -283,11 +291,12 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
             MatchSymbolFunctionFactory.testSymbolKeyScans.set(0);
             MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = true;
             try {
-                final QueryAssertion assertion = assertQuery(query)
-                        .noLeakCheck()
-                        .noMemoryUsageCheck();
+                final QueryAssertion assertion = assertQuery(query).noLeakCheck();
                 if (isSizeExpected) {
                     assertion.expectSize();
+                }
+                if (!isCursorMemoryChecked) {
+                    assertion.noMemoryUsageCheck();
                 }
                 assertion.returns(expected);
             } finally {
