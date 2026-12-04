@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.bind;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.CompiledTickExpression;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.microtime.Micros;
@@ -56,6 +57,7 @@ public class CompiledFilterTickBounds {
     // the intervals that the expression yielded at the last evaluation, without the padding
     private int intervalCount;
     private boolean isEvaluated;
+    private boolean isEvaluatedLenient;
 
     /**
      * @param compiledExpr     the expression, compiled with the driver of {@code timestampType}
@@ -98,10 +100,12 @@ public class CompiledFilterTickBounds {
 
     public void init(SqlExecutionContext executionContext) {
         final long now = executionContext.getNow(timestampType);
-        if (isEvaluated && now == evaluatedNow) {
+        final boolean isLenient = IntervalUtils.isTickEvaluationLenient(executionContext);
+        if (isEvaluated && now == evaluatedNow && isLenient == isEvaluatedLenient) {
             // Another slot of this expression evaluated it for this execution already. The result
-            // depends on "now" only. No "now" value can serve as the "not evaluated" marker, since
-            // tests run at 0, hence the flag.
+            // depends on "now" and leniency only (the serializer sets isExpiryPolicy once at
+            // construction). No "now" value can serve as the "not evaluated" marker, since tests
+            // run at 0, hence the flag.
             return;
         }
         isEvaluated = false;
@@ -137,6 +141,7 @@ public class CompiledFilterTickBounds {
         }
         this.intervalCount = intervalCount;
         evaluatedNow = now;
+        isEvaluatedLenient = isLenient;
         isEvaluated = true;
     }
 }

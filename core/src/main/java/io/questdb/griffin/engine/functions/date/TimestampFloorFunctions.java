@@ -86,6 +86,13 @@ final class TimestampFloorFunctions {
         return minTimestamp < firstValidBucket;
     }
 
+    // Reports whether a strided nanosecond floor targets a microsecond column. Micros.floorNS()
+    // multiplies micros by 1000L in signed 64-bit arithmetic, so legal microsecond timestamps past
+    // 2262-04-11 wrap modulo 2^64 ns and non-multiple-of-1000 strides lack a fixed micro width.
+    static boolean isSubResolutionNanoFloor(char unit, int timestampType) {
+        return unit == 'n' && !ColumnType.isTimestampNano(timestampType);
+    }
+
     // Reports whether an underflow-wrapped floor output lies within the wall-clock range
     // (<= 2261-12-31 for nanos, <= 9999-12-31 for micros). Cached dynamic TICK queries
     // (e.g. $today) can advance onto such an interior point after compile-time probing, so
@@ -429,7 +436,7 @@ final class TimestampFloorFunctions {
         // Returns the bucket width when add() reproduces the floor's bucket boundaries, zero
         // otherwise; a sub-resolution stride (e.g. nanoseconds on a micro column) stays a row filter.
         private long computeBucketWidth() {
-            if (addUnit == 0) {
+            if (addUnit == 0 || isSubResolutionNanoFloor(addUnit, getType())) {
                 return 0;
             }
             final long b0 = floor.floor(0, stride);

@@ -34,6 +34,7 @@ import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
@@ -44,6 +45,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.ExpiryPolicyFunction;
@@ -51,6 +53,7 @@ import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBounds;
 import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.DateVariableExpr;
@@ -314,6 +317,93 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                 }
             } finally {
                 setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testCompiledFilterTickBoundsMemoizationRespectsLeniency() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    SqlExecutionContextImpl user = new SqlExecutionContextImpl(engine, 1);
+                    SqlExecutionContextImpl engineJob = newEngineJobContext()
+            ) {
+                user.with(securityContext, bindVariableService, null);
+                for (TimestampDriver driver : TIMESTAMP_DRIVERS) {
+                    final int tsType = driver.getTimestampType();
+                    final long reversedNow = driver.parseFloorLiteral("2025-05-01T06:00:00.000000Z");
+                    final long validNow = driver.parseFloorLiteral("2025-05-01T18:00:00.000000Z");
+                    for (boolean isDate : new boolean[]{false, true}) {
+                        if (isDate && ColumnType.isTimestampNano(tsType)) {
+                            continue;
+                        }
+                        try (CompiledTickExpression compiled = compile(driver, "$today+12h..$now")) {
+                            final CompiledFilterTickBounds bounds = new CompiledFilterTickBounds(compiled, tsType, 1, isDate);
+
+                            // Compile-probe lenient evaluation populates the cache at reversedNow.
+                            user.setNowAndFixClock(reversedNow, tsType);
+                            user.setCompileProbe(true);
+                            final long evalsBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                            bounds.init(user);
+                            Assert.assertEquals(0, bounds.getIntervalCount());
+                            Assert.assertEquals(Long.MAX_VALUE, bounds.getBound(0));
+                            Assert.assertEquals(Long.MIN_VALUE, bounds.getBound(1));
+                            Assert.assertEquals(evalsBefore + 1, CompiledTickExpression.getEvaluateCallCountForTesting());
+
+                            // A second lenient call at the same (now, isLenient) hits the cache.
+                            bounds.init(user);
+                            Assert.assertEquals(evalsBefore + 1, CompiledTickExpression.getEvaluateCallCountForTesting());
+
+                            // Switching to strict mode at the exact same now must re-evaluate and fail.
+                            user.setCompileProbe(false);
+                            for (int attempt = 0; attempt < 2; attempt++) {
+                                try {
+                                    bounds.init(user);
+                                    Assert.fail("strict init must reject reversed range");
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), RANGE_ORDER_ERROR);
+                                }
+                            }
+
+                            // Background-job lenient -> user strict at the exact same now must also fail.
+                            engineJob.setNowAndFixClock(reversedNow, tsType);
+                            bounds.init(engineJob);
+                            Assert.assertEquals(0, bounds.getIntervalCount());
+                            try {
+                                bounds.init(user);
+                                Assert.fail("user init after engine-job lenient init must reject reversed range");
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), RANGE_ORDER_ERROR);
+                            }
+
+                            // Valid strict -> lenient -> strict at the same now preserves exact bounds and caches matching pairs.
+                            user.setNowAndFixClock(validNow, tsType);
+                            bounds.init(user);
+                            Assert.assertEquals(1, bounds.getIntervalCount());
+                            final long strictLo = bounds.getBound(0);
+                            final long strictHi = bounds.getBound(1);
+                            final long evalsAfterStrict = CompiledTickExpression.getEvaluateCallCountForTesting();
+                            bounds.init(user);
+                            Assert.assertEquals(evalsAfterStrict, CompiledTickExpression.getEvaluateCallCountForTesting());
+
+                            user.setCompileProbe(true);
+                            bounds.init(user);
+                            Assert.assertEquals(evalsAfterStrict + 1, CompiledTickExpression.getEvaluateCallCountForTesting());
+                            Assert.assertEquals(1, bounds.getIntervalCount());
+                            Assert.assertEquals(strictLo, bounds.getBound(0));
+                            Assert.assertEquals(strictHi, bounds.getBound(1));
+
+                            // Advancing now while cached must re-evaluate even when leniency is unchanged.
+                            user.setNowAndFixClock(validNow + driver.fromMillis(1), tsType);
+                            bounds.init(user);
+                            Assert.assertEquals(evalsAfterStrict + 2, CompiledTickExpression.getEvaluateCallCountForTesting());
+                            Assert.assertEquals(1, bounds.getIntervalCount());
+                            Assert.assertEquals(strictLo, bounds.getBound(0));
+                            Assert.assertEquals(strictHi + (isDate ? 1L : driver.fromMillis(1)), bounds.getBound(1));
+                            user.setCompileProbe(false);
+                        }
+                    }
+                }
             }
         });
     }
@@ -1540,6 +1630,68 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testJitScalarSubqueryCompileProbeDoesNotPoisonTickBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            final int prevJitMode = sqlExecutionContext.getJitMode();
+            try {
+                execute("CREATE TABLE t1 (a INT, ts1 TIMESTAMP) TIMESTAMP(ts1) PARTITION BY DAY;");
+                execute("""
+                        INSERT INTO t1 VALUES
+                            (1, '2025-05-01T05:00:00.000000Z'),
+                            (1, '2025-05-01T06:00:00.000000Z'),
+                            (2, '2025-05-01T07:00:00.000000Z')""");
+                execute("CREATE TABLE t2 (x INT, ts2 TIMESTAMP);");
+                execute("""
+                        INSERT INTO t2 VALUES
+                            (1, '2025-05-01T04:00:00.000000Z'),
+                            (2, '2025-05-01T05:30:00.000000Z')""");
+
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                final long t0 = MicrosFormatUtils.parseTimestamp("2025-05-01T06:00:00.000000Z");
+                setCurrentMicros(t0);
+                sqlExecutionContext.initNow();
+
+                final String sql = "SELECT * FROM t1 WHERE ts1 > (SELECT max(ts2) FROM t2 WHERE x = 1 OR (ts2 IN '2024-01-06#workday' AND ts2 IN '$today+12h..$now')) AND a = 1";
+                try (
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+                ) {
+                    // Cold run at the identical frozen compile-time clock must fail strictly rather
+                    // than reuse the lenient compile-probe memoization.
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("cold execution must reject reversed TICK range");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), RANGE_ORDER_ERROR);
+                    }
+
+                    // Cached run at now + 1us must fail identically.
+                    setCurrentMicros(t0 + 1);
+                    sqlExecutionContext.initNow();
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("warm execution must reject reversed TICK range");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), RANGE_ORDER_ERROR);
+                    }
+
+                    // Once the clock advances past 12:00Z, the cached factory succeeds cleanly.
+                    setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-05-01T18:00:00.000000Z"));
+                    sqlExecutionContext.initNow();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor("""
+                                a\tts1
+                                1\t2025-05-01T05:00:00.000000Z
+                                1\t2025-05-01T06:00:00.000000Z
+                                """, cursor, factory.getMetadata(), true);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(prevJitMode);
+                setCurrentMicros(-1);
             }
         });
     }

@@ -1636,6 +1636,126 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFloorNanoStrideOnMicroPost2262Fallback() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.INSTANCE.parseFloorLiteral("2024-01-01T12:00:00.000000Z"));
+            try {
+                sqlExecutionContext.initNow();
+                execute("CREATE TABLE t (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+                // Row 2 holds legal microsecond timestamp 2608-07-21T23:34:33.709552Z, whose
+                // ts * 1000L signed 64-bit product wraps into 2024-01-01T00:00:00.000000384Z.
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                            (2, 20_150_811_273_709_552L::TIMESTAMP, 20_150_811_273_709_552L::TIMESTAMP)""");
+
+                final String bothRows = """
+                        id\tts
+                        1\t2024-01-01T00:00:00.000000Z
+                        2\t2608-07-21T23:34:33.709552Z
+                        """;
+                final String row1Only = """
+                        id\tts
+                        1\t2024-01-01T00:00:00.000000Z
+                        """;
+
+                // 1000n on microsecond columns must not trip the bucketWidth > 1 assertion.
+                assertQuery("SELECT id, timestamp_floor('1000n', ts) AS floored FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tfloored
+                                1\t2024-01-01T00:00:00.000000Z
+                                2\t2024-01-01T00:00:00.000000Z
+                                """);
+
+                // All strided nanosecond floors on microsecond columns must stay row filters across
+                // exact, offset, fixed-offset, named-zone, and superset (non-multiple-of-1000 / UTC) paths.
+                final String[] predicates = {
+                        "timestamp_floor('1000n', {c}) IN '[$today, $today+2d]'",
+                        "timestamp_floor('2000n', {c}) IN '[$today, $today+2d]'",
+                        "timestamp_floor('2000n', {c}) IN '$today'",
+                        "timestamp_floor('2000n', {c}) IN '2024-01-01'",
+                        "timestamp_floor('2000n', {c}) = '2024-01-01T00:00:00.000000Z'",
+                        "timestamp_floor('1000n', {c}, null) IN '[$today, $today+2d]'",
+                        "timestamp_floor('2000n', {c}, '1970-01-01T00:00:00.000002Z') IN '[$today, $today+2d]'",
+                        "timestamp_floor('2000n', {c}, null, '00:00', '+01:00') IN '[$today, $today+2d]'",
+                        "timestamp_floor('1500n', {c}, null, '00:00', '+01:00') IN '[$today, $today+2d]'",
+                        "timestamp_floor_utc('2000n', {c}, null, '00:00', '+01:00') IN '[$today, $today+2d]'",
+                        "timestamp_floor('2000n', {c}, null, '00:00', 'America/New_York') IN '[$yesterday, $today+2d]'",
+                        "timestamp_floor('1500n', {c}, null, '00:00', 'America/New_York') IN '[$yesterday, $today+2d]'",
+                        "timestamp_floor_utc('2000n', {c}, null, '00:00', 'America/New_York') IN '[$today, $today+2d]'"
+                };
+                for (String predicate : predicates) {
+                    final String designatedSql = "SELECT id, ts FROM t WHERE " + predicate.replace("{c}", "ts");
+                    final String nonDesignatedSql = "SELECT id, ts FROM t WHERE " + predicate.replace("{c}", "ts2");
+                    assertSqlCursors(nonDesignatedSql, designatedSql);
+                    assertQuery(designatedSql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("Frame forward scan on: t")
+                            .withPlanContaining("filter:")
+                            .returns(bothRows);
+                }
+
+                // Non-fixed calendar strides also stay row filters across both floor factories.
+                for (String calendarPred : new String[]{
+                        "timestamp_floor('2M', ts) IN '[$today, $today+2d]'",
+                        "timestamp_floor('2M', ts, null, '00:00', '+01:00') IN '[$today, $today+2d]'"
+                }) {
+                    assertQuery("SELECT id, ts FROM t WHERE " + calendarPred)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("Frame forward scan on: t")
+                            .withPlanContaining("filter:")
+                            .returns(row1Only);
+                }
+
+                // Microsecond-resolution strides and single-unit identity nanosecond floor keep exact pruning.
+                for (String exactPred : new String[]{
+                        "timestamp_floor('2U', ts) IN '[$today, $today+2d]'",
+                        "timestamp_floor('n', ts) IN '[$today, $today+2d]'",
+                        "date_trunc('nanosecond', ts) IN '[$today, $today+2d]'"
+                }) {
+                    assertQuery("SELECT id, ts FROM t WHERE " + exactPred)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("Interval forward scan on: t")
+                            .withPlanNotContaining("filter:")
+                            .returns(row1Only);
+                }
+
+                // Nanosecond strides on TIMESTAMP_NS columns keep exact and superset pruning.
+                execute("CREATE TABLE t_ns (id INT, ts_ns TIMESTAMP_NS) TIMESTAMP(ts_ns) PARTITION BY YEAR;");
+                execute("INSERT INTO t_ns VALUES (1, '2024-01-01T00:00:00.000000000Z');");
+                final String nsRow = """
+                        id\tts_ns
+                        1\t2024-01-01T00:00:00.000000000Z
+                        """;
+                for (String exactNsPred : new String[]{
+                        "timestamp_floor('2000n', ts_ns) IN '[$today, $today+2d]'",
+                        "timestamp_floor('2000n', ts_ns, null, '00:00', '+01:00') IN '[$today, $today+2d]'"
+                }) {
+                    assertQuery("SELECT id, ts_ns FROM t_ns WHERE " + exactNsPred)
+                            .noLeakCheck()
+                            .timestamp("ts_ns")
+                            .withPlanContaining("Interval forward scan on: t_ns")
+                            .withPlanNotContaining("filter:")
+                            .returns(nsRow);
+                }
+                assertQuery("SELECT id, ts_ns FROM t_ns WHERE timestamp_floor_utc('2000n', ts_ns, null, '00:00', 'America/New_York') IN '[$today, $today+2d]'")
+                        .noLeakCheck()
+                        .timestamp("ts_ns")
+                        .withPlanContaining("Interval forward scan on: t_ns")
+                        .withPlanContaining("filter:")
+                        .returns(nsRow);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testFloorSubMicroStrideFallback() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();

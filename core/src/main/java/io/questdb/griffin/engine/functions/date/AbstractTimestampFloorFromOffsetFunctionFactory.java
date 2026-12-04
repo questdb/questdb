@@ -181,8 +181,8 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
     }
 
     // Returns the width of the floor's buckets when add() steps from one bucket boundary to the
-    // next one, zero otherwise. Calendar units yield zero. The bucket cache narrows the result
-    // further, see TimestampFloorUtcBucketCachingFunction.
+    // next one, zero otherwise. Calendar units and nanosecond strides on a microsecond column
+    // yield zero.
     static long computeFloorBucketWidth(
             TimestampDriver timestampDriver,
             TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
@@ -190,7 +190,8 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             int stride,
             long offset
     ) {
-        if (!CommonUtils.isFixedAlignedUnit(unit)) {
+        if (!CommonUtils.isFixedAlignedUnit(unit)
+                || TimestampFloorFunctions.isSubResolutionNanoFloor(unit, timestampDriver.getTimestampType())) {
             return 0;
         }
         final long b0 = floorFunc.floor(offset, stride, offset);
@@ -395,7 +396,8 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             long minTimestamp,
             long maxTimestamp
     ) {
-        if (!CommonUtils.isFixedAlignedUnit(unit)) {
+        if (!CommonUtils.isFixedAlignedUnit(unit)
+                || TimestampFloorFunctions.isSubResolutionNanoFloor(unit, timestampDriver.getTimestampType())) {
             return MonotonicTimestampFunction.NONE;
         }
         final long margin = timestampDriver.fromDays(2);
