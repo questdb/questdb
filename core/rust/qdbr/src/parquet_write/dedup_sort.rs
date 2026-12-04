@@ -677,6 +677,19 @@ mod tests {
     }
 
     #[test]
+    fn cross_segment_boundary_tie_reuses_prev_and_cur_keys() {
+        let (seg0, key_ids) = build_wide_partition(10, false);
+        let (seg1, _) = build_wide_partition(10, false);
+        counters::reset();
+        assert!(is_dedup_key_ordered(&[(&seg0, 0, 5), (&seg1, 5, 10)], &key_ids).unwrap());
+        let (probes, comparisons, non_first) = counters::snapshot();
+        // 399 probes once for seg0 + 399 probes once for seg1 (not 1596 from re-resolving on the boundary tie).
+        assert_eq!(probes, 798);
+        assert_eq!(comparisons, 9);
+        assert_eq!(non_first, 0);
+    }
+
+    #[test]
     fn unique_timestamps_skip_key_lookups_and_comparisons() {
         let (part, key_ids) = build_wide_partition(1_000, true);
         counters::reset();

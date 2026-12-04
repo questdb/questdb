@@ -954,6 +954,108 @@ mod tests {
     }
 
     #[test]
+    fn column_top_null_matches_stored_null_for_all_remaining_fixed_types() {
+        let cases: [(ColumnTypeTag, Vec<u8>); 15] = [
+            (ColumnTypeTag::Boolean, vec![0u8]),
+            (ColumnTypeTag::Byte, 0i8.to_le_bytes().to_vec()),
+            (ColumnTypeTag::GeoByte, (-1i8).to_le_bytes().to_vec()),
+            (ColumnTypeTag::Decimal8, i8::MIN.to_le_bytes().to_vec()),
+            (ColumnTypeTag::Short, 0i16.to_le_bytes().to_vec()),
+            (ColumnTypeTag::GeoShort, (-1i16).to_le_bytes().to_vec()),
+            (ColumnTypeTag::Decimal16, i16::MIN.to_le_bytes().to_vec()),
+            (ColumnTypeTag::GeoInt, (-1i32).to_le_bytes().to_vec()),
+            (ColumnTypeTag::Decimal32, i32::MIN.to_le_bytes().to_vec()),
+            (ColumnTypeTag::Date, i64::MIN.to_le_bytes().to_vec()),
+            (ColumnTypeTag::Timestamp, i64::MIN.to_le_bytes().to_vec()),
+            (ColumnTypeTag::GeoLong, (-1i64).to_le_bytes().to_vec()),
+            (ColumnTypeTag::Decimal64, i64::MIN.to_le_bytes().to_vec()),
+            (
+                ColumnTypeTag::Long128,
+                [i64::MIN.to_le_bytes(), i64::MIN.to_le_bytes()].concat(),
+            ),
+            (
+                ColumnTypeTag::Decimal128,
+                [i64::MIN.to_le_bytes(), 0i64.to_le_bytes()].concat(),
+            ),
+        ];
+        for (tag, stored_null) in cases {
+            let col_type = ty(tag);
+            let col = DedupKeyColumn::new(col_type, 1, &stored_null, None).unwrap();
+            assert_eq!(
+                col.compare_in_column(0, 1).unwrap(),
+                Ordering::Equal,
+                "{tag:?}"
+            );
+            assert_eq!(
+                col.compare_in_column(1, 0).unwrap(),
+                Ordering::Equal,
+                "{tag:?}"
+            );
+
+            let mut top = Vec::new();
+            append_null_key(&mut top, col_type).unwrap();
+            let mut stored = Vec::new();
+            append_key_from(&mut stored, col_type, &stored_null, None, 0).unwrap();
+            assert_eq!(top, stored, "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn equal_length_variable_payload_ordering() {
+        let long_x = vec![b'x'; 1024];
+        let long_y = vec![b'y'; 1024];
+
+        // Varchar: 1B inline, 9B inline, and 1KB split values at non-zero offsets
+        // (row 4 occupies bytes 0..10 in data so rows 5 and 6 sit at offsets 10 and 1034).
+        let vc_vals: Vec<Option<&[u8]>> = vec![
+            Some(b"a"),
+            Some(b"b"),
+            Some(b"123456789"),
+            Some(b"12345678a"),
+            Some(b"0123456789"),
+            Some(&long_x),
+            Some(&long_y),
+        ];
+        let (vc_data, vc_aux) = encode_varchar_column(&vc_vals);
+        let vc_col =
+            DedupKeyColumn::new(ty(ColumnTypeTag::Varchar), 0, &vc_data, Some(&vc_aux)).unwrap();
+        for (lo, hi, label) in [
+            (0, 1, "inline 1B"),
+            (2, 3, "inline 9B"),
+            (5, 6, "split 1KB at non-zero offsets"),
+        ] {
+            assert_eq!(
+                vc_col.compare_in_column(lo, hi).unwrap(),
+                Ordering::Less,
+                "varchar {label}"
+            );
+            assert_eq!(
+                vc_col.compare_in_column(hi, lo).unwrap(),
+                Ordering::Greater,
+                "varchar reverse {label}"
+            );
+        }
+
+        // String: equal-length payloads
+        let (str_data, str_aux) = encode_string_column(&[Some("a"), Some("b")]);
+        let str_col =
+            DedupKeyColumn::new(ty(ColumnTypeTag::String), 0, &str_data, Some(&str_aux)).unwrap();
+        assert_eq!(str_col.compare_in_column(0, 1).unwrap(), Ordering::Less);
+        assert_eq!(str_col.compare_in_column(1, 0).unwrap(), Ordering::Greater);
+
+        // Binary: 1B and 1KB equal-length payloads
+        let bin_vals: Vec<Option<&[u8]>> =
+            vec![Some(&[0]), Some(&[0xFF]), Some(&long_x), Some(&long_y)];
+        let (bin_data, bin_aux) = encode_binary_column(&bin_vals);
+        let bin_col =
+            DedupKeyColumn::new(ty(ColumnTypeTag::Binary), 0, &bin_data, Some(&bin_aux)).unwrap();
+        assert_eq!(bin_col.compare_in_column(0, 1).unwrap(), Ordering::Less);
+        assert_eq!(bin_col.compare_in_column(1, 0).unwrap(), Ordering::Greater);
+        assert_eq!(bin_col.compare_in_column(2, 3).unwrap(), Ordering::Less);
+        assert_eq!(bin_col.compare_in_column(3, 2).unwrap(), Ordering::Greater);
+    }
+
+    #[test]
     fn unsupported_types_rejected() {
         use crate::error::CoreErrorReason;
 
