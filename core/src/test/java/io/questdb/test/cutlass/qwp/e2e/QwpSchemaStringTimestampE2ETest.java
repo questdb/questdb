@@ -135,10 +135,12 @@ public class QwpSchemaStringTimestampE2ETest extends AbstractQwpWebSocketTest {
                             LineSenderSchemaException.class,
                             () -> sender.stringColumn("value", "not-a-timestamp"));
                     Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
+                    Assert.assertEquals(table, error.getTableName());
+                    Assert.assertEquals("value", error.getColumnName());
                     String message = error.getMessage();
                     Assert.assertTrue(message, message.contains(", table=" + table + ", column=value, inputType=STRING,"));
                     Assert.assertTrue(message, message.contains(target == Target.TIMESTAMP
-                            ? "targetType=TIMESTAMP(8)" : "targetType=TIMESTAMP_NS(262152)"));
+                            ? "targetType=TIMESTAMP," : "targetType=TIMESTAMP_NS,"));
                     sender.stringColumn("value", "1970-01-01T00:00:00.000001Z")
                             .stringColumn("marker", "C").at(2, ChronoUnit.MICROS);
                     long fsn = sender.flushAndGetSequence();

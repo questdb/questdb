@@ -87,8 +87,10 @@ public class QwpSchemaStringDateE2ETest extends AbstractQwpWebSocketTest {
                 LineSenderSchemaException error = Assert.assertThrows(LineSenderSchemaException.class,
                         () -> sender.stringColumn("value", "not-a-date"));
                 Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
+                Assert.assertEquals("schema_string_date_rows", error.getTableName());
+                Assert.assertEquals("value", error.getColumnName());
                 Assert.assertTrue(error.getMessage(), error.getMessage().contains("column=value"));
-                Assert.assertTrue(error.getMessage(), error.getMessage().contains("targetType=DATE(7)"));
+                Assert.assertTrue(error.getMessage(), error.getMessage().contains("targetType=DATE,"));
                 sender.stringColumn("value", "1969-12-31").stringColumn("marker", "C")
                         .at(2, ChronoUnit.MICROS);
                 long fsn = sender.flushAndGetSequence();
