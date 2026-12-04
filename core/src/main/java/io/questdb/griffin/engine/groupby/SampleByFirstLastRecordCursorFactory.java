@@ -71,7 +71,6 @@ import org.jetbrains.annotations.NotNull;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFactory {
-    private static final int FILTER_KEY_IS_NULL = 0;
     private static final int FIRST_OUT_INDEX = 0;
     private static final int ITEMS_PER_OUT_ARRAY_SHIFT = 2;
     private static final int LAST_OUT_INDEX = 1;
@@ -617,16 +616,11 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
                     long indexFrameAddress = indexFrame.getAddress();
                     if (indexFrame.getSize() == 0) {
-                        if (indexFrameAddress != 0 || groupBySymbolKey != FILTER_KEY_IS_NULL) {
-                            // No rows in index for this page frame left, go to next page frame
-                            frameNextRowId = frameHi;
-                            // Jump back to fetch next page frame
-                            return STATE_FETCH_NEXT_DATA_FRAME;
-                        }
-                        // Special case - searching with `where symbol = null` on the partition where this column has not been added
-                        // Effectively all rows in page frame are the match to the symbol filter
-                        // Fall through, search code will figure that this is special case
-                    } else if (Unsafe.getLong(indexFrameAddress) >= frameHi) {
+                        // No rows in index for this page frame left, go to next page frame
+                        frameNextRowId = frameHi;
+                        // Jump back to fetch next page frame
+                        return STATE_FETCH_NEXT_DATA_FRAME;
+                    } else if (indexFrameAddress > 0 && Unsafe.getLong(indexFrameAddress) >= frameHi) {
                         // The index frame does not stop at the page frame's last row: its hits are sorted, and the
                         // first one already belongs to a later page frame. A page frame decoded from a parquet row
                         // group holds its own rows only, so the timestamp of that hit must not be read from it.
