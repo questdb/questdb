@@ -327,6 +327,11 @@ public final class QwpSchemaControl {
         } catch (CairoException e) {
             return writeResult(address, requestId, e.isAuthorizationError() ? RESULT_DENIED : RESULT_UNAVAILABLE);
         }
+        if (token.getType() != TableToken.Type.TABLE) {
+            // QWP refuses writes to views, materialized views, and live views;
+            // report them as undescribable without reading view metadata.
+            return writeResult(address, requestId, RESULT_TOO_LARGE);
+        }
         try (TableRecordMetadata metadata = engine.getLegacyMetadata(token)) {
             long hi = address + Math.min(limit, schemaLimit);
             long p = address + KNOWN_PAYLOAD_PREFIX;

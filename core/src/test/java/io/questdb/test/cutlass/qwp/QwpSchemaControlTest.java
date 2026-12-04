@@ -66,6 +66,45 @@ public class QwpSchemaControlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDescribeAndFeedbackRejectNonTableTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable("base_t");
+            String[][] cases = isWal
+                    ? new String[][]{
+                    {"VIEW", "CREATE VIEW schema_race AS SELECT n, ts FROM base_t"},
+                    {"MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW schema_race AS SELECT ts, count() AS cnt FROM base_t SAMPLE BY 1h"},
+                    {"LIVE VIEW", "CREATE LIVE VIEW schema_race FLUSH EVERY 1s START FROM NOW AS "
+                            + "SELECT n, ts, count(*) OVER (PARTITION BY n ORDER BY ts "
+                            + "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base_t"}
+            }
+                    : new String[][]{
+                    {"VIEW", "CREATE VIEW schema_race AS SELECT n, ts FROM base_t"}
+            };
+            SecurityContext denied = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeInsert(TableToken tableToken) {
+                    throw CairoException.authorization().put("denied");
+                }
+            };
+            for (String[] testCase : cases) {
+                String kind = testCase[0];
+                execute(testCase[1]);
+
+                QwpSchemaResponse response = describe(AllowAllSecurityContext.INSTANCE);
+                Assert.assertEquals(kind, QwpSchemaProtocol.RESULT_TOO_LARGE, response.getResult());
+                Assert.assertEquals(kind, 0, response.getColumnCount());
+                assertFeedback(29, BUFFER_SIZE, 29, QwpSchemaProtocol.RESULT_TOO_LARGE);
+
+                // Authorization runs before rejecting non-table types.
+                Assert.assertEquals(kind, QwpSchemaProtocol.RESULT_DENIED, describe(denied).getResult());
+                assertFeedback(denied, 29, BUFFER_SIZE, -1, QwpSchemaProtocol.RESULT_DENIED);
+
+                execute("DROP " + kind + " schema_race");
+            }
+        });
+    }
+
+    @Test
     public void testDescribeDuringDropRecreate() throws Exception {
         assertDescribeDuringReplacement(false);
     }
