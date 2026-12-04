@@ -72,7 +72,10 @@ public class CaseBranchesTest extends AbstractCairoTest {
                     {"case str when 'x' then -1 when null then 4 end", "[-1, 4] else NULL", "true"},
                     {"case d when 1.5 then 2 else 3 end", "[2] else 3", "true"},
                     {"case l when 10 then 1 else 1000000000000 end", "[1] else 1000000000000", "true"},
-                    {"case b when true then 1 when false then 2 end", "[1, 2] else NULL", "true"},
+                    // both BOOLEAN values: no row reaches the ELSE, the false key's THEN stands in for it
+                    {"case b when true then 1 when false then 2 end", "[1, 2] else 2", "true"},
+                    {"case b when false then 1 when true then 2 end", "[1, 2] else 1", "true"},
+                    {"case b when true then 1 when false then 2 else 3 end", "[1, 2] else 2", "true"},
                     {"case b when true then 1 else 2 end", "[1] else 2", "true"},
                     {"case ts when '2020-01-01' then -1 else 0 end", "[-1] else 0", "true"},
                     // nested: the value that is a CASE is not a constant

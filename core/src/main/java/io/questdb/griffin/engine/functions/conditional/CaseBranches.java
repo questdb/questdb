@@ -46,7 +46,7 @@ public interface CaseBranches {
     /**
      * The value a row takes when no WHEN matches: the ELSE, or a NULL constant of the CASE's type
      * when there is none. A CASE whose WHENs cover every row (a BOOLEAN switch over both values)
-     * still names it.
+     * names the THEN value of the false key here, since no row reaches its ELSE.
      */
     @NotNull
     Function getElseValue();

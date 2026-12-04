@@ -95,6 +95,31 @@ public class WorkerIdleParkTest {
     }
 
     @Test
+    public void testFiberWorkersOfEveryGroupParkInJob() throws Exception {
+        // each group has a wake controller of its own, which knows a worker by its index inside
+        // the group: the workers of the second group park in a job as those of the first do
+        TestUtils.assertMemoryLeak(() -> {
+            final ParkJob firstGroupJob = new ParkJob(SLEEP_MILLIS);
+            final ParkJob secondGroupJob = new ParkJob(SLEEP_MILLIS);
+            try (WorkerPool pool = newPool(WorkerPoolMode.FIBER_HOST, 4, 2, SLEEP_MILLIS)) {
+                Assert.assertEquals(2, pool.getGroupCount());
+                for (int i = 0; i < 4; i++) {
+                    pool.assign(i, pool.getGroup(i) == 0 ? firstGroupJob : secondGroupJob);
+                }
+                pool.start();
+                TestUtils.assertEventually(
+                        () -> Assert.assertTrue("first group: " + firstGroupJob.describeParks(), firstGroupJob.parks.get() > 3),
+                        10
+                );
+                TestUtils.assertEventually(
+                        () -> Assert.assertTrue("second group: " + secondGroupJob.describeParks(), secondGroupJob.parks.get() > 3),
+                        10
+                );
+            }
+        });
+    }
+
+    @Test
     public void testFiberWokenWhileSiblingParksInJob() throws Exception {
         // the worker parked in the job cannot be woken by an unpark; a fiber launched meanwhile
         // must wake its sibling, long before the park would end
@@ -163,7 +188,16 @@ public class WorkerIdleParkTest {
     }
 
     private static WorkerPool newPool(WorkerPoolMode mode, int workerCount, long sleepMillis) {
+        return newPool(mode, workerCount, 1, sleepMillis);
+    }
+
+    private static WorkerPool newPool(WorkerPoolMode mode, int workerCount, int groupCount, long sleepMillis) {
         return new WorkerPool(new WorkerPoolConfiguration() {
+            @Override
+            public int getGroupCount() {
+                return groupCount;
+            }
+
             @Override
             public long getNapThreshold() {
                 return 100;

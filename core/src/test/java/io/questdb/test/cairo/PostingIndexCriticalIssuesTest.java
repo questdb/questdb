@@ -1063,6 +1063,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testCloseNoTruncateSkipsSealOnPoisonedWriter() throws Exception {
+        pinSealFlushingCommitMode();
         // SymbolMapWriter's emergency closeNoTruncate() runs a best-effort seal().
         // On a poisoned writer that seal() would throw via checkNotPoisoned() out
         // of cleanup, masking the original rebuild failure. The fix skips the seal
@@ -5130,7 +5131,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             // until after the data writer closes. The queue must accept the
             // deferred work even with a backlog larger than the former ring.
             try (PostingSealPurgeJob liveJob = new PostingSealPurgeJob(engine)) {
-                Assert.assertTrue("live job must own the log writer", liveJob.isLogWriterOpenForTesting());
+                Assert.assertTrue("live job must own the log writer", liveJob.isJobAliveForTesting());
                 fillPostingSealPurgeQueue(tableToken);
 
                 // The O3 commit makes the deferred purge ready and queues it.
@@ -5359,7 +5360,10 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 // append into the indexed partition, which reseals the posting index.
                 execute(insertPostingRowsSql(tableName, 10, 12, false));
                 runPostingSealPurgeJob(purgeJob);
-                Assert.assertFalse("setup: the failed open must cost the job its log writer", purgeJob.isLogWriterOpenForTesting());
+                // The job gives the failed writer up and reopens the log in the same run, so it
+                // holds a writer again; the facade clears the flag when it fails the open.
+                Assert.assertFalse("setup: the purge-log open must have failed", isLogOpenFailing.get());
+                Assert.assertTrue("the job must reopen the purge log", purgeJob.isJobAliveForTesting());
 
                 for (int lo = 12; lo < 30; lo += 2) {
                     supersededFiles.add(resolvePostingSealFileNames(tableName, "sym", "marker", partitionTimestamp, -1L));
@@ -5823,6 +5827,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testOrphanPurgeKeepsReusedGenerationOfOpenReader() throws Exception {
+        pinSealFlushingCommitMode();
         // A failed reseal queues the purge of the generation it staged at sealTxn S, with a reader window that ends
         // there. Before the purge job runs, the next writer reseals at S again, the generation counter of the chain
         // having not moved, and an out-of-order append supersedes that reused generation while a reader of it is
@@ -5866,6 +5871,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testOrphanPurgeOfUnreadableChainRemovesStagedGeneration() throws Exception {
+        pinSealFlushingCommitMode();
         // When the purge cannot read the chain of the .pk, nothing proves that a reader above the window of an orphan
         // purge can see its generation, as nothing proves the head of the chain live: the purge goes on, and the
         // staged generation goes.
@@ -6621,6 +6627,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testPurgeKeepsGenerationVisibleAboveWindow() throws Exception {
+        pinSealFlushingCommitMode();
         // A purge deletes a generation only when no reader at or above the end of the window its scoreboard check
         // covers can see it. The reused generation of a failed reseal, superseded since, is visible from its
         // txnAtSeal up to the txnAtSeal of the generation that superseded it: a purge whose window ends below that
@@ -7166,6 +7173,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRebuildSidecarsByCopyPostSwitchSidecarSyncFailurePoisonsWriter() throws Exception {
+        pinSealFlushingCommitMode();
         final PcSyncFailingFacade pcSync = new PcSyncFailingFacade();
         ff = pcSync;
         assertMemoryLeak(ff, () -> {
@@ -7286,6 +7294,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRebuildSidecarsPostPublishKeySyncFailureKeepsLiveFilesAndWriterUsable() throws Exception {
+        pinSealFlushingCommitMode();
         final PkSyncFailingFacade pkSync = new PkSyncFailingFacade();
         ff = pkSync;
         assertMemoryLeak(ff, () -> {
@@ -9786,6 +9795,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRollbackConditionallyToZeroSyncsKeyFileBeforePurgeUnlink() throws Exception {
+        pinSealFlushingCommitMode();
         final PkSyncCountingFacade pkSync = new PkSyncCountingFacade();
         ff = pkSync;
         assertMemoryLeak(ff, () -> {
@@ -9987,6 +9997,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRollbackPreSwitchValueSyncFailureCleansUpAndKeepsWriterUsable() throws Exception {
+        pinSealFlushingCommitMode();
         final PvSyncFailingFacade pvSync = new PvSyncFailingFacade();
         ff = pvSync;
         assertMemoryLeak(ff, () -> {
@@ -10058,6 +10069,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testRollbackRealDiscardSidecarSyncFailureSchedulesStagedSealFilePurge() throws Exception {
+        pinSealFlushingCommitMode();
         final PcSyncFailingFacade pcSync = new PcSyncFailingFacade();
         ff = pcSync;
         assertMemoryLeak(ff, () -> {
@@ -10167,6 +10179,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testRollbackRealDiscardSyncsKeyFileBeforePurgeUnlink() throws Exception {
+        pinSealFlushingCommitMode();
         final PkSyncCountingFacade pkSync = new PkSyncCountingFacade();
         ff = pkSync;
         assertMemoryLeak(ff, () -> {
@@ -10723,6 +10736,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testSealPostSwitchSidecarSyncFailurePoisonsWriterAndOrphanPurgesStagedFiles() throws Exception {
+        pinSealFlushingCommitMode();
         final PcSyncFailingFacade pcSync = new PcSyncFailingFacade();
         ff = pcSync;
         assertMemoryLeak(ff, () -> {
@@ -10806,6 +10820,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      */
     @Test
     public void testSealPreSwitchValueSyncFailureUnlinksStagedFilesAndKeepsWriterUsable() throws Exception {
+        pinSealFlushingCommitMode();
         final PvSyncFailingFacade pvSync = new PvSyncFailingFacade();
         ff = pvSync;
         assertMemoryLeak(ff, () -> {
@@ -12481,6 +12496,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testSwitchPartitionResealPostSwitchFailurePublishesStagedOrphanPurge() throws Exception {
+        pinSealFlushingCommitMode();
         // M1: switchPartition()'s native reseal (commit() + sealIfMultiGen()) on a
         // post-switch .pc sync failure poisons the writer and stages the failed
         // sealTxn's orphan purge. deferPendingPostingSealPurges must run in a
@@ -13266,6 +13282,12 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     private static long newestSidecarSize(TableToken token) {
         return newestSidecarFile(token).length();
+    }
+
+    // A seal flushes its files only under SYNC and ADAPTIVE. A test of that flush, or of a failure that a flush
+    // injects, pins ADAPTIVE, the default, so that it runs the same under a NOSYNC sweep.
+    private static void pinSealFlushingCommitMode() {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
     }
 
     /**

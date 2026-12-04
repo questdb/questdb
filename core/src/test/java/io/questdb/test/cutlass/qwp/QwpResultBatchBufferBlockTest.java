@@ -142,7 +142,7 @@ public class QwpResultBatchBufferBlockTest {
                 for (int r = 0; r < rows; r++) {
                     rowBuffer.appendRow(record.of(r));
                 }
-                frameBuffer.appendPageFrame(frame, null, 0, rows);
+                frameBuffer.appendPageFrame(frame, null, 0, rows, false);
                 Assert.assertEquals(rows, frameBuffer.getRowCount());
                 assertEmitsMatch(rowBuffer, frameBuffer, rows, true, wireA, wireB);
             } finally {

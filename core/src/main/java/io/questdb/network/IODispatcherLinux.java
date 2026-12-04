@@ -45,9 +45,10 @@ public class IODispatcherLinux<C extends IOContext<C>> extends AbstractIODispatc
 
     public IODispatcherLinux(
             IODispatcherConfiguration configuration,
-            IOContextFactory<C> ioContextFactory
+            IOContextFactory<C> ioContextFactory,
+            boolean isPortShared
     ) {
-        super(configuration, ioContextFactory);
+        super(configuration, ioContextFactory, isPortShared);
         this.epoll = new Epoll(configuration.getEpollFacade(), configuration.getEventCapacity());
         this.pollBlockTimeoutMillis = Math.max(0, configuration.getPollBlockTimeout());
         registerListenerFd();
