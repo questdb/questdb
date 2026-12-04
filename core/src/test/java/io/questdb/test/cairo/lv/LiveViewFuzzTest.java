@@ -472,7 +472,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a resume that found rows below its root gone from the base",
             "a sweep turn that skipped more than the one row it fed last where it re-opened the base",
             "a filtered sweep turn that ran the filter again over the rows it skipped, to count them",
-            "a filtered sweep turn that skipped the rows it re-read by their count, without the filter"
+            "a filtered sweep turn that skipped rows the filter rejected by their count, without the filter"
     };
     private static final int SEED_RESUME_SHAPE_REBUILT = 2;
     private static final int SEED_RESUME_SHAPE_RESTART = 3;
@@ -2771,7 +2771,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
     // Records the seed resumes the job ran that found rows below their root gone from the base, and those that
     // rebuilt the view from the base instead of resuming, as shapes of runSeedResumeFuzz.
-    private static void recordSeedResumeFuzzShapes(LiveViewRefreshJob job, boolean withWhere, IntHashSet shapes) {
+    private static void recordSeedResumeFuzzShapes(LiveViewRefreshJob job, IntHashSet shapes) {
         final LiveViewRefreshStats stats = job.getStatsForTest();
         if (stats.get(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT) > 0) {
             shapes.add(SEED_RESUME_SHAPE_SHIFTED);
@@ -2785,14 +2785,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             shapes.add(SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS);
         }
         // A filtered turn that could not count the base rows the sweep had read at that timestamp, because the
-        // first row it fed there came after rows the filter rejected, and one that skipped them by their count.
+        // first row it fed there came after rows the filter rejected.
         if (stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS) > 0) {
             shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_REFILTERED);
-        }
-        if (withWhere
-                && stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT) > 0
-                && stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) > stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS)) {
-            shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT);
         }
     }
 
@@ -2819,6 +2814,36 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static void recordSeedResumeShapes(LiveViewRefreshJob job, IntHashSet shapes) {
         if (job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT) > 0) {
             shapes.add(SUSPENSION_SHAPE_SEED_RESUME_SHIFTED);
+        }
+    }
+
+    // One refresh pass of runSeedResumeFuzz. A filtered seeding view whose sweep counted more base rows at its last
+    // fed timestamp than the rows it fed there, so rows the filter rejected among them, has its next turn skip them
+    // by that count. The pass records that shape when its one turn did: it skipped exactly those rows, and ran the
+    // filter over none of them again.
+    private static void runSeedResumeFuzzPass(
+            LiveViewRefreshJob job,
+            LiveViewInstance instance,
+            boolean withWhere,
+            IntHashSet shapes
+    ) {
+        final long lastFedTsRows = instance.getSeedLastFedTsRows();
+        final long lastFedTsBaseRows = instance.getSeedLastFedTsBaseRows();
+        final boolean isSkipOverRejectedRowsDue = withWhere
+                && instance.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING
+                && lastFedTsRows > 0
+                && lastFedTsBaseRows > lastFedTsRows;
+        final LiveViewRefreshStats stats = job.getStatsForTest();
+        final long resumesBefore = stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT);
+        final long skippedBefore = stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS);
+        final long refilteredBefore = stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS);
+        job.run();
+        drainWalQueue();
+        if (isSkipOverRejectedRowsDue
+                && stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT) - resumesBefore == 1
+                && stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore == lastFedTsBaseRows
+                && stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS) == refilteredBefore) {
+            shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT);
         }
     }
 
@@ -9618,8 +9643,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 switch (rnd.nextInt(6)) {
                     case 0, 1 -> {
                         for (int turn = 0, turns = 1 + rnd.nextInt(3); turn < turns; turn++) {
-                            job.run();
-                            drainWalQueue();
+                            runSeedResumeFuzzPass(job, instance, withWhere, shapes);
                         }
                     }
                     case 2 -> {
@@ -9631,7 +9655,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             shapes.add(SEED_RESUME_SHAPE_DECLINED_RESTART_OVER_TIE);
                         } else {
                             restartedSeedRootTs = seedRootTs(instance, restartedSeedRootTs);
-                            recordSeedResumeFuzzShapes(job, withWhere, shapes);
+                            recordSeedResumeFuzzShapes(job, shapes);
                             job = Misc.free(job);
                             engine.getLiveViewRegistry().clear();
                             engine.buildViewGraphs();
@@ -9712,7 +9736,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 drainWalQueue();
             }
             driveRefreshToQuiescence(job);
-            recordSeedResumeFuzzShapes(job, withWhere, shapes);
+            recordSeedResumeFuzzShapes(job, shapes);
         } finally {
             Misc.free(job);
         }

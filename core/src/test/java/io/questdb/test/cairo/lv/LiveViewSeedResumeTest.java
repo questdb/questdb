@@ -816,6 +816,45 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testFilteredSeedDataOffsetCountsTheRowsEachTurnRead() throws Exception {
+        // x = 1 to 300 at one timestamp under WHERE x % 3 = 0, ten rows a turn: each turn reads 30 base rows to feed
+        // its ten. The second turn runs the filter again over the 30 rows the first one read, and the third and
+        // fourth skip the 60 and 90 rows the turns before them read by their count. Every turn moves the data
+        // offset by the 30 rows it read past its skip, so it ends at 30, 60, 90 and 120.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createTieBase("TIMESTAMP", "SYMBOL");
+            insertTieRows("base", TIE_TS, 1, 300, "{n}");
+            drainWalQueue();
+            createLiveView(TIE_SELECT + " WHERE x % 3 = 0");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance instance = viewInstance();
+                final LiveViewRefreshStats stats = job.getStatsForTest();
+                final LongList fedRowsPerTurn = new LongList();
+                final LongList dataOffsetPerTurn = new LongList();
+                final LongList skippedRowsPerTurn = new LongList();
+                final LongList refilteredRowsPerTurn = new LongList();
+                for (int turn = 0; turn < 4; turn++) {
+                    final long skippedBefore = stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS);
+                    final long refilteredBefore = stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS);
+                    runSeedTurn(job, "lv", fedRowsPerTurn);
+                    dataOffsetPerTurn.add(instance.getSeedDataOffset());
+                    skippedRowsPerTurn.add(stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore);
+                    refilteredRowsPerTurn.add(stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS) - refilteredBefore);
+                }
+                Assert.assertEquals("[10,10,10,10]", fedRowsPerTurn.toString());
+                Assert.assertEquals("[0,30,60,90]", skippedRowsPerTurn.toString());
+                Assert.assertEquals("[0,30,0,0]", refilteredRowsPerTurn.toString());
+                Assert.assertEquals("[30,60,90,120]", dataOffsetPerTurn.toString());
+                finish(job);
+                Assert.assertEquals(100, instance.getLvRowsTotal());
+                assertNoRefreshFaults("lv");
+            }
+            assertTieViewEquals(TIE_SELECT + " WHERE x % 3 = 0");
+        });
+    }
+
+    @Test
     public void testFilteredSeedEvaluatesFilterOncePerTieRow() throws Exception {
         // 1_000 rows at one timestamp, ten rows a turn, under a filter that passes every row. Each turn skips the
         // rows the turns before it fed there by their count, so the filter runs once a row; running it over them
