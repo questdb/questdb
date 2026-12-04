@@ -396,6 +396,126 @@ public class WalTickExprTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLenientTimeSuffixValidationAvoidsQuadraticMerges() throws Exception {
+        // When a date list pairs $now with a range that clips to <= max intervals at compile time
+        // (22:59:50Z) but turns empty at commit/recompile time (23:00:10Z), lenient WAL apply and
+        // COMPILE VIEW paths invoke validateTimeSuffix() with checks = 0. Discarding validated
+        // leaves on merge avoids quadratic re-sorting (0 merge ops, bounded scratch), and strict
+        // high-cap SELECTs stay linear via unionAppendedIntervals() + mergeWorkDebt amortization.
+        assertMemoryLeak(() -> {
+            final String expr = "[$now, $now + 1h..$today]T[00..23]:[00..59]:[00..59].[5,0]";
+            final long t225950 = MicrosFormatUtils.parseTimestamp("2025-01-24T22:59:50.000000Z");
+            final long t230010 = MicrosFormatUtils.parseTimestamp("2025-01-24T23:00:10.000000Z");
+
+            setCurrentMicros(t225950);
+            execute("CREATE TABLE wal_suffix_t (ts TIMESTAMP, ts2 TIMESTAMP, k SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO wal_suffix_t VALUES
+                    ('2025-01-24T22:59:50.000000Z', '2025-01-24T22:59:50.000000Z', 'a', 1),
+                    ('2025-01-24T23:00:10.000000Z', '2025-01-24T23:00:10.000000Z', 'a', 1)
+                    """);
+            drainWalQueue();
+
+            // 1. WAL UPDATE on designated timestamp column: compiled at 22:59:50Z, committed at 23:00:10Z
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                setCurrentMicros(t225950);
+                sqlExecutionContext.initNow();
+                final CompiledQuery cq = compiler.compile("UPDATE wal_suffix_t SET v = 2 WHERE ts IN '" + expr + "'", sqlExecutionContext);
+                setCurrentMicros(t230010);
+                sqlExecutionContext.initNow();
+                try (OperationFuture fut = cq.execute(null)) {
+                    fut.await();
+                }
+            }
+            long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            drainWalQueue();
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wal_suffix_t")));
+            assertQuery("SELECT ts, v FROM wal_suffix_t ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2025-01-24T22:59:50.000000Z\t1
+                            2025-01-24T23:00:10.000000Z\t2
+                            """);
+
+            // 2. WAL UPDATE on non-designated timestamp column (InTimestampTimestampFunctionFactory)
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                setCurrentMicros(t225950);
+                sqlExecutionContext.initNow();
+                final CompiledQuery cq = compiler.compile("UPDATE wal_suffix_t SET v = 3 WHERE ts2 IN '" + expr + "'", sqlExecutionContext);
+                setCurrentMicros(t230010);
+                sqlExecutionContext.initNow();
+                try (OperationFuture fut = cq.execute(null)) {
+                    fut.await();
+                }
+            }
+            callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            drainWalQueue();
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            assertQuery("SELECT ts, v FROM wal_suffix_t ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2025-01-24T22:59:50.000000Z\t1
+                            2025-01-24T23:00:10.000000Z\t3
+                            """);
+
+            // 3. WAL ALTER TABLE DROP PARTITION
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                setCurrentMicros(t225950);
+                sqlExecutionContext.initNow();
+                final CompiledQuery cq = compiler.compile("ALTER TABLE wal_suffix_t DROP PARTITION WHERE ts IN '" + expr + "'", sqlExecutionContext);
+                setCurrentMicros(t230010);
+                sqlExecutionContext.initNow();
+                try (OperationFuture fut = cq.execute(null)) {
+                    fut.await();
+                }
+            }
+            callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            drainWalQueue();
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+
+            // 4. CREATE VIEW at 22:59:50Z + COMPILE VIEW at 23:00:10Z (ViewCompilerExecutionContext)
+            setCurrentMicros(t225950);
+            execute("CREATE VIEW wal_suffix_v AS (SELECT * FROM wal_suffix_t PIVOT (sum(v) FOR k IN (SELECT DISTINCT k FROM wal_suffix_t WHERE ts IN '" + expr + "')))");
+            setCurrentMicros(t230010);
+            callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            execute("COMPILE VIEW wal_suffix_v");
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+
+            // 5. Strict SELECT with max >> threshold stays linear in merge ops
+            setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 200_000);
+            callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            assertQuery("SELECT count() FROM wal_suffix_t WHERE ts IN '[2025-01-24T15:00]T[00..23]:[00..59]:[00..59].[5,0]'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            final long strictMergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertTrue("expected linear merge ops under high cap, got " + strictMergeOps, strictMergeOps <= 400_000L);
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        });
+    }
+
+    @Test
     public void testLegacyLiteralWithUnknownDurationUnitAppliesAsNull() throws Exception {
         // A WAL that an older build wrote can hold an UPDATE with a literal that SQL now rejects as
         // it compiles, such as one with a duration unit that the timestamp drivers do not add. The

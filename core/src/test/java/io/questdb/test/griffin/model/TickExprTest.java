@@ -9893,6 +9893,232 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariablePointInTimeTimeSuffixAvoidsQuadraticMerges() throws SqlException {
+        // Under checks = 0 (lenient contexts), validateTimeSuffix() discards parsed intervals on
+        // merge without sorting/merging or growing tlTimeSuffixIntervals past the threshold, while
+        // preserving all syntax, date, duration, and per-slot timezone errors. Under strict checks
+        // with max >> threshold (and in general bracket expansions), incremental merges use
+        // unionAppendedIntervals() with mergeWorkDebt amortization so ascending, descending, and
+        // cap-boundary ping-pong shapes stay O(N log max) instead of O(N^2 / threshold).
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now2330 = timestampDriver.parseFloorLiteral("2025-01-24T23:30:00.000000Z");
+        final long noon = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long saturday = timestampDriver.parseFloorLiteral("2024-01-06T10:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final String expectedNow2330 = forTimestampType("[{lo=2025-01-24T23:30:00.000000Z, hi=2025-01-24T23:30:00.000000Z}]");
+        final String expectedStatic1500 = forTimestampType("[{lo=2025-01-24T15:00:00.000000Z, hi=2025-01-24T15:00:59.999999Z}]");
+
+        // 1. Lenient (checks = 0) validateTimeSuffix() discards without sorting/merging:
+        //    unsorted inner [5,0], ascending [0,5], and descending outer [23..00] all do 0 merge ops.
+        final String[] lenientExprs = {
+                "[$now, $now + 1h..$today]T[00..23]:[00..59]:[00..59].[5,0]",
+                "[$now, $now + 1h..$today]T[00..23]:[00..59]:[00..59].[0,5]",
+                "[$now, $now + 1h..$today]T[23,22,21,20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01,00]:[00..59]:[00..59].[5,0]"
+        };
+        for (String expr : lenientExprs) {
+            final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 0, out, sink, now2330, 0);
+            TestUtils.assertEquals(expr, expectedNow2330, intervalToString(timestampDriver, out));
+            Assert.assertEquals(expr, 1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(expr, 0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 2. Lenient (checks = 0) large plain time list (no suffix brackets) and time list with
+        //    per-slot timezones + suffix brackets (nested MergeRange): 0 merge ops and bounded scratch.
+        final StringBuilder plain600 = new StringBuilder("[$now]T[");
+        for (int i = 0; i < 600; i++) {
+            if (i > 0) {
+                plain600.append(',');
+            }
+            final int sec = i * 2;
+            plain600.append(String.format("%02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60));
+        }
+        plain600.append(']');
+        {
+            final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, plain600, 0, plain600.length(), 0, out, sink, now2330, 0);
+            TestUtils.assertEquals(expectedNow2330, intervalToString(timestampDriver, out));
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        final String nestedTzLenient = "[$now]T[09:00,10:00@America/New_York,11:00@UTC]:[00..59].[5,4,3,2,1,0]";
+        {
+            final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, nestedTzLenient, 0, nestedTzLenient.length(), 0, out, sink, now2330, 0);
+            TestUtils.assertEquals(expectedNow2330, intervalToString(timestampDriver, out));
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 3. Lenient (checks = 0) error preservation: malformed leaves before threshold, after discard,
+        //    on trailing tail, in hasSingleDayDuration, and invalid per-slot @tz (< / == / > threshold).
+        assertParseFails("[$now]T[00..01]:[00..59]:[00..59,99]", now2330, 0, 7, "Invalid date: 2025-01-24T00:00:99");
+        assertParseFails("[$now, $now + 1h..$today]T[00..01,99]:[00..59]:[00..59].[5,0]", now2330, 0, 7, "Invalid date: 2025-01-24T99:00:00.5");
+        assertParseFails("[$now, $today..$today + 0bd]T[00..01,99]:[00..59]:[00..59].[5,0];1h", saturday, 0, 7, "Invalid date: 2024-01-06T99:00:00.5");
+        assertParseFails("[$now, $today..$today + 0bd]T[00..01]:[00..59]:[00..59].[5,0];1x", saturday, 0, 7, "Invalid duration unit: x");
+        assertParseFails("[$now]T[09:00@Bogus/Zone]:[00..05]", now2330, 0, 7, "invalid timezone: Bogus/Zone");
+        assertParseFails("[$now]T[09:00@Bogus/Zone]:[00..31].[0..7]", now2330, 0, 7, "invalid timezone: Bogus/Zone");
+        assertParseFails("[$now]T[09:00@UTC,10:00@Bogus/Zone]:[00..59].[0..5]", now2330, 0, 7, "invalid timezone: Bogus/Zone");
+        final StringBuilder plainBadTail = new StringBuilder().append(plain600, 0, plain600.length() - 1);
+        plainBadTail.append(",25:00:00]");
+        assertParseFails(plainBadTail.toString(), now2330, 0, 7, "Invalid date: 2025-01-24T25:00:00");
+
+        // 4. Strict (TICK_CHECK_ALL) with max >> threshold: ascending inner-unsorted and descending
+        //    outer brackets stay linear in merge work (not O(N^2 / threshold)).
+        final CairoConfiguration highMaxCfg = intervalLimitConfiguration(256, 200_000);
+        final String asc172k = "[2025-01-24T15:00]T[00..23]:[00..59]:[00..59].[5,0]";
+        final String desc172k = "[2025-01-24T15:00]T[23,22,21,20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01,00]:[00..59]:[00..59].[5,0]";
+        for (String expr : new String[]{asc172k, desc172k}) {
+            final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, highMaxCfg, expr, 0, expr.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            TestUtils.assertEquals(expr, expectedStatic1500, intervalToString(timestampDriver, out));
+            Assert.assertEquals(expr, 1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertTrue(expr + " mergeOps=" + mergeOps, mergeOps <= 600_000L);
+            Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 5. Active-day / top-level bracket expansions match unmerged oracle under both high max
+        //    and checks = 0 with bounded linear merge work (including descending outer order and
+        //    nested own merge ranges).
+        final String[] oracleExprs = {
+                "2025-01-24T[00..07]:[00..59]:[00..59].[5,0]",
+                "[$today]T[07,06,05,04,03,02,01,00]:[00..59]:[00..59].[5,0]",
+                "[2025-01-24T[00..03]:[00..59]:00, 2025-01-25T[00..03]:[00..59]:00@America/New_York]",
+                "2025-01-24T[09:00,10:00]",
+                "[$today..$today + 1d]T[03,02,01,00]:[00..09]:00@America/New_York"
+        };
+        final LongList oracle = new LongList();
+        for (String expr : oracleExprs) {
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            for (int checkFlags : new int[]{IntervalUtils.TICK_CHECK_ALL, 0}) {
+                final CairoConfiguration cfg = checkFlags == 0 ? configuration : highMaxCfg;
+                final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                out.clear();
+                sink.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, cfg, expr, 0, expr.length(), 0, out, sink, noon, checkFlags);
+                final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+                Assert.assertEquals(expr + " checks=" + checkFlags, oracle, out);
+                Assert.assertTrue(expr + " checks=" + checkFlags + " mergeOps=" + mergeOps, mergeOps <= 250_000L);
+            }
+        }
+
+        // 6. Adversarial min+max ping-pong overlapping batches right at M == max (thr=32, max=512),
+        //    followed by a covering element that collapses intervalCount to 1 and clamps mergeWorkDebt.
+        final CairoConfiguration thr32Max512 = intervalLimitConfiguration(32, 512);
+        final StringBuilder pingPong = new StringBuilder("[");
+        // 512 disjoint 1-minute slots on 2025-01-24 (00:00, 00:02, ..., 17:02)
+        for (int i = 0; i < 512; i++) {
+            if (i > 0) {
+                pingPong.append(',');
+            }
+            final int min = i * 2;
+            pingPong.append(String.format("2025-01-24T%02d:%02d", min / 60, min % 60));
+        }
+        // 1,024 alternating min/max duplicates (every 32-element batch spans all 512 merged intervals)
+        for (int i = 0; i < 1_024; i++) {
+            pingPong.append((i & 1) == 0 ? ",2025-01-24T00:00" : ",2025-01-24T17:02");
+        }
+        // Covering day collapses all 512 intervals to 1 (<= threshold), clamping mergeWorkDebt
+        pingPong.append(",2025-01-24");
+        // 400 more disjoint slots on 2025-01-26 after reset (disjoint from 2025-01-24)
+        for (int i = 0; i < 400; i++) {
+            final int min = i * 2;
+            pingPong.append(String.format(",2025-01-26T%02d:%02d", min / 60, min % 60));
+        }
+        pingPong.append(']');
+        {
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, unmergedConfiguration, pingPong, 0, pingPong.length(), 0, oracle, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, thr32Max512, pingPong, 0, pingPong.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertEquals(oracle, out);
+            Assert.assertEquals(401, out.size() / 2);
+            // Without mergeWorkDebt backoff, 1,024 / 32 = 32 full scans of 512 intervals = 16,384+ ops.
+            Assert.assertTrue("expected bounded ping-pong mergeOps, got " + mergeOps, mergeOps <= 5_500L);
+        }
+
+        // Also cover mergeWorkDebt clamping inside expandDateVariableRange(): an earlier descending
+        // element builds mergeWorkDebt, then $today..$today+150d collapses those slots into one
+        // contiguous range at the direct merge (clamping mergeWorkDebt > intervalCount), and a
+        // coalescing range triggers deferred flush with mergeWorkDebt == 0 (non-clamping branch).
+        final CairoConfiguration thr16Max512 = intervalLimitConfiguration(16, 512);
+        for (String rangeExpr : new String[]{
+                "[2025-01-24T[07,06,05,04,03,02,01,00]:[00..15]:00, $today..$today + 150d]",
+                "[$today..$today + 40d]"
+        }) {
+            oracle.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, unmergedConfiguration, rangeExpr, 0, rangeExpr.length(), 0, oracle, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, thr16Max512, rangeExpr, 0, rangeExpr.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertEquals(rangeExpr, oracle, out);
+        }
+
+        // 7. Default strict error-precedence parity at max=1024, thr=256: both [$now] and [$today]
+        //    fail at the interval cap before reaching hour 99, in ascending and descending order.
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        assertParseFails("[$now]T[00..22,99]:[00..59]:00", noon, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails("[$today]T[00..22,99]:[00..59]:00", noon, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        final String descLimit = "T[22,21,20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01,00,99]:[00..59]:00";
+        assertParseFails("[$now]" + descLimit, noon, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+        assertParseFails("[$today]" + descLimit, noon, IntervalUtils.TICK_CHECK_ALL, 7, limitError);
+
+        // 8. Boundary configs: max = Integer.MAX_VALUE and non-positive / minimal (1) thresholds
+        //    stay O(N) even on descending inputs.
+        final CairoConfiguration maxIntCfg = intervalLimitConfiguration(4, Integer.MAX_VALUE);
+        final String expr200 = "[2025-01-24T15:00]T[03,02,01,00]:[00..49]:00";
+        out.clear();
+        sink.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, maxIntCfg, expr200, 0, expr200.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+        TestUtils.assertEquals(expectedStatic1500, intervalToString(timestampDriver, out));
+
+        for (int badThr : new int[]{0, -1, 1}) {
+            final CairoConfiguration clampedCfg = intervalLimitConfiguration(badThr, 1_024);
+            long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, clampedCfg, expr200, 0, expr200.length(), 0, out, sink, noon, 0);
+            TestUtils.assertEquals(expectedStatic1500, intervalToString(timestampDriver, out));
+            Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+
+            mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            out.clear();
+            sink.clear();
+            IntervalUtils.parseTickExpr(timestampDriver, clampedCfg, expr200, 0, expr200.length(), 0, out, sink, noon, IntervalUtils.TICK_CHECK_ALL);
+            TestUtils.assertEquals(expectedStatic1500, intervalToString(timestampDriver, out));
+            final long mergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertTrue("thr=" + badThr + " mergeOps=" + mergeOps, mergeOps <= 800L);
+        }
+
+        Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDateVariablePointInTimeWellFormedTimePartKeepsInterval() throws SqlException {
         // An element that keeps its own time ignores a time part of the list that parses: with every
         // time part that a day takes within the interval limit, the expression selects what it
