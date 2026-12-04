@@ -1652,7 +1652,8 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
             if (intervalSearch != null) {
                 attachIntervalSearch(args, 1, intervalSearch);
             }
-            if (count == 2 && overload.getFactory().isMembershipTest()) {
+            if (count == 2 && overload.getFactory().isMembershipTest()
+                    && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(1)) == ColumnType.CURSOR) {
                 validateSubqueryColumn();
             }
             if (requiresConditionalRebuild(overload, args)) {
@@ -2535,8 +2536,9 @@ public final class FunctionBinder implements CallBinder, FunctionResolver.Timest
     }
 
     /**
-     * Rejects a sub-query of IN whose first column holds no text, at that column. The index, LATEST ON and the
-     * function read the column as text, and only NULL matches a column of untyped NULLs.
+     * Rejects a sub-query of SYMBOL IN whose first column holds no text, at that column. The index, LATEST ON and
+     * the function read the column as text, and only NULL matches a column of untyped NULLs. The other IN overloads
+     * take no sub-query and reject one themselves.
      */
     private void validateSubqueryColumn() throws SqlException {
         if (!(arguments.getQuick(1) instanceof CursorExpression cursor)) {

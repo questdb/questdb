@@ -53,7 +53,7 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
     }
 
     /**
-     * Throws {@link io.questdb.cairo.TableReferenceOutOfDateException} when a view of {@code views}, the views a plan
+     * Throws {@link io.questdb.cairo.sql.TableReferenceOutOfDateException} when a view of {@code views}, the views a plan
      * expanded, has changed since the plan expanded it, so the caller compiles the plan again.
      */
     public static void verifyViews(CairoEngine engine, ObjList<ViewDefinition> views) {
