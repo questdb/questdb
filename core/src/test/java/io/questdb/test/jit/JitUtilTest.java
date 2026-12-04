@@ -46,12 +46,13 @@ public class JitUtilTest {
     }
 
     @Test
-    public void testSymbolInSetOnlyOnX86() {
+    public void testSymbolInSetSupportedExactlyOnX86() {
         final boolean supported = JitUtil.isSymbolInSetSupported();
         LOG.info().$("symbol IN set JIT capability [supported=").$(supported).$(", arch=").$(Os.arch).I$();
-        if (Os.arch != Os.ARCH_X86_64) {
-            Assert.assertFalse(supported);
-        }
+        // Only the x86-64 backends compile the opcode. On x86-64 the loaded library must report it: a
+        // library built without it (an older build, or one that predates FiltersCompiler.getFeatures())
+        // would otherwise disable the JIT symbol IN set silently, and nothing else would notice.
+        Assert.assertEquals("symbol IN set JIT capability of the native library [arch=" + Os.arch + ']', Os.arch == Os.ARCH_X86_64, supported);
         // Stable: probed once.
         Assert.assertEquals(supported, JitUtil.isSymbolInSetSupported());
     }
