@@ -284,6 +284,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
+    public boolean supportsReversePageFrameScan() {
+        return base.supportsReversePageFrameScan();
+    }
+
+    @Override
     public boolean supportsSharedCursors() {
         return base.supportsSharedCursors();
     }

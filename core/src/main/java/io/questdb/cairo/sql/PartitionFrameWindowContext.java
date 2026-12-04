@@ -49,6 +49,10 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     private final BaseViewLease baseViewLease;
     private final PartitionFrameDecoder decoder;
     private final ProjectionPlan projectionPlan;
+    private DirectLongList combinedBaseViews;
+    private DirectIntList normalizedTargetColumns;
+    private BaseViewLease payloadBaseLease;
+    private DirectIntList payloadColumns;
     private BaseViewLease precedingBase;
     private long preparedPlanRevision = -1;
     private long preparedTrackerAddress;
@@ -81,6 +85,10 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     public void close() {
         releaseWindow();
         Misc.free(baseViewLease);
+        payloadBaseLease = Misc.free(payloadBaseLease);
+        payloadColumns = Misc.free(payloadColumns);
+        normalizedTargetColumns = Misc.free(normalizedTargetColumns);
+        combinedBaseViews = Misc.free(combinedBaseViews);
         precedingBase = Misc.free(precedingBase);
         Misc.free(decoder);
         Misc.free(projectionPlan);
@@ -168,9 +176,160 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         }
     }
 
+    void clearPayloadBaseViews() {
+        if (payloadBaseLease != null) {
+            payloadBaseLease.clear();
+        }
+        if (combinedBaseViews != null) {
+            combinedBaseViews.clear();
+        }
+        if (payloadColumns != null) {
+            payloadColumns.clear();
+        }
+    }
+
+    boolean hasExtraParquetPayloadColumns(PageFrameAddressCache addressCache, int frameIndex, DirectIntList targetColumns) {
+        if (addressCache.getFrameFormat(frameIndex) != PartitionFormat.PARQUET || targetColumns.size() == 0) {
+            return false;
+        }
+        final long frameState = addressCache.getPartitionFrameState(frameIndex);
+        if (frameState == 0) {
+            return false;
+        }
+        final int tsColumnId = addressCache.getColumnMapping().getTimestampWriterIndex();
+        final int keyCount = PartitionFrameState.getDedupKeyCount(frameState);
+        for (long i = 0, n = targetColumns.size(); i < n; i += 2) {
+            final int colId = targetColumns.get(i);
+            if (colId == tsColumnId) {
+                continue;
+            }
+            boolean isKey = false;
+            for (int k = 0; k < keyCount; k++) {
+                if (PartitionFrameState.getDedupKeyColumnId(frameState, k) == colId) {
+                    isKey = true;
+                    break;
+                }
+            }
+            if (!isKey) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    DirectIntList normalizedTargetColumns() {
+        return normalizedTargetColumns;
+    }
+
+    long payloadBaseViewsAddress() {
+        return combinedBaseViews == null || combinedBaseViews.size() == 0 ? 0 : combinedBaseViews.getAddress();
+    }
+
+    int payloadBaseViewsCount() {
+        return combinedBaseViews == null ? 0 : (int) (combinedBaseViews.size() / BaseViewLease.BASE_VIEW_LONGS);
+    }
+
+    void prepareKeysOnlyWindow(PageFrameAddressCache addressCache, int frameIndex, RowGroupBuffers targetBuffers) {
+        updateProjection(null, null, addressCache.getColumnMapping(), addressCache.getColumnTypes());
+        prepareWindow(addressCache, frameIndex, targetBuffers);
+    }
+
+    void preparePayloadBaseViews(
+            PageFrameAddressCache addressCache,
+            int frameIndex,
+            DirectIntList targetColumns,
+            RowGroupBuffers targetBuffers,
+            int baseRowLo,
+            int baseRowHi
+    ) {
+        clearPayloadBaseViews();
+        if (normalizedTargetColumns == null) {
+            normalizedTargetColumns = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+        }
+        normalizedTargetColumns.clear();
+        for (long i = 0, n = targetColumns.size(); i < n; i += 2) {
+            normalizedTargetColumns.add(targetColumns.get(i));
+            normalizedTargetColumns.add(ProjectionPlan.normalizeType(targetColumns.get(i + 1)));
+        }
+        if (combinedBaseViews == null) {
+            combinedBaseViews = new DirectLongList(64, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+        }
+        combinedBaseViews.clear();
+        for (long i = 0, n = baseViewLease.views.size(); i < n; i++) {
+            combinedBaseViews.add(baseViewLease.views.get(i));
+        }
+        if (baseRowHi > baseRowLo) {
+            if (payloadColumns == null) {
+                payloadColumns = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            }
+            payloadColumns.clear();
+            for (long i = 0, n = normalizedTargetColumns.size(); i < n; i += 2) {
+                final int colId = normalizedTargetColumns.get(i);
+                final int type = normalizedTargetColumns.get(i + 1);
+                if (!baseViewLease.hasColumn(colId)) {
+                    ProjectionPlan.addRequiredColumn(payloadColumns, colId, type);
+                }
+            }
+            if (payloadColumns.size() > 0) {
+                if (payloadBaseLease == null) {
+                    payloadBaseLease = new BaseViewLease(baseViewLease.configuration);
+                }
+                payloadBaseLease.prepareParquetRange(
+                        addressCache,
+                        frameIndex,
+                        payloadColumns,
+                        targetBuffers,
+                        state,
+                        preparedWindow,
+                        baseRowLo,
+                        baseRowHi
+                );
+                for (long i = 0, n = payloadBaseLease.views.size(); i < n; i++) {
+                    combinedBaseViews.add(payloadBaseLease.views.get(i));
+                }
+                sortBaseViewsByColumnId(combinedBaseViews);
+            }
+        }
+    }
+
+    private static void sortBaseViewsByColumnId(DirectLongList views) {
+        final int stride = BaseViewLease.BASE_VIEW_LONGS;
+        final long count = views.size() / stride;
+        for (long i = 1; i < count; i++) {
+            final long key = views.get(i * stride);
+            long j = i - 1;
+            if (views.get(j * stride) <= key) {
+                continue;
+            }
+            final long c1 = views.get(i * stride + 1);
+            final long c2 = views.get(i * stride + 2);
+            final long c3 = views.get(i * stride + 3);
+            final long c4 = views.get(i * stride + 4);
+            final long c5 = views.get(i * stride + 5);
+            final long c6 = views.get(i * stride + 6);
+            while (j >= 0 && views.get(j * stride) > key) {
+                final long src = j * stride;
+                final long dst = (j + 1) * stride;
+                for (int k = 0; k < stride; k++) {
+                    views.set(dst + k, views.get(src + k));
+                }
+                j--;
+            }
+            final long dst = (j + 1) * stride;
+            views.set(dst, key);
+            views.set(dst + 1, c1);
+            views.set(dst + 2, c2);
+            views.set(dst + 3, c3);
+            views.set(dst + 4, c4);
+            views.set(dst + 5, c5);
+            views.set(dst + 6, c6);
+        }
+    }
+
     void releaseWindow() {
         decoder.releaseWindow();
         baseViewLease.clear();
+        clearPayloadBaseViews();
         invalidatePreparedKey();
     }
 
@@ -182,7 +341,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
     }
 
     void updateProjection(
-            DirectIntList primaryPairs,
+            @Nullable DirectIntList primaryPairs,
             @Nullable IntHashSet primaryColumnIndexes,
             ColumnMapping columnMapping,
             IntList columnTypes
@@ -352,6 +511,15 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             }
         }
 
+        private boolean hasColumn(int columnId) {
+            for (long i = 0, n = views.size(); i < n; i += BASE_VIEW_LONGS) {
+                if (views.get(i) == columnId) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private void prepareParquet(
                 PageFrameAddressCache addressCache,
                 int frameIndex,
@@ -359,6 +527,32 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                 RowGroupBuffers targetBuffers,
                 long state,
                 int window
+        ) {
+            final long baseRows = PartitionFrameState.getBaseRowCount(state, window);
+            if (baseRows == 0) {
+                return;
+            }
+            prepareParquetRange(
+                    addressCache,
+                    frameIndex,
+                    requiredColumns,
+                    targetBuffers,
+                    state,
+                    window,
+                    0,
+                    Math.toIntExact(baseRows)
+            );
+        }
+
+        private void prepareParquetRange(
+                PageFrameAddressCache addressCache,
+                int frameIndex,
+                DirectIntList requiredColumns,
+                RowGroupBuffers targetBuffers,
+                long state,
+                int window,
+                int rowLo,
+                int rowHi
         ) {
             final ParquetDecoder frameDecoder = addressCache.getParquetDecoder(frameIndex);
             if (!(frameDecoder instanceof ParquetPartitionDecoder parquetFrame)) {
@@ -375,7 +569,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
             }
 
             final long baseRows = PartitionFrameState.getBaseRowCount(state, window);
-            if (baseRows == 0) {
+            if (baseRows == 0 || rowLo >= rowHi) {
                 return;
             }
             // A parquet window is one row group of the base.
@@ -400,8 +594,8 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                         parquetBuffers,
                         parquetColumns,
                         window,
-                        0,
-                        Math.toIntExact(baseRows)
+                        rowLo,
+                        rowHi
                 );
                 parquetResource = parquetDecoder.takeDecodeResource();
             } catch (Throwable th) {
@@ -423,7 +617,7 @@ final class PartitionFrameWindowContext implements QuietCloseable {
                             dataSize,
                             parquetBuffers.getChunkAuxPtr(slot),
                             auxSize,
-                            0
+                            rowLo
                     );
                 }
             }
@@ -535,15 +729,17 @@ final class PartitionFrameWindowContext implements QuietCloseable {
         }
 
         private boolean prepareCandidate(
-                DirectIntList primaryPairs,
+                @Nullable DirectIntList primaryPairs,
                 @Nullable IntHashSet primaryColumnIndexes,
                 ColumnMapping columnMapping,
                 IntList columnTypes
         ) {
             candidatePairs.clear();
-            for (long i = 0, n = primaryPairs.size(); i < n; i += 2) {
-                candidatePairs.add(primaryPairs.get(i));
-                candidatePairs.add(normalizeType(primaryPairs.get(i + 1)));
+            if (primaryPairs != null) {
+                for (long i = 0, n = primaryPairs.size(); i < n; i += 2) {
+                    candidatePairs.add(primaryPairs.get(i));
+                    candidatePairs.add(normalizeType(primaryPairs.get(i + 1)));
+                }
             }
             candidatePrimaryColumnCount = (int) (candidatePairs.size() / 2);
             if (primaryColumnIndexes != null) {

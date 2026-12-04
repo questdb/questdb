@@ -220,6 +220,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
     }
 
     @Override
+    public boolean supportsReversePageFrameScan() {
+        return emptyValues == null && base.supportsReversePageFrameScan();
+    }
+
+    @Override
     public boolean supportsTimeFrameCursor() {
         return base.supportsTimeFrameCursor();
     }

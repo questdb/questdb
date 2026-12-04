@@ -991,6 +991,86 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNavigateToTrailingRowsAndRecordAt() throws Exception {
+        assertMemoryLeak(() -> {
+            final int rows = 20;
+            final long state = allocCustomFrameState(
+                    rows,
+                    PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT
+            );
+            final long baseBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final SyntheticCustomDecoder decoder = new SyntheticCustomDecoder(rows);
+            try {
+                for (int i = 0; i < rows; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 100L + i);
+                }
+                decoder.survivorsPerFrame = new int[]{10};
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+                try (PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig, Long.MAX_VALUE);
+                     PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(
+                            new SyntheticCustomFrame(state, 0, rows, 0, baseBuf, (long) rows * Long.BYTES)
+                    );
+                    addressCache.of(metadata, cursor);
+                    addressCache.add(0, cursor.next());
+                    pool.of(addressCache);
+                    record.of(cursor);
+
+                    // 1. countRowsTrailing(0, 3) returns 3 without populating the frame cache.
+                    Assert.assertEquals(3, pool.countRowsTrailing(0, 3));
+                    Assert.assertEquals(1, decoder.decodeTrailingCalls);
+                    Assert.assertEquals(0, decoder.lastProjectionPairCount);
+
+                    // 2. navigateToTrailingRows(0, 3) caches a partial trailing buffer (packed at 0..2).
+                    final PageFrameMemory trailing = pool.navigateToTrailingRows(0, 3);
+                    Assert.assertEquals(2, decoder.decodeTrailingCalls);
+                    Assert.assertEquals(3, trailing.getRowCount());
+                    Assert.assertTrue(pool.isTrailingPartial(0));
+                    for (int i = 0; i < 3; i++) {
+                        Assert.assertEquals(1000L + (rows - 3) + i, Unsafe.getUnsafe().getLong(trailing.getPageAddress(0) + (long) i * Long.BYTES));
+                    }
+
+                    // 3. Repeat navigateToTrailingRows(0, 3) and record-binding navigateToTrailingRows(0, 3, record) hit cache!
+                    Assert.assertSame(trailing, pool.navigateToTrailingRows(0, 3));
+                    pool.navigateToTrailingRows(0, 3, record);
+                    Assert.assertEquals(2, decoder.decodeTrailingCalls);
+                    for (int i = 0; i < 3; i++) {
+                        record.setRowIndex(i);
+                        Assert.assertEquals(1000L + (rows - 3) + i, record.getTimestamp(0));
+                    }
+
+                    // 4. Full navigateTo(0, record) or navigateTo(0) MUST re-decode (never serve packed trailing buffer as full frame).
+                    pool.navigateTo(0, record);
+                    Assert.assertEquals(1, decoder.decodeSubframeCalls);
+                    Assert.assertFalse(pool.isTrailingPartial(0));
+                    record.setRowIndex(0);
+                    Assert.assertEquals(1000L, record.getTimestamp(0));
+
+                    // 5. After full decode is cached, navigateToTrailingRows(0, 3) hits the full buffer with 0 extra decodes.
+                    final PageFrameMemory fromFull = pool.navigateToTrailingRows(0, 3);
+                    Assert.assertEquals(2, decoder.decodeTrailingCalls);
+                    Assert.assertEquals(10, fromFull.getRowCount());
+                    Assert.assertFalse(pool.isTrailingPartial(0));
+                }
+                Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
+            } finally {
+                decoder.freeData();
+                Unsafe.free(baseBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(state, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testNullProjectionDecodesEveryColumn() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
@@ -1327,6 +1407,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         int columnCount = 1;
         int decodeLeadingCalls;
         int decodeSubframeCalls;
+        int decodeTrailingCalls;
         long lastMemoryTrackerAddress;
         int lastPrimaryColumnCount = -1;
         int lastProjectionPairCount = -1;
@@ -1421,6 +1502,17 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 lastConsumedInput = kept < maxRows ? requested : Math.min(requested, kept * 2);
             }
             return install(buffers, rowLo, lastDecodedRows);
+        }
+
+        @Override
+        public long decodeTrailingSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows, boolean retainRuns) {
+            decodeTrailingCalls++;
+            final int requested = rowHi - rowLo;
+            final int survivors = survivorsPerFrame != null ? survivorsPerFrame[activeFrame] : totalRows;
+            final int kept = Math.min(survivors, maxRows);
+            lastDecodedRows = kept;
+            lastConsumedInput = kept < maxRows ? requested : Math.min(requested, kept * 2);
+            return install(buffers, rowHi - kept, kept);
         }
 
         @Override
