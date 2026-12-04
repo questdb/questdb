@@ -388,6 +388,19 @@ when it is missing.
   different conclusion. Only after that proof can the issue be set aside,
   and the proof itself should be reported back so it can be verified.
 
+## Reading code efficiently
+
+Every model request re-sends the whole conversation, so the number of requests
+and the size of tool results drive what a session costs.
+
+- When several reads, searches or `git show`s don't depend on each other's
+  results, issue them together as parallel tool calls in one turn.
+- In a file longer than about 1,000 lines, find before you read: locate the
+  code with `rg -n`, then read a window around it with offset and limit, wide
+  enough that you won't come back for the neighbouring lines. A read without a
+  limit cuts such a file off at the read tool's size cap and returns only its
+  start. Read shorter files whole.
+
 ## Agent skills
 
 `ci/skills/render.py` generates the PR skills (`review-pr`, `fix-pr`,
@@ -490,6 +503,23 @@ Maven's full rebuild. Add `--verbose` to see what compiles and why.
 Every source file must compile to a class of its own name; `SourceFileNameTest`
 checks it. A file whose only top-level type has another name, or an empty file,
 looks changed on every build and makes Maven recompile the whole module.
+
+### Long-running commands
+
+Run builds and tests in the foreground, and give the shell call a timeout that
+fits the job: an hour for a test class is fine. Don't start them in the
+background and poll them with `sleep`, `tail` or `grep`: every poll is a model
+request that re-sends the whole conversation, while waiting inside one call
+costs a single request. To run two jobs at once, such as a probe at head and at
+base in separate worktrees, start both in one shell call and `wait` for them.
+
+When a job already runs in the background, or the harness caps a call's timeout
+below the job's length, block on the job instead of polling it, in as few calls
+as the cap allows, then read its log once:
+
+```bash
+while kill -0 <pid> 2>/dev/null; do sleep 10; done
+```
 
 ### Running QuestDB
 
