@@ -42,6 +42,7 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -174,6 +175,12 @@ public class MatViewState implements QuietCloseable {
     // release claims the request and enqueues one incremental refresh. See
     // MatViewRefreshJob#tryLockForIncrementalRefresh.
     private final AtomicBoolean pendingIncrementalRefresh = new AtomicBoolean(false);
+    // The sequencer txn of the newest ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit that a statement
+    // on this node sequenced, or, at boot, of the newest SQL transaction, definition event or unreadable record that the
+    // view's WAL held unapplied, any of which may be such an ALTER, or -1. Until this node's WAL apply passes it, see
+    // walAppliedSeqTxn, the view may gain a REFRESH LIMIT without user action, see isBackfillOpening(). Only grows; kept
+    // in memory: the boot load claims the unapplied records again, a promote's reload claims none.
+    private final AtomicLong pendingRefreshLimitSeqTxn = new AtomicLong(-1);
     // Protected by this.latch.
     // Holds cached txn intervals read from WAL transactions (_event files) of the base table.
     // Lets WalPurgeJob to make progress and delete applied WAL segments of a base table without
@@ -182,12 +189,23 @@ public class MatViewState implements QuietCloseable {
     // Incremented each time there's a base table transaction(s).
     // Used by MatViewTimerJob to avoid queueing redundant WAL txn intervals caching tasks.
     private final AtomicLong refreshIntervalsSeq = new AtomicLong();
+    // The ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT statements to a non-zero limit between their write to the view's
+    // WAL and the record of their seqTxn in pendingRefreshLimitSeqTxn: the sequencer can hold such an ALTER before the
+    // record does, see beginRefreshLimitSequencing().
+    private final AtomicInteger refreshLimitSequencingCount = new AtomicInteger();
     // Incremented each time an incremental or full refresh task finishes, whether or not it refreshed
     // anything. The one exception is an incremental task that loses the view lock: the lock holder's release
     // enqueues the view's next incremental refresh, which increments it when it finishes. MatViewTimerJob
     // reads it to tell whether the refresh task it enqueued has left the queue.
     private final AtomicLong refreshSeq = new AtomicLong();
     private final MatViewTelemetryFacade telemetryFacade;
+    // The sequencer txn up to which this node's WAL apply of the view has applied, or passed for good, every transaction
+    // of the view's WAL, or -1: the WAL apply job raises it after each SQL transaction and definition event it finishes
+    // and after each apply run, and RESUME WAL FROM TXN as it skips the view's WAL past one, see
+    // recordWalAppliedSeqTxn(). The REFRESH LIMIT changes only as a SQL transaction applies, so a SET REFRESH LIMIT
+    // that pendingRefreshLimitSeqTxn names reads as passed before a later ALTER of the same apply run changes the limit
+    // again. Unlike appliedDefinitionSeqTxn, it counts every transaction. Only grows; kept in memory.
+    private final AtomicLong walAppliedSeqTxn = new AtomicLong(-1);
     // The sequencer txn up to which this node's WAL apply of the view has applied or skipped every definition event, or
     // -1: the WAL apply job raises it as it applies a MAT_VIEW_DEFINITION event or skips it as stale, and RESUME WAL
     // FROM TXN as it skips the view's WAL past one, see recordAppliedDefinitionSeqTxn(). It is not the writer txn of the
@@ -297,6 +315,10 @@ public class MatViewState implements QuietCloseable {
     @TestOnly
     private volatile Runnable onAlterValidatedForTesting;
     @TestOnly
+    private volatile Runnable onBackfillOpeningCountReadForTesting;
+    @TestOnly
+    private volatile Runnable onBackfillOpeningRecordsReadForTesting;
+    @TestOnly
     private volatile Runnable onBareNameSwitchCopiedForTesting;
     @TestOnly
     private volatile Runnable onBareNameSwitchRecordedForTesting;
@@ -320,6 +342,8 @@ public class MatViewState implements QuietCloseable {
     private volatile Runnable onPendingIncrementalRefreshRequestForTesting;
     @TestOnly
     private volatile Runnable onPendingInvalidationMarkerReadForTesting;
+    @TestOnly
+    private volatile Runnable onRefreshLimitSequencedForTesting;
     @TestOnly
     private volatile Runnable onResumeFlagSetForTesting;
     @TestOnly
@@ -902,6 +926,15 @@ public class MatViewState implements QuietCloseable {
         }
     }
 
+    /**
+     * Counts an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit that is about to write to the view's
+     * WAL: from now until {@link #endRefreshLimitSequencing(long)}, {@link #isBackfillOpening()} answers true, since
+     * the sequencer can hold the ALTER before its seqTxn is recorded.
+     */
+    public void beginRefreshLimitSequencing() {
+        refreshLimitSequencingCount.incrementAndGet();
+    }
+
     @Override
     public void close() {
         // Flag the state as torn down BEFORE attempting the free so a refresh
@@ -919,6 +952,23 @@ public class MatViewState implements QuietCloseable {
                 unlock();
             }
         }
+    }
+
+    /**
+     * Ends {@link #beginRefreshLimitSequencing()}: records the sequencer txn of the ALTER, see
+     * {@link #recordPendingRefreshLimitSeqTxn(long)}, then leaves the count of statements in flight. A statement whose
+     * ALTER the view's WAL did not sequence passes -1 and records nothing.
+     */
+    public void endRefreshLimitSequencing(long seqTxn) {
+        if (seqTxn > -1) {
+            final Runnable seam = onRefreshLimitSequencedForTesting;
+            if (seam != null) {
+                onRefreshLimitSequencedForTesting = null;
+                seam.run();
+            }
+            recordPendingRefreshLimitSeqTxn(seqTxn);
+        }
+        refreshLimitSequencingCount.decrementAndGet();
     }
 
     public long getAvgCommitNanos() {
@@ -1170,6 +1220,11 @@ public class MatViewState implements QuietCloseable {
         return marker instanceof PendingInvalidation pending ? pending.reason : null;
     }
 
+    @TestOnly
+    public long getPendingRefreshLimitSeqTxnForTesting() {
+        return pendingRefreshLimitSeqTxn.get();
+    }
+
     public long getRecordRowCopierMetadataVersion() {
         return recordRowCopierMetadataVersion;
     }
@@ -1218,6 +1273,11 @@ public class MatViewState implements QuietCloseable {
     // Avoid making chained calls, e.g. viewState.getViewDefinition().getRefreshType().
     public @NotNull MatViewDefinition getViewDefinition() {
         return viewDefinition;
+    }
+
+    @TestOnly
+    public long getWalAppliedSeqTxnForTesting() {
+        return walAppliedSeqTxn.get();
     }
 
     /**
@@ -1318,6 +1378,35 @@ public class MatViewState implements QuietCloseable {
         this.lastRefreshFrozenBoundaryLimitHoursOrMonths = reader.getFrozenBoundaryLimitHoursOrMonths();
         this.baseTableId = reader.getBaseTableId();
         this.backlogLostReason = Chars.toString(reader.getBacklogLostReason());
+    }
+
+    /**
+     * Returns true when the view has a REFRESH LIMIT, or may gain one without user action: an ALTER MATERIALIZED VIEW
+     * ... SET REFRESH LIMIT to a non-zero limit that a statement on this node is writing to the view's WAL, or that the
+     * view's WAL holds and this node's WAL apply has not passed, see {@link #recordPendingRefreshLimitSeqTxn(long)} and
+     * {@link #recordWalAppliedSeqTxn(long)}. A refusal of backfill for want of a REFRESH LIMIT can then pass a later
+     * write of the same rows, so the ingestion protocols answer it as one the client retries.
+     * <p>
+     * The reads go in the order that leaves no window in which all three miss a limit on its way: the statements in
+     * flight before the pending record, since a statement records its ALTER before it leaves the count, and both
+     * records before the definition, since the WAL apply installs the limit before it records the ALTER as passed.
+     */
+    public boolean isBackfillOpening() {
+        final int sequencingCount = refreshLimitSequencingCount.get();
+        final Runnable onCountRead = onBackfillOpeningCountReadForTesting;
+        if (onCountRead != null) {
+            onBackfillOpeningCountReadForTesting = null;
+            onCountRead.run();
+        }
+        final long appliedSeqTxn = walAppliedSeqTxn.get();
+        final long pendingSeqTxn = pendingRefreshLimitSeqTxn.get();
+        final Runnable onRecordsRead = onBackfillOpeningRecordsReadForTesting;
+        if (onRecordsRead != null) {
+            onBackfillOpeningRecordsReadForTesting = null;
+            onRecordsRead.run();
+        }
+        final int refreshLimitHoursOrMonths = viewDefinition.getRefreshLimitHoursOrMonths();
+        return sequencingCount > 0 || appliedSeqTxn < pendingSeqTxn || refreshLimitHoursOrMonths != 0;
     }
 
     public boolean isClosed() {
@@ -1733,6 +1822,15 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Records the sequencer txn of an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit that a statement
+     * on this node sequenced, or, at boot, of a record that the view's WAL holds unapplied and that may be one, see
+     * {@link #isBackfillOpening()}. The record only grows.
+     */
+    public void recordPendingRefreshLimitSeqTxn(long seqTxn) {
+        pendingRefreshLimitSeqTxn.accumulateAndGet(seqTxn, Math::max);
+    }
+
+    /**
      * Folds a sampled base-table scan into the two rolling scan averages
      * (wall-clock duration and timestamp range width) used by the gap-merge
      * cost model. {@code rangeTsUnits} is the timestamp range width that
@@ -1754,6 +1852,15 @@ public class MatViewState implements QuietCloseable {
         }
         avgScanSampleNanos = foldEma(avgScanSampleNanos, sampleNanos);
         avgScanRangeTsUnits = foldEma(avgScanRangeTsUnits, rangeTsUnits);
+    }
+
+    /**
+     * Records that this node's WAL apply of the view applied, or passed for good, every transaction up to the sequencer
+     * txn: the WAL apply job after each SQL transaction and definition event it finishes and after each apply run, and
+     * RESUME WAL FROM TXN as it skips the view's WAL past it, see {@link #isBackfillOpening()}. The record only grows.
+     */
+    public void recordWalAppliedSeqTxn(long seqTxn) {
+        walAppliedSeqTxn.accumulateAndGet(seqTxn, Math::max);
     }
 
     /**
@@ -2145,6 +2252,26 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Test seam: runs once in {@link #isBackfillOpening()}, after it read the count of SET REFRESH LIMIT statements in
+     * flight and before it reads the pending and applied records. Tests use it to let a statement record its ALTER and
+     * leave the count, or the WAL apply run, in that window. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnBackfillOpeningCountReadForTesting(Runnable onBackfillOpeningCountReadForTesting) {
+        this.onBackfillOpeningCountReadForTesting = onBackfillOpeningCountReadForTesting;
+    }
+
+    /**
+     * Test seam: runs once in {@link #isBackfillOpening()}, after it read the pending and applied records and before it
+     * reads the definition's REFRESH LIMIT. Tests use it to run the WAL apply of the ALTER in that window. One-shot: the
+     * seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnBackfillOpeningRecordsReadForTesting(Runnable onBackfillOpeningRecordsReadForTesting) {
+        this.onBackfillOpeningRecordsReadForTesting = onBackfillOpeningRecordsReadForTesting;
+    }
+
+    /**
      * Test seam: runs once in {@link #recordBareNameSwitch}, under the lock that serializes its writers, after it built
      * the updated copy of the view's bare-name switches and before it publishes the copy. Tests use it to hold the
      * bare-name guard of one base table there while the guard of another base table records a switch on the same view.
@@ -2267,6 +2394,17 @@ public class MatViewState implements QuietCloseable {
     @TestOnly
     public void setOnPendingInvalidationMarkerReadForTesting(Runnable onPendingInvalidationMarkerReadForTesting) {
         this.onPendingInvalidationMarkerReadForTesting = onPendingInvalidationMarkerReadForTesting;
+    }
+
+    /**
+     * Test seam: runs once in ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit, after the view's WAL
+     * sequenced the ALTER and before the statement records its seqTxn and leaves the count of statements in flight, see
+     * {@link #endRefreshLimitSequencing(long)}. Tests use it to write into the view in that window. One-shot: the seam
+     * clears itself before firing.
+     */
+    @TestOnly
+    public void setOnRefreshLimitSequencedForTesting(Runnable onRefreshLimitSequencedForTesting) {
+        this.onRefreshLimitSequencedForTesting = onRefreshLimitSequencedForTesting;
     }
 
     /**

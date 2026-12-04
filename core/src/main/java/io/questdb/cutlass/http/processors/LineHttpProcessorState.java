@@ -455,6 +455,11 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 .put(", errno: ").put(ex.getErrno())
                 .put(", error: ").put(ex.getFlyweightMessage());
         errorLine = line + 1;
+        if (ex.isManagedZoneRefusal()) {
+            // the backfill gate's refusal of a view whose REFRESH LIMIT waits in its WAL, which the WAL apply lifts
+            // without user action: the client retries
+            return Status.MANAGED_ZONE_REFUSAL;
+        }
         return ex.isAuthorizationError() ? Status.SECURITY_ERROR : Status.INTERNAL_ERROR;
     }
 

@@ -351,6 +351,49 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGetTableUpdateDetailsRefusesViewWithPendingLimitAsRetriable() throws Exception {
+        // The backfill gate refuses a view without REFRESH LIMIT. While a SET REFRESH LIMIT waits in the view's WAL, the
+        // WAL apply opens the gate without user action, so the lookup refuses with the managed-zone marker, which the
+        // processor answers with a status the sender retries; without one on its way, with the line error that the
+        // sender does not retry. Once the limit applies, the connection's next request lands a frozen-zone row.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+            drainWalAndMatViewQueues();
+            final String line = "v,sym=b price=7.0 " + micros("2024-09-10T08:00");
+            try (IlpRequest request = new IlpRequest()) {
+                final Throwable permanent = request.lookUpFailure(line);
+                Assert.assertTrue(permanent instanceof LineHttpTudCache.TableCreateException);
+                Assert.assertEquals("cannot modify materialized view", ((LineHttpTudCache.TableCreateException) permanent).getMsg());
+                TestUtils.assertEquals("v", ((LineHttpTudCache.TableCreateException) permanent).getToken());
+
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+                final Throwable retriable = request.lookUpFailure(line);
+                Assert.assertTrue(retriable instanceof CairoException);
+                final CairoException e = (CairoException) retriable;
+                TestUtils.assertEquals("cannot modify materialized view until its REFRESH LIMIT applies [view=v]", e.getFlyweightMessage());
+                Assert.assertTrue(e.isManagedZoneRefusal());
+                Assert.assertFalse(e.isSchemaMismatch());
+                Assert.assertFalse(e.isCritical());
+                request.clear();
+
+                drainWalAndMatViewQueues();
+                final long viewSeqTxn = seqTxn("v");
+                request.append(AllowAllSecurityContext.INSTANCE, line);
+                request.commitAll();
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    sym\tprice\tts
+                    b\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testResetAndDistressedClearReleaseFreedEntries() throws Exception {
         // Only writer closes that succeed: when a free throws, reset() and clear() stop at
         // that entry and do not clear the table map.
@@ -564,6 +607,24 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
                 Unsafe.free(lo, terminatedLine.length(), MemoryTag.NATIVE_DEFAULT);
             }
             throw new AssertionError("expected the append to fail: " + line);
+        }
+
+        // Looks up the table of a line whose lookup must fail, as LineHttpProcessorState does for every line, and returns
+        // what the lookup threw.
+        Throwable lookUpFailure(String line) {
+            final String terminatedLine = line + '\n';
+            final long lo = TestUtils.toMemory(terminatedLine);
+            try {
+                Assert.assertEquals(LineTcpParser.ParseResult.MEASUREMENT_COMPLETE, parser.of(lo).parseMeasurement(lo + terminatedLine.length()));
+                try {
+                    cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, parser, symbolCachePool);
+                } catch (Throwable th) {
+                    return th;
+                }
+            } finally {
+                Unsafe.free(lo, terminatedLine.length(), MemoryTag.NATIVE_DEFAULT);
+            }
+            throw new AssertionError("expected the lookup to fail: " + line);
         }
 
         // what LineHttpProcessorState.clear() does before the next request

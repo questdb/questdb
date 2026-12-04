@@ -3426,7 +3426,9 @@ public class CairoEngine implements Closeable, WriterSource {
      * In that case direct user INSERT, ILP, QWP and HTTP /imp into it are allowed in principle.
      * Returns {@code false} for non-mat-views (caller's existing path applies), for
      * mat views without {@code REFRESH LIMIT} (caller rejects with its existing
-     * "cannot modify materialized view" error), and whenever the escape-hatch is on
+     * "cannot modify materialized view" error, or, when it has a status the client
+     * retries and {@link #isMatViewBackfillOpening(TableToken)} finds a limit on its
+     * way, with the refusal a later write can pass), and whenever the escape-hatch is on
      * (the entire feature is meant to be off).
      * <p>
      * Backfill is allowed even before the first refresh (bootstrap workflow). The
@@ -3455,6 +3457,23 @@ public class CairoEngine implements Closeable, WriterSource {
         }
         final MatViewDefinition def = state.getViewDefinition();
         return def != null && def.getRefreshLimitHoursOrMonths() != 0;
+    }
+
+    /**
+     * Tells a refusal of backfill for want of a REFRESH LIMIT that a later write of the same rows can pass from one
+     * that repeats until a DDL or a config change: returns {@code true} when {@code matViewToken} is a materialized view
+     * that has a REFRESH LIMIT, or gains one without user action once its WAL applies an ALTER MATERIALIZED VIEW ...
+     * SET REFRESH LIMIT that a statement on this node is writing or sequenced, or that its WAL held unapplied at boot,
+     * see {@link MatViewState#isBackfillOpening()}. Returns {@code false} for non-mat-views and with the wall-clock
+     * escape hatch on. A caller that found no limit through {@link #isBackfillableMatView(TableToken)} calls it after
+     * that read: its own read of the definition sees a limit that the WAL apply installed in between.
+     */
+    public boolean isMatViewBackfillOpening(@NotNull TableToken matViewToken) {
+        if (!matViewToken.isMatView() || configuration.isMatViewRefreshLimitWallClockEnabled()) {
+            return false;
+        }
+        final MatViewState state = matViewStateStore.getViewState(matViewToken);
+        return state != null && state.isBackfillOpening();
     }
 
     public boolean isClosing() {
@@ -5530,11 +5549,15 @@ public class CairoEngine implements Closeable, WriterSource {
     //   primary, nothing recorded the old primary's accepted backfills. The frontier is seeded under the loaded
     //   definition's REFRESH LIMIT, which the WAL apply job uses for the persisted frontier, and only when the
     //   view has a frozen zone: without REFRESH LIMIT, or with the wall-clock escape hatch on, no refresh folds it.
+    // - at boot, the newest SQL transaction or MAT_VIEW_DEFINITION event, as a pending REFRESH LIMIT, see
+    //   MatViewState#isBackfillOpening(): every SQL transaction of a view's WAL is an ALTER, which may set a REFRESH
+    //   LIMIT, and the event stands for the ALTERs below it, which the walk does not read. A promote claims none.
     // It reads the sequencer's log, whose open drops a torn tail whose seqTxns later commits take, and opens the event
     // files of each segment once, for its newest transaction that the walk reads. A record whose log entry or event
-    // cannot be read, or whose event is not its own, claims nothing: the consumers of the pending definition release it
-    // only when the WAL apply applies or skips a definition event there. An unknown applied seqTxn or log records
-    // nothing.
+    // cannot be read, or whose event is not its own, claims no pending definition: the consumers of the pending
+    // definition release it only when the WAL apply applies or skips a definition event there. At boot the newest such
+    // record counts as a pending REFRESH LIMIT, since it may be one, and the apply run that passes it ends the claim. An
+    // unknown applied seqTxn or log records nothing.
     private void loadMatViewUnappliedWal(
             MatViewState state,
             TableToken viewToken,
@@ -5555,6 +5578,8 @@ public class CairoEngine implements Closeable, WriterSource {
         boolean isCursorMisstepped = false;
         // a user backfill that the walk could not seed, asserted past the catch below as well
         boolean isBackfillUnseeded = false;
+        // the newest SQL transaction or definition event is claimed as a pending REFRESH LIMIT, the older ones are below it
+        boolean isRefreshLimitClaimed = false;
         try {
             final long appliedSeqTxn = readMatViewAppliedSeqTxn(viewToken, path, pathLen);
             if (appliedSeqTxn < 0) {
@@ -5627,6 +5652,11 @@ public class CairoEngine implements Closeable, WriterSource {
                         unreadSeqTxn = Math.max(unreadSeqTxn, seqTxn);
                         continue;
                     }
+                    if (isRecordingPendingDefinition && !isRefreshLimitClaimed
+                            && (type == WalTxnType.SQL || type == WalTxnType.MAT_VIEW_DEFINITION)) {
+                        state.recordPendingRefreshLimitSeqTxn(seqTxn);
+                        isRefreshLimitClaimed = true;
+                    }
                     if (type == WalTxnType.DATA && isSeedingAcceptedBackfill) {
                         // A user backfill carries the default dedup mode; the refresh's range replace commits carry
                         // REPLACE_RANGE, and its last commit MAT_VIEW_DATA.
@@ -5667,7 +5697,10 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             } finally {
                 if (unreadSeqTxn > -1) {
-                    LOG.info().$("could not read materialized view WAL transaction, it counts as no pending definition [view=")
+                    if (isRecordingPendingDefinition) {
+                        state.recordPendingRefreshLimitSeqTxn(unreadSeqTxn);
+                    }
+                    LOG.info().$("could not read materialized view WAL transaction, it counts as no pending definition, and at boot as a pending REFRESH LIMIT [view=")
                             .$(viewToken)
                             .$(", seqTxn=").$(unreadSeqTxn)
                             .I$();

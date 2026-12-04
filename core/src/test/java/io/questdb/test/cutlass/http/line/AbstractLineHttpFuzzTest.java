@@ -102,6 +102,8 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
     // set once a thread wrote the run's first view row, which has no timestamp, see addViewRow()
     private final AtomicBoolean isFirstViewRowWritten = new AtomicBoolean();
     private final AtomicInteger refusedMixedBatches = new AtomicInteger();
+    // the batches refused while the view's SET REFRESH LIMIT waited in its WAL, see flushWhileLimitPending()
+    private final AtomicInteger refusedPendingLimitBatches = new AtomicInteger();
     private final AtomicInteger refusedServerStampedBatches = new AtomicInteger();
     // A frozen-zone view row's timestamp: from 2024-09-08, before the view's 09:00 bucket of 2024-09-10.
     private final AtomicLong viewRowTimestampMicros = new AtomicLong(1_725_753_600_000_000L);
@@ -427,7 +429,9 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
         );
         getLog().info().$("backfill view batches [accepted=").$(acceptedViewBatches.get())
                 .$(", refusedMixed=").$(refusedMixedBatches.get())
-                .$(", refusedServerStamped=").$(refusedServerStampedBatches.get()).I$();
+                .$(", refusedServerStamped=").$(refusedServerStampedBatches.get())
+                .$(", refusedPendingLimit=").$(refusedPendingLimitBatches.get()).I$();
+        Assert.assertTrue("a batch with a view row is refused while the view's REFRESH LIMIT waits in its WAL", refusedPendingLimitBatches.get() > 0);
         Assert.assertTrue("a batch with a refused view row and lines of other tables is refused", refusedMixedBatches.get() > 0);
         Assert.assertTrue("a batch with frozen-zone view rows commits", acceptedViewBatches.get() > 0);
         Assert.assertTrue("a batch with a view row without a timestamp is refused", refusedServerStampedBatches.get() > 0);
@@ -465,7 +469,8 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
     }
 
     // A view of 1h buckets over a base table with rows at 09:10 and 12:00 on 2024-09-10, with REFRESH LIMIT 1 HOUR:
-    // base max 12:00 puts its frozen zone below the 11:00 bucket.
+    // base max 12:00 puts its frozen zone below the 11:00 bucket. SUSPEND WAL holds the ALTER that sets the limit in the
+    // view's WAL while the run's first batches go out, see flushWhileLimitPending(), then RESUME WAL lets it apply.
     private void createBackfillView(TestServerMain serverMain) {
         final CairoEngine engine = serverMain.getEngine();
         serverMain.execute("CREATE TABLE " + BACKFILL_BASE + " (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -481,7 +486,12 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
             }
             Os.sleep(10);
         }
+        // no WAL apply run of the view is in progress, which could apply the ALTER below despite the suspension
+        awaitWalApplied(engine, viewToken);
+        serverMain.execute("ALTER MATERIALIZED VIEW " + BACKFILL_VIEW + " SUSPEND WAL");
         serverMain.execute("ALTER MATERIALIZED VIEW " + BACKFILL_VIEW + " SET REFRESH LIMIT 1 HOUR");
+        flushWhileLimitPending(serverMain.getHttpServerPort());
+        serverMain.execute("ALTER MATERIALIZED VIEW " + BACKFILL_VIEW + " RESUME WAL");
         while (!engine.isBackfillableMatView(viewToken) && System.currentTimeMillis() < deadline) {
             Os.sleep(10);
         }
@@ -528,6 +538,52 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
             }
         }
         batch.clear();
+    }
+
+    // The run's first batches go out while the view's SET REFRESH LIMIT waits in the view's WAL: each, with lines of
+    // other tables and a view row, is refused whole with a status the sender would retry, since the WAL apply gives the
+    // view its limit without user action, and its lines leave their tables' expected rows.
+    private void flushWhileLimitPending(int port) {
+        try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                .address("localhost:" + port)
+                .httpUsernamePassword("root", "root")
+                .retryTimeoutMillis(0)
+                .httpTimeoutMillis(60000)
+                .build()
+        ) {
+            final AbstractLineHttpSender httpSender = (AbstractLineHttpSender) sender;
+            final ObjList<LineData> lines = new ObjList<>();
+            final ObjList<TableData> lineTables = new ObjList<>();
+            for (int batch = 0; batch < 3; batch++) {
+                for (int i = 0, n = 1 + random.nextInt(3); i < n; i++) {
+                    final CharSequence tableName = getTableName(random.nextInt(numOfTables), true);
+                    final LineData line = generateLine(tableName, httpSender);
+                    final TableData table = tables.get(tableName);
+                    table.addLine(line);
+                    lines.add(line);
+                    lineTables.add(table);
+                }
+                httpSender.table(BACKFILL_VIEW).symbol("sym", "a").doubleColumn("price", 1.0)
+                        .at(viewRowTimestampMicros.incrementAndGet(), ChronoUnit.MICROS);
+                try {
+                    httpSender.flush();
+                    throw new IllegalStateException("a batch with a view row must be refused while the view's REFRESH LIMIT waits in its WAL");
+                } catch (LineSenderException e) {
+                    if (!e.isRetryable() || !e.getMessage().contains("[http-status=503, ")
+                            || !e.getMessage().contains("cannot modify materialized view until its REFRESH LIMIT applies [view=" + BACKFILL_VIEW + "]")) {
+                        throw new IllegalStateException("expected the refusal while the view's REFRESH LIMIT waits in its WAL [isRetryable="
+                                + e.isRetryable() + ", message=" + e.getMessage() + ']');
+                    }
+                }
+                httpSender.reset();
+                for (int i = 0, n = lines.size(); i < n; i++) {
+                    lineTables.getQuick(i).removeLine(lines.getQuick(i));
+                }
+                lines.clear();
+                lineTables.clear();
+                refusedPendingLimitBatches.incrementAndGet();
+            }
+        }
     }
 
     private String generateColumnName(int index, boolean randomize) {

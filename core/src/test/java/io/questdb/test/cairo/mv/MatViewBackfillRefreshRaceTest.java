@@ -630,7 +630,7 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
                 restartEngine((restarted, context) -> {
                     logCapture.drain();
                     Assert.assertEquals(1, logCapture.countLoggedRE(
-                            "could not read materialized view WAL transaction, it counts as no pending definition \\[view=price_1h~\\d+, seqTxn=" + unreadableSeqTxn + "\\]"
+                            "could not read materialized view WAL transaction, it counts as no pending definition, and at boot as a pending REFRESH LIMIT \\[view=price_1h~\\d+, seqTxn=" + unreadableSeqTxn + "\\]"
                     ));
                     final MatViewState state = restartedViewState(restarted);
                     Assert.assertEquals(ts("2024-09-10T11:00:00"), state.getAcceptedBackfillFrontier());

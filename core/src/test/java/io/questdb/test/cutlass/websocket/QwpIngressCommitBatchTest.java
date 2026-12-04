@@ -51,6 +51,7 @@ import io.questdb.cutlass.qwp.server.QwpIngressUpgradeProcessor;
 import io.questdb.cutlass.qwp.websocket.WebSocketCloseCode;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.network.ServerDisconnectException;
 import io.questdb.std.Files;
@@ -133,6 +134,11 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     private static final int FUZZ_VARCHAR_TABLE = 2;
     // The index of an iteration's materialized view, see addViewFrames().
     private static final int FUZZ_VIEW_TABLE = 3;
+    // Seeds of testCommitBatchFuzzViewRefusalsFire*'s draw of the iterations whose view gets its REFRESH LIMIT again,
+    // see markViewLimitPending(): they draw iterations whose view frames are frozen-zone frames, so the view seeds keep
+    // their managed-zone and server-stamped refusals.
+    private static final long FUZZ_VIEW_LIMIT_SEED0 = 300_922L;
+    private static final long FUZZ_VIEW_LIMIT_SEED1 = 104_729L;
     // Seeds of testCommitBatchFuzzViewRefusalsFire*: the frames, then the view frames.
     private static final long FUZZ_VIEW_SEED0 = 31_676L;
     private static final long FUZZ_VIEW_SEED1 = 418_916L;
@@ -456,9 +462,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
 
     /**
      * Under ADAPTIVE, the view frames of fixed seeds put a managed-zone view row in a frame after a batch formed and
-     * after another table's block of the same frame appended, each NACKed with WRITE_ERROR, and a view row without a
-     * timestamp in a frame, NACKed with SCHEMA_MISMATCH: a change that leaves the fuzz without those refusals fails
-     * this test.
+     * after another table's block of the same frame appended, each NACKed with WRITE_ERROR, a view row without a
+     * timestamp in a frame, NACKed with SCHEMA_MISMATCH, and a view frame while the view's REFRESH LIMIT waits in its
+     * WAL, NACKed with WRITE_ERROR: a change that leaves the fuzz without those refusals fails this test.
      */
     @Test
     public void testCommitBatchFuzzViewRefusalsFireAdaptive() throws Exception {
@@ -5691,6 +5697,50 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         }
     }
 
+    // Draws whether the iteration's view gets its REFRESH LIMIT removed and set again right before the iteration's
+    // ingest, see setViewLimitPending(): the new limit waits in the view's WAL until the iteration's end, so the frame
+    // with the iteration's first view block, whatever its rows, meets the backfill gate while the limit waits and fails
+    // on its own data with WRITE_ERROR, which the client retries; the connection answers no frame after it. Draws from
+    // limitRnd alone, so the view frames stay those of the view seed.
+    private static void markViewLimitPending(Rnd limitRnd, FuzzIteration it) {
+        if (limitRnd.nextInt(4) != 0) {
+            return;
+        }
+        for (int s = 0, n = it.frameBlocks.size(); s < n; s++) {
+            final IntList blocks = it.frameBlocks.getQuick(s);
+            boolean hasViewBlock = false;
+            for (int b = 0, m = blocks.size(); b < m; b += 2) {
+                hasViewBlock |= blocks.getQuick(b) == FUZZ_VIEW_TABLE;
+            }
+            if (!hasViewBlock) {
+                continue;
+            }
+            it.frameValues.getQuick(s).clear();
+            it.frameValueTables.getQuick(s).clear();
+            if (it.frameKinds.getQuick(s) == FUZZ_PLAIN) {
+                it.frameKinds.setQuick(s, FUZZ_SCHEMA_MISMATCH);
+            }
+            it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_WRITE_ERROR);
+            it.managedViewFrames.remove(s);
+            it.managedViewSecondBlockFrames.remove(s);
+            it.serverStampedViewFrames.remove(s);
+            it.pendingLimitViewFrame = s;
+            it.kinds.append("pending:").append(s).append(' ');
+            return;
+        }
+    }
+
+    // Removes the view's REFRESH LIMIT, which the view's WAL applies, then sets it again on the engine that serves the
+    // iteration: the new limit waits in the view's WAL until the WAL apply after the iteration's ingest.
+    private static void setViewLimitPending(CairoEngine hookEngine, String viewName) throws Exception {
+        try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(hookEngine)) {
+            hookEngine.execute("ALTER MATERIALIZED VIEW " + viewName + " SET REFRESH LIMIT 0 HOUR", context);
+            drainWalQueue(hookEngine);
+            hookEngine.execute("ALTER MATERIALIZED VIEW " + viewName + " SET REFRESH LIMIT 1 HOUR", context);
+        }
+        Assert.assertFalse(hookEngine.isBackfillableMatView(hookEngine.verifyTableName(viewName)));
+    }
+
     private void assertCommitBatchAckContractFuzz(int commitMode, long groupWindowUs, int iterationCount) throws Exception {
         assertMemoryLeak(() -> {
             final Rnd rnd = TestUtils.generateRandom(LOG);
@@ -5771,28 +5821,33 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final Rnd rnd = TestUtils.generateRandom(LOG);
             final Rnd viewRnd = TestUtils.generateRandom(LOG);
+            final Rnd viewLimitRnd = TestUtils.generateRandom(LOG);
             final ObjList<FuzzIteration> iterations = new ObjList<>();
             // A local run raises the budget, see CLAUDE.md's fuzzing rule.
             final int budget = Integer.getInteger("questdb.fuzz.qwp.batch.iterations", iterationCount);
             for (int iteration = 0; iteration < budget; iteration++) {
                 final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, iteration);
                 addViewFrames(viewRnd, it);
+                markViewLimitPending(viewLimitRnd, it);
                 iterations.add(it);
             }
             runCommitBatchFuzz(iterations, commitMode, groupWindowUs);
             int afterBatch = 0;
             int afterBlock = 0;
             int serverStamped = 0;
+            int pendingLimit = 0;
             for (int i = 0, n = iterations.size(); i < n; i++) {
                 afterBatch += iterations.getQuick(i).viewRefusalsAfterBatch;
                 afterBlock += iterations.getQuick(i).viewRefusalsAfterBlock;
                 serverStamped += iterations.getQuick(i).viewServerStampRefusals;
+                pendingLimit += iterations.getQuick(i).viewPendingLimitRefusals;
             }
             LOG.info().$("commit batch fuzz view refusals [commitMode=").$(commitMode)
                     .$(", iterations=").$(iterations.size())
                     .$(", afterBatch=").$(afterBatch)
                     .$(", afterBlock=").$(afterBlock)
                     .$(", serverStamped=").$(serverStamped)
+                    .$(", pendingLimit=").$(pendingLimit)
                     .I$();
         });
     }
@@ -5801,10 +5856,12 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final Rnd rnd = new Rnd(FUZZ_SHAPES_SEED0, FUZZ_SHAPES_SEED1);
             final Rnd viewRnd = new Rnd(FUZZ_VIEW_SEED0, FUZZ_VIEW_SEED1);
+            final Rnd viewLimitRnd = new Rnd(FUZZ_VIEW_LIMIT_SEED0, FUZZ_VIEW_LIMIT_SEED1);
             final ObjList<FuzzIteration> iterations = new ObjList<>();
             for (int iteration = 0; iteration < 40; iteration++) {
                 final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, iteration);
                 addViewFrames(viewRnd, it);
+                markViewLimitPending(viewLimitRnd, it);
                 iterations.add(it);
             }
             // No group window: the group flush runs at each commit, not on the clock, so every run takes the same paths.
@@ -5812,19 +5869,23 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             int afterBatch = 0;
             int afterBlock = 0;
             int serverStamped = 0;
+            int pendingLimit = 0;
             for (int i = 0, n = iterations.size(); i < n; i++) {
                 afterBatch += iterations.getQuick(i).viewRefusalsAfterBatch;
                 afterBlock += iterations.getQuick(i).viewRefusalsAfterBlock;
                 serverStamped += iterations.getQuick(i).viewServerStampRefusals;
+                pendingLimit += iterations.getQuick(i).viewPendingLimitRefusals;
             }
             LOG.info().$("commit batch fuzz view refusals [commitMode=").$(commitMode)
                     .$(", afterBatch=").$(afterBatch)
                     .$(", afterBlock=").$(afterBlock)
                     .$(", serverStamped=").$(serverStamped)
+                    .$(", pendingLimit=").$(pendingLimit)
                     .I$();
             Assert.assertTrue("a managed-zone view frame after a batch formed is NACKed with WRITE_ERROR", afterBatch > 0);
             Assert.assertTrue("a managed-zone view block after another table's block is NACKed with WRITE_ERROR", afterBlock > 0);
             Assert.assertTrue("a view row without a timestamp is NACKed with SCHEMA_MISMATCH", serverStamped > 0);
+            Assert.assertTrue("a view frame while the view's REFRESH LIMIT waits in its WAL is NACKed with WRITE_ERROR", pendingLimit > 0);
         });
     }
 
@@ -5900,6 +5961,11 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             try {
                 for (int i = 0, n = iterations.size(); i < n; i++) {
                     final FuzzIteration it = iterations.getQuick(i);
+                    if (it.pendingLimitViewFrame > -1) {
+                        // with no iteration current, so that no scripted fault fires in the ALTERs
+                        current.set(null);
+                        setViewLimitPending(hookEngine, it.tables[FUZZ_VIEW_TABLE]);
+                    }
                     current.set(it);
                     runCommitBatchFuzzIteration(it, hookEngine);
                 }
@@ -5955,6 +6021,13 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             if (errorStatusForSeq(sent, it.serverStampedViewFrames.getQuick(i)) == QwpConstants.STATUS_SCHEMA_MISMATCH) {
                 it.viewServerStampRefusals++;
             }
+        }
+        if (it.pendingLimitViewFrame > -1 && errorStatusForSeq(sent, it.pendingLimitViewFrame) == QwpConstants.STATUS_WRITE_ERROR) {
+            Assert.assertEquals(
+                    "cannot modify materialized view until its REFRESH LIMIT applies [view=" + tables[FUZZ_VIEW_TABLE] + ']',
+                    errorMessageForSeq(sent, it.pendingLimitViewFrame)
+            );
+            it.viewPendingLimitRefusals++;
         }
         // Read after the ingest: a drawn prepare fault makes the iteration commit-faulty only once it fired.
         final boolean isCommitFaulty = it.isCommitFaulty();
@@ -6361,6 +6434,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         final IntList managedViewSecondBlockFrames = new IntList();
         // The frames with a view block without the designated timestamp column, see addViewFrames().
         final IntList serverStampedViewFrames = new IntList();
+        // The frame with the iteration's first view block, which meets the view's REFRESH LIMIT waiting in its WAL, or -1,
+        // see markViewLimitPending().
+        int pendingLimitViewFrame = -1;
         final ObjList<byte[]> wireFrames = new ObjList<>();
         long cap;
         boolean isDataErrorsOnly;
@@ -6387,6 +6463,8 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         // it, and of a view block after a block of another table.
         int viewRefusalsAfterBatch;
         int viewRefusalsAfterBlock;
+        // The view frames NACKed with WRITE_ERROR while the view's REFRESH LIMIT waited in its WAL.
+        int viewPendingLimitRefusals;
         // The frames with a view block without the designated timestamp column NACKed with SCHEMA_MISMATCH.
         int viewServerStampRefusals;
         long writerCalls;

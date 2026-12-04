@@ -28,6 +28,8 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewTimerJob;
@@ -35,6 +37,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
@@ -124,7 +127,13 @@ import java.util.Set;
  * and around {@code backfill_max_ts}. Oracle, after every refresh and at the end, once the view's WAL applied: every
  * accepted backfill is in the view exactly once, at its timestamp, and no refused one is, and every refusal is the
  * managed-zone refusal; an ALTER that removes the limit may overwrite the backfills accepted before it, as documented,
- * so those count at most once.
+ * so those count at most once. An ALTER that adds the limit sometimes waits in the view's WAL while a backfill through a
+ * WAL writer of the view, a handle past the backfill gate as a cached ILP or QWP table handle is, meets the commit-time
+ * check, which refuses it with the refusal a later write can pass; an ALTER that adds the limit and one that removes it
+ * sometimes apply in one WAL apply run, after which a backfill gets the refusal no later write can pass; and a round
+ * sometimes ends with a restart while an ALTER that adds the limit waits in the view's WAL, sometimes followed by one that
+ * removes it or by ALTER ... AS, where the restarted engine refuses a backfill as one a later write can pass until the
+ * WAL applies, and then as the final limit decides.
  * <p>
  * The unlimited period rounds run a REFRESH IMMEDIATE view that starts without REFRESH LIMIT and without a period. It
  * gets a PERIOD of 6 hours or a day on the UTC grid, with a DELAY of up to 2 hours, by ALTER ... SET REFRESH while it
@@ -140,12 +149,16 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     private static final long HOUR_MICROS = 3_600_000_000L;
     private static final int[] LIMIT_HOURS = {1, 2, 3, 6};
     private static final Log LOG = LogFactory.getLog(MatViewBackfillProtectionFuzzTest.class);
+    // the refusal of a view without REFRESH LIMIT and none on its way
+    private static final String GATE_REFUSAL = "cannot modify materialized view [view=price_1h]";
     private static final String MANAGED_ZONE_REFUSAL = "backfill row falls in or past the managed zone of materialized view [view=price_1h";
     private static final long MINUTE_MICROS = 60_000_000L;
     private static final String PERIOD_BACKFILL_MAX_TS_SQL = "SELECT backfill_max_ts FROM materialized_views() WHERE view_name = 'price_1h'";
     private static final int PERIOD_EVERY = 1;
     private static final int PERIOD_IMMEDIATE = 0;
     private static final String PERIOD_LIMIT_REFUSAL = "REFRESH LIMIT must cover PERIOD LENGTH plus DELAY";
+    // the refusal of a view without REFRESH LIMIT that gains one once its WAL applies an ALTER
+    private static final String PENDING_LIMIT_REFUSAL = "cannot modify materialized view until its REFRESH LIMIT applies [view=price_1h]";
     // a REFRESH LIMIT below, at and above LENGTH plus DELAY of each period the round draws
     private static final int[] PERIOD_LIMIT_HOURS = {1, 3, 6, 7, 8, 12, 24, 25, 26, 30, 48};
     private static final int PERIOD_MANUAL = 2;
@@ -215,12 +228,14 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     public void testBackfillSurvivesUnlimitedRefreshFuzz() throws Exception {
         // The unlimited rounds, see the class comment.
         final Rnd rnd = TestUtils.generateRandom(LOG);
+        // A separate Rnd for the shapes of a limit that waits in the view's WAL keeps the rounds each seed of rnd draws.
+        final Rnd pendingLimitRnd = TestUtils.generateRandom(LOG);
         final int rounds = Integer.getInteger(ROUNDS_PROPERTY, 3);
         final UnlimitedShapeCounts counts = new UnlimitedShapeCounts();
         assertMemoryLeak(() -> {
             for (int round = 0; round < rounds; round++) {
                 LOG.info().$("fuzz: unlimited backfill protection round ").$(round).$();
-                runUnlimitedRound(rnd, counts);
+                runUnlimitedRound(rnd, pendingLimitRnd, counts);
             }
         });
         LOG.info().$("fuzz: unlimited backfill protection shapes ").$(counts.toString()).$();
@@ -259,14 +274,18 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         // reach the same for the period timer's refresh: a limit added in its seams, before and right after it publishes
         // its lowest bucket's floor, where it plans again under the limit, and between its batch commits, and backfills
         // accepted and refused while it runs, among them backfills that a refresh starting at the base's first row would
-        // replace if it did not plan again under the limit. All run in one block: the restart opens a second engine on
-        // the table registry file, which the leak check's reset of the registry leaves unreadable to it.
+        // replace if it did not plan again under the limit. The unlimited rounds' shapes of a limit that waits in the view's
+        // WAL, over a fixed seed of their own, reach a backfill refused while an ALTER that adds the limit waits, ALTERs
+        // that add and remove the limit in one WAL apply run, and a restart while one that adds it waits. All run in one
+        // block: the restart opens a second engine on the table registry file, which the leak check's reset of the
+        // registry leaves unreadable to it.
         final ShapeCounts counts = new ShapeCounts();
         final Rnd rnd = new Rnd(4242, 42);
         final PeriodShapeCounts periodCounts = new PeriodShapeCounts();
         final Rnd periodRnd = new Rnd(4243, 43);
         final UnlimitedShapeCounts unlimitedCounts = new UnlimitedShapeCounts();
         final Rnd unlimitedRnd = new Rnd(4244, 44);
+        final Rnd pendingLimitRnd = new Rnd(4246, 46);
         final UnlimitedShapeCounts unlimitedPeriodCounts = new UnlimitedShapeCounts();
         final Rnd unlimitedPeriodRnd = new Rnd(4245, 45);
         assertMemoryLeak(() -> {
@@ -277,7 +296,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                 runPeriodRound(periodRnd, periodCounts, round % 3 == 2);
             }
             for (int round = 0; round < 8; round++) {
-                runUnlimitedRound(unlimitedRnd, unlimitedCounts);
+                runUnlimitedRound(unlimitedRnd, pendingLimitRnd, unlimitedCounts);
             }
             for (int round = 0; round < 8; round++) {
                 runUnlimitedPeriodRound(unlimitedPeriodRnd, unlimitedPeriodCounts);
@@ -306,6 +325,10 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.limitAddedAfterPlanning >= 3);
         Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.acceptedDuringUnlimitedRun >= 4);
         Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.refusedDuringUnlimitedRun >= 6);
+        // the pending-limit seed gives 9, 1 and 5; the floors are half of each, at least 1
+        Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.refusedWhileLimitPending >= 4);
+        Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.addedThenRemovedInOneRun >= 1);
+        Assert.assertTrue(unlimitedCounts.toString(), unlimitedCounts.restartWithPendingLimit >= 2);
         // the unlimited period seed gives 23, 6, 10, 7, 2, 15 and 25; the floors are half of each
         Assert.assertTrue(unlimitedPeriodCounts.toString(), unlimitedPeriodCounts.limitAddedDuringUnlimitedPeriodRefresh >= 11);
         Assert.assertTrue(unlimitedPeriodCounts.toString(), unlimitedPeriodCounts.limitAddedWhilePlanning >= 3);
@@ -1449,7 +1472,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                         // the backfills accepted before it, as documented.
                         if (r.limitHours > 0) {
                             r.mayBeOverwritten.addAll(r.accepted.keySet());
-                            unlimitedRoundSetLimit(r, 0);
+                            unlimitedRoundSetLimit(r, 0, counts);
                         }
                         execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH " + refreshClause(PERIOD_IMMEDIATE, lengthHours, delayHours));
                         drainWalQueue();
@@ -1469,12 +1492,12 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                 }
                 default -> {
                     if (r.limitHours == 0) {
-                        unlimitedRoundSetLimit(r, drawPeriodLimitHours(rnd, lengthHours, delayHours));
+                        unlimitedRoundSetLimit(r, drawPeriodLimitHours(rnd, lengthHours, delayHours), counts);
                     } else if (rnd.nextBoolean()) {
                         // a view without a limit takes no backfill, and its refreshes may overwrite the backfills
                         // accepted before, as documented
                         r.mayBeOverwritten.addAll(r.accepted.keySet());
-                        unlimitedRoundSetLimit(r, 0);
+                        unlimitedRoundSetLimit(r, 0, counts);
                     }
                 }
             }
@@ -1494,9 +1517,11 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     }
 
     // A round whose view starts without REFRESH LIMIT, see the class comment. It uses the round model's accepted,
-    // refused and may-be-overwritten backfills, clock, limit and counters only.
-    private void runUnlimitedRound(Rnd rnd, UnlimitedShapeCounts counts) throws Exception {
+    // refused and may-be-overwritten backfills, clock, limit and counters only. pendingLimitRnd draws the shapes of a
+    // limit that waits in the view's WAL.
+    private void runUnlimitedRound(Rnd rnd, Rnd pendingLimitRnd, UnlimitedShapeCounts counts) throws Exception {
         final Round r = new Round();
+        r.pendingLimitRnd = pendingLimitRnd;
         r.clock = START_MICROS + rnd.nextInt(48) * HOUR_MICROS;
         setClock(r);
         execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -1522,12 +1547,15 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
                 case 4, 5, 6, 7 -> unlimitedRoundRefresh(rnd, r, counts);
                 default -> {
                     if (r.limitHours == 0) {
-                        unlimitedRoundSetLimit(r, LIMIT_HOURS[rnd.nextInt(LIMIT_HOURS.length)]);
+                        if (pendingLimitRnd.nextInt(4) == 0) {
+                            unlimitedRoundAddAndRemoveLimit(r, counts);
+                        }
+                        unlimitedRoundSetLimit(r, LIMIT_HOURS[rnd.nextInt(LIMIT_HOURS.length)], counts);
                     } else if (rnd.nextBoolean()) {
                         // a view without a limit takes no backfill, and its refreshes may overwrite the backfills
                         // accepted before, as documented
                         r.mayBeOverwritten.addAll(r.accepted.keySet());
-                        unlimitedRoundSetLimit(r, 0);
+                        unlimitedRoundSetLimit(r, 0, counts);
                     }
                 }
             }
@@ -1539,6 +1567,13 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         }
         drainWalAndMatViewQueues();
         assertBackfillRows(r.accepted, r.mayBeOverwritten, engine, sqlExecutionContext);
+        if (pendingLimitRnd.nextBoolean()) {
+            if (r.limitHours > 0) {
+                unlimitedRoundSetLimit(r, 0, counts);
+            }
+            unlimitedRoundRestartWithPendingLimit(r, counts);
+        }
+        // the first engine keeps the table registry's lock, so it drops the tables
         execute("DROP MATERIALIZED VIEW price_1h");
         execute("DROP TABLE base_price");
         drainWalAndMatViewQueues();
@@ -1717,7 +1752,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             boolean isUnlimitedRun
     ) throws Exception {
         if (seam == alterSeam) {
-            unlimitedRoundSetLimit(r, limitHours);
+            unlimitedRoundSetLimit(r, limitHours, counts);
             if (seam == UNLIMITED_SEAM_BETWEEN_FULL_READS) {
                 counts.limitAddedBetweenFullReads++;
             } else if (seam == UNLIMITED_SEAM_AFTER_LOWEST_BUCKET_PUBLICATION) {
@@ -1733,11 +1768,133 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         }
     }
 
-    // ALTER ... SET REFRESH LIMIT to the given hours, 0 removing the limit, and the view's WAL applies.
-    private void unlimitedRoundSetLimit(Round r, int limitHours) throws Exception {
+    // ALTER ... SET REFRESH LIMIT to the given hours, 0 removing the limit, and the view's WAL applies. In an unlimited
+    // round, an ALTER that adds the limit sometimes waits in the view's WAL while a backfill meets the commit-time check,
+    // see unlimitedRoundBackfillWhileLimitPending().
+    private void unlimitedRoundSetLimit(Round r, int limitHours, UnlimitedShapeCounts counts) throws Exception {
         execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + limitHours + " HOURS");
+        if (limitHours > 0 && r.limitHours == 0 && r.pendingLimitRnd != null && r.pendingLimitRnd.nextBoolean()) {
+            unlimitedRoundBackfillWhileLimitPending(r, counts);
+        }
         drainWalQueue();
         r.limitHours = limitHours;
+    }
+
+    // ALTER ... SET REFRESH LIMIT that adds a limit and SET REFRESH LIMIT 0 apply in one WAL apply run: the second removes
+    // the limit that the first gave, so none waits, and a backfill through a WAL writer of the view gets the refusal no
+    // later write can pass.
+    private void unlimitedRoundAddAndRemoveLimit(Round r, UnlimitedShapeCounts counts) throws Exception {
+        execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + LIMIT_HOURS[r.pendingLimitRnd.nextInt(LIMIT_HOURS.length)] + " HOURS");
+        execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+        drainWalQueue();
+        final TableToken viewToken = engine.verifyTableName("price_1h");
+        Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+        Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+        final String sym = "p" + r.nextPendingSym++;
+        final CairoException refusal = backfillThroughViewWriter(engine, sym, r.clock - (1 + r.pendingLimitRnd.nextInt(72)) * HOUR_MICROS);
+        Assert.assertNotNull("the backfill must be refused without a limit: " + sym, refusal);
+        TestUtils.assertEquals(GATE_REFUSAL, refusal.getFlyweightMessage());
+        Assert.assertTrue(refusal.isSchemaMismatch());
+        Assert.assertFalse(refusal.isManagedZoneRefusal());
+        r.refused.add(sym);
+        counts.addedThenRemovedInOneRun++;
+    }
+
+    // A backfill through a WAL writer of the view, a handle past the backfill gate as a cached ILP or QWP table handle is,
+    // while an ALTER that adds the view's REFRESH LIMIT waits in the view's WAL: the commit-time check refuses it with
+    // the refusal a later write can pass, and nothing of it lands.
+    private void unlimitedRoundBackfillWhileLimitPending(Round r, UnlimitedShapeCounts counts) {
+        Assert.assertFalse(engine.isBackfillableMatView(engine.verifyTableName("price_1h")));
+        final String sym = "p" + r.nextPendingSym++;
+        final CairoException refusal = backfillThroughViewWriter(engine, sym, r.clock - (1 + r.pendingLimitRnd.nextInt(72)) * HOUR_MICROS);
+        Assert.assertNotNull("the backfill must be refused while the view's REFRESH LIMIT waits in its WAL: " + sym, refusal);
+        TestUtils.assertEquals(PENDING_LIMIT_REFUSAL, refusal.getFlyweightMessage());
+        assertManagedZoneRefusalMarker(refusal);
+        r.refused.add(sym);
+        counts.refusedWhileLimitPending++;
+    }
+
+    // Ends an unlimited round with a restart while the view, without a limit, holds in its WAL an ALTER that adds one,
+    // sometimes followed by one that removes it or by ALTER ... AS. The boot load claims what the view's WAL holds
+    // unapplied: a backfill through a WAL writer of the view gets the refusal a later write can pass, and lands nothing,
+    // until the WAL applies. Then the final limit decides: a frozen-zone backfill lands under a limit, and without one
+    // the refusal is permanent. The round's oracle holds on the restarted engine.
+    private void unlimitedRoundRestartWithPendingLimit(Round r, UnlimitedShapeCounts counts) throws Exception {
+        final Rnd rnd = r.pendingLimitRnd;
+        final int limitHours = LIMIT_HOURS[rnd.nextInt(LIMIT_HOURS.length)];
+        execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + limitHours + " HOURS");
+        final int finalLimitHours;
+        switch (rnd.nextInt(3)) {
+            case 0 -> {
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+                finalLimitHours = 0;
+            }
+            case 1 -> {
+                execute("ALTER MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ")");
+                finalLimitHours = limitHours;
+            }
+            default -> finalLimitHours = limitHours;
+        }
+        counts.restartWithPendingLimit++;
+        engine.releaseInactive();
+        engine.releaseAllWriters();
+        try (
+                CairoEngine restarted = new CairoEngine(configuration);
+                SqlExecutionContext context = TestUtils.createSqlExecutionCtx(restarted)
+        ) {
+            restarted.load();
+            restarted.buildViewGraphs();
+            final TableToken viewToken = restarted.verifyTableName("price_1h");
+            Assert.assertFalse(restarted.isBackfillableMatView(viewToken));
+            Assert.assertTrue(restarted.isMatViewBackfillOpening(viewToken));
+            final String pendingSym = "p" + r.nextPendingSym++;
+            final CairoException pendingRefusal = backfillThroughViewWriter(restarted, pendingSym, r.clock - (1 + rnd.nextInt(72)) * HOUR_MICROS);
+            Assert.assertNotNull("the backfill must be refused while the view's REFRESH LIMIT waits in its WAL: " + pendingSym, pendingRefusal);
+            TestUtils.assertEquals(PENDING_LIMIT_REFUSAL, pendingRefusal.getFlyweightMessage());
+            assertManagedZoneRefusalMarker(pendingRefusal);
+            r.refused.add(pendingSym);
+
+            drainWalQueue(restarted);
+            Assert.assertEquals(finalLimitHours > 0, restarted.isBackfillableMatView(viewToken));
+            Assert.assertEquals(finalLimitHours > 0, restarted.isMatViewBackfillOpening(viewToken));
+            final String sym = "p" + r.nextPendingSym++;
+            // days below the base's rows and every floor
+            final long frozenTs = START_MICROS - 240 * HOUR_MICROS + rnd.nextInt(60) * MINUTE_MICROS;
+            final CairoException refusal = backfillThroughViewWriter(restarted, sym, frozenTs);
+            if (finalLimitHours > 0) {
+                Assert.assertNull("a frozen-zone backfill lands under the view's limit: " + sym, refusal);
+                r.accepted.put(sym, frozenTs);
+                drainWalQueue(restarted);
+            } else {
+                Assert.assertNotNull("the backfill must be refused without a limit: " + sym, refusal);
+                TestUtils.assertEquals(GATE_REFUSAL, refusal.getFlyweightMessage());
+                Assert.assertTrue(refusal.isSchemaMismatch());
+                r.refused.add(sym);
+            }
+            assertBackfillRows(r.accepted, r.mayBeOverwritten, restarted, context);
+        }
+    }
+
+    // Backfills a row through a WAL writer of the view, which is past the backfill gate as a cached ILP or QWP table
+    // handle is. Returns the commit's refusal, after which the view's WAL holds nothing new, or null when the row is in
+    // the view's WAL.
+    private static CairoException backfillThroughViewWriter(CairoEngine engine, String sym, long ts) {
+        final TableToken viewToken = engine.verifyTableName("price_1h");
+        final long viewSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+        try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+            final TableWriter.Row row = walWriter.newRow(ts);
+            row.putSym(0, sym);
+            row.putDouble(1, 99.0);
+            row.append();
+            try {
+                walWriter.commit();
+            } catch (CairoException e) {
+                Assert.assertEquals(viewSeqTxn, engine.getTableSequencerAPI().lastTxn(viewToken));
+                return e;
+            }
+        }
+        Assert.assertEquals(viewSeqTxn + 1, engine.getTableSequencerAPI().lastTxn(viewToken));
+        return null;
     }
 
     private static Runnable guarded(Throwable[] failure, TestUtils.CheckedRunnable body) {
@@ -1778,8 +1935,12 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         int committedFloorLimitHours;
         boolean isViewWalSuspended;
         int limitHours;
+        // the symbol number of the next backfill of the shapes of a limit that waits in the view's WAL
+        int nextPendingSym;
         int nextPrice = 1;
         int nextSym;
+        // draws the shapes of a limit that waits in the view's WAL in an unlimited round, null in every other round
+        Rnd pendingLimitRnd;
     }
 
     private static class PeriodRound {
@@ -1849,6 +2010,8 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         // see countAcceptedAboveLowestBucketFloor()
         int acceptedAboveLowestBucketFloor;
         int acceptedDuringUnlimitedRun;
+        // see unlimitedRoundAddAndRemoveLimit()
+        int addedThenRemovedInOneRun;
         int limitAddedAfterLowestBucketPublication;
         int limitAddedAfterPlanning;
         int limitAddedBetweenFullReads;
@@ -1857,11 +2020,18 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         int limitAddedWhilePlanning;
         int refused;
         int refusedDuringUnlimitedRun;
+        // see unlimitedRoundBackfillWhileLimitPending()
+        int refusedWhileLimitPending;
+        // see unlimitedRoundRestartWithPendingLimit()
+        int restartWithPendingLimit;
 
         @Override
         public String toString() {
             return "[accepted=" + accepted
                     + ", refused=" + refused
+                    + ", refusedWhileLimitPending=" + refusedWhileLimitPending
+                    + ", addedThenRemovedInOneRun=" + addedThenRemovedInOneRun
+                    + ", restartWithPendingLimit=" + restartWithPendingLimit
                     + ", acceptedDuringUnlimitedRun=" + acceptedDuringUnlimitedRun
                     + ", refusedDuringUnlimitedRun=" + refusedDuringUnlimitedRun
                     + ", limitAddedBetweenFullReads=" + limitAddedBetweenFullReads

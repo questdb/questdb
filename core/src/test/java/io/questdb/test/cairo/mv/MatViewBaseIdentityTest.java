@@ -399,7 +399,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             partsDir.put(viewToken().getDirName()).put(Files.SEPARATOR).put(WalUtils.SEQ_DIR).put(Files.SEPARATOR)
                     .put(WalUtils.TXNLOG_PARTS_DIR).put(Files.SEPARATOR);
-            final String unreadLog = "could not read materialized view WAL transaction, it counts as no pending definition \\[view=price_1h~";
+            final String unreadLog = "could not read materialized view WAL transaction, it counts as no pending definition, and at boot as a pending REFRESH LIMIT \\[view=price_1h~";
 
             // the newest unapplied record is a definition event whose part cannot be opened
             execute("ALTER MATERIALIZED VIEW price_1h AS (" + X_SQL + ")");
@@ -598,7 +598,7 @@ public class MatViewBaseIdentityTest extends AbstractCairoTest {
                 bootLoadArmed(isArmed);
                 logCapture.drain();
                 Assert.assertEquals(1, logCapture.countLoggedRE(
-                        "could not read materialized view WAL transaction, it counts as no pending definition \\[view=price_1h~\\d+, seqTxn=" + unreadableSeqTxn + "\\]"
+                        "could not read materialized view WAL transaction, it counts as no pending definition, and at boot as a pending REFRESH LIMIT \\[view=price_1h~\\d+, seqTxn=" + unreadableSeqTxn + "\\]"
                 ));
                 Assert.assertEquals(1, logCapture.countLoggedRE(
                         "could not read pending definition of materialized view, recording none \\[view=price_1h~\\d+, ex=.*test failure"

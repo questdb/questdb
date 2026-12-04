@@ -62,6 +62,8 @@ import static io.questdb.test.tools.TestUtils.assertContains;
 public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     // the backfill gate's refusal, which the commit-time check repeats for a view without a frozen zone
     private static final String GATE_MESSAGE = "cannot modify materialized view [view=price_1h]";
+    // the refusal of a view without a frozen zone that gains one once its WAL applies a SET REFRESH LIMIT
+    private static final String PENDING_LIMIT_MESSAGE = "cannot modify materialized view until its REFRESH LIMIT applies [view=price_1h]";
 
     @Test
     public void testValidateAcceptsBucketBelowBoundary() throws Exception {
@@ -196,6 +198,92 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
             validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, managedTs, managedTs);
             setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
             assertRejectedByGate(validator, managedTs, managedTs);
+        });
+    }
+
+    @Test
+    public void testNoFrozenZoneRefusalIsTransientWhileRefreshLimitPending() throws Exception {
+        // A write handle that outlives SET REFRESH LIMIT 0, or one past the gate before the view's first refresh, meets
+        // the commit-time check, which refuses its rows for want of a frozen zone. While a SET REFRESH LIMIT to a
+        // non-zero limit waits in the view's WAL, the WAL apply gives the view one without user action, so the refusal
+        // says so and carries the managed-zone marker, at the check and at the pre-check alike; without one on its way it
+        // carries the schema-mismatch marker. A limit in months counts as one in hours, and the wall-clock escape hatch
+        // keeps the view without a frozen zone whatever its WAL holds.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T12:30");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final MatViewBackfillValidator validator = newValidator();
+            final long frozenTs = parseFloorPartialTimestamp("2024-09-10T08:00");
+            assertRejectedByGate(validator, frozenTs, frozenTs);
+
+            // the view has not refreshed yet
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            assertRejectedWhileLimitPending(validator, frozenTs);
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken));
+            validator.precheck(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, frozenTs, frozenTs);
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, frozenTs, frozenTs);
+
+            setRefreshLimit("0 HOUR");
+            assertRejectedByGate(validator, frozenTs, frozenTs);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 MONTHS");
+            assertRejectedWhileLimitPending(validator, frozenTs);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+            assertRejectedByGate(validator, frozenTs, frozenTs);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "false");
+            assertRejectedWhileLimitPending(validator, frozenTs);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(-2, engine.getMatViewStateStore().getViewState(viewToken).getViewDefinition().getRefreshLimitHoursOrMonths());
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken));
+        });
+    }
+
+    @Test
+    public void testStaleInsertRetriableWhileRefreshLimitPending() throws Exception {
+        // A compiled INSERT, as pg-wire keeps one prepared, passed the backfill gate when it compiled. Executed while a
+        // SET REFRESH LIMIT waits in the view's WAL after the limit was removed, its commit is refused with the
+        // refusal a later execution can pass, each time, and lands no row; once the limit applies, the same INSERT
+        // lands. A fresh compile meets the SQL gate, which reads the applied definition, at the view's name.
+        assertMemoryLeak(() -> {
+            createRefreshedView();
+            setRefreshLimit("1 HOUR");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                try (InsertOperation insert = compileInsert(compiler)) {
+                    executeInsert(insert, 1.0, "2024-09-10T09:00");
+                    drainWalAndMatViewQueues();
+                    setRefreshLimit("0 HOUR");
+                    execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                    assertExceptionNoLeakCheck(
+                            "INSERT INTO price_1h VALUES ('a', 2.0, '2024-09-10T08:00')",
+                            12,
+                            GATE_MESSAGE,
+                            sqlExecutionContext
+                    );
+                    final long viewSeqTxn = viewSeqTxn();
+                    for (int i = 0; i < 2; i++) {
+                        try {
+                            executeInsert(insert, 2.0, "2024-09-10T08:00");
+                            Assert.fail("expected the commit to be refused while the limit waits in the view's WAL");
+                        } catch (CairoException e) {
+                            TestUtils.assertEquals(PENDING_LIMIT_MESSAGE, e.getFlyweightMessage());
+                            Assert.assertTrue(e.isManagedZoneRefusal());
+                            Assert.assertFalse(e.isSchemaMismatch());
+                        }
+                    }
+                    Assert.assertEquals(viewSeqTxn, viewSeqTxn());
+                    drainWalAndMatViewQueues();
+                    executeInsert(insert, 2.0, "2024-09-10T08:00");
+                }
+            }
+            drainWalAndMatViewQueues();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t2.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t8.0\t2024-09-10T10:00:00.000000Z
+                    a\t9.0\t2024-09-10T12:00:00.000000Z
+                    """);
         });
     }
 
@@ -1150,6 +1238,62 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIsMatViewBackfillOpening() throws Exception {
+        // CairoEngine.isMatViewBackfillOpening: a plain table never; a mat view while it has a REFRESH LIMIT or one
+        // waits in its WAL, unless the wall-clock escape hatch is on; a dropped view never.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            drainWalAndMatViewQueues();
+            final TableToken baseToken = engine.verifyTableName("base_price");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            Assert.assertFalse(engine.isMatViewBackfillOpening(baseToken));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken));
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "false");
+
+            setRefreshLimit("0 HOUR");
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 HOURS");
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+            execute("DROP MATERIALIZED VIEW price_1h");
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            drainWalAndMatViewQueues();
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+        });
+    }
+
+    @Test
+    public void testIsMatViewBackfillOpeningReadsDefinition() throws Exception {
+        // A caller asks whether the view gains a limit after its own read found none. The WAL apply can install the
+        // limit in between, before any record says so: the answer reads the view's definition again.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            drainWalAndMatViewQueues();
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+            final MatViewDefinition definition = state.getViewDefinition();
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            state.setViewDefinition(definition.updateRefreshLimit(1));
+            try {
+                Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+                Assert.assertEquals(-1, state.getPendingRefreshLimitSeqTxnForTesting());
+            } finally {
+                state.setViewDefinition(definition);
+            }
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+        });
+    }
+
+    @Test
     public void testIsBackfillableMatViewGate() throws Exception {
         // Entry-point gate contract (CairoEngine.isBackfillableMatView): a plain table is never
         // backfillable-as-a-mat-view; a mat view is backfillable only with a non-zero REFRESH
@@ -1240,6 +1384,27 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
             Assert.assertFalse(e.isCritical());
             Assert.assertTrue(e.isSchemaMismatch());
             Assert.assertFalse(e.isManagedZoneRefusal());
+        }
+    }
+
+    // The refusal of a view without a frozen zone while a SET REFRESH LIMIT waits in its WAL, at the commit-time check and
+    // at the pre-check: the WAL apply gives the view a frozen zone without user action, so the refusal carries the
+    // managed-zone marker.
+    private static void assertRejectedWhileLimitPending(MatViewBackfillValidator validator, long ts) {
+        for (int i = 0; i < 2; i++) {
+            try {
+                if (i == 0) {
+                    validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts, ts);
+                } else {
+                    validator.precheck(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts, ts);
+                }
+                Assert.fail("expected the commit to be refused while the limit waits in the view's WAL");
+            } catch (CairoException e) {
+                TestUtils.assertEquals(PENDING_LIMIT_MESSAGE, e.getFlyweightMessage());
+                Assert.assertFalse(e.isCritical());
+                Assert.assertTrue(e.isManagedZoneRefusal());
+                Assert.assertFalse(e.isSchemaMismatch());
+            }
         }
     }
 

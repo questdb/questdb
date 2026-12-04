@@ -35,6 +35,7 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.MemoryFCRImpl;
 import io.questdb.cairo.vm.api.MemoryA;
@@ -369,6 +370,19 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     public short getCommand() {
         return command;
+    }
+
+    /**
+     * The state of the materialized view that this ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT gives a non-zero limit,
+     * in which the view's WAL writer records the ALTER as it sequences it, see
+     * {@link MatViewState#beginRefreshLimitSequencing()}; null for another command, a limit of 0, an operation without a
+     * context, or a view without a state.
+     */
+    public @Nullable MatViewState getRefreshLimitViewState() {
+        if (command != SET_MAT_VIEW_REFRESH_LIMIT || extraInfo.get(0) == 0 || sqlExecutionContext == null) {
+            return null;
+        }
+        return getCairoEngine().getMatViewStateStore().getViewState(getTableToken());
     }
 
     @Override

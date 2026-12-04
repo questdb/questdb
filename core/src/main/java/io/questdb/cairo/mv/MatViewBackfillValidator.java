@@ -99,7 +99,12 @@ import org.jetbrains.annotations.TestOnly;
  * The refusal of a view without a frozen zone repeats until a DDL or a config
  * change gives the view one, so it carries the {@link CairoException#schemaMismatch()}
  * marker, which tells the ingestion protocols to answer it as a client error that
- * the client must not retry. The refusal of rows past the boundary can pass a later
+ * the client must not retry. While an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT
+ * to a non-zero limit waits in the view's WAL, see
+ * {@link CairoEngine#isMatViewBackfillOpening(TableToken)}, the WAL apply gives the
+ * view a frozen zone without user action, so the refusal is
+ * {@link #refreshLimitPendingRefusal(TableToken)} instead, which a later write of the
+ * same rows can pass. The refusal of rows past the boundary can pass a later
  * write of the same rows, since refreshes, base rows, the clock and the unlock of a
  * running refresh move the boundary without user action, so it carries the
  * {@link CairoException#managedZoneRefusal()} marker, which the protocols answer as
@@ -503,6 +508,21 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
     }
 
     /**
+     * The refusal of a write into a materialized view without REFRESH LIMIT while an ALTER MATERIALIZED VIEW ... SET
+     * REFRESH LIMIT to a non-zero limit waits in the view's WAL, see
+     * {@link CairoEngine#isMatViewBackfillOpening(TableToken)}: the WAL apply gives the view its limit without user
+     * action, so a later write of the same rows can pass, and the refusal carries the
+     * {@link CairoException#managedZoneRefusal()} marker, which the ingestion protocols answer as one the client
+     * retries.
+     */
+    public static CairoException refreshLimitPendingRefusal(TableToken matViewToken) {
+        return CairoException.managedZoneRefusal()
+                .put("cannot modify materialized view until its REFRESH LIMIT applies [view=")
+                .put(matViewToken.getTableName())
+                .put(']');
+    }
+
+    /**
      * Checks user rows as {@link #validate} does, against the own, the committed and the running
      * refresh floors, and records nothing: an ingestion protocol checks a request's rows before any
      * table of the request commits, and the rows that commit then pass {@link #validate}, which
@@ -554,8 +574,12 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         // Without REFRESH LIMIT, or with the wall-clock escape hatch on, the view has no frozen
         // zone and accepts no backfill. A write handle passed the entry-point gate when it was
         // created and can outlive ALTER ... SET REFRESH LIMIT 0, so this check, which reads the
-        // definition the commit lands under, refuses its rows with the gate's message.
+        // definition the commit lands under, refuses its rows with the gate's message, or, while a
+        // new limit waits in the view's WAL, with the refusal a later write of the rows can pass.
         if (def.getRefreshLimitHoursOrMonths() == 0 || engine.getConfiguration().isMatViewRefreshLimitWallClockEnabled()) {
+            if (engine.isMatViewBackfillOpening(matViewToken)) {
+                throw refreshLimitPendingRefusal(matViewToken);
+            }
             throw CairoException.schemaMismatch()
                     .put("cannot modify ").put(matViewToken.getType().keyword())
                     .put(" [view=").put(matViewToken.getTableName()).put(']');

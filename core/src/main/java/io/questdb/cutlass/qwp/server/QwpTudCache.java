@@ -38,6 +38,7 @@ import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalWriter;
@@ -1216,6 +1217,12 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen zone,
         // so it is the one non-TABLE kind this gate lets through.
         if (tableToken != null && tableToken.getType() != TableToken.Type.TABLE && !engine.isBackfillableMatView(tableToken)) {
+            if (engine.isMatViewBackfillOpening(tableToken)) {
+                // An ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT waits in the view's WAL, and its apply opens
+                // this gate without user action: the replay of the frame can pass. The managed-zone marker is an
+                // unmarked non-critical refusal to QWP, NOT_ACCEPTING_WRITES, which the client retries.
+                throw MatViewBackfillValidator.refreshLimitPendingRefusal(tableToken);
+            }
             // schemaMismatch(), not a bare nonCritical(): the target's kind is a property of
             // the name the frame carries, so byte-identical replay hits the same refusal
             // forever. QwpIngressProcessorState.cairoExceptionStatus maps an unmarked
@@ -1229,7 +1236,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             // marker instead selects SCHEMA_MISMATCH, which the client halts on at the
             // first strike with the accurate category. The other protocol front-ends raise this same
             // refusal without the marker because they have no retriable/terminal NACK to
-            // choose between: ILP/TCP disconnects and ILP/HTTP answers in the response body.
+            // choose between: ILP/TCP disconnects and ILP/HTTP answers in the response body. A view
+            // without REFRESH LIMIT gets this refusal only while no limit waits in its WAL, see above.
             throw CairoException.schemaMismatch()
                     .put("cannot modify ").put(tableToken.getType().keyword()).put(" [view=")
                     .put(tableToken.getTableName())

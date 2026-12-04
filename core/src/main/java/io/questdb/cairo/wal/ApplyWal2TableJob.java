@@ -1124,6 +1124,12 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     final WalEventCursor.SqlInfo sqlInfo = walEventCursor.getSqlInfo();
                     walTelemetryFacade.store(WAL_TXN_APPLY_START, writer.getTableToken(), walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
                     processWalSql(writer, sqlInfo, operationExecutor, seqTxn);
+                    if (writer.getTableToken().isMatView()) {
+                        // The ALTER applied, was tolerated or was skipped for good, and a SET REFRESH LIMIT replaced
+                        // the view's definition already. Recorded before the next transaction, which can change the
+                        // limit again.
+                        recordMatViewWalApplied(writer.getTableToken(), seqTxn);
+                    }
                     // An ATTACH PARTITION or an UPDATE that changed rows reports the partitions it changed,
                     // including an ATTACH whose WAL-tolerable failure skipped the rest of its list.
                     collectChangedRange(writer, operationExecutor, seqTxn);
@@ -1311,6 +1317,8 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
             if (state != null) {
                 state.recordAppliedDefinitionSeqTxn(seqTxn);
+                // ends a boot claim on the event, see CairoEngine.loadMatViewUnappliedWal()
+                state.recordWalAppliedSeqTxn(seqTxn);
                 redeliverParkedMatViewWork(viewToken);
             }
         } catch (CairoException e) {
@@ -1516,6 +1524,16 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     .I$();
         } finally {
             tablePath.trimTo(tablePathLen);
+        }
+    }
+
+    // Records that this node's WAL apply of the view passed every transaction up to the seqTxn, see
+    // MatViewState.isBackfillOpening(). A view has no state while it is being dropped, or on a node that refreshes no
+    // views.
+    private void recordMatViewWalApplied(TableToken viewToken, long seqTxn) {
+        final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+        if (state != null) {
+            state.recordWalAppliedSeqTxn(seqTxn);
         }
     }
 
@@ -1928,6 +1946,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     }
                 }
                 if (updatedToken.isMatView()) {
+                    // Passes the transactions that no per-transaction record covers, such as a boot claim on a record
+                    // that the boot load could not read, and a SQL transaction that a failure committed without
+                    // applying it, which the run that RESUME WAL starts passes without committing anything.
+                    recordMatViewWalApplied(updatedToken, writerTxn);
                     redeliverParkedMatViewWork(updatedToken);
                 }
             }

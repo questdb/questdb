@@ -246,6 +246,35 @@ public class MatViewStateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBackfillOpeningIsDefinitionAloneWithoutRecords() throws Exception {
+        // With no SET REFRESH LIMIT on its way, the view's own REFRESH LIMIT decides: a limit in hours and one in
+        // months, which the definition keeps negative, both open backfill. A pending record at or below the applied one
+        // waits for nothing.
+        assertMemoryLeak(() -> {
+            final TableToken viewToken = createViewWithoutRefresh();
+            final MatViewDefinition definition = engine.getDependentViewGraph().getViewDefinition(viewToken);
+            assertNotNull(definition);
+            assertEquals(0, definition.getRefreshLimitHoursOrMonths());
+            final MatViewState state = new MatViewState(definition, null);
+            assertFalse(state.isBackfillOpening());
+            state.setViewDefinition(definition.updateRefreshLimit(1));
+            assertTrue(state.isBackfillOpening());
+            state.setViewDefinition(definition.updateRefreshLimit(-2));
+            assertTrue(state.isBackfillOpening());
+            state.setViewDefinition(definition);
+            assertFalse(state.isBackfillOpening());
+            state.recordWalAppliedSeqTxn(9);
+            assertFalse(state.isBackfillOpening());
+            state.recordPendingRefreshLimitSeqTxn(3);
+            assertFalse(state.isBackfillOpening());
+            state.recordPendingRefreshLimitSeqTxn(9);
+            assertFalse(state.isBackfillOpening());
+            state.recordPendingRefreshLimitSeqTxn(10);
+            assertTrue(state.isBackfillOpening());
+        });
+    }
+
+    @Test
     public void testMatViewNoStateFile() throws Exception {
         assertMemoryLeak(() -> {
             final TableToken tableToken = createViewWithoutRefresh();
@@ -442,6 +471,61 @@ public class MatViewStateTest extends AbstractCairoTest {
                 assertState(tableToken, lastMatViewTxn, lastMatViewTxn, false, null, lastPeriodHi, null, -1);
             }
         });
+    }
+
+    @Test
+    public void testRefreshLimitPendingFollowsSequencingAndApply() {
+        // A SET REFRESH LIMIT to a non-zero limit counts from its write to the view's WAL on, then by the seqTxn it
+        // records, until the view's WAL apply passes that seqTxn. Both records only grow. The view's own definition has
+        // no limit.
+        final MatViewState state = new MatViewState(new MatViewDefinition(), null);
+        assertFalse(state.isBackfillOpening());
+        assertEquals(-1, state.getPendingRefreshLimitSeqTxnForTesting());
+        assertEquals(-1, state.getWalAppliedSeqTxnForTesting());
+        state.beginRefreshLimitSequencing();
+        assertTrue(state.isBackfillOpening());
+        // a statement whose ALTER the view's WAL did not sequence records nothing
+        state.endRefreshLimitSequencing(-1);
+        assertFalse(state.isBackfillOpening());
+        assertEquals(-1, state.getPendingRefreshLimitSeqTxnForTesting());
+
+        state.beginRefreshLimitSequencing();
+        state.endRefreshLimitSequencing(5);
+        assertEquals(5, state.getPendingRefreshLimitSeqTxnForTesting());
+        assertTrue(state.isBackfillOpening());
+        state.recordWalAppliedSeqTxn(4);
+        assertTrue(state.isBackfillOpening());
+        state.recordWalAppliedSeqTxn(5);
+        assertFalse(state.isBackfillOpening());
+        // a record at or below the applied one is passed already, and does not lower the pending one
+        state.recordPendingRefreshLimitSeqTxn(3);
+        assertFalse(state.isBackfillOpening());
+        assertEquals(5, state.getPendingRefreshLimitSeqTxnForTesting());
+        state.recordPendingRefreshLimitSeqTxn(7);
+        assertTrue(state.isBackfillOpening());
+        state.recordWalAppliedSeqTxn(7);
+        assertFalse(state.isBackfillOpening());
+        // a lower applied record would make 7 pending again
+        state.recordWalAppliedSeqTxn(2);
+        assertFalse(state.isBackfillOpening());
+        assertEquals(7, state.getWalAppliedSeqTxnForTesting());
+        assertEquals(7, state.getPendingRefreshLimitSeqTxnForTesting());
+    }
+
+    @Test
+    public void testRefreshLimitPendingWithOverlappingStatements() {
+        // Two SET REFRESH LIMIT statements overlap. The apply of the first one's ALTER leaves the view's limit pending
+        // while the second statement is in flight, and the second one's ALTER keeps it pending until it applies.
+        final MatViewState state = new MatViewState(new MatViewDefinition(), null);
+        state.beginRefreshLimitSequencing();
+        state.beginRefreshLimitSequencing();
+        state.endRefreshLimitSequencing(5);
+        state.recordWalAppliedSeqTxn(5);
+        assertTrue(state.isBackfillOpening());
+        state.endRefreshLimitSequencing(6);
+        assertTrue(state.isBackfillOpening());
+        state.recordWalAppliedSeqTxn(6);
+        assertFalse(state.isBackfillOpening());
     }
 
     @Test

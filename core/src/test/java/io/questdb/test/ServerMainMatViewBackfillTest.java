@@ -80,6 +80,8 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
             + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
             + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    // a view without REFRESH LIMIT that gains one once its WAL applies an ALTER: a retry after the apply can pass
+    private static final String PENDING_LIMIT_MESSAGE = "cannot modify materialized view until its REFRESH LIMIT applies [view=v]";
     // the kinds of a fuzz flush's view row, see testMixedTableBackfillFlushFuzz()
     private static final int VIEW_ROW_FROZEN = 0;
     private static final int VIEW_ROW_MANAGED = 1;
@@ -699,6 +701,69 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testIlpHttpCachedViewHandleWhileLimitReAddedIsRetried() throws Exception {
+        // A keep-alive connection keeps the view it resolved past the backfill gate. Once SET REFRESH LIMIT 0 applied and
+        // a new SET REFRESH LIMIT waits in the view's WAL, which SUSPEND WAL holds there, a request that writes a plain
+        // table's row and a view row through it is refused before any table commits, with a status the sender retries.
+        // Once RESUME WAL let the ALTER apply, the sender's next flush of the kept rows commits the request once.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, engine);
+                final TableToken viewToken = engine.verifyTableName("v");
+                final long frozenTs = parseFloorPartialTimestamp("2024-09-10T08:00");
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("localhost:" + serverMain.getHttpServerPort())
+                        .retryTimeoutMillis(0)
+                        .build()
+                ) {
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 5.0).at(frozenTs, ChronoUnit.MICROS);
+                    sender.flush();
+                    setRefreshLimit(serverMain, engine, "v", false);
+                    // no WAL apply run of the view is in progress, which could apply the ALTER below despite the
+                    // suspension
+                    awaitRefreshed(engine, "v", 1, false);
+                    serverMain.execute("alter materialized view v suspend wal");
+                    serverMain.execute("alter materialized view v set refresh limit 1 hour");
+                    Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+                    final long tSeqTxn = seqTxn(engine, "t");
+                    final long viewSeqTxn = seqTxn(engine, "v");
+
+                    sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 6.0).at(frozenTs - HOUR_MICROS, ChronoUnit.MICROS);
+                    try {
+                        sender.flush();
+                        Assert.fail("the request must be refused while the view's limit waits in its WAL");
+                    } catch (LineSenderException e) {
+                        Assert.assertTrue(e.isRetryable());
+                        TestUtils.assertContains(e.getMessage(), "Could not flush buffer: commit error for table: v, errno: -1, "
+                                + "error: " + PENDING_LIMIT_MESSAGE + " [http-status=503, id: ");
+                        TestUtils.assertContains(e.getMessage(), ", code: retry operation]");
+                    }
+                    Assert.assertEquals(tSeqTxn, seqTxn(engine, "t"));
+                    Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+
+                    serverMain.execute("alter materialized view v resume wal");
+                    awaitRefreshed(engine, "v", 1, true);
+                    sender.flush();
+                }
+                awaitCount(serverMain, "select count() from t", 1);
+                awaitCount(serverMain, "select count() from v where ts = '2024-09-10T07:00:00.000000Z'", 1);
+                awaitRefreshed(engine, "v", 1, true);
+                serverMain.assertSql("select * from v", """
+                        sym\tprice\tts
+                        a\t6.0\t2024-09-10T07:00:00.000000Z
+                        a\t5.0\t2024-09-10T08:00:00.000000Z
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+            }
+        });
+    }
+
+    @Test
     public void testIlpHttpStaleViewHandleRefusedBeforeOtherTables() throws Exception {
         // A keep-alive connection keeps the view it resolved past the backfill gate. Once ALTER ... SET REFRESH LIMIT 0
         // has applied, a request that writes a plain table's row and a view row through it is refused before any table
@@ -1156,6 +1221,86 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testPgWirePreparedRefreshLimitAlterRecordsEachExecution() throws Exception {
+        // A pg-wire connection keeps ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT prepared on the server and runs it
+        // twice. Each execution writes the ALTER to the view's WAL, where SUSPEND WAL holds it, and records it: a QWP
+        // write meanwhile is refused with a status the sender retries, and lands once RESUME WAL let the ALTER apply.
+        // Between the executions SET REFRESH LIMIT 0 applies, and a QWP write is refused at the first strike.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute("create table base_price (sym symbol, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
+                serverMain.execute("insert into base_price values ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+                serverMain.awaitTxn("base_price", 1);
+                serverMain.execute("create materialized view v as (select sym, last(price) price, ts from base_price sample by 1h)");
+                awaitRefreshed(engine, "v", 1, false);
+                final TableToken viewToken = engine.verifyTableName("v");
+                final Properties properties = new Properties();
+                properties.setProperty("user", "admin");
+                properties.setProperty("password", "quest");
+                // the server keeps the statement prepared from its first execution
+                properties.setProperty("prepareThreshold", "-1");
+                try (
+                        Connection connection = DriverManager.getConnection(getPgConnectionUri(serverMain.getPgWireServerPort()), properties);
+                        PreparedStatement alter = connection.prepareStatement("alter materialized view v set refresh limit 1 hour")
+                ) {
+                    for (int execution = 0; execution < 2; execution++) {
+                        // no WAL apply run of the view is in progress, which could apply the ALTER below despite the
+                        // suspension
+                        awaitRefreshed(engine, "v", 1, false);
+                        serverMain.execute("alter materialized view v suspend wal");
+                        alter.execute();
+                        Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+                        Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+                        final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+                        final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+                        try (QwpWebSocketSender sender = (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
+                                .address("localhost:" + serverMain.getHttpServerPort())
+                                .errorHandler(err -> {
+                                    errors.add(err);
+                                    firstErrorFut.complete(err);
+                                })
+                                .build()
+                        ) {
+                            sender.table("v").symbol("sym", "b").doubleColumn("price", execution)
+                                    .at(parseFloorPartialTimestamp("2024-09-10T08:00") - execution * HOUR_MICROS, ChronoUnit.MICROS);
+                            final long fsn = sender.flushAndGetSequence();
+                            final SenderError refusal = firstErrorFut.get(60, TimeUnit.SECONDS);
+                            Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                            Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                            Assert.assertEquals(PENDING_LIMIT_MESSAGE, refusal.getServerMessage());
+                            serverMain.execute("alter materialized view v resume wal");
+                            awaitRefreshed(engine, "v", 1, true);
+                            Assert.assertTrue("the replay must land", sender.awaitAckedFsn(fsn, 60_000));
+                        }
+                        for (int i = 0, n = errors.size(); i < n; i++) {
+                            final SenderError error = errors.get(i);
+                            Assert.assertSame("errors: " + errors, SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+                            Assert.assertEquals(PENDING_LIMIT_MESSAGE, error.getServerMessage());
+                        }
+                        awaitCount(serverMain, "select count() from v where sym = 'b'", execution + 1);
+                        if (execution == 0) {
+                            setRefreshLimit(serverMain, engine, "v", false);
+                            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+                            assertQwpPermanentViewRefusal(serverMain);
+                        }
+                    }
+                }
+                awaitRefreshed(engine, "v", 1, true);
+                serverMain.assertSql("select * from v", """
+                        sym\tprice\tts
+                        b\t1.0\t2024-09-10T07:00:00.000000Z
+                        b\t0.0\t2024-09-10T08:00:00.000000Z
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+            }
+        });
+    }
+
+    @Test
     public void testQwpDurableAckRetryReplaysUndurableFrames() throws Exception {
         // A sender that asks for a durable ack trims a frame only once the server reports its commit durable, so a
         // retry replays from the oldest frame that is not durable yet: frames before the refused one, which the server
@@ -1305,7 +1450,9 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     public void testStaleBackfillAcrossRefreshLimitChangesFuzz() throws Exception {
         // One pg-wire connection keeps an INSERT prepared on the server while the view's REFRESH LIMIT goes back and
         // forth between 0 and 1 hour, and IMMEDIATE refreshes run as the base advances. An execution lands exactly
-        // when the applied limit is 1 hour; otherwise its commit is refused with the backfill gate's message.
+        // when the applied limit is 1 hour; otherwise its commit is refused with the backfill gate's message, or, while
+        // a SET REFRESH LIMIT 1 HOUR that SUSPEND WAL holds waits in the view's WAL, with the refusal that a later
+        // execution can pass, which one does once RESUME WAL let the ALTER apply.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startWithEnvVariables(
@@ -1344,12 +1491,27 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     executeBackfill(insert, backfillTs, false);
                     refusedCount++;
                     backfillTs -= HOUR_MICROS;
+                    // and the limit on its way, which a later execution passes
+                    setRefreshLimitWhileExecuting(serverMain, engine, insert, backfillTs);
+                    refusedCount++;
+                    acceptedCount++;
+                    backfillTs -= HOUR_MICROS;
+                    setRefreshLimit(serverMain, engine, "price_1h", false);
 
                     for (int step = 0; step < 200; step++) {
-                        switch (rnd.nextInt(4)) {
+                        switch (rnd.nextInt(5)) {
                             case 0 -> {
                                 isLimitSet = !isLimitSet;
                                 setRefreshLimit(serverMain, engine, "price_1h", isLimitSet);
+                            }
+                            case 4 -> {
+                                if (!isLimitSet) {
+                                    setRefreshLimitWhileExecuting(serverMain, engine, insert, backfillTs);
+                                    isLimitSet = true;
+                                    refusedCount++;
+                                    acceptedCount++;
+                                    backfillTs -= HOUR_MICROS;
+                                }
                             }
                             case 1 -> {
                                 // triggers an IMMEDIATE refresh; the base stays below the real wall clock
@@ -1503,6 +1665,43 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         return rnd.nextInt(3) == 0 ? VIEW_ROW_MANAGED : VIEW_ROW_FROZEN;
     }
 
+    // Flushes a frozen-zone row into view v from a QWP sender that halts at the first strike: the view has no REFRESH
+    // LIMIT and gains none without a DDL, so the row is refused as a terminal SCHEMA_MISMATCH, and it does not land.
+    private static void assertQwpPermanentViewRefusal(TestServerMain serverMain) throws Exception {
+        final CairoEngine engine = serverMain.getEngine();
+        final long viewSeqTxn = seqTxn(engine, "v");
+        final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+        final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+        try (QwpWebSocketSender sender = (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
+                .address("localhost:" + serverMain.getHttpServerPort())
+                .errorHandler(err -> {
+                    errors.add(err);
+                    if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                        terminalFut.complete(err);
+                    }
+                })
+                .maxFrameRejections(1)
+                .poisonMinEscalationWindowMillis(0)
+                .build()
+        ) {
+            sender.table("v").symbol("sym", "c").doubleColumn("price", 9.0)
+                    .at(parseFloorPartialTimestamp("2024-09-10T06:00"), ChronoUnit.MICROS);
+            try {
+                sender.flush();
+            } catch (LineSenderServerException e) {
+                // the I/O thread latched the terminal before the flush's own error poll ran
+            }
+            final SenderError terminal = terminalFut.get(60, TimeUnit.SECONDS);
+            Assert.assertEquals("the first error is the terminal one: " + errors, 1, errors.size());
+            Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+            Assert.assertEquals("cannot modify materialized view [view=v]", terminal.getServerMessage());
+        } catch (LineSenderServerException e) {
+            // close() reports the latched terminal that the handler saw
+            Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, e.getServerError().getCategory());
+        }
+        Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+    }
+
     private static void executeBackfill(PreparedStatement insert, long ts, boolean isAccepted) throws Exception {
         insert.setDouble(1, 1.0);
         insert.setString(2, Micros.toUSecString(ts));
@@ -1550,6 +1749,37 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
 
     private static long seqTxn(CairoEngine engine, String tableName) {
         return engine.getTableSequencerAPI().lastTxn(engine.verifyTableName(tableName));
+    }
+
+    // Sets the REFRESH LIMIT of price_1h, which has none, to 1 hour while SUSPEND WAL holds the ALTER in the view's WAL,
+    // and executes the INSERT meanwhile: its commit is refused with the refusal a later execution can pass. Then RESUME
+    // WAL lets the ALTER apply, and the INSERT executes again and lands.
+    private static void setRefreshLimitWhileExecuting(TestServerMain serverMain, CairoEngine engine, PreparedStatement insert, long ts) throws Exception {
+        final TableToken viewToken = engine.verifyTableName("price_1h");
+        // no WAL apply run of the view is in progress, which could apply the ALTER below despite the suspension: the
+        // base applied, and the view refreshed it all
+        final long baseTxn = engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("base_price"));
+        serverMain.awaitTxn("base_price", baseTxn);
+        awaitRefreshed(engine, "price_1h", baseTxn, false);
+        serverMain.execute("alter materialized view price_1h suspend wal");
+        serverMain.execute("alter materialized view price_1h set refresh limit 1 hour");
+        Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+        insert.setDouble(1, 1.0);
+        insert.setString(2, Micros.toUSecString(ts));
+        try {
+            insert.executeUpdate();
+            Assert.fail("the INSERT must fail while the view's REFRESH LIMIT waits in its WAL [ts=" + ts + ']');
+        } catch (PSQLException e) {
+            Assert.assertNotNull(e.getServerErrorMessage());
+            TestUtils.assertEquals("cannot modify materialized view until its REFRESH LIMIT applies [view=price_1h]", e.getServerErrorMessage().getMessage());
+        }
+        serverMain.execute("alter materialized view price_1h resume wal");
+        final long deadline = System.currentTimeMillis() + 60_000;
+        while (!engine.isBackfillableMatView(viewToken)) {
+            Assert.assertTrue("SET REFRESH LIMIT did not apply in time", System.currentTimeMillis() < deadline);
+            Os.sleep(5);
+        }
+        executeBackfill(insert, ts, true);
     }
 
     // Sets the view's REFRESH LIMIT to 1 hour, or removes it, and waits until the change has applied.

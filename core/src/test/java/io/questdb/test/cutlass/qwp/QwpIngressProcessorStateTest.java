@@ -278,6 +278,20 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCommitBatchRefusesViewWhoseLimitIsPendingAfterJoin() throws Exception {
+        // under the suite's ADAPTIVE mode the batch prepares each table's commit first, and the prepare refuses
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        assertCommitBatchRefusesViewWhoseLimitIsPendingAfterJoin("commit batch prepare failed [table=v]: cannot modify materialized view until its REFRESH LIMIT applies [view=v]");
+    }
+
+    @Test
+    public void testCommitBatchRefusesViewWhoseLimitIsPendingAfterJoinNosync() throws Exception {
+        // under NOSYNC the batch commits table by table, and the view's commit refuses
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertCommitBatchRefusesViewWhoseLimitIsPendingAfterJoin("cannot modify materialized view until its REFRESH LIMIT applies [view=v]");
+    }
+
+    @Test
     public void testCommitBatchRefusesViewWhoseLimitWasRemovedAfterJoin() throws Exception {
         // under the suite's ADAPTIVE mode the batch prepares each table's commit first, and the prepare refuses
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
@@ -8043,6 +8057,37 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
             }
             return block.getSchema();
         }
+    }
+
+    // A view block joined the commit batch while the view had REFRESH LIMIT. SET REFRESH LIMIT 0 applies and a new SET
+    // REFRESH LIMIT waits in the view's WAL before the batch commits: the view's commit refuses the block with a write
+    // error, which the client retries, since the WAL apply gives the view the limit back without user action.
+    private void assertCommitBatchRefusesViewWhoseLimitIsPendingAfterJoin(String expectedError) throws Exception {
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            LineHttpProcessorConfiguration config = new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            final long viewSeqTxn;
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, config)) {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                prepareViewFrame(state, null, parseFloorPartialTimestamp("2024-09-10T08:00"));
+                Assert.assertTrue(state.joinCommitBatch(0));
+                state.clearMessageState();
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+                Assert.assertFalse(engine.isBackfillableMatView(engine.verifyTableName("v")));
+                viewSeqTxn = seqTxn("v");
+                Assert.assertFalse(state.commitBatch());
+                Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
+                TestUtils.assertEquals(expectedError, state.getErrorText());
+                Assert.assertEquals(0, state.getCommitBatchFailureSequence());
+                state.abandonCommitBatch();
+                state.clear();
+            }
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            assertViewRowsUnchanged();
+        });
     }
 
     // A frozen-zone view block joins the batch; ALTER ... SET REFRESH LIMIT 0 then applies before the batch commits.

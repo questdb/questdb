@@ -364,7 +364,21 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         if (alterOp.isStructural()) {
             return applyStructural(alterOp);
         }
-        return applyNonStructural(alterOp, false);
+        final MatViewState refreshLimitViewState = alterOp.getRefreshLimitViewState();
+        if (refreshLimitViewState == null) {
+            return applyNonStructural(alterOp, false);
+        }
+        // The limit takes effect only when the view's WAL applies the ALTER, and until then a refusal of backfill for
+        // want of a limit can pass a later write. The view's state counts the statement before the ALTER can be
+        // sequenced and records its seqTxn before the statement returns, see MatViewState.isBackfillOpening().
+        refreshLimitViewState.beginRefreshLimitSequencing();
+        long seqTxn = -1;
+        try {
+            seqTxn = applyNonStructural(alterOp, false);
+            return seqTxn;
+        } finally {
+            refreshLimitViewState.endRefreshLimitSequencing(seqTxn);
+        }
     }
 
     // Returns table transaction number

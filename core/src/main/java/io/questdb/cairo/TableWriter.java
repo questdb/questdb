@@ -5821,6 +5821,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             final MatViewState viewState = engine.getMatViewStateStore().getViewState(tableToken);
             if (viewState != null) {
                 viewState.recordAppliedDefinitionSeqTxn(seqTxn);
+                // a SET REFRESH LIMIT skipped here never applies, see MatViewState.isBackfillOpening()
+                viewState.recordWalAppliedSeqTxn(seqTxn);
             }
         }
     }

@@ -271,10 +271,12 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     /**
      * The refusal of materialized view backfill rows whose bucket ends past the view's frozen-zone boundary.
      * Refreshes, base rows, the clock and the unlock of a running refresh move the boundary without user action, so
-     * a later write of rows with the same timestamps can pass. Protocol layers answer it as a write the client
-     * retries: QWP as an unmarked non-critical refusal (STATUS_WRITE_ERROR), ILP/HTTP with 503, and ILP/TCP logs it
-     * as a refused write, not as a server fault. A view row without a designated timestamp takes the server's time,
-     * past the boundary at every write: the appenders refuse it before this check, with the
+     * a later write of rows with the same timestamps can pass. It is also the refusal of a write into a view without
+     * REFRESH LIMIT while an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT waits in the view's WAL: the whole view is
+     * managed until the WAL apply installs the limit, without user action. Protocol layers answer it as a write the
+     * client retries: QWP as an unmarked non-critical refusal (STATUS_WRITE_ERROR), ILP/HTTP with 503, and ILP/TCP
+     * logs it as a refused write, not as a server fault. A view row without a designated timestamp takes the server's
+     * time, past the boundary at every write: the appenders refuse it before this check, with the
      * {@link #schemaMismatch()} marker. Every such site uses this factory, so {@link #isManagedZoneRefusal()} is
      * correct by construction.
      */
@@ -548,9 +550,9 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     }
 
     /**
-     * Whether this refusal is of materialized view backfill rows past the view's frozen-zone boundary (set only by
-     * {@link #managedZoneRefusal()}). Implies the error is non-critical, and that a later write of the same rows can
-     * pass once the boundary moves on.
+     * Whether this refusal is of materialized view backfill rows past the view's frozen-zone boundary, or of a write
+     * into a view whose REFRESH LIMIT waits in its WAL (set only by {@link #managedZoneRefusal()}). Implies the error is
+     * non-critical, and that a later write of the same rows can pass once the boundary moves on or the limit applies.
      */
     public boolean isManagedZoneRefusal() {
         return (flags & FLAG_MANAGED_ZONE_REFUSAL) != 0;
