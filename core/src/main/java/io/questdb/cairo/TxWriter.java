@@ -328,9 +328,12 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
 
     /**
      * Commits only a swap of committed entries {@code [lo, committedHi)} for in-memory {@code [lo, lo + count)}; the
-     * open transaction's state stays uncommitted. Every other in-memory entry must equal its committed one.
+     * open transaction's state stays uncommitted. Every other in-memory entry must equal its committed one, as the
+     * load keeps it: when a binary that predates the conversion licence published the committed record, the load
+     * dropped every licence, and so does the copy, or the swap, which marks its record, would make them hold again.
      */
     public void commitPartitionRange(int commitMode, int lo, int committedHi, int count) {
+        final boolean isLicenceStale = !unsafeIsActivePartitionStampMarked(txMemBase.getLong(readBaseOffset + TX_OFFSET_TXN_64));
         final int symbolCount = txMemBase.getInt(readBaseOffset + TX_OFFSET_MAP_WRITER_COUNT_32);
         final long partitionTableOffset = getPartitionTableSizeOffset(symbolCount);
         final int committedPartitionLongs = txMemBase.getInt(readBaseOffset + partitionTableOffset) / Long.BYTES;
@@ -362,13 +365,13 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         }
         int dst = 0;
         for (int i = 0; i < rawLo; i++) {
-            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i));
+            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i, isLicenceStale));
         }
         for (int i = 0; i < rawCount; i++) {
             putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), attachedPartitions.getQuick(rawLo + i));
         }
         for (int i = rawCommittedHi; i < committedPartitionLongs; i++) {
-            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i));
+            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i, isLicenceStale));
         }
         assert dst == partitionLongs;
         putInt(partitionTableOffset, partitionTableBytes);
@@ -1312,8 +1315,11 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         prevPartitionTableVersion = partitionTableVersion;
     }
 
-    private long committedPartitionLong(long partitionTableOffset, int rawIndex) {
-        return txMemBase.getLong(readBaseOffset + getPartitionTableIndexOffset(partitionTableOffset, rawIndex));
+    private long committedPartitionLong(long partitionTableOffset, int rawIndex, boolean isLicenceStale) {
+        final long word = txMemBase.getLong(readBaseOffset + getPartitionTableIndexOffset(partitionTableOffset, rawIndex));
+        return isLicenceStale && rawIndex % LONGS_PER_TX_ATTACHED_PARTITION == PARTITION_VERSION_OFFSET
+                ? dropConversionLicence(word)
+                : word;
     }
 
     private void finishABHeader(int areaOffset, int bytesSymbols, int bytesPartitions, int commitMode) {

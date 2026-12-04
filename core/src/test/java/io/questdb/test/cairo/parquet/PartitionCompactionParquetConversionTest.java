@@ -49,6 +49,7 @@ import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.DirectUtf8StringZ;
@@ -56,6 +57,7 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.TxnCorruptionUtils;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -610,6 +612,46 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
             engine.releaseAllWriters();
             assertConvertedMatchesOracle("ls");
             assertLicenceLapsed(token);
+        });
+    }
+
+    /**
+     * A release that predates the conversion licence keeps the licence bit when it writes the day's rows, and publishes
+     * its records without the marker of the active-partition stamp. A licence on such a record covers no rows: the day
+     * does not convert, and the first commit of this release drops the licence for good, though it writes no row of
+     * the day.
+     */
+    @Test
+    public void testDeclinesALicensedActiveDayAnOlderReleaseWrote() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable("lo", true);
+            final TableToken token = engine.verifyTableName("lo");
+            try (TableWriter writer = engine.getWriter(token, "licence")) {
+                Assert.assertTrue(writer.removePartition(parse("2020-01-03T00:00:00.000000Z")));
+                licenseDay(writer);
+            }
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            TxnCorruptionUtils.unmarkLiveAreaActivePartitionStamp(engine, "lo");
+            try (TableReader reader = engine.getReader(token)) {
+                final TxReader tx = reader.getTxFile();
+                Assert.assertEquals("the day must be the active partition", 1, tx.getPartitionCount());
+                Assert.assertFalse("a record an older release published carries no licence", tx.isPartitionConversionLicensed(0));
+                Assert.assertFalse(tx.isLastPartitionRunLicensed(0));
+            }
+            try (PartitionCompactionScanJob job = new PartitionCompactionScanJob(engine)) {
+                Assert.assertTrue(engine.getPartitionCompactionRequestQueue().tryRequestParquetConversion(token, DAY));
+                Assert.assertFalse("a licence an older release wrote through must not convert the day", job.run());
+            }
+
+            execute("INSERT INTO lo (i, ts) VALUES (-1, '2020-01-04T00:00:00.000000Z')");
+            drainWalQueue();
+            engine.releaseAllReaders();
+            try (TableReader reader = engine.getReader(token)) {
+                final TxReader tx = reader.getTxFile();
+                Assert.assertNotEquals("this release must publish the record", Numbers.LONG_NULL, tx.getActivePartitionLastCommitMicros());
+                Assert.assertFalse("the commit must drop the licence for good", tx.isPartitionConversionLicensed(tx.getPartitionIndex(DAY)));
+            }
         });
     }
 

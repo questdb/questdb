@@ -1521,6 +1521,82 @@ public class TxnTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRecordAnOlderReleasePublishedLoadsWithoutLicences() throws Exception {
+        // A release that predates the conversion licence keeps the bit when it writes a partition's rows, and publishes
+        // its records without the marker of the active-partition stamp. Such a record loads with no licence and with
+        // every other bit of each offset-3 word: a native stamp, a parquet size with REMOTE, and the all-ones word
+        // older binaries leave in a cleared slot, which a dropped bit would turn into a word with every flag set.
+        TestUtils.assertMemoryLeak(() -> {
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            final String tableName = "olderRelease";
+            final TableModel model = new TableModel(configuration, tableName, PartitionBy.DAY);
+            model.timestamp();
+            AbstractCairoTest.create(model);
+
+            try (Path path = new Path()) {
+                final TableToken tableToken = engine.verifyTableName(tableName);
+                path.of(configuration.getDbRoot()).concat(tableToken).concat(TXN_FILE_NAME).$();
+                final int tsType = TableUtils.getTimestampType(model);
+
+                // idx 0: licensed native stamp; idx 1: licensed parquet with REMOTE; idx 2: all ones, written below.
+                try (TxWriter tw = new TxWriter(ff, configuration).ofRW(path.$(), tsType, PartitionBy.DAY)) {
+                    for (int i = 0; i < 3; i++) {
+                        tw.updatePartitionSizeByTimestamp(i * Micros.DAY_MICROS, 1);
+                    }
+                    tw.updateMaxTimestamp(2 * Micros.DAY_MICROS + 1);
+                    tw.finishPartitionSizeUpdate();
+                    Assert.assertTrue(tw.setPartitionSeqTxn(0, 7));
+                    tw.setPartitionConversionLicensed(0, true);
+                    tw.setPartitionParquet(Micros.DAY_MICROS, 4096L);
+                    tw.setPartitionRemote(1, true);
+                    tw.setPartitionConversionLicensed(1, true);
+                    tw.commit(new ObjList<>());
+                }
+                // A record from before the body checksum, so the word written into the body needs no checksum.
+                TxnCorruptionUtils.makeAreasLookLegacy(engine, tableName);
+                final boolean isA = (RawFileAccess.peekLong(ff, path.$(), TableUtils.TX_BASE_OFFSET_VERSION_64) & 1L) == 0L;
+                final long areaOffset = RawFileAccess.peekInt(ff, path.$(), isA ? TableUtils.TX_BASE_OFFSET_A_32 : TableUtils.TX_BASE_OFFSET_B_32);
+                RawFileAccess.pokeLong(
+                        ff,
+                        path.$(),
+                        areaOffset + TableUtils.getPartitionTableIndexOffset(
+                                TableUtils.getPartitionTableSizeOffset(0),
+                                2 * LONGS_PER_TX_ATTACHED_PARTITION + 3
+                        ),
+                        -1L
+                );
+
+                // Control: with the marker this release writes, the licences stand.
+                try (TxReader tr = new TxReader(ff)) {
+                    tr.ofRO(path.$(), tsType, PartitionBy.DAY);
+                    Assert.assertTrue(tr.unsafeLoadAll());
+                    Assert.assertTrue(tr.isPartitionConversionLicensed(0));
+                    Assert.assertTrue(tr.isPartitionConversionLicensed(1));
+                    Assert.assertEquals(-1L, RawOffset3Reader.rawOffset3Of(tr, 2));
+                }
+
+                TxnCorruptionUtils.unmarkLiveAreaActivePartitionStamp(engine, tableName);
+                try (TxReader tr = new TxReader(ff)) {
+                    tr.ofRO(path.$(), tsType, PartitionBy.DAY);
+                    Assert.assertTrue(tr.unsafeLoadAll());
+                    Assert.assertEquals(Numbers.LONG_NULL, tr.getActivePartitionLastCommitMicros());
+                    for (int i = 0; i < 3; i++) {
+                        Assert.assertFalse("no licence at " + i, tr.isPartitionConversionLicensed(i));
+                    }
+                    Assert.assertEquals(7, tr.getNativePartitionSeqTxn(0));
+                    Assert.assertTrue(tr.isPartitionParquet(1));
+                    Assert.assertEquals(4096L, tr.getPartitionParquetFileSize(1));
+                    Assert.assertTrue(tr.isPartitionRemote(1));
+                    Assert.assertEquals("the cleared word must keep its legacy form", -1L, RawOffset3Reader.rawOffset3Of(tr, 2));
+                    Assert.assertEquals(-1L, tr.getPartitionVersion(2));
+                    Assert.assertFalse(tr.isPartitionRemote(2));
+                    Assert.assertFalse(tr.isPartitionComposite(2));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRemotelyServedFormatGatesNativeSealedVsRemoteParquet() throws Exception {
         // The format bit discriminates the [0011] NATIVE_SEALED vs [1011] remotely-served near-collision. Both are
         // [generated=false, readOnly=true, remote=true]; only the parquet-format partition is
