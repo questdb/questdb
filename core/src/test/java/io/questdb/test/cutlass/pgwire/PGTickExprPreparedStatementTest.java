@@ -39,6 +39,14 @@ import org.junit.Assert;
 import org.junit.Test;
 import org.postgresql.util.PSQLException;
 
+import java.io.DataInputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -56,6 +64,251 @@ import java.util.Properties;
 public class PGTickExprPreparedStatementTest extends BasePGTest {
     private static final long NOW_0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
     private static final long NOW_1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+
+    @Test
+    public void testAlterPartitionPreparedBeforeRangeStartRunsAfterIt() throws Exception {
+        // WAL ALTER TABLE ... DROP/CONVERT/DETACH PARTITION WHERE compiles at PG Parse using the
+        // Parse-time clock (03:00). It must not fail Parse when the range starts after 03:00, and
+        // Execute must apply the WAL alter against the 12:00 clock.
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            setCurrentMicros(NOW_1200);
+            try (Statement st = connection.createStatement()) {
+                for (String name : new String[]{
+                        "t_pg_drop", "t_pg_conv", "t_pg_det", "t_pg_max",
+                        "t_raw_drop", "t_raw_conv", "t_raw_det", "t_raw_max"
+                }) {
+                    createHourlyWalTable(st, name, "TIMESTAMP");
+                }
+                createHourlyWalTable(st, "t_pg_drop_ns", "TIMESTAMP_NS");
+            }
+            drainWalQueue();
+
+            // 1. pgjdbc extended protocol: Parse + Describe at 03:00, Execute at 12:00.
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "ALTER TABLE t_pg_drop DROP PARTITION WHERE ts IN '$today + 570m..$now'"
+            )) {
+                describeParameterAt0300ThenAdvanceTo1200(ps);
+                ps.execute();
+            }
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "ALTER TABLE t_pg_drop_ns DROP PARTITION WHERE ts IN '$today + 570m..$now'"
+            )) {
+                describeParameterAt0300ThenAdvanceTo1200(ps);
+                ps.execute();
+            }
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "ALTER TABLE t_pg_conv CONVERT PARTITION TO PARQUET WHERE ts IN '$today + 570m..$now'"
+            )) {
+                describeParameterAt0300ThenAdvanceTo1200(ps);
+                ps.execute();
+            }
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "ALTER TABLE t_pg_det DETACH PARTITION WHERE ts IN '$today + 570m..$now'"
+            )) {
+                describeParameterAt0300ThenAdvanceTo1200(ps);
+                ps.execute();
+            }
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "ALTER TABLE t_pg_max DROP PARTITION WHERE ts IN '[$now..$today + 1024d]T09:00'"
+            )) {
+                ps.execute();
+            }
+            drainWalQueue();
+
+            assertTableVs(connection, "t_pg_drop", "v[INTEGER]\n1\n4\n");
+            assertTableVs(connection, "t_pg_drop_ns", "v[INTEGER]\n1\n4\n");
+            assertTableVs(connection, "t_pg_det", "v[INTEGER]\n1\n4\n");
+            assertTableVs(connection, "t_pg_max", "v[INTEGER]\n1\n2\n3\n4\n");
+            assertPartitionParquetFlags(
+                    connection,
+                    "t_pg_conv",
+                    """
+                            name[VARCHAR],isParquet[BIT]
+                            2024-01-02T08,false
+                            2024-01-02T10,true
+                            2024-01-02T11,true
+                            2024-01-02T13,false
+                            """
+            );
+
+            // Convert back to native with Parse at 03:00 and Execute at 12:00.
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "ALTER TABLE t_pg_conv CONVERT PARTITION TO NATIVE WHERE ts IN '$today + 570m..$now'"
+            )) {
+                describeParameterAt0300ThenAdvanceTo1200(ps);
+                ps.execute();
+            }
+            drainWalQueue();
+            assertPartitionParquetFlags(
+                    connection,
+                    "t_pg_conv",
+                    """
+                            name[VARCHAR],isParquet[BIT]
+                            2024-01-02T08,false
+                            2024-01-02T10,false
+                            2024-01-02T11,false
+                            2024-01-02T13,false
+                            """
+            );
+
+            // Malformed literal still fails at Parse time (03:00).
+            currentMicros = NOW_0300;
+            final String badSql = "ALTER TABLE t_pg_max DROP PARTITION WHERE ts IN '$today;1x'";
+            try (PreparedStatement ps = connection.prepareStatement(badSql)) {
+                ps.getParameterMetaData();
+                Assert.fail("malformed literal must fail");
+            } catch (PSQLException e) {
+                Assert.assertNotNull(e.getServerErrorMessage());
+                TestUtils.assertEquals("Invalid duration unit: x", e.getServerErrorMessage().getMessage());
+                Assert.assertEquals(badSql.indexOf('\'') + 1, e.getServerErrorMessage().getPosition());
+            }
+
+            // 2. Raw PG v3 two-phase extended protocol: Parse at 03:00, Bind + Execute at 12:00.
+            try (
+                    RawPGClient rawDrop = new RawPGClient(port);
+                    RawPGClient rawConv = new RawPGClient(port);
+                    RawPGClient rawDet = new RawPGClient(port);
+                    RawPGClient rawMax = new RawPGClient(port)
+            ) {
+                currentMicros = NOW_0300;
+                rawDrop.parseOrFail("s_drop", "ALTER TABLE t_raw_drop DROP PARTITION WHERE ts IN '$today + 570m..$now'");
+                rawConv.parseOrFail("s_conv", "ALTER TABLE t_raw_conv CONVERT PARTITION TO PARQUET WHERE ts IN '$today + 570m..$now'");
+                rawDet.parseOrFail("s_det", "ALTER TABLE t_raw_det DETACH PARTITION WHERE ts IN '$today + 570m..$now'");
+
+                currentMicros = NOW_1200;
+                rawDrop.bindExecuteOrFail("s_drop");
+                rawConv.bindExecuteOrFail("s_conv");
+                rawDet.bindExecuteOrFail("s_det");
+                rawMax.execExtendedOrFail("ALTER TABLE t_raw_max DROP PARTITION WHERE ts IN '[$now..$today + 1024d]T09:00'");
+            }
+            drainWalQueue();
+
+            assertTableVs(connection, "t_raw_drop", "v[INTEGER]\n1\n4\n");
+            assertTableVs(connection, "t_raw_det", "v[INTEGER]\n1\n4\n");
+            assertTableVs(connection, "t_raw_max", "v[INTEGER]\n1\n2\n3\n4\n");
+            assertPartitionParquetFlags(
+                    connection,
+                    "t_raw_conv",
+                    """
+                            name[VARCHAR],isParquet[BIT]
+                            2024-01-02T08,false
+                            2024-01-02T10,true
+                            2024-01-02T11,true
+                            2024-01-02T13,false
+                            """
+            );
+        });
+    }
+
+    @Test
+    public void testMultiKeyOrderByLimitPreparedBeforeRangeStartRunsAfterIt() throws Exception {
+        // An unfiltered multi-key ORDER BY ts DESC query probes its LIMIT expression in
+        // SqlOptimiser.pushLimitFromChooseToNone(). Parsing at 03:00 must succeed while execution
+        // still enforces strict TICK range and interval-limit checks.
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            setCurrentMicros(NOW_1200);
+            try (Statement st = connection.createStatement()) {
+                st.execute("CREATE TABLE t_lim (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                st.execute("""
+                        INSERT INTO t_lim
+                        SELECT timestamp_sequence('2024-01-02T00:00:00.000000Z', 60_000_000L), x::int
+                        FROM long_sequence(15)
+                        """);
+            }
+            drainWalQueue();
+
+            final String sql1 = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 570m..$now' THEN 10 ELSE 5 END";
+            final String sql2 = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 60m..$now - 6h' THEN 10 ELSE 5 END";
+            final String sql3 = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '[$now..$today + 1024d]T09:00' THEN 10 ELSE 5 END";
+            final String sqlSignFlip = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 570m..$now' THEN -5 ELSE 10 END";
+            final String sqlDynStr = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN concat('$today + 570m..', CASE WHEN now() > 0 THEN '$now' ELSE '$now' END) THEN 10 ELSE 5 END";
+
+            final String expectedTop10 = """
+                    ts[TIMESTAMP],v[INTEGER]
+                    2024-01-02 00:14:00.0,15
+                    2024-01-02 00:13:00.0,14
+                    2024-01-02 00:12:00.0,13
+                    2024-01-02 00:11:00.0,12
+                    2024-01-02 00:10:00.0,11
+                    2024-01-02 00:09:00.0,10
+                    2024-01-02 00:08:00.0,9
+                    2024-01-02 00:07:00.0,8
+                    2024-01-02 00:06:00.0,7
+                    2024-01-02 00:05:00.0,6
+                    """;
+            final String expectedTop5 = """
+                    ts[TIMESTAMP],v[INTEGER]
+                    2024-01-02 00:14:00.0,15
+                    2024-01-02 00:13:00.0,14
+                    2024-01-02 00:12:00.0,13
+                    2024-01-02 00:11:00.0,12
+                    2024-01-02 00:10:00.0,11
+                    """;
+            final String expectedBottom5 = """
+                    ts[TIMESTAMP],v[INTEGER]
+                    2024-01-02 00:04:00.0,5
+                    2024-01-02 00:03:00.0,4
+                    2024-01-02 00:02:00.0,3
+                    2024-01-02 00:01:00.0,2
+                    2024-01-02 00:00:00.0,1
+                    """;
+
+            // 1. pgjdbc extended protocol: Parse + Describe at 03:00, Execute at 12:00.
+            try (PreparedStatement ps1 = connection.prepareStatement(sql1)) {
+                describeAt0300ThenAdvanceTo1200(ps1);
+                for (int i = 0; i < 2; i++) {
+                    assertRows(ps1, expectedTop10);
+                }
+                currentMicros = MicrosFormatUtils.parseTimestamp("2024-01-03T03:00:00.000000Z");
+                assertFails(ps1, "Invalid date range: start is after end", sql1.indexOf('\'') + 1);
+                currentMicros = MicrosFormatUtils.parseTimestamp("2024-01-03T12:00:00.000000Z");
+                assertRows(ps1, expectedTop10);
+            }
+
+            try (PreparedStatement ps2 = connection.prepareStatement(sql2)) {
+                describeAt0300ThenAdvanceTo1200(ps2);
+                assertRows(ps2, expectedTop5);
+            }
+
+            currentMicros = NOW_1200;
+            try (PreparedStatement ps3 = connection.prepareStatement(sql3)) {
+                assertRows(ps3, expectedTop5);
+                currentMicros = MicrosFormatUtils.parseTimestamp("2024-01-03T03:00:00.000000Z");
+                assertFails(ps3, "Date range expansion produces too many intervals (max 1024)", sql3.indexOf('\'') + 1);
+            }
+
+            try (PreparedStatement psSign = connection.prepareStatement(sqlSignFlip)) {
+                describeAt0300ThenAdvanceTo1200(psSign);
+                assertRows(psSign, expectedBottom5);
+            }
+
+            try (PreparedStatement psDyn = connection.prepareStatement(sqlDynStr)) {
+                describeAt0300ThenAdvanceTo1200(psDyn);
+                assertRows(psDyn, expectedTop10);
+                currentMicros = MicrosFormatUtils.parseTimestamp("2024-01-03T03:00:00.000000Z");
+                assertFails(psDyn, "Invalid date range: start is after end", sqlDynStr.indexOf("concat") + 1);
+            }
+
+            // 2. Raw PG v3 two-phase extended protocol: Parse at 03:00, Bind + Execute at 12:00.
+            try (
+                    RawPGClient raw1 = new RawPGClient(port);
+                    RawPGClient raw2 = new RawPGClient(port);
+                    RawPGClient raw3 = new RawPGClient(port);
+                    RawPGClient rawSign = new RawPGClient(port)
+            ) {
+                currentMicros = NOW_0300;
+                raw1.parseOrFail("s_lim1", sql1);
+                raw2.parseOrFail("s_lim2", sql2);
+                rawSign.parseOrFail("s_sign", sqlSignFlip);
+
+                currentMicros = NOW_1200;
+                Assert.assertEquals(10, raw1.bindExecuteOrFail("s_lim1"));
+                Assert.assertEquals(5, raw2.bindExecuteOrFail("s_lim2"));
+                Assert.assertEquals(5, rawSign.bindExecuteOrFail("s_sign"));
+                Assert.assertEquals(5, raw3.execExtendedOrFail(sql3));
+            }
+        });
+    }
 
     @Test
     public void testPivotInSubqueryDateVarTickRangesRefreshNow() throws Exception {
@@ -647,11 +900,40 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
         }
     }
 
+    private static void assertPartitionParquetFlags(Connection connection, String table, String expected) throws SQLException {
+        try (
+                Statement st = connection.createStatement();
+                ResultSet rs = st.executeQuery("SELECT name, isParquet FROM table_partitions('" + table + "') ORDER BY name")
+        ) {
+            sink.clear();
+            assertResultSet(expected, sink, rs);
+        }
+    }
+
     private static void assertRows(PreparedStatement statement, String expected) throws SQLException {
         try (ResultSet rs = statement.executeQuery()) {
             sink.clear();
             assertResultSet(expected, sink, rs);
         }
+    }
+
+    private static void assertTableVs(Connection connection, String table, String expected) throws SQLException {
+        try (
+                Statement st = connection.createStatement();
+                ResultSet rs = st.executeQuery("SELECT v FROM " + table + " ORDER BY ts")
+        ) {
+            sink.clear();
+            assertResultSet(expected, sink, rs);
+        }
+    }
+
+    private static void createHourlyWalTable(Statement st, String name, String tsType) throws SQLException {
+        st.execute("CREATE TABLE " + name + " (ts " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+        st.execute("INSERT INTO " + name + " VALUES " +
+                "('2024-01-02T08:00:00.000000Z', 1), " +
+                "('2024-01-02T10:00:00.000000Z', 2), " +
+                "('2024-01-02T11:00:00.000000Z', 3), " +
+                "('2024-01-02T13:00:00.000000Z', 4)");
     }
 
     /**
@@ -664,11 +946,191 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
         currentMicros = NOW_1200;
     }
 
+    /**
+     * Triggers Parse + Describe on a DDL statement at 03:00 via getParameterMetaData(), then moves
+     * the clock to 12:00 for Execute.
+     */
+    private static void describeParameterAt0300ThenAdvanceTo1200(PreparedStatement statement) throws SQLException {
+        currentMicros = NOW_0300;
+        Assert.assertNotNull(statement.getParameterMetaData());
+        currentMicros = NOW_1200;
+    }
+
     private static void runSelect1At0300(Connection connection) throws SQLException {
         currentMicros = NOW_0300;
         try (Statement statement = connection.createStatement()) {
             statement.execute("SELECT 1");
         }
         currentMicros = NOW_1200;
+    }
+
+    /**
+     * Minimal raw PG v3 client that separates Parse and Bind/Execute round trips across clock
+     * changes.
+     */
+    private static class RawPGClient implements AutoCloseable {
+        private static final int MAX_MESSAGE_LEN = 16 * 1024 * 1024;
+        private static final int PROTOCOL_VERSION_3_0 = 196_608;
+        private static final int SOCKET_TIMEOUT_MS = 15_000;
+        private final DataInputStream in;
+        private final OutputStream out;
+        private final Socket socket;
+
+        private RawPGClient(int port) throws IOException {
+            socket = new Socket();
+            try {
+                socket.connect(new InetSocketAddress("127.0.0.1", port), SOCKET_TIMEOUT_MS);
+                socket.setSoTimeout(SOCKET_TIMEOUT_MS);
+                in = new DataInputStream(socket.getInputStream());
+                out = socket.getOutputStream();
+                startup();
+            } catch (Throwable t) {
+                socket.close();
+                throw t;
+            }
+        }
+
+        public int bindExecuteOrFail(String stmtName) throws IOException {
+            bind(stmtName);
+            execute();
+            sync();
+            return readToReadyForQuery();
+        }
+
+        @Override
+        public void close() throws IOException {
+            socket.close();
+        }
+
+        public int execExtendedOrFail(String sql) throws IOException {
+            parse("", sql);
+            bind("");
+            execute();
+            sync();
+            return readToReadyForQuery();
+        }
+
+        public void parseOrFail(String stmtName, String sql) throws IOException {
+            parse(stmtName, sql);
+            sync();
+            readToReadyForQuery();
+        }
+
+        private static byte[] cString(String s) {
+            byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = new byte[utf8.length + 1];
+            System.arraycopy(utf8, 0, bytes, 0, utf8.length);
+            return bytes;
+        }
+
+        private void bind(String stmtName) throws IOException {
+            byte[] stmtBytes = cString(stmtName);
+            ByteBuffer body = ByteBuffer.allocate(stmtBytes.length + 16);
+            body.put((byte) 0);
+            body.put(stmtBytes);
+            body.putShort((short) 0);
+            body.putShort((short) 0);
+            body.putShort((short) 0);
+            send('B', body);
+        }
+
+        private void execute() throws IOException {
+            ByteBuffer body = ByteBuffer.allocate(8);
+            body.put((byte) 0);
+            body.putInt(0);
+            send('E', body);
+        }
+
+        private void parse(String stmtName, String sql) throws IOException {
+            byte[] stmtBytes = cString(stmtName);
+            byte[] sqlBytes = cString(sql);
+            ByteBuffer body = ByteBuffer.allocate(stmtBytes.length + sqlBytes.length + 8);
+            body.put(stmtBytes);
+            body.put(sqlBytes);
+            body.putShort((short) 0);
+            send('P', body);
+        }
+
+        private byte[] readMessage(byte[] type) throws IOException {
+            type[0] = in.readByte();
+            int len = in.readInt();
+            Assert.assertTrue("bogus message length: " + len, len >= 4 && len <= MAX_MESSAGE_LEN);
+            byte[] body = new byte[len - 4];
+            in.readFully(body);
+            return body;
+        }
+
+        private int readToReadyForQuery() throws IOException {
+            int rowCount = 0;
+            String error = null;
+            byte[] type = new byte[1];
+            while (true) {
+                byte[] body = readMessage(type);
+                switch (type[0]) {
+                    case 'D' -> rowCount++;
+                    case 'E' -> error = new String(body, StandardCharsets.UTF_8).replace('\0', '|');
+                    case 'Z' -> {
+                        if (error != null) {
+                            Assert.fail("server returned an error: " + error);
+                        }
+                        return rowCount;
+                    }
+                    default -> {
+                    }
+                }
+            }
+        }
+
+        private void send(char type, ByteBuffer body) throws IOException {
+            int len = body.position();
+            ByteBuffer msg = ByteBuffer.allocate(len + 5);
+            msg.put((byte) type);
+            msg.putInt(len + 4);
+            msg.put(body.array(), 0, len);
+            out.write(msg.array(), 0, msg.position());
+            out.flush();
+        }
+
+        private void startup() throws IOException {
+            byte[] user = cString("user");
+            byte[] userValue = cString("admin");
+            byte[] database = cString("database");
+            byte[] databaseValue = cString("qdb");
+            int len = 4 + 4 + user.length + userValue.length + database.length + databaseValue.length + 1;
+            ByteBuffer msg = ByteBuffer.allocate(len);
+            msg.putInt(len);
+            msg.putInt(PROTOCOL_VERSION_3_0);
+            msg.put(user).put(userValue).put(database).put(databaseValue);
+            msg.put((byte) 0);
+            out.write(msg.array(), 0, msg.position());
+            out.flush();
+
+            byte[] type = new byte[1];
+            while (true) {
+                byte[] body;
+                try {
+                    body = readMessage(type);
+                } catch (EOFException e) {
+                    throw new IOException("server closed socket during startup", e);
+                }
+                if (type[0] == 'R') {
+                    int code = ByteBuffer.wrap(body).getInt();
+                    if (code == 0) {
+                        continue;
+                    }
+                    ByteBuffer pwd = ByteBuffer.allocate(32);
+                    pwd.put(cString("quest"));
+                    send('p', pwd);
+                } else if (type[0] == 'Z') {
+                    return;
+                } else if (type[0] == 'E') {
+                    Assert.fail("startup failed: " + new String(body, StandardCharsets.UTF_8));
+                }
+            }
+        }
+
+        private void sync() throws IOException {
+            send('S', ByteBuffer.allocate(0));
+        }
     }
 }

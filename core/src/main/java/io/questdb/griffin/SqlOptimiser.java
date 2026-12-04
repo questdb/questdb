@@ -6574,16 +6574,6 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
-    private Function getLoFunction(ExpressionNode limit, SqlExecutionContext executionContext) throws SqlException {
-        final Function func = functionParser.parseFunction(limit, EmptyRecordMetadata.INSTANCE, executionContext);
-        final int type = func.getType();
-        if (limitTypes.excludes(type)) {
-            return null;
-        }
-        func.init(null, executionContext);
-        return func;
-    }
-
     /**
      * Gets or creates a list for storing QueryColumns with the given hash.
      */
@@ -7677,6 +7667,28 @@ public class SqlOptimiser implements Mutable {
         } finally {
             Misc.free(function);
             Misc.freeIfCloseable(nullRecord);
+        }
+    }
+
+    private boolean isPositiveLimitLo(ExpressionNode limit, SqlExecutionContext executionContext) throws SqlException {
+        final Function func = functionParser.parseFunction(limit, EmptyRecordMetadata.INSTANCE, executionContext);
+        try {
+            if (limitTypes.excludes(func.getType()) || (!func.isConstant() && !func.isRuntimeConstant())) {
+                return false;
+            }
+            // pushLimitFromChooseToNone() probes the LIMIT expression during compilation, where
+            // "now" need not be the execution clock (for example PG Parse, /api/v1/sql/validate,
+            // or CREATE VIEW). Restore rather than clear the flag so an outer compile probe survives.
+            final boolean wasCompileProbe = executionContext.isCompileProbe();
+            executionContext.setCompileProbe(true);
+            try {
+                func.init(null, executionContext);
+                return func.getLong(null) > 0;
+            } finally {
+                executionContext.setCompileProbe(wasCompileProbe);
+            }
+        } finally {
+            Misc.free(func);
         }
     }
 
@@ -10109,8 +10121,6 @@ public class SqlOptimiser implements Mutable {
         }
 
         IQueryModel nested = model.getNestedModel();
-        Function loFunction;
-        long limitValue;
 
         if (
                 model.getSelectModelType() == IQueryModel.SELECT_MODEL_CHOOSE
@@ -10130,10 +10140,7 @@ public class SqlOptimiser implements Mutable {
                         && nested.getTimestamp() != null
                         && Chars.equalsIgnoreCase(nested.getTimestamp().token, nested.getOrderBy().get(0).token)
                         && nested.getOrderByDirection().get(0) == IQueryModel.ORDER_DIRECTION_DESCENDING
-                        && (loFunction = getLoFunction(model.getLimitLo(), executionContext)) != null
-                        && (loFunction.isConstant() || loFunction.isRuntimeConstant())
-                        && (limitValue = loFunction.getLong(null)) > 0
-                        && (limitValue >= -executionContext.getCairoEngine().getConfiguration().getSqlMaxNegativeLimit())) {
+                        && isPositiveLimitLo(model.getLimitLo(), executionContext)) {
 
             IQueryModel target;
             if (nested.hasSharedRefs()) {

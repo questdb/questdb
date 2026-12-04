@@ -323,6 +323,140 @@ public class SqlValidationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testValidateTickDateVariableAlterPartitionAndLimit() throws Exception {
+        final long now1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+        final long now0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
+        execute("CREATE TABLE t_wal (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+        execute("""
+                INSERT INTO t_wal VALUES
+                ('2024-01-02T08:00:00.000000Z', 1),
+                ('2024-01-02T10:00:00.000000Z', 2),
+                ('2024-01-02T11:00:00.000000Z', 3),
+                ('2024-01-02T13:00:00.000000Z', 4)
+                """);
+        execute("CREATE TABLE t_wal_ns (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+        execute("""
+                INSERT INTO t_wal_ns VALUES
+                ('2024-01-02T08:00:00.000000000Z', 1),
+                ('2024-01-02T10:00:00.000000000Z', 2)
+                """);
+        execute("CREATE TABLE t_nonwal (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+        execute("""
+                INSERT INTO t_nonwal VALUES
+                ('2024-01-02T08:00:00.000000Z', 1),
+                ('2024-01-02T10:00:00.000000Z', 2)
+                """);
+        execute("CREATE TABLE t_lim (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("""
+                INSERT INTO t_lim
+                SELECT timestamp_sequence('2024-01-02T00:00:00.000000Z', 60_000_000L), x::int
+                FROM long_sequence(15)
+                """);
+        drainWalQueue();
+
+        final String lim1 = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 570m..$now' THEN 10 ELSE 5 END";
+        final String lim2 = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 60m..$now - 6h' THEN 10 ELSE 5 END";
+        final String lim3 = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '[$now..$today + 1024d]T09:00' THEN 10 ELSE 5 END";
+        final String limSignFlip = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 570m..$now' THEN -5 ELSE 10 END";
+        final String badAlter = "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today;1x'";
+        final String badLimit = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today;1x' THEN 10 ELSE 5 END";
+        final String overLimitAlter = "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '[$today..$today + 2000d]T09:00'";
+
+        // At 03:00 (validation clock before range start), time-dependent reversed ranges in WAL
+        // ALTER PARTITION, non-WAL validation, and multi-key ORDER BY ... LIMIT still validate
+        // cleanly, while syntax and live-clock interval-limit errors still fail validation.
+        getSimpleTester()
+                .withMicrosecondClock(() -> now0300)
+                .withNanosClock(() -> now0300 * 1_000L)
+                .run((_, _) -> {
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        for (String sql : new String[]{
+                                "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal CONVERT PARTITION TO PARQUET WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal CONVERT PARTITION TO NATIVE WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal DETACH PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal_ns DROP PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_nonwal DROP PARTITION WHERE ts NOT IN '$today + 570m..$now'"
+                        }) {
+                            client.assertGet("/api/v1/sql/validate", "{\"queryType\":\"ALTER TABLE\"}", sql);
+                        }
+
+                        // Non-WAL validation runs filterPartitions with empty intervals at 03:00,
+                        // reporting no matched partitions rather than failing with Invalid date range.
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"ALTER TABLE t_nonwal DROP PARTITION WHERE ts IN '$today + 570m..$now'\",\"error\":\"no partitions matched WHERE clause\",\"position\":42}",
+                                "ALTER TABLE t_nonwal DROP PARTITION WHERE ts IN '$today + 570m..$now'"
+                        );
+
+                        for (String sql : new String[]{lim1, lim2, limSignFlip}) {
+                            client.assertGet(
+                                    "/api/v1/sql/validate",
+                                    "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\"},{\"name\":\"v\",\"type\":\"INT\"}],\"timestamp\":0}",
+                                    sql
+                            );
+                        }
+
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badAlter + "\",\"error\":\"Invalid duration unit: x\",\"position\":" + badAlter.indexOf('\'') + "}",
+                                badAlter
+                        );
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badLimit + "\",\"error\":\"Invalid duration unit: x\",\"position\":" + badLimit.indexOf('\'') + "}",
+                                badLimit
+                        );
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + overLimitAlter + "\",\"error\":\"Date range expansion produces too many intervals (max 1024)\",\"position\":" + overLimitAlter.indexOf('\'') + "}",
+                                overLimitAlter
+                        );
+                        final String maxAt0300 = "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '[$now..$today + 1024d]T09:00'";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + maxAt0300 + "\",\"error\":\"Date range expansion produces too many intervals (max 1024)\",\"position\":" + maxAt0300.indexOf('\'') + "}",
+                                maxAt0300
+                        );
+                    }
+                });
+
+        // At 12:00 (live clock after range start), all valid ALTER PARTITION and LIMIT statements
+        // validate cleanly, including [$now..$today + 1024d]T09:00 and non-WAL IN matching 10:00.
+        getSimpleTester()
+                .withMicrosecondClock(() -> now1200)
+                .withNanosClock(() -> now1200 * 1_000L)
+                .run((_, _) -> {
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        for (String sql : new String[]{
+                                "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '[$now..$today + 1024d]T09:00'",
+                                "ALTER TABLE t_nonwal DROP PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_nonwal DROP PARTITION WHERE ts NOT IN '$today + 570m..$now'"
+                        }) {
+                            client.assertGet("/api/v1/sql/validate", "{\"queryType\":\"ALTER TABLE\"}", sql);
+                        }
+                        for (String sql : new String[]{lim1, lim2, lim3, limSignFlip}) {
+                            client.assertGet(
+                                    "/api/v1/sql/validate",
+                                    "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\"},{\"name\":\"v\",\"type\":\"INT\"}],\"timestamp\":0}",
+                                    sql
+                            );
+                        }
+                    }
+                });
+
+        // Validation must not modify t_nonwal.
+        assertQuery("SELECT v FROM t_nonwal ORDER BY ts")
+                .expectSize()
+                .returns("""
+                        v
+                        1
+                        2
+                        """);
+    }
+
+    @Test
     public void testValidationDynamicPivotNowAndToday() throws Exception {
         final long day1Noon = MicrosFormatUtils.parseTimestamp("2026-06-14T12:00:00.000000Z");
         final long day2Noon = MicrosFormatUtils.parseTimestamp("2026-06-15T12:00:00.000000Z");

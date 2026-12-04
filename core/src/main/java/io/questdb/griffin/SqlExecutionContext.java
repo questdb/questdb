@@ -366,17 +366,21 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     boolean isCacheHit();
 
     /**
-     * Returns true while the code that compiles a statement holds a cursor that it opened to inspect
-     * a query, not to run it: the page frame cursor that the JIT filter compiler reads symbol tables
-     * from, and the cursors that {@code CREATE MATERIALIZED VIEW} and the {@code EXPIRE ROWS} checks
-     * open to check a SELECT ({@code CREATE VIEW} and {@code ALTER VIEW} open no cursor of their
-     * SELECT). Nobody is handed what such a cursor computes, and its "now" need not be the one the
-     * query runs at: a PostgreSQL Parse compiles before the Execute that sets it.
+     * Returns true while the compiler probes a cursor or function to inspect a statement without
+     * running it: the page frame cursor that the JIT filter compiler reads symbol tables from, the
+     * cursors that {@code CREATE MATERIALIZED VIEW} and the {@code EXPIRE ROWS} checks open to
+     * check a SELECT ({@code CREATE VIEW} and {@code ALTER VIEW} open no cursor of their SELECT),
+     * the partition filter that {@code ALTER TABLE ... PARTITION WHERE} initializes during WAL
+     * client compile or validation, and the {@code LIMIT} probe in {@link SqlOptimiser}. Nobody
+     * receives what such a probe computes, and its "now" need not be the one the statement runs
+     * at: a PostgreSQL Parse, {@code /api/v1/sql/validate}, or {@code CREATE VIEW} compiles at an
+     * earlier clock than the Execute that runs it.
      * <p>
-     * The flag stays up from before the open until the caller's last call on the cursor, reads
-     * included, because a cursor can bind part of its plan in its first {@code hasNext()}, as the
-     * parallel HORIZON JOIN and WINDOW JOIN do. {@link #isMetadataProbe()} differs: view auditing
-     * reads it at the open, and it covers the open only.
+     * The flag stays up from before the open or {@code init()} until the caller's last call on the
+     * cursor or function, reads included, because a cursor can bind part of its plan in its first
+     * {@code hasNext()}, as the parallel HORIZON JOIN and WINDOW JOIN do, and a dynamic function
+     * can evaluate during its value read. {@link #isMetadataProbe()} differs: view auditing reads
+     * it at the open, and it covers the open only.
      */
     default boolean isCompileProbe() {
         return false;

@@ -536,6 +536,177 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompileProbeRestoredAfterMultiKeyOrderByLimitProbe() throws Exception {
+        // SqlOptimiser.isPositiveLimitLo() evaluates the LIMIT expression of an unfiltered
+        // multi-key ORDER BY ts DESC query at compile time. The probe must tolerate stale "now",
+        // restore isCompileProbe on every exit (preserving nested probes), free parsed functions,
+        // keep O(K) partiallySorted plans for bind-variable limits, and keep execution strict.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(NOW_1200);
+            execute("CREATE TABLE t_lim (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_lim
+                    SELECT timestamp_sequence('2024-01-02T00:00:00.000000Z', 60_000_000L), x::int
+                    FROM long_sequence(15)
+                    """);
+            try {
+                // Stale 03:00 in context, live clock at 12:00.
+                setCurrentMicros(NOW_0300);
+                currentMicros = NOW_1200;
+
+                final String tickLimitSql = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 570m..$now' THEN 10 ELSE 5 END";
+                try (RecordCursorFactory factory = select(tickLimitSql)) {
+                    Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                    sqlExecutionContext.initNow();
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .expectSize()
+                            .returns("""
+                                    ts\tv
+                                    2024-01-02T00:14:00.000000Z\t15
+                                    2024-01-02T00:13:00.000000Z\t14
+                                    2024-01-02T00:12:00.000000Z\t13
+                                    2024-01-02T00:11:00.000000Z\t12
+                                    2024-01-02T00:10:00.000000Z\t11
+                                    2024-01-02T00:09:00.000000Z\t10
+                                    2024-01-02T00:08:00.000000Z\t9
+                                    2024-01-02T00:07:00.000000Z\t8
+                                    2024-01-02T00:06:00.000000Z\t7
+                                    2024-01-02T00:05:00.000000Z\t6
+                                    """);
+                    setCurrentMicros(NOW_0300);
+                    assertRunFails(factory, tickLimitSql, tickLimitSql.indexOf('\''), RANGE_ORDER_ERROR);
+                }
+
+                // Dynamic string TICK expression (EqTimestampStrFunction) in LIMIT evaluates in
+                // getLong(), so isCompileProbe must cover both init() and getLong().
+                setCurrentMicros(NOW_0300);
+                currentMicros = NOW_1200;
+                final String dynStrLimitSql = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN concat('$today + 570m..', CASE WHEN now() > 0 THEN '$now' ELSE '$now' END) THEN 10 ELSE 5 END";
+                try (RecordCursorFactory factory = select(dynStrLimitSql)) {
+                    Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                    sqlExecutionContext.initNow();
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .expectSize()
+                            .returns("""
+                                    ts\tv
+                                    2024-01-02T00:14:00.000000Z\t15
+                                    2024-01-02T00:13:00.000000Z\t14
+                                    2024-01-02T00:12:00.000000Z\t13
+                                    2024-01-02T00:11:00.000000Z\t12
+                                    2024-01-02T00:10:00.000000Z\t11
+                                    2024-01-02T00:09:00.000000Z\t10
+                                    2024-01-02T00:08:00.000000Z\t9
+                                    2024-01-02T00:07:00.000000Z\t8
+                                    2024-01-02T00:06:00.000000Z\t7
+                                    2024-01-02T00:05:00.000000Z\t6
+                                    """);
+                    setCurrentMicros(NOW_0300);
+                    assertRunFails(factory, dynStrLimitSql, dynStrLimitSql.indexOf("concat"), RANGE_ORDER_ERROR);
+                }
+
+                // CREATE VIEW with multi-key ORDER BY ts DESC and TICK LIMIT succeeds at 03:00.
+                setCurrentMicros(NOW_0300);
+                execute("CREATE VIEW v_lim AS (" + tickLimitSql + ")");
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                setCurrentMicros(NOW_1200);
+                assertQuery("SELECT count() FROM v_lim")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n10\n");
+                setCurrentMicros(NOW_0300);
+                assertExceptionNoLeakCheck("SELECT count() FROM v_lim", tickLimitSql.indexOf('\''), RANGE_ORDER_ERROR);
+
+                // Bound runtime-constant bind variable preserves partiallySorted limited sort plan.
+                setCurrentMicros(NOW_1200);
+                bindVariableService.clear();
+                bindVariableService.setLong(0, 3);
+                try {
+                    assertQuery("SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT $1")
+                            .noLeakCheck()
+                            .timestampDesc("ts")
+                            .expectSize()
+                            .withPlanContaining("partiallySorted: true")
+                            .returns("""
+                                    ts\tv
+                                    2024-01-02T00:14:00.000000Z\t15
+                                    2024-01-02T00:13:00.000000Z\t14
+                                    2024-01-02T00:12:00.000000Z\t13
+                                    """);
+                    bindVariableService.setLong(0, -2);
+                    assertQuery("SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT $1")
+                            .noLeakCheck()
+                            .timestampDesc("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts\tv
+                                    2024-01-02T00:01:00.000000Z\t2
+                                    2024-01-02T00:00:00.000000Z\t1
+                                    """);
+                } finally {
+                    bindVariableService.clear();
+                }
+
+                // Non-constant LIMIT returns false before init() without leaking and lets
+                // SqlCodeGenerator reject it with the expected error; native-memory-owning ARRAY
+                // LIMIT frees its probe function without leaking; invalid LIMIT types and
+                // malformed TICK literals still fail with the exact error and restore isCompileProbe.
+                final String nonConstLimitSql = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN rnd_long(1, 2, 0) > 0 THEN 2 ELSE 2 END";
+                assertExceptionNoLeakCheck(nonConstLimitSql, nonConstLimitSql.indexOf("CASE"), "LIMIT expressions must be convertible to INT");
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                // Constant positive LIMIT still pushes into the multi-key sort.
+                assertQuery("SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT 2")
+                        .noLeakCheck()
+                        .timestampDesc("ts")
+                        .expectSize()
+                        .withPlanContaining("partiallySorted: true")
+                        .returns("""
+                                ts\tv
+                                2024-01-02T00:14:00.000000Z\t15
+                                2024-01-02T00:13:00.000000Z\t14
+                                """);
+
+                // Native-memory-owning runtime-constant LIMIT frees its compile-time probe
+                // function without leaking NATIVE_ND_ARRAY while still pushing the positive limit.
+                try (RecordCursorFactory factory = select(
+                        "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT dim_length(ARRAY[1.0, CASE WHEN now() > 0 THEN 2.0 ELSE 3.0 END] + 1.0, 1)"
+                )) {
+                    Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                    assertPlanContains(factory, "partiallySorted: true");
+                }
+
+                final String badTypeSql = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT 'abc'";
+                assertExceptionNoLeakCheck(badTypeSql, badTypeSql.indexOf("'abc'"), "invalid type: STRING");
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+
+                final String badTickSql = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today;1x' THEN 10 ELSE 5 END";
+                assertExceptionNoLeakCheck(badTickSql, badTickSql.indexOf('\''), "Invalid duration unit: x");
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+
+                // Nested compile probe survives both normal and throwing LIMIT probes.
+                sqlExecutionContext.setCompileProbe(true);
+                try {
+                    try (RecordCursorFactory ignore = select(tickLimitSql)) {
+                        Assert.assertTrue(sqlExecutionContext.isCompileProbe());
+                    }
+                    try (RecordCursorFactory ignore = select(badTickSql)) {
+                        Assert.fail("malformed literal must fail");
+                    } catch (SqlException expected) {
+                        Assert.assertTrue(sqlExecutionContext.isCompileProbe());
+                    }
+                } finally {
+                    sqlExecutionContext.setCompileProbe(false);
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testCompiledTickExprIsNonDeterministic() throws Exception {
         // EqTimestampCompiledTickExprFunction reports isNonDeterministic() == true so
         // RecordCursorFactory determinism propagation, SAMPLE BY FILL validation, and

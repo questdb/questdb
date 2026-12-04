@@ -9125,7 +9125,23 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (function == null || !ColumnType.isBoolean(function.getType())) {
                 throw SqlException.$(lexer.lastTokenPosition(), "boolean expression expected");
             }
-            function.init(null, executionContext);
+            // WAL client compile (not WAL apply) and /api/v1/sql/validate probe the filter at
+            // compile time, where "now" need not be the execution or WAL commit clock (for
+            // example PG Parse or /api/v1/sql/validate). Non-WAL execution evaluates
+            // filterPartitions() synchronously here and stays strict.
+            final boolean isCompileProbe = (tableMetadata.isWalEnabled() && !executionContext.isWalApplication())
+                    || executionContext.isValidationOnly();
+            final boolean wasCompileProbe = executionContext.isCompileProbe();
+            if (isCompileProbe) {
+                executionContext.setCompileProbe(true);
+            }
+            try {
+                function.init(null, executionContext);
+            } finally {
+                if (isCompileProbe) {
+                    executionContext.setCompileProbe(wasCompileProbe);
+                }
+            }
             return function;
         } catch (Throwable th) {
             Misc.free(function);

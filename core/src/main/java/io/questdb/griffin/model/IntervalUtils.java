@@ -664,13 +664,13 @@ public final class IntervalUtils {
     /**
      * Returns whether a tick expression evaluates in the context without failing. An engine job,
      * see {@link SqlExecutionContext#isBackgroundJob()}, has no caller to report a failure to. A
-     * cursor that the compiler holds to inspect a query, see
+     * cursor or function that the compiler probes to inspect a statement, see
      * {@link SqlExecutionContext#isCompileProbe()}, hands nobody its results, and may see a "now"
-     * other than the one the query runs at. There a range that starts after it ends adds no
+     * other than the one the statement runs at. There a range that starts after it ends adds no
      * interval, a literal skips the interval limit, as {@link CompiledTickExpression#validate}
      * checked it when the SQL compiled, and a bind or row value that does not parse, or that has
-     * more intervals than the limit, resolves to no interval. The query reports each of these when
-     * it runs.
+     * more intervals than the limit, resolves to no interval. The statement reports each of these
+     * when it runs.
      */
     public static boolean isTickEvaluationLenient(SqlExecutionContext executionContext) {
         return executionContext.isBackgroundJob() || executionContext.isCompileProbe();

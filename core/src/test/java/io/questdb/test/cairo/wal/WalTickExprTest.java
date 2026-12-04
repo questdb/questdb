@@ -85,6 +85,68 @@ public class WalTickExprTest extends AbstractCairoTest {
     private int tableCount;
 
     @Test
+    public void testAlterPartitionWhereAt0300WalLenientAndNonWalStrict() throws Exception {
+        // At 03:00 the range from 09:30 to "now" starts after it ends. A WAL ALTER compiles cleanly
+        // (matching WAL UPDATE) and applies leniently at commit time without suspending the table,
+        // while a non-WAL ALTER stays strict so IN and NOT IN both fail instead of dropping partitions.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z"));
+            final TableToken walToken = createTable(true);
+            final TableToken nonWalToken = createTable(false);
+            final String walName = walToken.getTableName();
+            final String nonWalName = nonWalToken.getTableName();
+
+            // WAL DROP, CONVERT TO PARQUET, and DETACH compile and apply leniently at 03:00.
+            execute("ALTER TABLE " + walName + " DROP PARTITION WHERE ts IN '" + INVERTED_AT_0300 + "'");
+            Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+            execute("ALTER TABLE " + walName + " CONVERT PARTITION TO PARQUET WHERE ts IN '" + INVERTED_AT_0300 + "'");
+            Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+            execute("ALTER TABLE " + walName + " DETACH PARTITION WHERE ts IN '" + INVERTED_AT_0300 + "'");
+            Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+            assertApplied(walToken, "11111");
+
+            // A failing function.init() (invalid discrete timestamp bind variable) still fails in
+            // parsePartitionFilter() and restores isCompileProbe.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "not-a-timestamp");
+            bindVariableService.setStr(1, "2024-01-02T00:00:00.000000Z");
+            final String badInitSql = "ALTER TABLE " + walName + " DROP PARTITION WHERE ts IN ($1, $2)";
+            try {
+                assertExceptionNoLeakCheck(badInitSql, badInitSql.indexOf(')'), "Invalid timestamp: not-a-timestamp");
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+
+                // Nested compile probe survives both normal and throwing WAL ALTER compiles.
+                sqlExecutionContext.setCompileProbe(true);
+                try {
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        compiler.compile("ALTER TABLE " + walName + " DROP PARTITION WHERE ts IN '" + INVERTED_AT_0300 + "'", sqlExecutionContext);
+                        Assert.assertTrue(sqlExecutionContext.isCompileProbe());
+                        try {
+                            compiler.compile(badInitSql, sqlExecutionContext);
+                            Assert.fail("invalid timestamp bind must fail in function.init()");
+                        } catch (Exception expected) {
+                            Assert.assertTrue(sqlExecutionContext.isCompileProbe());
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setCompileProbe(false);
+                }
+            } finally {
+                bindVariableService.clear();
+            }
+
+            // Non-WAL ALTER stays strict at 03:00: neither IN nor NOT IN may drop any partition.
+            final String nonWalIn = "ALTER TABLE " + nonWalName + " DROP PARTITION WHERE ts IN '" + INVERTED_AT_0300 + "'";
+            assertExceptionNoLeakCheck(nonWalIn, nonWalIn.indexOf('\''), "Invalid date range: start is after end");
+            Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+            final String nonWalNotIn = "ALTER TABLE " + nonWalName + " DROP PARTITION WHERE ts NOT IN '" + INVERTED_AT_0300 + "'";
+            assertExceptionNoLeakCheck(nonWalNotIn, nonWalNotIn.indexOf('\''), "Invalid date range: start is after end");
+            Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+            assertRows(nonWalName, "11111");
+        });
+    }
+
+    @Test
     public void testAlterWherePastRangeOrderAtCommitTimeKeepsTableApplying() throws Exception {
         // The client compiles the ALTER at 12:00, when the range is valid, and the WAL commits it the
         // next day at 03:00, when the range starts after it ends. The apply drops nothing.
