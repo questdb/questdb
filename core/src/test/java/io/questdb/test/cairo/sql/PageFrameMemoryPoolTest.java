@@ -385,11 +385,11 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 // Frame 3: empty inexact (rowGroupLo == rowGroupHi == 4 -> 0 requested rows)
                 decoder.survivorsPerFrame = new int[]{5, 0, 10, 0};
                 decoder.columnCount = 3;
-                try (PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                try (LimitedMemoryTracker tracker1 = new LimitedMemoryTracker(16 * 1024 * 1024L);
+                     LimitedMemoryTracker tracker2 = new LimitedMemoryTracker(16 * 1024 * 1024L);
+                     PageFrameAddressCache addressCache = new PageFrameAddressCache();
                      PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig, Long.MAX_VALUE);
-                     PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
-                     LimitedMemoryTracker tracker1 = new LimitedMemoryTracker(16 * 1024 * 1024L);
-                     LimitedMemoryTracker tracker2 = new LimitedMemoryTracker(16 * 1024 * 1024L)) {
+                     PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
                     final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(
                             3,
                             new SyntheticCustomFrame(inexactState, 0, rows, 0, baseBuf, (long) rows * Long.BYTES, 3),
@@ -520,28 +520,73 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     Assert.assertEquals(leadBeforeFullHit, decoder.decodeLeadingCalls);
                     Assert.assertEquals(subBeforeFullHit, decoder.decodeSubframeCalls);
 
-                    // setMemoryTracker switching closes and reopens countRowGroupBuffers with the new tracker,
-                    // and releaseQueryResources() / of() reinitializes cleanly.
+                    // Charge countRowGroupBuffers via installExternalColumnViews so tracker.getUsed()
+                    // proves native allocator rebinding on setMemoryTracker and immediate free on
+                    // of(), clear(), releaseQueryResources(), and close().
+                    decoder.chargeCountBuffers = true;
                     pool.releaseQueryResources();
                     pool.of(addressCache);
                     pool.setMemoryTracker(tracker1);
+                    Assert.assertEquals(0L, tracker1.getUsed());
                     Assert.assertEquals(5, pool.countRows(0));
                     Assert.assertEquals(tracker1.nativeAddress(), decoder.lastMemoryTrackerAddress);
+                    final long usedOnTracker1 = tracker1.getUsed();
+                    Assert.assertTrue(usedOnTracker1 > 0);
 
-                    // Re-setting the same tracker leaves countRowGroupBuffers open.
+                    // Re-setting the same tracker leaves countRowGroupBuffers open and charged.
                     pool.setMemoryTracker(tracker1);
+                    Assert.assertEquals(usedOnTracker1, tracker1.getUsed());
                     Assert.assertEquals(5, pool.countRows(0));
                     Assert.assertEquals(tracker1.nativeAddress(), decoder.lastMemoryTrackerAddress);
+                    Assert.assertEquals(usedOnTracker1, tracker1.getUsed());
 
-                    // Switching to tracker2 closes countRowGroupBuffers and reopens with tracker2.
+                    // Switching to tracker2 immediately closes countRowGroupBuffers (dropping tracker1
+                    // to 0) and the next countRows(0) reopens and charges tracker2.
                     pool.setMemoryTracker(tracker2);
+                    Assert.assertEquals(0L, tracker1.getUsed());
+                    Assert.assertEquals(0L, tracker2.getUsed());
                     Assert.assertEquals(5, pool.countRows(0));
                     Assert.assertEquals(tracker2.nativeAddress(), decoder.lastMemoryTrackerAddress);
+                    Assert.assertEquals(0L, tracker1.getUsed());
+                    Assert.assertTrue(tracker2.getUsed() > 0);
 
-                    // Switching back to null tracker reopens untracked.
+                    // Switching back to null tracker immediately frees tracker2's allocation and reopens untracked.
                     pool.setMemoryTracker(null);
+                    Assert.assertEquals(0L, tracker2.getUsed());
                     Assert.assertEquals(5, pool.countRows(0));
                     Assert.assertEquals(0L, decoder.lastMemoryTrackerAddress);
+                    Assert.assertEquals(0L, tracker1.getUsed());
+                    Assert.assertEquals(0L, tracker2.getUsed());
+
+                    // Calling of() directly while countRowGroupBuffers is allocated frees it immediately.
+                    pool.setMemoryTracker(tracker1);
+                    Assert.assertEquals(5, pool.countRows(0));
+                    Assert.assertTrue(tracker1.getUsed() > 0);
+                    pool.of(addressCache);
+                    Assert.assertEquals(0L, tracker1.getUsed());
+
+                    // Calling clear() directly while countRowGroupBuffers is allocated frees it immediately.
+                    pool.setMemoryTracker(tracker1);
+                    Assert.assertEquals(5, pool.countRows(0));
+                    Assert.assertTrue(tracker1.getUsed() > 0);
+                    pool.clear();
+                    Assert.assertEquals(0L, tracker1.getUsed());
+
+                    // Calling releaseQueryResources() directly while countRowGroupBuffers is allocated frees it immediately.
+                    pool.of(addressCache);
+                    pool.setMemoryTracker(tracker1);
+                    Assert.assertEquals(5, pool.countRows(0));
+                    Assert.assertTrue(tracker1.getUsed() > 0);
+                    pool.releaseQueryResources();
+                    Assert.assertEquals(0L, tracker1.getUsed());
+
+                    // Calling close() while countRowGroupBuffers is allocated frees it immediately.
+                    pool.of(addressCache);
+                    pool.setMemoryTracker(tracker1);
+                    Assert.assertEquals(5, pool.countRows(0));
+                    Assert.assertTrue(tracker1.getUsed() > 0);
+                    pool.close();
+                    Assert.assertEquals(0L, tracker1.getUsed());
                     Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
                 }
             } finally {
@@ -1278,6 +1323,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         private final int totalRows;
         int activeFrame;
         int allocatedResources;
+        boolean chargeCountBuffers;
         int columnCount = 1;
         int decodeLeadingCalls;
         int decodeSubframeCalls;
@@ -1447,7 +1493,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 return 0;
             }
             allocatedResources++;
-            if (columnCount > 0 && lastProjectionPairCount != 0) {
+            if (columnCount > 0 && (lastProjectionPairCount != 0 || chargeCountBuffers)) {
                 viewBuf.clear();
                 final int cols = lastProjectionPairCount > 0 ? lastProjectionPairCount : columnCount;
                 for (int c = 0; c < cols; c++) {
