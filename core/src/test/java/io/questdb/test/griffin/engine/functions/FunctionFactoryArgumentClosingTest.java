@@ -395,6 +395,20 @@ public class FunctionFactoryArgumentClosingTest extends AbstractCairoTest {
                     one(constant("'b'", p -> strConstant(p, "b"))),
                     one(constant("1.5", p -> doubleConstant(p, 1.5)))
             );
+            // the cast of the CHAR ELSE to STRING, the common type, closes the ELSE; then a repeated
+            // key fails with "duplicate branch", and a distinct key succeeds
+            case "switch(V)" -> {
+                final ObjList<Variant> secondKey = one(constant("1", p -> intConstant(p, 1)));
+                secondKey.add(constant("2", p -> intConstant(p, 2)));
+                yield slotsOf(
+                        one(columnOf(ColumnType.INT)),
+                        one(constant("1", p -> intConstant(p, 1))),
+                        one(constant("'aa'", p -> strConstant(p, "aa"))),
+                        secondKey,
+                        one(constant("'bb'", p -> strConstant(p, "bb"))),
+                        one(constant("'c'", p -> charConstant(p, 'c')))
+                );
+            }
             default -> null;
         };
     }

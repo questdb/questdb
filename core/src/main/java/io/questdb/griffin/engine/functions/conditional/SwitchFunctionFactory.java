@@ -149,6 +149,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
                     configuration,
                     sqlExecutionContext
             );
+            args.setQuick(n, elseBranch);
         }
 
         final Function caseFunction;
