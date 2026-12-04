@@ -194,6 +194,11 @@ public class CheckpointDefinitionFilesTest extends AbstractCairoTest {
         }
 
         @Override
+        public boolean isTransactionLogForeign(TableToken tableToken) {
+            return false;
+        }
+
+        @Override
         public Reader newReader() {
             return Reader.NONE;
         }

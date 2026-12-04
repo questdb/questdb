@@ -124,6 +124,22 @@ public class TableSequencerAPI implements QuietCloseable {
         }
     }
 
+    /**
+     * Closes the table's cached sequencer and evicts it, so that the next use of the sequencer opens the files the
+     * table's directory holds then: for a caller that has replaced the table's directory in place, under the same
+     * token, while the cached sequencer still maps the files it opened before. Waits for the threads that use the
+     * sequencer now. Keeps the table's {@link SeqTxnTracker}.
+     */
+    public void evictSequencer(TableToken tableToken) {
+        final String dirName = tableToken.getDirName();
+        final TableSequencerImpl sequencer = seqRegistry.get(dirName);
+        // An entry closed earlier stays registered otherwise, and getTableSequencerEntry() would spin on it: it
+        // retries a closed entry without counting the attempt.
+        if (sequencer != null && (sequencer.checkClose() || sequencer.isClosed())) {
+            seqRegistry.remove(dirName, sequencer);
+        }
+    }
+
     public void forAllWalTables(ObjHashSet<TableToken> tableTokenBucket, boolean includeDropped, TableSequencerCallback callback) {
         final CharSequence root = configuration.getDbRoot();
         final FilesFacade ff = configuration.getFilesFacade();
@@ -517,14 +533,8 @@ public class TableSequencerAPI implements QuietCloseable {
      */
     @TestOnly
     public void resetForReboot(TableToken tableToken) {
-        final String dirName = tableToken.getDirName();
-        final TableSequencerImpl sequencer = seqRegistry.get(dirName);
-        // An entry closed earlier stays registered otherwise, and getTableSequencerEntry() would spin on it: it
-        // retries a closed entry without counting the attempt.
-        if (sequencer != null && (sequencer.checkClose() || sequencer.isClosed())) {
-            seqRegistry.remove(dirName, sequencer);
-        }
-        purgeTxnTracker(dirName);
+        evictSequencer(tableToken);
+        purgeTxnTracker(tableToken.getDirName());
         // A reboot also discards the old epoch reservations and the scoreboard's monotonic reader floor.
         engine.getTxnScoreboardPool().remove(tableToken);
     }

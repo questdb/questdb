@@ -303,6 +303,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final AtomicLong asyncCommandCorrelationId = new AtomicLong();
     private final BackupSeqPartLock backupSeqPartLock = new BackupSeqPartLock();
     private final DatabaseCheckpointAgent checkpointAgent;
+    private final SimpleWaitingLock columnPurgeJobLock = new SimpleWaitingLock();
     private final CopyExportContext copyExportContext;
     private final CopyImportContext copyImportContext;
     private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>();
@@ -4282,6 +4283,15 @@ public class CairoEngine implements Closeable, WriterSource {
         checkpointAgent.checkpointCreate(circuitBreaker, true, false);
     }
 
+    /**
+     * Keeps the column purge job from running until {@link #unlockColumnPurgeJob()}: it purges nothing meanwhile, and
+     * no purge is in flight. False while the job runs. The caller that replaces a table's directory holds it, so that
+     * a purge queued for the old files never removes a file of the new ones.
+     */
+    public boolean tryLockColumnPurgeJob() {
+        return columnPurgeJobLock.tryLock();
+    }
+
     public boolean tryLockWalPurgeJob(long timeout, TimeUnit timeUnit) {
         boolean isLocked = tryLockWalPurgeJob0(timeout, timeUnit);
         if (isLocked) {
@@ -4299,6 +4309,10 @@ public class CairoEngine implements Closeable, WriterSource {
         verifyTableToken(tableToken);
         unlockTableUnsafe(tableToken, writer, newTable);
         LOG.info().$("unlocked [table=").$(tableToken).$("]").$();
+    }
+
+    public void unlockColumnPurgeJob() {
+        columnPurgeJobLock.unlock();
     }
 
     public void unlockReaders(TableToken tableToken) {

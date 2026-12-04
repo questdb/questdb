@@ -553,6 +553,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private int indexCount;
     private boolean isInCtorRecovery;
     private boolean isO3ColumnTopsUpdated;
+    // The table follows another database's transaction log: the TTL and the renames that log carries are
+    // that database's, see TableDefinitionExtension.isTransactionLogForeign().
+    private boolean isTransactionLogForeign;
     // False until the constructor's try block completes. The constructor's failure path calls doClose() with the
     // columns, symbol maps and indexers only partly populated, so every optional close-time action that walks
     // them checks this first.
@@ -780,6 +783,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // anchor would lose those writes. The table enrols at the first open with its WAL token.
             final boolean privateRootWriter = !Chars.equals(root, configuration.getDbRoot());
             this.publishesCommittedTxn = !privateRootWriter && tableToken.isWal();
+            this.isTransactionLogForeign = !privateRootWriter
+                    && tableToken.isWal()
+                    && engine.getTableDefinitionExtension().isTransactionLogForeign(tableToken);
             this.adaptiveEnrollmentPending = !privateRootWriter
                     && tableToken.isWal()
                     && metadata.isWalEnabled()
@@ -5338,10 +5344,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // table writer is not involved in concurrent table rename, the `fromTableName` must
         // always match tableWriter's table name
         LOG.debug().$("renaming table [path=").$substr(pathRootSize, path).$(", seqTxn=").$(txWriter.getSeqTxn()).I$();
-        try {
-            overwriteTableNameFile(path, ddlMem, ff, toTableName);
-        } finally {
-            path.trimTo(pathSize);
+        // A rename in a foreign transaction log renamed the table it was written for, this table keeps its name.
+        if (!isTransactionLogForeign) {
+            try {
+                overwriteTableNameFile(path, ddlMem, ff, toTableName);
+            } finally {
+                path.trimTo(pathSize);
+            }
         }
         // Record column structure version bump in txn file for WAL sequencer structure version to match the writer structure version.
         bumpColumnStructureVersion();
@@ -11038,7 +11047,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     private void enforceTtl(long wallClockMicros) {
         final int ttl = metadata.getTtlHoursOrMonths();
-        if (ttl == 0) {
+        // The TTL in a foreign transaction log is the retention of the table it was written for.
+        if (ttl == 0 || isTransactionLogForeign) {
             return;
         }
 

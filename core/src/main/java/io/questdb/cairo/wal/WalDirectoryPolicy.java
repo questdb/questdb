@@ -51,6 +51,14 @@ public interface WalDirectoryPolicy {
         return false;
     }
 
+    /**
+     * Called once {@link WalPurgeJob} deleted a sequencer part, which it does only while
+     * {@link #isSeqPartInUse} says nothing pins it. Editions that keep state per part (Enterprise's
+     * upload markers) drop the part's state here, since nothing will ever clear it otherwise.
+     */
+    default void onSequencerPartPurged(Path seqDirPath, long partId) {
+    }
+
     void rollbackDirectory(Path path);
 
     boolean truncateFilesOnClose();

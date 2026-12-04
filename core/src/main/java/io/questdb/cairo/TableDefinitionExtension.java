@@ -67,6 +67,11 @@ public interface TableDefinitionExtension {
         }
 
         @Override
+        public boolean isTransactionLogForeign(TableToken tableToken) {
+            return false;
+        }
+
+        @Override
         public Reader newReader() {
             return Reader.NONE;
         }
@@ -166,6 +171,13 @@ public interface TableDefinitionExtension {
      * table directory and in the sequencer directory; any of them may be absent in either.
      */
     ReadOnlyObjList<String> getDefinitionFileNames();
+
+    /**
+     * Whether the WAL table follows the transaction log of a table in another database rather than keeping its
+     * own. The TTL and the renames that log carries belong to that other table: the table's writer applies
+     * neither, so the table keeps its partitions and its name. The writer asks once, when it opens the table.
+     */
+    boolean isTransactionLogForeign(TableToken tableToken);
 
     /**
      * Creates a reader of the definitions. Its owner, such as a cursor, keeps it for as long as it lives,
