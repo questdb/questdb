@@ -106,7 +106,9 @@ public class DropIndexOperator {
                         partitionDFile(path, rootLen, timestampType, partitionBy, pTimestamp, pVersion, columnName, columnVersion);
                         // hard link
                         partitionDFile(other, rootLen, timestampType, partitionBy, pTimestamp, pVersion, columnName, columnDropIndexVersion);
-                        if (ff.hardLink(path.$(), other.$()) == -1) {
+                        if (ff.hardLink(path.$(), other.$()) != -1) {
+                            rollbackColumnVersions.add(columnIndex, columnDropIndexVersion, pTimestamp, pVersion);
+                        } else {
                             final int errno = ff.errno();
                             // A column without rows in the partition may have no file there, and then nothing to link.
                             if (columnTop < tableWriter.getPartitionPhysicalRowCount(pIndex) || ff.exists(path.$())) {
@@ -116,7 +118,6 @@ public class DropIndexOperator {
                                         .put(']');
                             }
                         }
-                        rollbackColumnVersions.add(columnIndex, columnDropIndexVersion, pTimestamp, pVersion);
                     }
                     // The column keeps its data under the new version, and so do the indexes that INCLUDE it.
                     // Recorded first, so a failure halfway through the links still removes the ones made.
@@ -144,7 +145,13 @@ public class DropIndexOperator {
                 }
             }
             for (int i = 0, n = rollbackSidecarLinks.size(); i < n; i += 4) {
-                tableWriter.unlinkCoveringSidecars(columnIndex, rollbackSidecarLinks.getQuick(i + 2), rollbackSidecarLinks.getQuick(i + 3), rollbackSidecarLinks.getQuick(i + 1));
+                try {
+                    tableWriter.unlinkCoveringSidecars(columnIndex, rollbackSidecarLinks.getQuick(i + 2), rollbackSidecarLinks.getQuick(i + 3), rollbackSidecarLinks.getQuick(i + 1));
+                } catch (Throwable unlinkTh) {
+                    // the DROP INDEX failure stays the reported error, and the other partitions still lose their links
+                    LOG.error().$("could not remove covering index links of failed DROP INDEX [column=").$safe(columnName)
+                            .$(", error=").$(unlinkTh).I$();
+                }
             }
             throw th;
         } finally {

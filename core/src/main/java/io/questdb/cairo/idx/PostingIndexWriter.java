@@ -4182,7 +4182,7 @@ public class PostingIndexWriter implements IndexWriter {
             if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
                 mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
                         coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
-                        coveredAuxReadAddrs, coveredAuxReadSizes, covIdx, true, false);
+                        coveredAuxReadAddrs, coveredAuxReadSizes, covIdx, true, true);
             }
             addr = coveredAuxReadAddrs[covIdx];
             size = coveredAuxReadSizes[covIdx];
@@ -4205,8 +4205,8 @@ public class PostingIndexWriter implements IndexWriter {
         long size = coveredColReadSizes[covIdx];
         if (addr == 0 && size == COVERED_FILE_MISSING) {
             // Only rows at or above the column top are read, and the partition has to have the file of a column
-            // it holds rows of. The file did not exist when the columns were mapped: it does by now, or this
-            // throws rather than publish NULL for a value the column holds.
+            // it holds rows of. The file was missing or empty when the columns were mapped, so map it now: a file
+            // still missing throws rather than publish NULL for a value the column holds.
             mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
                     coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
                     coveredColReadAddrs, coveredColReadSizes, covIdx, false, true);
@@ -4237,7 +4237,7 @@ public class PostingIndexWriter implements IndexWriter {
             if (coveredColumnNames.size() > 0 && coveredPartitionPath.size() > 0) {
                 mapColumnFile(Path.getThreadLocal(coveredPartitionPath),
                         coveredColumnNames.getQuick(covIdx), coveredColumnNameTxns.getQuick(covIdx),
-                        coveredColReadAddrs, coveredColReadSizes, covIdx, false, false);
+                        coveredColReadAddrs, coveredColReadSizes, covIdx, false, true);
             }
             addr = coveredColReadAddrs[covIdx];
             size = coveredColReadSizes[covIdx];

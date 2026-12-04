@@ -49,6 +49,7 @@ import org.junit.Test;
 import java.io.File;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A column has rows in a partition only when the partition's column version gives it a top inside the partition. A
@@ -113,7 +114,8 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
             execute("ALTER TABLE t DROP PARTITION LIST '2022-02-26'");
             execute("ALTER TABLE t ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (s2)");
             drainWalQueue();
-            Assert.assertEquals("precondition: DROP PARTITION must record the column at the row count", 2, columnTop(token, "s2"));
+            // DROP PARTITION recorded the column at the row count: DROP INDEX has no .d file to link there
+            assertColumnHasNoFile(token, "s2", 2);
             final String files = partitionFiles(token, "20");
 
             isLinkFailing.set(true);
@@ -127,7 +129,62 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .returns("suspended\ntrue\n");
+            // the sidecar link of the newest partition fails, after DROP INDEX skipped the .d link there
+            final String error = engine.getTableSequencerAPI().getTxnTracker(token).getErrorMessage();
+            TestUtils.assertContains(error, "could not create hard link");
+            TestUtils.assertContains(error, OLD_DAY);
+            TestUtils.assertContains(error, sidecarName);
             Assert.assertEquals(files, partitionFiles(token, "20"));
+
+            // RESUME WAL applies the DROP INDEX again, now with nothing failing
+            execute("ALTER TABLE t RESUME WAL");
+            drainWalQueue();
+            assertNotSuspended();
+            assertNotIndexed("s2");
+            assertCoveredRows("SELECT ts, s2 FROM t WHERE sym = 'a'", """
+                    ts\ts2
+                    2022-02-24T01:00:00.000000Z\tx
+                    2022-02-25T01:00:00.000000Z\t
+                    """);
+
+            // an older partition, the newest one and a new one
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2022-02-24T02:00:00.000000Z', 'a', 5, 'o'),
+                        ('2022-02-25T12:00:00.000000Z', 'a', 4, 'n'),
+                        ('2022-02-27T01:00:00.000000Z', 'a', 6, 'w')
+                    """);
+            drainWalQueue();
+            assertNotSuspended();
+            assertCoveredRows("SELECT ts, s2 FROM t WHERE sym = 'a'", """
+                    ts\ts2
+                    2022-02-24T01:00:00.000000Z\tx
+                    2022-02-24T02:00:00.000000Z\to
+                    2022-02-25T01:00:00.000000Z\t
+                    2022-02-25T12:00:00.000000Z\tn
+                    2022-02-27T01:00:00.000000Z\tw
+                    """);
+
+            engine.releaseAllWriters();
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2022-02-25T13:00:00.000000Z', 'a', 7, 'p'),
+                        ('2022-02-27T02:00:00.000000Z', 'a', 8, 'q'),
+                        ('2022-02-28T01:00:00.000000Z', 'a', 9, 'r')
+                    """);
+            drainWalQueue();
+            assertNotSuspended();
+            assertCoveredRows("SELECT ts, s2 FROM t WHERE sym = 'a'", """
+                    ts\ts2
+                    2022-02-24T01:00:00.000000Z\tx
+                    2022-02-24T02:00:00.000000Z\to
+                    2022-02-25T01:00:00.000000Z\t
+                    2022-02-25T12:00:00.000000Z\tn
+                    2022-02-25T13:00:00.000000Z\tp
+                    2022-02-27T01:00:00.000000Z\tw
+                    2022-02-27T02:00:00.000000Z\tq
+                    2022-02-28T01:00:00.000000Z\tr
+                    """);
         });
     }
 
@@ -170,6 +227,114 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
             if (!Os.isWindows()) {
                 Assert.assertEquals(newDayFiles, partitionFiles(token, "2022-02-26"));
             }
+
+            // An older partition, the newest one and a new one. The commit moves the txn on, so the retried DROP INDEX
+            // links under a new name txn: on Windows the newest partition still holds the links of the failed one.
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2022-02-25T02:00:00.000000Z', 'a', 'w', 'k'),
+                        ('2022-02-26T02:00:00.000000Z', 'a', 'z', 'k'),
+                        ('2022-02-27T01:00:00.000000Z', 'a', 'u', 'k')
+                    """);
+            final String rowsAfterFirstInsert = """
+                    ts\ts2
+                    2022-02-25T01:00:00.000000Z\tx
+                    2022-02-25T02:00:00.000000Z\tw
+                    2022-02-26T01:00:00.000000Z\ty
+                    2022-02-26T02:00:00.000000Z\tz
+                    2022-02-27T01:00:00.000000Z\tu
+                    """;
+            assertS2CoveredBySymAndS3(rowsAfterFirstInsert);
+
+            execute("ALTER TABLE t ALTER COLUMN s2 DROP INDEX");
+            assertNotIndexed("s2");
+            assertS2CoveredBySymAndS3(rowsAfterFirstInsert);
+
+            engine.releaseAllWriters();
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2022-02-26T03:00:00.000000Z', 'a', 't', 'k'),
+                        ('2022-02-27T02:00:00.000000Z', 'a', 's', 'k'),
+                        ('2022-02-28T01:00:00.000000Z', 'a', 'r', 'k')
+                    """);
+            assertS2CoveredBySymAndS3("""
+                    ts\ts2
+                    2022-02-25T01:00:00.000000Z\tx
+                    2022-02-25T02:00:00.000000Z\tw
+                    2022-02-26T01:00:00.000000Z\ty
+                    2022-02-26T02:00:00.000000Z\tz
+                    2022-02-26T03:00:00.000000Z\tt
+                    2022-02-27T01:00:00.000000Z\tu
+                    2022-02-27T02:00:00.000000Z\ts
+                    2022-02-28T01:00:00.000000Z\tr
+                    """);
+        });
+    }
+
+    @Test
+    public void testDropIndexReportsItsErrorWhenRollbackCannotReadKeyFile() throws Exception {
+        final AtomicBoolean isLinkFailing = new AtomicBoolean();
+        final AtomicInteger keyFileOpenFailures = new AtomicInteger();
+        final String sidecarName = Files.SEPARATOR + "s3.pc";
+        final String keyFileName = Files.SEPARATOR + "sym.pk";
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public int hardLink(LPSZ src, LPSZ hardLink) {
+                if (isLinkFailing.get() && Utf8s.containsAscii(src, "2022-02-26") && Utf8s.containsAscii(src, sidecarName)) {
+                    // the rollback that follows reads the key file of sym in the older partition first
+                    keyFileOpenFailures.set(2);
+                    return -1;
+                }
+                return super.hardLink(src, hardLink);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                // both reads of the live seal txn fail, while the header check after them opens the file
+                if (keyFileOpenFailures.get() > 0 && Utf8s.containsAscii(name, OLD_DAY) && Utf8s.containsAscii(name, keyFileName)) {
+                    keyFileOpenFailures.decrementAndGet();
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, s2 SYMBOL INDEX, s3 SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2022-02-25T01:00:00.000000Z', 'a', 'x', 'k'),
+                        ('2022-02-26T01:00:00.000000Z', 'a', 'y', 'k')
+                    """);
+            execute("ALTER TABLE t ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (s2)");
+            execute("ALTER TABLE t ALTER COLUMN s3 ADD INDEX TYPE POSTING INCLUDE (s2)");
+            final TableToken token = engine.verifyTableName("t");
+            final String newDayFiles = partitionFiles(token, "2022-02-26");
+
+            isLinkFailing.set(true);
+            try {
+                execute("ALTER TABLE t ALTER COLUMN s2 DROP INDEX");
+                Assert.fail("the sidecar link must fail");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "could not create hard link");
+            } finally {
+                isLinkFailing.set(false);
+            }
+            Assert.assertEquals("precondition: the rollback must fail to read the key file", 0, keyFileOpenFailures.get());
+            // the rollback goes on to the newest partition after the older one fails
+            if (!Os.isWindows()) {
+                Assert.assertEquals(newDayFiles, partitionFiles(token, "2022-02-26"));
+            }
+
+            // the commit moves the txn on, past the links the rollback left in the older partition
+            execute("INSERT INTO t VALUES ('2022-02-26T02:00:00.000000Z', 'a', 'z', 'k')");
+            execute("ALTER TABLE t ALTER COLUMN s2 DROP INDEX");
+            assertNotIndexed("s2");
+            assertS2CoveredBySymAndS3("""
+                    ts\ts2
+                    2022-02-25T01:00:00.000000Z\tx
+                    2022-02-26T01:00:00.000000Z\ty
+                    2022-02-26T02:00:00.000000Z\tz
+                    """);
         });
     }
 
@@ -415,6 +580,22 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
         return Utf8s.containsAscii(path, OLD_DAY) && Utf8s.endsWithAscii(path, Files.SEPARATOR + fileName);
     }
 
+    // the files of the partition directories whose names start with the prefix, one line per partition
+    private static String partitionFiles(TableToken token, String partitionPrefix) {
+        final File tableDir = new File(configuration.getDbRoot(), token.getDirName());
+        final String[] partitions = tableDir.list((dir, name) -> name.startsWith(partitionPrefix));
+        Assert.assertNotNull(partitions);
+        Arrays.sort(partitions);
+        final StringBuilder files = new StringBuilder();
+        for (String partition : partitions) {
+            final String[] names = new File(tableDir, partition).list();
+            Assert.assertNotNull(names);
+            Arrays.sort(names);
+            files.append(partition).append(": ").append(String.join(" ", names)).append('\n');
+        }
+        return files.toString();
+    }
+
     private void addCoveredColumn() throws Exception {
         execute("ALTER TABLE t ADD COLUMN var_top VARCHAR");
         execute("ALTER TABLE t ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (var_top)");
@@ -454,11 +635,24 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
         assertSqlCursors(sql.replace("SELECT ", "SELECT /*+ no_covering */ "), sql);
     }
 
+    private void assertNotIndexed(String columnName) throws Exception {
+        assertQuery("SELECT \"column\", indexed FROM table_columns('t') WHERE \"column\" = '" + columnName + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("column\tindexed\n" + columnName + "\tfalse\n");
+    }
+
     private void assertNotSuspended() throws Exception {
         assertQuery("SELECT suspended FROM wal_tables() WHERE name = 't'")
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns("suspended\nfalse\n");
+    }
+
+    // every row has sym = 'a' and s3 = 'k', so both posting indexes that INCLUDE s2 serve the same rows
+    private void assertS2CoveredBySymAndS3(String expected) throws Exception {
+        assertCoveredRows("SELECT ts, s2 FROM t WHERE sym = 'a'", expected);
+        assertCoveredRows("SELECT ts, s2 FROM t WHERE s3 = 'k'", expected);
     }
 
     private void attachOldDay(TableToken token) throws Exception {
@@ -488,22 +682,6 @@ public class ColumnWithoutRowsInPartitionTest extends AbstractCairoTest {
             );
         }
         drainWalQueue();
-    }
-
-    // the files of the partition directories whose names start with the prefix, one line per partition
-    private static String partitionFiles(TableToken token, String partitionPrefix) {
-        final File tableDir = new File(configuration.getDbRoot(), token.getDirName());
-        final String[] partitions = tableDir.list((dir, name) -> name.startsWith(partitionPrefix));
-        Assert.assertNotNull(partitions);
-        Arrays.sort(partitions);
-        final StringBuilder files = new StringBuilder();
-        for (String partition : partitions) {
-            final String[] names = new File(tableDir, partition).list();
-            Assert.assertNotNull(names);
-            Arrays.sort(names);
-            files.append(partition).append(": ").append(String.join(" ", names)).append('\n');
-        }
-        return files.toString();
     }
 
     private void createTableWithTwoDays() throws Exception {
