@@ -753,6 +753,191 @@ public class WalTickExprTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPreparedUpdateWithTickCalendarMalformedDurationFailsOnNonTradingDay() throws Exception {
+        // A prepared WAL UPDATE or ALTER compiled on a non-trading day (Saturday or holiday) or
+        // off-hours must reject malformed and repeating durations under a tick calendar at compile
+        // time across TIMESTAMP and TIMESTAMP_NS tables, instead of letting the statement pass
+        // validation and swallow the error as NULL during WAL apply on a trading day.
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        };
+        assertMemoryLeak(() -> {
+            final long saturday = MicrosFormatUtils.parseTimestamp("2025-01-25T12:00:00.000000Z");
+            final long holiday = MicrosFormatUtils.parseTimestamp("2025-01-20T12:00:00.000000Z");
+            final long monday0300 = MicrosFormatUtils.parseTimestamp("2025-01-27T03:00:00.000000Z");
+            final long monday = MicrosFormatUtils.parseTimestamp("2025-01-27T12:00:00.000000Z");
+            try {
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    final String walName = "wt_cal_" + tsType.toLowerCase();
+                    final String nonWalName = "nwt_cal_" + tsType.toLowerCase();
+                    setCurrentMicros(saturday);
+                    for (String name : new String[]{walName, nonWalName}) {
+                        final boolean isWal = name.equals(walName);
+                        execute("CREATE TABLE " + name + " (ts " + tsType + ", ts2 " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY DAY"
+                                + (isWal ? " WAL" : " BYPASS WAL"));
+                        execute("""
+                                INSERT INTO %s VALUES
+                                ('2025-01-27T08:00:00.000000Z', '2025-01-27T08:00:00.000000Z', 1),
+                                ('2025-01-27T15:00:00.000000Z', '2025-01-27T15:00:00.000000Z', 1),
+                                ('2025-01-27T16:00:00.000000Z', '2025-01-27T16:00:00.000000Z', 1),
+                                ('2025-01-28T15:00:00.000000Z', NULL, 1)
+                                """.formatted(name));
+                    }
+                    drainWalQueue();
+                    final TableToken walToken = engine.verifyTableName(walName);
+                    final long seqBefore = engine.getTableSequencerAPI().lastTxn(walToken);
+
+                    final String[][] rejectedCases = {
+                            {"[$today#XNYS];1h-", "Missing unit at end of duration"},
+                            {"[$today#XNYS];1h#Tue", "Expected number before unit '#'"},
+                            {"[$today#XNYS];1x", "Invalid duration unit: x"},
+                            {"[$today#XNYS];1h;1d;3", "Expected number before unit ';'"},
+                            {"[$now#XNYS];1h-", "Missing unit at end of duration"},
+                            {"[$today..$today#XNYS];1h-", "Missing unit at end of duration"},
+                            {"[$today..$today + 0bd#XNYS];1h;1d;3", "Expected number before unit ';'"},
+                            {"[$today]T[08..09]:00#XNYS;1h-", "Missing unit at end of duration"},
+                            {"[$today]T[15..16]:00#XNYS;1h-", "Missing unit at end of duration"},
+                            {"[$today]T[15:00@UTC,16:00]#XNYS;1h-", "Missing unit at end of duration"},
+                            {"[$today]#XNYS;1h-;1d;2", "Duration not a number: -"},
+                            {"[$today]#XNYS;1h;1d;3", "Expected number before unit ';'"},
+                            {"[$today]#XNYS;1x", "Invalid duration unit: x"},
+                            {"[$now - 1h..$now#XNYS];1h;1d;3", "Expected number before unit ';'"},
+                            {"$todayT15:00#XNYS;1h;1d;2", "Expected number before unit ';'"},
+                            {"[2025-01-25, $today#XNYS];1h;1d;3", "Expected number before unit ';'"}
+                    };
+
+                    for (long compileNow : new long[]{saturday, holiday}) {
+                        setCurrentMicros(compileNow);
+                        for (String[] tc : rejectedCases) {
+                            for (String pred : new String[]{
+                                    "ts NOT IN '" + tc[0] + "'",
+                                    "ts IN '" + tc[0] + "'",
+                                    "ts2 NOT IN '" + tc[0] + "'",
+                                    "dateadd('h', 1, ts) IN '" + tc[0] + "'"
+                            }) {
+                                final String lit = "'" + tc[0] + "'";
+                                final String walSql = "UPDATE " + walName + " SET v = 2 WHERE " + pred;
+                                assertExceptionNoLeakCheck(walSql, walSql.indexOf(lit), tc[1]);
+                                final String nonWalSql = "UPDATE " + nonWalName + " SET v = 2 WHERE " + pred;
+                                assertExceptionNoLeakCheck(nonWalSql, nonWalSql.indexOf(lit), tc[1]);
+                            }
+                            final String alterSql = "ALTER TABLE " + walName + " DROP PARTITION WHERE ts NOT IN '" + tc[0] + "'";
+                            assertExceptionNoLeakCheck(alterSql, alterSql.indexOf('\''), tc[1]);
+                        }
+                    }
+                    // Off-hours on a trading day (03:00Z) also rejects [$now#XNYS];1h- and [$now - 1h..$now#XNYS];1h;1d;3
+                    setCurrentMicros(monday0300);
+                    final String offHoursNow = "UPDATE " + walName + " SET v = 2 WHERE ts NOT IN '[$now#XNYS];1h-'";
+                    assertExceptionNoLeakCheck(offHoursNow, offHoursNow.indexOf('\''), "Missing unit at end of duration");
+                    final String offHoursPit = "UPDATE " + walName + " SET v = 2 WHERE ts NOT IN '[$now - 1h..$now#XNYS];1h;1d;3'";
+                    assertExceptionNoLeakCheck(offHoursPit, offHoursPit.indexOf('\''), "Expected number before unit ';'");
+
+                    Assert.assertEquals(seqBefore, engine.getTableSequencerAPI().lastTxn(walToken));
+                    Assert.assertFalse("table is suspended", engine.getTableSequencerAPI().isSuspended(walToken));
+
+                    // Controls: well-formed calendar UPDATEs prepared on Saturday apply cleanly on Monday
+                    // (15:00 and 16:00 fall inside Monday's 14:30-21:00Z XNYS session, so NOT IN updates
+                    // 08:00 and next-day 15:00 while keeping 15:00 and 16:00 at v = 1).
+                    setCurrentMicros(saturday);
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        final CompiledQuery cq = compiler.compile(
+                                "UPDATE " + walName + " SET v = 2 WHERE ts NOT IN '[$today#XNYS];1h'",
+                                sqlExecutionContext
+                        );
+                        setCurrentMicros(monday);
+                        try (UpdateOperation ignore = cq.getUpdateOperation(); OperationFuture fut = cq.execute(null)) {
+                            fut.await();
+                        }
+                    }
+                    setCurrentMicros(saturday);
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        final CompiledQuery cq = compiler.compile(
+                                "UPDATE " + walName + " SET v = 3 WHERE ts IN '[$today]T[15..16]:00#XNYS;1h'",
+                                sqlExecutionContext
+                        );
+                        setCurrentMicros(monday);
+                        try (UpdateOperation ignore = cq.getUpdateOperation(); OperationFuture fut = cq.execute(null)) {
+                            fut.await();
+                        }
+                    }
+                    // Valid huge duration on non-trading Saturday compiles cleanly and matches no rows
+                    setCurrentMicros(saturday);
+                    update("UPDATE " + walName + " SET v = 9 WHERE ts IN '[$today#XNYS];2147483647y'");
+                    drainWalQueueWithWorkers(2);
+                    Assert.assertFalse("table is suspended", engine.getTableSequencerAPI().isSuspended(walToken));
+                    assertQuery("SELECT v FROM " + walName + " ORDER BY ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    v
+                                    2
+                                    3
+                                    3
+                                    2
+                                    """);
+
+                    // Legacy WAL segments written by older builds with malformed calendar literals still
+                    // apply leniently as NULL on trading Monday without suspending the table.
+                    setCurrentMicros(monday);
+                    writeLegacyUpdate(walToken, "UPDATE " + walName + " SET v = 4 WHERE ts IN '[$today#XNYS];1h-'", "v");
+                    writeLegacyUpdate(walToken, "UPDATE " + walName + " SET v = 5 WHERE ts NOT IN '[$today]T[15..16]:00#XNYS;1h-'", "v");
+                    drainWalQueueWithWorkers(2);
+                    Assert.assertFalse("table is suspended", engine.getTableSequencerAPI().isSuspended(walToken));
+                    assertQuery("SELECT v FROM " + walName + " ORDER BY ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    v
+                                    5
+                                    5
+                                    5
+                                    5
+                                    """);
+
+                    // Bind variables with malformed calendar durations still apply leniently in WAL UPDATE
+                    // while SELECT fails loudly on Saturday.
+                    setCurrentMicros(saturday);
+                    for (boolean isVarchar : new boolean[]{false, true}) {
+                        bindVariableService.clear();
+                        if (isVarchar) {
+                            bindVariableService.setVarchar(0, new Utf8String("[$today#XNYS];1h-"));
+                        } else {
+                            bindVariableService.setStr(0, "[$today#XNYS];1h-");
+                        }
+                        try {
+                            assertExceptionNoLeakCheck(
+                                    "SELECT count() FROM " + walName + " WHERE ts IN $1",
+                                    ("SELECT count() FROM " + walName + " WHERE ts IN ").length(),
+                                    "Missing unit at end of duration"
+                            );
+                            update("UPDATE " + walName + " SET v = 6 WHERE ts IN $1");
+                        } finally {
+                            bindVariableService.clear();
+                        }
+                    }
+                    execute("INSERT INTO " + walName + " VALUES ('2025-01-29T15:00:00.000000Z', NULL, 7)");
+                    drainWalQueueWithWorkers(2);
+                    Assert.assertFalse("table is suspended", engine.getTableSequencerAPI().isSuspended(walToken));
+                    assertQuery("SELECT count() FROM " + walName + " WHERE v = 7")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    count
+                                    1
+                                    """);
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testPreparedUpdateWithMalformedElementSuffixFailsWhileRangeStartsAfterItEnds() throws Exception {
         // The UPDATE compiles at 03:00, when the range starts after it ends, which SQL lets
         // through, as whether it does depends on the time the statement runs. A timezone or day

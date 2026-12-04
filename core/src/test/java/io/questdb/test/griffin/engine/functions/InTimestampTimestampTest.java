@@ -6309,6 +6309,103 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickCalendarMalformedDurationFailsOnNonTradingDaySql() throws Exception {
+        // SQL SELECT queries with tick-calendar literals and bind variables (STRING and VARCHAR)
+        // must reject malformed and repeating durations on non-trading days across TIMESTAMP and
+        // TIMESTAMP_NS columns, with JIT enabled and disabled, while keeping 0 validateDuration()
+        // calls on trading-day queries and 1 call on non-trading multi-day queries.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final long saturday = MicrosFormatUtils.parseTimestamp("2025-01-25T12:00:00.000000Z");
+            final long monday = MicrosFormatUtils.parseTimestamp("2025-01-27T12:00:00.000000Z");
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    execute("DROP TABLE IF EXISTS t_cal_malformed");
+                    execute("""
+                            CREATE TABLE t_cal_malformed AS (
+                                SELECT
+                                    timestamp_sequence('2025-01-27T00:00:00.000000Z', 3_600_000_000L)::%s ts,
+                                    timestamp_sequence('2025-01-27T00:00:00.000000Z', 3_600_000_000L)::%s ts2
+                                FROM long_sequence(24)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """.formatted(tsType, tsType));
+
+                    final String[][] cases = {
+                            {"[$today#XNYS];1h-", "Missing unit at end of duration"},
+                            {"[$today..$today#XNYS];1h-", "Missing unit at end of duration"},
+                            {"[$today]T[15..16]:00#XNYS;1h-", "Missing unit at end of duration"},
+                            {"[$today]T[08..09]:00#XNYS;1h-", "Missing unit at end of duration"},
+                            {"[$today]T[15:00@UTC,16:00]#XNYS;1h-", "Missing unit at end of duration"},
+                            {"[$today]#XNYS;1h;1d;3", "Expected number before unit ';'"},
+                            {"[$today#XNYS];1h;1d;3", "Expected number before unit ';'"},
+                            {"$todayT15:00#XNYS;1h;1d;2", "Expected number before unit ';'"}
+                    };
+                    setCurrentMicros(saturday);
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        for (String[] tc : cases) {
+                            for (String col : new String[]{"ts", "ts2"}) {
+                                final String litSql = "SELECT count() FROM t_cal_malformed WHERE " + col + " IN '" + tc[0] + "'";
+                                assertExceptionNoLeakCheck(litSql, litSql.indexOf('\''), tc[1]);
+
+                                for (boolean isVarchar : new boolean[]{false, true}) {
+                                    bindVariableService.clear();
+                                    if (isVarchar) {
+                                        bindVariableService.setVarchar(0, new Utf8String(tc[0]));
+                                    } else {
+                                        bindVariableService.setStr(0, tc[0]);
+                                    }
+                                    try {
+                                        final String bindSql = "SELECT count() FROM t_cal_malformed WHERE " + col + " IN $1";
+                                        assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), tc[1]);
+                                    } finally {
+                                        bindVariableService.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Valid controls: 0 validateDuration() calls on trading Monday for [$today#XNYS];1h,
+                    // 1 call on non-trading Saturday for [$today - 1d..$today#XNYS]T08:00;1h.
+                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                    setCurrentMicros(monday);
+                    long callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                    assertQuery("SELECT count() FROM t_cal_malformed WHERE ts IN '[$today#XNYS];1h'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    count
+                                    7
+                                    """);
+                    Assert.assertEquals(0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+
+                    setCurrentMicros(saturday);
+                    callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                    try (RecordCursorFactory factory = select("SELECT count() FROM t_cal_malformed WHERE ts IN '[$today - 1d..$today#XNYS]T08:00;1h'")) {
+                        // Compile-time validate() runs once
+                        Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                        callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(0L, cursor.getRecord().getLong(0));
+                        }
+                        Assert.assertEquals(1L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
     public void testOwnExtentCalendarListCompilesStaticOnceInSql() throws Exception {
         // Compiling a fixed-date calendar list whose duration covers each leaf extent (1,020 slots
         // with @America/New_York#XNYS;1m) must invoke compileStaticElement() once per compile

@@ -100,6 +100,8 @@ public final class IntervalUtils {
     // Day of week constants (Monday=1, Sunday=7, matching TimestampDriver.getDayOfWeek())
     private static final int MONDAY = 1;
     // Bitmask flags returned by expandDateVariableRange()
+    private static final int RANGE_CALENDAR_DURATION_APPLIED = 128;
+    private static final int RANGE_CALENDAR_DURATION_UNAPPLIED = 256;
     private static final int RANGE_EMPTY_DAY_RANGE = 8;
     private static final int RANGE_EMPTY_DAY_RANGE_WITH_CALENDAR = 16;
     private static final int RANGE_GLOBAL_TZ_USED = 1;
@@ -992,17 +994,13 @@ public final class IntervalUtils {
                         isDateListDurationAfterCalendar
                 );
                 // Apply tick calendar filter if specified. Own extents can hold one another, as a day
-                // holds its minutes, and the filter unions them before it intersects them. When the
-                // date list emitted no intervals (e.g. a weekend business-day range or reversed day
-                // range), validate the stripped list duration suffix directly so malformed units fail
-                // on empty days as well.
+                // holds its minutes, and the filter unions them before it intersects them. When no
+                // interval survives (either because the date list emitted none or because the tick
+                // calendar dropped all of them), validate the stripped list duration suffix once so
+                // malformed or repeating suffixes fail on non-trading days as well.
                 if (exchangeSchedule != null) {
-                    if (out.size() == outSize && isDurationStripped) {
-                        validateDuration(timestampDriver, effectiveSeq, globalSemicolon + 1, effectiveSeqLim, position);
-                    } else {
-                        applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, effectiveSeq,
-                                globalSemicolon >= 0 ? globalSemicolon + 1 : -1, effectiveSeqLim, position);
-                    }
+                    applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, effectiveSeq,
+                            globalSemicolon >= 0 ? globalSemicolon + 1 : -1, effectiveSeqLim, position, isDurationStripped);
                 }
                 // Union all bracket-expanded intervals and validate count
                 mergeAndValidateIntervals(configuration, checks, out, outSize, position);
@@ -1086,9 +1084,11 @@ public final class IntervalUtils {
                 );
                 if (exchangeSchedule != null) {
                     // own extents can hold one another, as a minute holds its seconds, and the tick
-                    // calendar unions them before it intersects them
+                    // calendar unions them before it intersects them; expandDateList() already
+                    // validated single-semicolon durations via DURATION_VALIDATE_ONLY, while
+                    // repeating suffixes still need validation when the filter drops all intervals
                     applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, wrappedSink,
-                            semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position);
+                            semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position, !isDurationAfterCalendar);
                 }
                 mergeAndValidateIntervals(configuration, checks, out, outSize, position);
             } catch (SqlException e) {
@@ -1136,8 +1136,10 @@ public final class IntervalUtils {
                     );
                     if (exchangeSchedule != null) {
                         int semicolon = findDurationSemicolon(wrappedSink, 0, wrappedSink.length());
+                        boolean hasExtraSemicolon = semicolon >= 0
+                                && findDurationSemicolon(wrappedSink, semicolon + 1, wrappedSink.length()) >= 0;
                         applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, wrappedSink,
-                                semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position);
+                                semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position, hasExtraSemicolon);
                     }
                     mergeAndValidateIntervals(configuration, checks, out, outSize, position);
                 } catch (SqlException e) {
@@ -1240,7 +1242,7 @@ public final class IntervalUtils {
             // Tick calendar filter applies AFTER timezone conversion (intersects with UTC trading hours)
             if (exchangeSchedule != null) {
                 applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, effectiveSeq,
-                        semicolonPos >= 0 ? semicolonPos + 1 : -1, effectiveSeqLim, position);
+                        semicolonPos >= 0 ? semicolonPos + 1 : -1, effectiveSeqLim, position, true);
             }
             // The tick calendar pass can make intervals overlap, e.g. with a duration longer than a
             // lunch break, and interval scans need a sorted, disjoint list.
@@ -1324,6 +1326,9 @@ public final class IntervalUtils {
             // Day filter applies BEFORE timezone conversion (based on local time), tick calendar
             // filter AFTER it (intersects with UTC trading hours)
             applyPendingSteps(timestampDriver, configuration, out, expressionSteps, position);
+            if (excludeDurationFromParsing && out.size() == outSize) {
+                validateDuration(timestampDriver, effectiveSeq, semicolonPos + 1, effectiveSeqLim, position);
+            }
             if (tzMarkerPos >= 0 && !expressionSteps.isTzUsed) {
                 // Every time-list slot carried its own timezone and skipped the expression's;
                 // validate the shadowed timezone so an invalid one still fails the expression.
@@ -1993,6 +1998,8 @@ public final class IntervalUtils {
      * Applies tick calendar filter and optional duration extension.
      * The filter intersects query intervals with the exchange's trading schedule,
      * then extends each interval's hi bound by the duration if present.
+     * When {@code validateIfEmpty} holds and no interval survives the filter, validates the
+     * duration syntax and units once without applying timestamp arithmetic.
      */
     private static void applyExchangeFilterAndDuration(
             TimestampDriver timestampDriver,
@@ -2002,11 +2009,16 @@ public final class IntervalUtils {
             CharSequence durationSeq,
             int durationLo,
             int durationLim,
-            int position
+            int position,
+            boolean validateIfEmpty
     ) throws SqlException {
         applyTickCalendarFilter(timestampDriver, exchangeSchedule, out, startIndex);
         if (durationLo >= 0) {
-            applyDurationToIntervals(timestampDriver, out, startIndex, durationSeq, durationLo, durationLim, position);
+            if (startIndex < out.size()) {
+                applyDurationToIntervals(timestampDriver, out, startIndex, durationSeq, durationLo, durationLim, position);
+            } else if (validateIfEmpty) {
+                validateDuration(timestampDriver, durationSeq, durationLo, durationLim, position);
+            }
         }
     }
 
@@ -2051,7 +2063,7 @@ public final class IntervalUtils {
         // Tick calendar filter applies AFTER timezone conversion (intersects with UTC trading hours)
         if (steps.exchangeSchedule != null) {
             applyExchangeFilterAndDuration(timestampDriver, steps.exchangeSchedule, out, lo, steps.durationSeq,
-                    steps.durationLo, steps.durationLim, errorPos);
+                    steps.durationLo, steps.durationLim, errorPos, false);
         }
     }
 
@@ -4386,6 +4398,8 @@ public final class IntervalUtils {
         boolean hasSuffixTimeWithoutDuration = false;
         boolean suffixDurationUsed = false;
         boolean hasAppliedDuration = false;
+        boolean hasAppliedCalendarDuration = false;
+        boolean hasUnappliedCalendarDuration = false;
         boolean hasEmptyCalendarDayRange = false;
         boolean hasEmptyNonCalendarDayRange = false;
         // Pooled sink lazily acquired only when listHasDayElement == 1 (or an empty day range
@@ -4478,10 +4492,15 @@ public final class IntervalUtils {
                             hasSuffixTimeWithoutDuration |= (rangeFlags & RANGE_SUFFIX_TIME_WITHOUT_DURATION) != 0;
                             suffixDurationUsed |= (rangeFlags & RANGE_SUFFIX_DURATION_USED) != 0;
                             hasAppliedDuration |= (rangeFlags & RANGE_SUFFIX_DURATION_APPLIED) != 0;
+                            hasAppliedCalendarDuration |= (rangeFlags & RANGE_CALENDAR_DURATION_APPLIED) != 0;
+                            hasUnappliedCalendarDuration |= (rangeFlags & RANGE_CALENDAR_DURATION_UNAPPLIED) != 0;
                             if ((rangeFlags & RANGE_EMPTY_DAY_RANGE) != 0) {
                                 final boolean isEmptyCalendar = (rangeFlags & RANGE_EMPTY_DAY_RANGE_WITH_CALENDAR) != 0;
                                 if (isEmptyCalendar) {
                                     hasEmptyCalendarDayRange = true;
+                                    if (globalDurationSemicolon >= 0) {
+                                        hasUnappliedCalendarDuration = true;
+                                    }
                                 } else {
                                     hasEmptyNonCalendarDayRange = true;
                                 }
@@ -4850,9 +4869,16 @@ public final class IntervalUtils {
                     } finally {
                         stepsPool.release(elementSteps);
                     }
-                    suffixDurationUsed = true;
                     if (activeExchangeSchedule == null) {
+                        suffixDurationUsed = true;
                         hasAppliedDuration = true;
+                    } else if (globalDurationSemicolon >= 0) {
+                        if (out.size() > outSizeBeforeElement) {
+                            suffixDurationUsed = true;
+                            hasAppliedCalendarDuration = true;
+                        } else {
+                            hasUnappliedCalendarDuration = true;
+                        }
                     }
 
                     // An element with a merge range of its own unions only its own intervals, and any
@@ -4937,21 +4963,27 @@ public final class IntervalUtils {
                 );
             }
             if (globalDurationSemicolon >= 0) {
+                final boolean isSingleDuration = findDurationSemicolon(seq, globalDurationSemicolon + 1, lim) < 0;
                 if (!hasAppliedDuration
                         && hasEmptyNonCalendarDayRange
                         && !isDurationAfterCalendar
-                        && findDurationSemicolon(seq, globalDurationSemicolon + 1, lim) < 0) {
+                        && isSingleDuration) {
                     // No active non-calendar element applied the single list duration, and at least
                     // one non-calendar day-level range was empty; run addDuration() against its
                     // fallback day so both malformed units and timestamp-range overflows fail
                     // identically to active days.
                     assert mergeRange.emptyRangeFallbackDay != Numbers.LONG_NULL;
                     addDuration(timestampDriver, mergeRange.emptyRangeFallbackDay, seq, globalDurationSemicolon + 1, lim, errorPos);
-                } else if (!suffixDurationUsed) {
-                    // Every element in the list was an empty day-level range with a repeating ';'
-                    // suffix or a calendar duration; validate the list duration suffix in O(len)
-                    // without expanding repeat counts.
-                    validateDurationSuffix(timestampDriver, seq, globalDurationSemicolon, lim, errorPos);
+                } else if (!suffixDurationUsed
+                        || (hasUnappliedCalendarDuration && !hasAppliedCalendarDuration && (!hasAppliedDuration || !isSingleDuration))) {
+                    // Every element either skipped the list duration or dropped all intervals under
+                    // a per-element tick calendar; validate the duration once in O(len) without
+                    // expanding repeat counts or applying timestamp arithmetic.
+                    if (hasUnappliedCalendarDuration) {
+                        validateDuration(timestampDriver, seq, globalDurationSemicolon + 1, lim, errorPos);
+                    } else {
+                        validateDurationSuffix(timestampDriver, seq, globalDurationSemicolon, lim, errorPos);
+                    }
                 }
             }
             if (globalTzMarker >= 0 && !globalTzUsed) {
@@ -5116,7 +5148,13 @@ public final class IntervalUtils {
                     timestampDriver, configuration, seq, rangeEnd, elementEnd, isPointInTimeRange, firstDay, errorPos, out, sink
             );
             if (isPointInTimeRange) {
-                return RANGE_SUFFIX_DURATION_USED | (suffixTimeHandled ? RANGE_SUFFIX_TIME_USED : 0);
+                int flags = RANGE_SUFFIX_DURATION_USED | (suffixTimeHandled ? RANGE_SUFFIX_TIME_USED : 0);
+                if (hasElementCalendar
+                        && durationSemicolon >= 0
+                        && findDurationSemicolon(seq, durationSemicolon + 1, lim) >= 0) {
+                    flags |= RANGE_CALENDAR_DURATION_UNAPPLIED;
+                }
+                return flags;
             }
             final long fallbackDay = DateExpressionEvaluator.isFullDayInRange(timestampDriver, firstDay) ? firstDay : endDay;
             if (!hasElementCalendar && mergeRange.emptyRangeFallbackDay == Numbers.LONG_NULL) {
@@ -5190,11 +5228,18 @@ public final class IntervalUtils {
 
             // The tick calendar of the element after the timezone (UTC trading hours), then the
             // duration of the list, which the range otherwise ignores, as for a day of a range of days
+            int flags = (elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0) | RANGE_SUFFIX_DURATION_USED;
             if (elemExchangeSchedule != null) {
                 applyExchangeFilterAndDuration(timestampDriver, elemExchangeSchedule, out, outSizeBeforeInterval, seq,
-                        durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos);
+                        durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos, false);
+                if (durationSemicolon >= 0) {
+                    if (out.size() > outSizeBeforeInterval) {
+                        flags |= RANGE_CALENDAR_DURATION_APPLIED;
+                    } else if (findDurationSemicolon(seq, durationSemicolon + 1, lim) >= 0) {
+                        flags |= RANGE_CALENDAR_DURATION_UNAPPLIED;
+                    }
+                }
             }
-            int flags = (elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0) | RANGE_SUFFIX_DURATION_USED;
             if (suffixTimeHandled) {
                 flags |= RANGE_SUFFIX_TIME_USED;
             }
@@ -5238,6 +5283,8 @@ public final class IntervalUtils {
         long previousTimestamp = currentTimestamp - 1; // For infinite loop protection
         boolean hasDay = false;
         boolean hasActiveElementCalendar = false;
+        boolean hasAppliedCalendarDuration = false;
+        boolean hasUnappliedCalendarDuration = false;
         boolean elemTzValidated = false;
         boolean rangeGlobalTzUsed = false;
         final int mergeThreshold = incrementalMergeThreshold(configuration);
@@ -5444,6 +5491,13 @@ public final class IntervalUtils {
                 assert daySteps.hasTimeList == hadTimeListBracket;
 
                 applyPendingSteps(timestampDriver, configuration, out, daySteps, errorPos);
+                if (activeExchangeSchedule != null && durationSemicolon >= 0) {
+                    if (out.size() > outSizeBeforeElement) {
+                        hasAppliedCalendarDuration = true;
+                    } else {
+                        hasUnappliedCalendarDuration = true;
+                    }
+                }
                 if (elemTzMarker >= 0) {
                     if (!daySteps.isTzUsed && !elemTzValidated) {
                         // Validate the range element's shadowed timezone once across all days.
@@ -5571,7 +5625,15 @@ public final class IntervalUtils {
                     : RANGE_EMPTY_DAY_RANGE;
         }
         int flags = rangeGlobalTzUsed ? RANGE_GLOBAL_TZ_USED : 0;
-        flags |= RANGE_SUFFIX_TIME_USED | RANGE_SUFFIX_DURATION_USED;
+        flags |= RANGE_SUFFIX_TIME_USED;
+        if (!hasActiveElementCalendar || hasAppliedCalendarDuration || durationSemicolon < 0) {
+            flags |= RANGE_SUFFIX_DURATION_USED;
+        }
+        if (hasAppliedCalendarDuration) {
+            flags |= RANGE_CALENDAR_DURATION_APPLIED;
+        } else if (hasUnappliedCalendarDuration) {
+            flags |= RANGE_CALENDAR_DURATION_UNAPPLIED;
+        }
         if (hasActiveElementCalendar || durationSemicolon < 0 || isDurationAfterCalendar) {
             flags |= RANGE_SUFFIX_TIME_WITHOUT_DURATION;
         }
