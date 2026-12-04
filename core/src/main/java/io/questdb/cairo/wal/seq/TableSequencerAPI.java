@@ -585,20 +585,6 @@ public class TableSequencerAPI implements QuietCloseable {
         }
     }
 
-    /**
-     * Discards cached WAL id batches on every currently cached sequencer without opening new
-     * sequencers from disk. Safe to call on demote once writes are refused so a later promote's
-     * uploader startup scan observes an up-to-date {@code getCurrentWalId()} even if the final
-     * replica reload notification was dropped during downloader teardown.
-     */
-    public void resyncWalIdGenerators() {
-        for (TableSequencerImpl sequencer : seqRegistry.values()) {
-            if (!sequencer.isClosed()) {
-                sequencer.resyncWalIdGenerator();
-            }
-        }
-    }
-
     public void resumeTable(TableToken tableToken, long resumeFromTxn) {
         final SeqTxnTracker tracker = getTxnTracker(tableToken);
         try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
@@ -671,6 +657,20 @@ public class TableSequencerAPI implements QuietCloseable {
             }
             // Opening the writer, the skip and the resume fail with their own error, errno and severity.
             throw e;
+        }
+    }
+
+    /**
+     * Discards cached WAL id batches on every currently cached sequencer without opening new
+     * sequencers from disk. Safe to call on demote once writes are refused so a later promote's
+     * uploader startup scan observes an up-to-date {@code getCurrentWalId()} even if the final
+     * replica reload notification was dropped during downloader teardown.
+     */
+    public void resyncWalIdGenerators() {
+        for (TableSequencerImpl sequencer : seqRegistry.values()) {
+            if (!sequencer.isClosed()) {
+                sequencer.resyncWalIdGenerator();
+            }
         }
     }
 
