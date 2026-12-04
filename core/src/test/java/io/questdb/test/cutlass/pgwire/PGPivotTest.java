@@ -41,14 +41,6 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.io.DataInputStream;
-import java.io.EOFException;
-import java.io.IOException;
-import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -59,9 +51,6 @@ import java.sql.Statement;
 public class PGPivotTest extends BasePGTest {
     private static final long DAY1_NOON = MicrosFormatUtils.parseTimestamp("2026-06-14T12:00:00.000000Z");
     private static final long DAY2_NOON = MicrosFormatUtils.parseTimestamp("2026-06-15T12:00:00.000000Z");
-    private static final int MAX_MESSAGE_LEN = 1 << 20;
-    private static final int PROTOCOL_VERSION_3_0 = 196_608;
-    private static final int SOCKET_TIMEOUT_MS = 10_000;
 
     @Test
     public void testBindVariablesAreAllowedElsewhereInPivot() throws Exception {
@@ -327,12 +316,12 @@ public class PGPivotTest extends BasePGTest {
 
             for (int i = 0, n = queries.size(); i < n; i++) {
                 final String sql = queries.getQuick(i);
-                final RawQueryResult extRes = runOnFreshServer(port -> {
+                final RawPGClient.QueryResult extRes = runOnFreshServer(port -> {
                     try (RawPGClient client = new RawPGClient(port)) {
                         return client.extendedQuery(sql);
                     }
                 });
-                final RawQueryResult simpleRes = runOnFreshServer(port -> {
+                final RawPGClient.QueryResult simpleRes = runOnFreshServer(port -> {
                     try (RawPGClient client = new RawPGClient(port)) {
                         return client.simpleQuery(sql);
                     }
@@ -342,9 +331,9 @@ public class PGPivotTest extends BasePGTest {
             }
 
             // ALTER VIEW executes during msgParse() and must also evaluate its PIVOT IN subquery at current now.
-            final RawQueryResult alterRes = runOnFreshServer(port -> {
+            final RawPGClient.QueryResult alterRes = runOnFreshServer(port -> {
                 try (RawPGClient client = new RawPGClient(port)) {
-                    RawQueryResult alter = client.extendedQuery(
+                    RawPGClient.QueryResult alter = client.extendedQuery(
                             "ALTER VIEW v_pivot AS (SELECT * FROM t_modern PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_modern WHERE ts <= now())))"
                     );
                     Assert.assertNull("ALTER VIEW failed: " + alter.error, alter.error);
@@ -354,9 +343,9 @@ public class PGPivotTest extends BasePGTest {
             Assert.assertEquals("cols=[yesterday_sym, today_sym] rows=[[10, 100]]", alterRes.toString());
 
             // A connection that hits an empty PIVOT IN subquery error must recover cleanly.
-            final RawQueryResult recoveryRes = runOnFreshServer(port -> {
+            final RawPGClient.QueryResult recoveryRes = runOnFreshServer(port -> {
                 try (RawPGClient client = new RawPGClient(port)) {
-                    RawQueryResult err = client.extendedQuery(
+                    RawPGClient.QueryResult err = client.extendedQuery(
                             "SELECT * FROM t_modern PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_modern WHERE ts > now()))"
                     );
                     Assert.assertNotNull("expected empty PIVOT IN subquery error", err.error);
@@ -418,19 +407,19 @@ public class PGPivotTest extends BasePGTest {
                     ('2026-06-15T10:00:00.000000Z', 'day2', 20)
                     """);
             final String sql = "SELECT * FROM t PIVOT (sum(v) FOR sym IN (SELECT sym FROM t WHERE ts <= now()))";
-            final RawQueryResult res = runOnFreshServer(port -> {
+            final RawPGClient.QueryResult res = runOnFreshServer(port -> {
                 try (RawPGClient client = new RawPGClient(port)) {
                     // Parse named statement s1 at DAY1_NOON.
-                    client.parseNamed("s1", sql);
+                    client.parse("s1", sql);
                     client.sync();
-                    RawQueryResult parseRes = client.readResult();
+                    RawPGClient.QueryResult parseRes = client.readResult();
                     Assert.assertNull("Parse failed: " + parseRes.error, parseRes.error);
 
                     // Advance clock to DAY2_NOON; Bind into named portal p1 triggers processBind() -> compileNewSQL().
                     currentMicros = DAY2_NOON;
-                    client.bindNamed("p1", "s1");
+                    client.bind("p1", "s1");
                     client.describePortal("p1");
-                    client.executeNamed("p1");
+                    client.execute("p1");
                     client.sync();
                     return client.readResult();
                 }
@@ -494,7 +483,7 @@ public class PGPivotTest extends BasePGTest {
                 // Advance clock to DAY2_NOON; fresh non-SET Client 2 reuses the recycled PGConnectionContext.
                 currentMicros = DAY2_NOON;
                 try (RawPGClient client2 = new RawPGClient(server.getPort())) {
-                    RawQueryResult nowRes = client2.extendedQuery(
+                    RawPGClient.QueryResult nowRes = client2.extendedQuery(
                             "SELECT * FROM t PIVOT (sum(v) FOR sym IN (SELECT sym FROM t WHERE ts <= now()))"
                     );
                     Assert.assertEquals("cols=[day1, day2] rows=[[10, 20]]", nowRes.toString());
@@ -576,7 +565,7 @@ public class PGPivotTest extends BasePGTest {
         });
     }
 
-    private RawQueryResult runOnFreshServer(RawServerAction action) throws Exception {
+    private RawPGClient.QueryResult runOnFreshServer(RawServerAction action) throws Exception {
         try (
                 final PGServer server = createPGServer(2);
                 WorkerPool workerPool = server.getWorkerPool()
@@ -591,250 +580,7 @@ public class PGPivotTest extends BasePGTest {
 
     @FunctionalInterface
     private interface RawServerAction {
-        RawQueryResult run(int port) throws Exception;
-    }
-
-    private static final class RawPGClient implements AutoCloseable {
-        private final DataInputStream in;
-        private final OutputStream out;
-        private final Socket socket;
-
-        private RawPGClient(int port) throws IOException {
-            socket = new Socket();
-            try {
-                socket.connect(new InetSocketAddress("127.0.0.1", port), SOCKET_TIMEOUT_MS);
-                socket.setSoTimeout(SOCKET_TIMEOUT_MS);
-                in = new DataInputStream(socket.getInputStream());
-                out = socket.getOutputStream();
-                startup();
-            } catch (Throwable t) {
-                socket.close();
-                throw t;
-            }
-        }
-
-        public void bindNamed(String portalName, String stmtName) throws IOException {
-            byte[] pBytes = cString(portalName);
-            byte[] sBytes = cString(stmtName);
-            ByteBuffer body = ByteBuffer.allocate(pBytes.length + sBytes.length + 16);
-            body.put(pBytes);
-            body.put(sBytes);
-            body.putShort((short) 0);
-            body.putShort((short) 0);
-            body.putShort((short) 0);
-            send('B', body);
-        }
-
-        @Override
-        public void close() throws IOException {
-            socket.close();
-        }
-
-        public void describePortal(String portalName) throws IOException {
-            byte[] pBytes = cString(portalName);
-            ByteBuffer body = ByteBuffer.allocate(1 + pBytes.length);
-            body.put((byte) 'P');
-            body.put(pBytes);
-            send('D', body);
-        }
-
-        public void executeNamed(String portalName) throws IOException {
-            byte[] pBytes = cString(portalName);
-            ByteBuffer body = ByteBuffer.allocate(pBytes.length + 4);
-            body.put(pBytes);
-            body.putInt(0);
-            send('E', body);
-        }
-
-        public RawQueryResult extendedQuery(String sql) throws IOException {
-            parseNamed("", sql);
-            bindNamed("", "");
-            describePortal("");
-            executeNamed("");
-            sync();
-            return readResult();
-        }
-
-        public void parseNamed(String stmtName, String sql) throws IOException {
-            byte[] sBytes = cString(stmtName);
-            byte[] sqlBytes = cString(sql);
-            ByteBuffer body = ByteBuffer.allocate(sBytes.length + sqlBytes.length + 8);
-            body.put(sBytes);
-            body.put(sqlBytes);
-            body.putShort((short) 0);
-            send('P', body);
-        }
-
-        public RawQueryResult readResult() throws IOException {
-            RawQueryResult res = new RawQueryResult();
-            byte[] type = new byte[1];
-            while (true) {
-                byte[] body = readMessage(type);
-                switch (type[0]) {
-                    case 'T' -> readRowDescription(body, res.columns);
-                    case 'D' -> res.rows.add(readDataRow(body));
-                    case 'E' -> res.error = new String(body, StandardCharsets.UTF_8).replace('\0', '|');
-                    case 'Z' -> {
-                        return res;
-                    }
-                    default -> {
-                    }
-                }
-            }
-        }
-
-        public RawQueryResult simpleQuery(String sql) throws IOException {
-            byte[] sqlBytes = cString(sql);
-            ByteBuffer body = ByteBuffer.allocate(sqlBytes.length);
-            body.put(sqlBytes);
-            send('Q', body);
-            return readResult();
-        }
-
-        public void sync() throws IOException {
-            send('S', ByteBuffer.allocate(0));
-        }
-
-        public void terminate() throws IOException {
-            send('X', ByteBuffer.allocate(0));
-        }
-
-        private static byte[] cString(String s) {
-            byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
-            byte[] bytes = new byte[utf8.length + 1];
-            System.arraycopy(utf8, 0, bytes, 0, utf8.length);
-            return bytes;
-        }
-
-        private ObjList<String> readDataRow(byte[] body) {
-            ByteBuffer bb = ByteBuffer.wrap(body);
-            int columnCount = bb.getShort() & 0xffff;
-            ObjList<String> row = new ObjList<>(columnCount);
-            for (int i = 0; i < columnCount; i++) {
-                int len = bb.getInt();
-                if (len == -1) {
-                    row.add(null);
-                    continue;
-                }
-                byte[] value = new byte[len];
-                bb.get(value);
-                row.add(new String(value, StandardCharsets.UTF_8));
-            }
-            return row;
-        }
-
-        private byte[] readMessage(byte[] type) throws IOException {
-            type[0] = in.readByte();
-            int len = in.readInt();
-            Assert.assertTrue("bogus message length " + len, len >= 4 && len <= MAX_MESSAGE_LEN);
-            byte[] body = new byte[len - 4];
-            in.readFully(body);
-            return body;
-        }
-
-        private void readRowDescription(byte[] body, ObjList<String> outColumns) {
-            ByteBuffer bb = ByteBuffer.wrap(body);
-            int fieldCount = bb.getShort() & 0xffff;
-            for (int i = 0; i < fieldCount; i++) {
-                int start = bb.position();
-                while (bb.get() != 0) {
-                    // scan null terminator
-                }
-                int end = bb.position() - 1;
-                outColumns.add(new String(body, start, end - start, StandardCharsets.UTF_8));
-                bb.position(bb.position() + 18);
-            }
-        }
-
-        private void send(char type, ByteBuffer body) throws IOException {
-            int len = body.position();
-            ByteBuffer msg = ByteBuffer.allocate(len + 5);
-            msg.put((byte) type);
-            msg.putInt(len + 4);
-            msg.put(body.array(), 0, len);
-            out.write(msg.array(), 0, msg.position());
-            out.flush();
-        }
-
-        private void startup() throws IOException {
-            byte[] user = cString("user");
-            byte[] userValue = cString("admin");
-            byte[] database = cString("database");
-            byte[] databaseValue = cString("qdb");
-            int len = 4 + 4 + user.length + userValue.length + database.length + databaseValue.length + 1;
-            ByteBuffer msg = ByteBuffer.allocate(len);
-            msg.putInt(len);
-            msg.putInt(PROTOCOL_VERSION_3_0);
-            msg.put(user).put(userValue).put(database).put(databaseValue);
-            msg.put((byte) 0);
-            out.write(msg.array(), 0, msg.position());
-            out.flush();
-
-            byte[] type = new byte[1];
-            while (true) {
-                byte[] body;
-                try {
-                    body = readMessage(type);
-                } catch (EOFException e) {
-                    throw new IOException("server closed the socket during startup", e);
-                }
-                if (type[0] == 'R') {
-                    int code = ByteBuffer.wrap(body).getInt();
-                    if (code == 0) {
-                        continue;
-                    }
-                    Assert.assertEquals("expected cleartext password auth", 3, code);
-                    ByteBuffer pwd = ByteBuffer.allocate(32);
-                    pwd.put(cString("quest"));
-                    send('p', pwd);
-                    continue;
-                }
-                if (type[0] == 'Z') {
-                    return;
-                }
-                if (type[0] == 'E') {
-                    Assert.fail("startup failed: " + new String(body, StandardCharsets.UTF_8));
-                }
-            }
-        }
-    }
-
-    private static final class RawQueryResult {
-        final ObjList<String> columns = new ObjList<>();
-        final ObjList<ObjList<String>> rows = new ObjList<>();
-        String error;
-
-        @Override
-        public String toString() {
-            if (error != null) {
-                return "ERROR: " + error;
-            }
-            StringBuilder sb = new StringBuilder();
-            sb.append("cols=[");
-            for (int i = 0; i < columns.size(); i++) {
-                if (i > 0) {
-                    sb.append(", ");
-                }
-                sb.append(columns.getQuick(i));
-            }
-            sb.append("] rows=[");
-            for (int r = 0; r < rows.size(); r++) {
-                if (r > 0) {
-                    sb.append(", ");
-                }
-                sb.append('[');
-                ObjList<String> row = rows.getQuick(r);
-                for (int c = 0; c < row.size(); c++) {
-                    if (c > 0) {
-                        sb.append(", ");
-                    }
-                    sb.append(row.getQuick(c));
-                }
-                sb.append(']');
-            }
-            sb.append(']');
-            return sb.toString();
-        }
+        RawPGClient.QueryResult run(int port) throws Exception;
     }
 }
 

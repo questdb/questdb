@@ -39,14 +39,6 @@ import org.junit.Assert;
 import org.junit.Test;
 import org.postgresql.util.PSQLException;
 
-import java.io.DataInputStream;
-import java.io.EOFException;
-import java.io.IOException;
-import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -179,7 +171,7 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
                 rawDrop.bindExecuteOrFail("s_drop");
                 rawConv.bindExecuteOrFail("s_conv");
                 rawDet.bindExecuteOrFail("s_det");
-                rawMax.execExtendedOrFail("ALTER TABLE t_raw_max DROP PARTITION WHERE ts IN '[$now..$today + 1024d]T09:00'");
+                rawMax.query("ALTER TABLE t_raw_max DROP PARTITION WHERE ts IN '[$now..$today + 1024d]T09:00'");
             }
             drainWalQueue();
 
@@ -302,10 +294,10 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
                 rawSign.parseOrFail("s_sign", sqlSignFlip);
 
                 currentMicros = NOW_1200;
-                Assert.assertEquals(10, raw1.bindExecuteOrFail("s_lim1"));
-                Assert.assertEquals(5, raw2.bindExecuteOrFail("s_lim2"));
-                Assert.assertEquals(5, rawSign.bindExecuteOrFail("s_sign"));
-                Assert.assertEquals(5, raw3.execExtendedOrFail(sql3));
+                Assert.assertEquals(10, raw1.bindExecuteOrFail("s_lim1").size());
+                Assert.assertEquals(5, raw2.bindExecuteOrFail("s_lim2").size());
+                Assert.assertEquals(5, rawSign.bindExecuteOrFail("s_sign").size());
+                Assert.assertEquals(5, raw3.query(sql3).size());
             }
         });
     }
@@ -962,175 +954,5 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
             statement.execute("SELECT 1");
         }
         currentMicros = NOW_1200;
-    }
-
-    /**
-     * Minimal raw PG v3 client that separates Parse and Bind/Execute round trips across clock
-     * changes.
-     */
-    private static class RawPGClient implements AutoCloseable {
-        private static final int MAX_MESSAGE_LEN = 16 * 1024 * 1024;
-        private static final int PROTOCOL_VERSION_3_0 = 196_608;
-        private static final int SOCKET_TIMEOUT_MS = 15_000;
-        private final DataInputStream in;
-        private final OutputStream out;
-        private final Socket socket;
-
-        private RawPGClient(int port) throws IOException {
-            socket = new Socket();
-            try {
-                socket.connect(new InetSocketAddress("127.0.0.1", port), SOCKET_TIMEOUT_MS);
-                socket.setSoTimeout(SOCKET_TIMEOUT_MS);
-                in = new DataInputStream(socket.getInputStream());
-                out = socket.getOutputStream();
-                startup();
-            } catch (Throwable t) {
-                socket.close();
-                throw t;
-            }
-        }
-
-        public int bindExecuteOrFail(String stmtName) throws IOException {
-            bind(stmtName);
-            execute();
-            sync();
-            return readToReadyForQuery();
-        }
-
-        @Override
-        public void close() throws IOException {
-            socket.close();
-        }
-
-        public int execExtendedOrFail(String sql) throws IOException {
-            parse("", sql);
-            bind("");
-            execute();
-            sync();
-            return readToReadyForQuery();
-        }
-
-        public void parseOrFail(String stmtName, String sql) throws IOException {
-            parse(stmtName, sql);
-            sync();
-            readToReadyForQuery();
-        }
-
-        private static byte[] cString(String s) {
-            byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
-            byte[] bytes = new byte[utf8.length + 1];
-            System.arraycopy(utf8, 0, bytes, 0, utf8.length);
-            return bytes;
-        }
-
-        private void bind(String stmtName) throws IOException {
-            byte[] stmtBytes = cString(stmtName);
-            ByteBuffer body = ByteBuffer.allocate(stmtBytes.length + 16);
-            body.put((byte) 0);
-            body.put(stmtBytes);
-            body.putShort((short) 0);
-            body.putShort((short) 0);
-            body.putShort((short) 0);
-            send('B', body);
-        }
-
-        private void execute() throws IOException {
-            ByteBuffer body = ByteBuffer.allocate(8);
-            body.put((byte) 0);
-            body.putInt(0);
-            send('E', body);
-        }
-
-        private void parse(String stmtName, String sql) throws IOException {
-            byte[] stmtBytes = cString(stmtName);
-            byte[] sqlBytes = cString(sql);
-            ByteBuffer body = ByteBuffer.allocate(stmtBytes.length + sqlBytes.length + 8);
-            body.put(stmtBytes);
-            body.put(sqlBytes);
-            body.putShort((short) 0);
-            send('P', body);
-        }
-
-        private byte[] readMessage(byte[] type) throws IOException {
-            type[0] = in.readByte();
-            int len = in.readInt();
-            Assert.assertTrue("bogus message length: " + len, len >= 4 && len <= MAX_MESSAGE_LEN);
-            byte[] body = new byte[len - 4];
-            in.readFully(body);
-            return body;
-        }
-
-        private int readToReadyForQuery() throws IOException {
-            int rowCount = 0;
-            String error = null;
-            byte[] type = new byte[1];
-            while (true) {
-                byte[] body = readMessage(type);
-                switch (type[0]) {
-                    case 'D' -> rowCount++;
-                    case 'E' -> error = new String(body, StandardCharsets.UTF_8).replace('\0', '|');
-                    case 'Z' -> {
-                        if (error != null) {
-                            Assert.fail("server returned an error: " + error);
-                        }
-                        return rowCount;
-                    }
-                    default -> {
-                    }
-                }
-            }
-        }
-
-        private void send(char type, ByteBuffer body) throws IOException {
-            int len = body.position();
-            ByteBuffer msg = ByteBuffer.allocate(len + 5);
-            msg.put((byte) type);
-            msg.putInt(len + 4);
-            msg.put(body.array(), 0, len);
-            out.write(msg.array(), 0, msg.position());
-            out.flush();
-        }
-
-        private void startup() throws IOException {
-            byte[] user = cString("user");
-            byte[] userValue = cString("admin");
-            byte[] database = cString("database");
-            byte[] databaseValue = cString("qdb");
-            int len = 4 + 4 + user.length + userValue.length + database.length + databaseValue.length + 1;
-            ByteBuffer msg = ByteBuffer.allocate(len);
-            msg.putInt(len);
-            msg.putInt(PROTOCOL_VERSION_3_0);
-            msg.put(user).put(userValue).put(database).put(databaseValue);
-            msg.put((byte) 0);
-            out.write(msg.array(), 0, msg.position());
-            out.flush();
-
-            byte[] type = new byte[1];
-            while (true) {
-                byte[] body;
-                try {
-                    body = readMessage(type);
-                } catch (EOFException e) {
-                    throw new IOException("server closed socket during startup", e);
-                }
-                if (type[0] == 'R') {
-                    int code = ByteBuffer.wrap(body).getInt();
-                    if (code == 0) {
-                        continue;
-                    }
-                    ByteBuffer pwd = ByteBuffer.allocate(32);
-                    pwd.put(cString("quest"));
-                    send('p', pwd);
-                } else if (type[0] == 'Z') {
-                    return;
-                } else if (type[0] == 'E') {
-                    Assert.fail("startup failed: " + new String(body, StandardCharsets.UTF_8));
-                }
-            }
-        }
-
-        private void sync() throws IOException {
-            send('S', ByteBuffer.allocate(0));
-        }
     }
 }
