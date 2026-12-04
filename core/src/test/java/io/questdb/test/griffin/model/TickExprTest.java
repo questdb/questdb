@@ -14864,6 +14864,62 @@ public class TickExprTest {
         }) {
             assertDateExprOverflowFails(expr, baseMonday, expectedTsError);
         }
+
+        // Exact boundary business-day offsets from every day of the week: the last in-range
+        // business day must land on the outermost weekday, and 1..4 business days past it must
+        // fail cleanly (covering both trailing-loop and fullWeeks overflow guards).
+        final long maxDay = Long.MAX_VALUE / dayDuration;
+        final long minDay = -maxDay;
+        final long maxDayStart = maxDay * dayDuration;
+        final long maxFullDayStart = maxDayStart - dayDuration;
+        final long minFullDayStart = minDay * dayDuration;
+        long lastPosWeekdayDay = maxDay;
+        while (Math.floorMod(lastPosWeekdayDay + 3, 7) >= 5) {
+            lastPosWeekdayDay--;
+        }
+        long firstNegWeekdayDay = minDay;
+        while (Math.floorMod(firstNegWeekdayDay + 3, 7) >= 5) {
+            firstNegWeekdayDay++;
+        }
+        final long lastPosWeekdayTs = lastPosWeekdayDay * dayDuration;
+        final long firstNegWeekdayTs = firstNegWeekdayDay * dayDuration;
+        final long baseMondayDay = baseMonday / dayDuration;
+        for (int startDow = 0; startDow < 7; startDow++) {
+            final long startDay = baseMondayDay + startDow;
+            final long start = startDay * dayDuration;
+            final long maxPosBd = countWeekdays(startDay + 1, maxDay);
+            final long maxNegBd = countWeekdays(minDay, startDay - 1);
+
+            final String maxPosExpr = "$today + " + maxPosBd + "bd";
+            Assert.assertEquals(
+                    "startDow=" + startDow + ", expr=" + maxPosExpr,
+                    lastPosWeekdayTs,
+                    DateExpressionEvaluator.evaluate(timestampDriver, maxPosExpr, 0, maxPosExpr.length(), start, 0)
+            );
+            final String maxNegExpr = "$today - " + maxNegBd + "bd";
+            Assert.assertEquals(
+                    "startDow=" + startDow + ", expr=" + maxNegExpr,
+                    firstNegWeekdayTs,
+                    DateExpressionEvaluator.evaluate(timestampDriver, maxNegExpr, 0, maxNegExpr.length(), start, 0)
+            );
+
+            for (int over = 1; over <= 4; over++) {
+                assertDateExprOverflowFails("$today + " + (maxPosBd + over) + "bd", start, expectedTsError);
+                assertDateExprOverflowFails("$today - " + (maxNegBd + over) + "bd", start, expectedTsError);
+            }
+        }
+
+        // Boundary clocks where the initial single-business-day step overflows before fullWeeks.
+        assertDateExprOverflowFails("$now + 1bd", Long.MAX_VALUE, expectedTsError);
+        assertDateExprOverflowFails("$now - 1bd", Long.MIN_VALUE + 1, expectedTsError);
+        assertDateExprOverflowFails("$now + 1bd", maxDayStart, expectedTsError);
+        assertDateExprOverflowFails("$today - 1bd", minFullDayStart, expectedTsError);
+        if (!isNano) {
+            // On TIMESTAMP (micros), 294247-01-08 is Friday, 294247-01-09 is Saturday, and
+            // 294247-01-10 (maxDayStart) is Sunday; stepping +1bd crosses the weekend and overflows.
+            assertDateExprOverflowFails("$today + 1bd", maxFullDayStart - dayDuration, expectedTsError);
+            assertDateExprOverflowFails("$today + 1bd", maxFullDayStart, expectedTsError);
+        }
     }
 
     @Test
@@ -16370,6 +16426,18 @@ public class TickExprTest {
             }
         }
         return mondayCount;
+    }
+
+    private static long countWeekdays(long loDay, long hiDay) {
+        final long totalDays = hiDay - loDay + 1;
+        final long fullWeeks = totalDays / 7;
+        long count = fullWeeks * 5;
+        for (long day = loDay + fullWeeks * 7; day <= hiDay; day++) {
+            if (Math.floorMod(day + 3, 7) < 5) {
+                count++;
+            }
+        }
+        return count;
     }
 
     // The time list values MM:SS of the first count even seconds from 00:00: 00:00,00:02,...
