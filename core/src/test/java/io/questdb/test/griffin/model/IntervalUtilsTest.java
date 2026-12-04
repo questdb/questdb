@@ -1203,6 +1203,117 @@ public class IntervalUtilsTest {
     }
 
     @Test
+    public void testLocalIntervalsToUtcSingleIntervalUsesTransitionFreeRange() throws NumericException {
+        final long hour = Micros.HOUR_MICROS;
+        final CountingTimeZoneRules ny = new CountingTimeZoneRules(new TimeZoneRulesMicros(ZoneId.of("America/New_York").getRules()));
+        final CountingTimeZoneRules london = new CountingTimeZoneRules(new TimeZoneRulesMicros(ZoneId.of("Europe/London").getRules()));
+        final LongList intervals = new LongList();
+
+        // 1. Pre-cutoff historic DST-spanning single interval (1980@America/New_York): 2 range lookups instead of 8.
+        final long ny1980Lo = MicrosTimestampDriver.floor("1980-01-01T00:00:00.000000Z");
+        final long ny1980Hi = MicrosTimestampDriver.floor("1980-12-31T23:59:59.999999Z");
+        intervals.add(ny1980Lo, ny1980Hi);
+        ny.reset();
+        IntervalUtils.localIntervalsToUtc(ny, intervals, 0);
+        Assert.assertEquals("historic DST-spanning single interval must make 2 lookups", 2, ny.totalCalls);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(ny1980Lo + 5 * hour, intervals.getQuick(0));
+        Assert.assertEquals(ny1980Hi + 5 * hour, intervals.getQuick(1));
+
+        // 2. Pre-cutoff historic single-day interval (1980-01-15@America/New_York): 1 range lookup instead of 4.
+        final long ny1980DayLo = MicrosTimestampDriver.floor("1980-01-15T00:00:00.000000Z");
+        final long ny1980DayHi = MicrosTimestampDriver.floor("1980-01-15T23:59:59.999999Z");
+        intervals.clear();
+        intervals.add(ny1980DayLo, ny1980DayHi);
+        ny.reset();
+        IntervalUtils.localIntervalsToUtc(ny, intervals, 0);
+        Assert.assertEquals("historic single-day interval must make 1 lookup", 1, ny.totalCalls);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(ny1980DayLo + 5 * hour, intervals.getQuick(0));
+        Assert.assertEquals(ny1980DayHi + 5 * hour, intervals.getQuick(1));
+
+        // 3. Modern DST-spanning single interval with distinct endpoint offsets (Jul..Dec 2024@Europe/London): 2 lookups.
+        final long lonJulLo = MicrosTimestampDriver.floor("2024-07-01T00:00:00.000000Z");
+        final long lonDecHi = MicrosTimestampDriver.floor("2024-12-31T23:59:59.999999Z");
+        intervals.clear();
+        intervals.add(lonJulLo, lonDecHi);
+        london.reset();
+        IntervalUtils.localIntervalsToUtc(london, intervals, 0);
+        Assert.assertEquals("modern DST-spanning single interval must make 2 lookups", 2, london.totalCalls);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(lonJulLo - hour, intervals.getQuick(0));
+        Assert.assertEquals(lonDecHi, intervals.getQuick(1));
+
+        // 4. Modern single-day interval (2024-07-15@Europe/London): 1 range lookup instead of 4.
+        final long lonJulDayLo = MicrosTimestampDriver.floor("2024-07-15T00:00:00.000000Z");
+        final long lonJulDayHi = MicrosTimestampDriver.floor("2024-07-15T23:59:59.999999Z");
+        intervals.clear();
+        intervals.add(lonJulDayLo, lonJulDayHi);
+        london.reset();
+        IntervalUtils.localIntervalsToUtc(london, intervals, 0);
+        Assert.assertEquals("modern single-day interval must make 1 lookup", 1, london.totalCalls);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(lonJulDayLo - hour, intervals.getQuick(0));
+        Assert.assertEquals(lonJulDayHi - hour, intervals.getQuick(1));
+
+        // 5. Open-lower and open-upper single intervals (modern and historic): 1 lookup each instead of 4.
+        intervals.clear();
+        intervals.add(Long.MIN_VALUE, lonJulDayHi);
+        london.reset();
+        IntervalUtils.localIntervalsToUtc(london, intervals, 0);
+        Assert.assertEquals("open-lower modern single interval must make 1 lookup", 1, london.totalCalls);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(Long.MIN_VALUE, intervals.getQuick(0));
+        Assert.assertEquals(lonJulDayHi - hour, intervals.getQuick(1));
+
+        intervals.clear();
+        intervals.add(lonJulDayLo, Long.MAX_VALUE);
+        london.reset();
+        IntervalUtils.localIntervalsToUtc(london, intervals, 0);
+        Assert.assertEquals("open-upper modern single interval must make 1 lookup", 1, london.totalCalls);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(lonJulDayLo - hour, intervals.getQuick(0));
+        Assert.assertEquals(Long.MAX_VALUE, intervals.getQuick(1));
+
+        intervals.clear();
+        intervals.add(ny1980DayLo, Long.MAX_VALUE);
+        ny.reset();
+        IntervalUtils.localIntervalsToUtc(ny, intervals, 0);
+        Assert.assertEquals("open-upper historic single interval must make 1 lookup", 1, ny.totalCalls);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(ny1980DayLo + 5 * hour, intervals.getQuick(0));
+        Assert.assertEquals(Long.MAX_VALUE, intervals.getQuick(1));
+
+        // 6. Open-upper interval in a multi-interval batch warms the range cache for subsequent intervals.
+        final long lonJulNextLo = MicrosTimestampDriver.floor("2024-07-20T00:00:00.000000Z");
+        final long lonJulNextHi = MicrosTimestampDriver.floor("2024-07-20T23:59:59.999999Z");
+        intervals.clear();
+        intervals.add(lonJulDayLo, Long.MAX_VALUE);
+        intervals.add(lonJulNextLo, lonJulNextHi);
+        london.reset();
+        IntervalUtils.localIntervalsToUtc(london, intervals, 0);
+        Assert.assertEquals("open-upper interval must warm cache for same-season sibling", 1, london.totalCalls);
+        Assert.assertEquals(4, intervals.size());
+        Assert.assertEquals(lonJulDayLo - hour, intervals.getQuick(0));
+        Assert.assertEquals(Long.MAX_VALUE, intervals.getQuick(1));
+        Assert.assertEquals(lonJulNextLo - hour, intervals.getQuick(2));
+        Assert.assertEquals(lonJulNextHi - hour, intervals.getQuick(3));
+
+        // 7. Nanosecond resolution historic DST-spanning single interval (1980@America/New_York): 2 lookups.
+        final CountingTimeZoneRules nyNanos = new CountingTimeZoneRules(new TimeZoneRulesNanos(ZoneId.of("America/New_York").getRules()));
+        final long ny1980NanosLo = Nanos.toNanos(1980, true, 1, 1, 0, 0);
+        final long ny1980NanosHi = Nanos.toNanos(1980, true, 12, 31, 23, 59);
+        intervals.clear();
+        intervals.add(ny1980NanosLo, ny1980NanosHi);
+        nyNanos.reset();
+        IntervalUtils.localIntervalsToUtc(nyNanos, intervals, 0);
+        Assert.assertEquals("nanos historic DST-spanning single interval must make 2 lookups", 2, nyNanos.totalCalls);
+        Assert.assertEquals(2, intervals.size());
+        Assert.assertEquals(ny1980NanosLo + 5 * Nanos.HOUR_NANOS, intervals.getQuick(0));
+        Assert.assertEquals(ny1980NanosHi + 5 * Nanos.HOUR_NANOS, intervals.getQuick(1));
+    }
+
+    @Test
     public void testParseFloorPartialTimestamp_truncateNanos() throws NumericException {
         long expected = MicrosTimestampDriver.floor("2019-01-01T00:00:00.123456Z");
         assertParseFloorPartialTimestampEquals(expected, "2019-01-01T00:00:00.123456789Z");
@@ -1938,11 +2049,12 @@ public class IntervalUtilsTest {
         for (int i = 0; i < startIndex; i++) {
             expected.add(input.getQuick(i));
         }
+        final TimeZoneRules slowOracle = new SlowOnlyTimeZoneRules(rules);
         final LongList single = new LongList(4);
         for (int i = startIndex, n = input.size(); i < n; i += 2) {
             single.clear();
             single.add(input.getQuick(i), input.getQuick(i + 1));
-            IntervalUtils.localIntervalsToUtc(rules, single, 0);
+            IntervalUtils.localIntervalsToUtc(slowOracle, single, 0);
             expected.add(single);
         }
         IntervalUtils.sortAndUnionInPlace(expected, startIndex);

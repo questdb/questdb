@@ -38,14 +38,18 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.DayOfWeek;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.Month;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneOffsetTransitionRule;
 import java.time.zone.ZoneRules;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -265,6 +269,85 @@ public class TimeZoneRulesMicrosTest {
             verifyLocalTransitionFreeRangeAt(id, rules, Long.MAX_VALUE - 1, out);
             verifyLocalTransitionFreeRangeAt(id, rules, Long.MAX_VALUE, out);
         }
+    }
+
+    @Test
+    public void testGetLocalTransitionFreeRangeSparseL1Cache() {
+        final ZoneOffset offM5 = ZoneOffset.ofHours(-5);
+        final ZoneOffset offM4 = ZoneOffset.ofHours(-4);
+        final ZoneOffset offM3 = ZoneOffset.ofHours(-3);
+        final ZoneOffset offM1 = ZoneOffset.ofHours(-1);
+        final ZoneOffset off0 = ZoneOffset.UTC;
+        final ZoneOffset off1 = ZoneOffset.ofHours(1);
+        final ZoneOffsetTransitionRule spring = ZoneOffsetTransitionRule.of(
+                Month.MARCH, 25, DayOfWeek.SUNDAY, LocalTime.of(1, 0), false,
+                ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off0, off1
+        );
+        final ZoneOffsetTransitionRule autumn = ZoneOffsetTransitionRule.of(
+                Month.OCTOBER, 25, DayOfWeek.SUNDAY, LocalTime.of(1, 0), false,
+                ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off1, off0
+        );
+        final long[] out = new long[3];
+
+        // 1. cutoffYear inside [2001, 2050] with historic transition before the year's first rule:
+        //    probing before the first rule invokes getTransitions(cutoffYear - 1), whose L1 slot is null.
+        final ZoneRules cutoff2025 = ZoneRules.of(
+                off0,
+                off0,
+                List.of(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(2025, 1, 10, 0, 0), offM1, off0)),
+                List.of(spring, autumn)
+        );
+        final TimeZoneRulesMicros rules2025 = new TimeZoneRulesMicros(cutoff2025);
+        final long feb2025 = Micros.toMicros(2025, false, 2, 1, 0, 0);
+        Assert.assertTrue(rules2025.getLocalTransitionFreeRange(feb2025, out));
+        Assert.assertEquals(Micros.toMicros(2025, false, 1, 10, 1, 0) + 1L, out[0]);
+        Assert.assertEquals(Micros.toMicros(2025, false, 3, 30, 1, 0), out[1]);
+        Assert.assertEquals(0L, out[2]);
+        verifyLocalTransitionFreeRangeAt("synthetic-cutoff-2025", rules2025, feb2025, out);
+
+        // 2. cutoffYear == 2051 leaves transitionsL1Cache null; probing early 2051 calls getTransitions(2050).
+        final ZoneRules cutoff2051 = ZoneRules.of(
+                off0,
+                off0,
+                List.of(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(2051, 1, 10, 0, 0), offM1, off0)),
+                List.of(spring, autumn)
+        );
+        final TimeZoneRulesMicros rules2051 = new TimeZoneRulesMicros(cutoff2051);
+        final long feb2051 = Micros.toMicros(2051, false, 2, 1, 0, 0);
+        Assert.assertTrue(rules2051.getLocalTransitionFreeRange(feb2051, out));
+        Assert.assertEquals(Micros.toMicros(2051, false, 1, 10, 1, 0) + 1L, out[0]);
+        Assert.assertEquals(Micros.toMicros(2051, false, 3, 26, 1, 0), out[1]);
+        Assert.assertEquals(0L, out[2]);
+        verifyLocalTransitionFreeRangeAt("synthetic-cutoff-2051", rules2051, feb2051, out);
+
+        // 3. Negative-offset cutoff on Jan 1 UTC has localCutoffTransition in Dec of cutoffYear - 1,
+        //    so a post-cutoff local timestamp in Dec of cutoffYear - 1 queries getTransitions(cutoffYear - 1).
+        final ZoneOffsetTransitionRule springNeg = ZoneOffsetTransitionRule.of(
+                Month.MARCH, 25, DayOfWeek.SUNDAY, LocalTime.of(6, 0), false,
+                ZoneOffsetTransitionRule.TimeDefinition.UTC, offM4, offM4, offM3
+        );
+        final ZoneOffsetTransitionRule autumnNeg = ZoneOffsetTransitionRule.of(
+                Month.OCTOBER, 25, DayOfWeek.SUNDAY, LocalTime.of(6, 0), false,
+                ZoneOffsetTransitionRule.TimeDefinition.UTC, offM4, offM3, offM4
+        );
+        final ZoneRules yearBoundaryNeg = ZoneRules.of(
+                offM4,
+                offM4,
+                List.of(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(2024, 12, 31, 20, 0), offM5, offM4)),
+                List.of(springNeg, autumnNeg)
+        );
+        final TimeZoneRulesMicros rulesNeg = new TimeZoneRulesMicros(yearBoundaryNeg);
+        final long dec31Late = Micros.toMicros(2024, true, 12, 31, 22, 0);
+        Assert.assertEquals(-4 * Micros.HOUR_MICROS, rulesNeg.getLocalOffset(dec31Late));
+        Assert.assertEquals(0L, rulesNeg.getDstGapOffset(dec31Late));
+        Assert.assertTrue(rulesNeg.getLocalTransitionFreeRange(dec31Late, out));
+        Assert.assertEquals(Micros.toMicros(2024, true, 12, 31, 21, 0) + 1L, out[0]);
+        Assert.assertEquals(Micros.toMicros(2025, false, 3, 30, 2, 0), out[1]);
+        Assert.assertEquals(-4 * Micros.HOUR_MICROS, out[2]);
+        verifyLocalTransitionFreeRangeAt("synthetic-neg-year-boundary", rulesNeg, dec31Late, out);
     }
 
     @Test

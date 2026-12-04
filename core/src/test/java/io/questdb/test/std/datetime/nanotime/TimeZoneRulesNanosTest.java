@@ -37,6 +37,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.DayOfWeek;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -130,6 +131,50 @@ public class TimeZoneRulesNanosTest {
         Assert.assertEquals(0, rules.getDstGapOffset(NanosTimestampDriver.INSTANCE.parseFloorLiteral("1997-10-26T01:01:00.000Z")));
         Assert.assertEquals(0, rules.getDstGapOffset(NanosTimestampDriver.INSTANCE.parseFloorLiteral("1997-10-26T02:01:00.000Z")));
         Assert.assertEquals(0, rules.getDstGapOffset(NanosTimestampDriver.INSTANCE.parseFloorLiteral("1997-10-26T03:01:00.000Z")));
+    }
+
+    @Test
+    public void testGetLocalTransitionFreeRangeSparseL1Cache() {
+        final ZoneOffset offM1 = ZoneOffset.ofHours(-1);
+        final ZoneOffset off0 = ZoneOffset.UTC;
+        final ZoneOffset off1 = ZoneOffset.ofHours(1);
+        final ZoneOffsetTransitionRule spring = ZoneOffsetTransitionRule.of(
+                Month.MARCH, 25, DayOfWeek.SUNDAY, LocalTime.of(1, 0), false,
+                ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off0, off1
+        );
+        final ZoneOffsetTransitionRule autumn = ZoneOffsetTransitionRule.of(
+                Month.OCTOBER, 25, DayOfWeek.SUNDAY, LocalTime.of(1, 0), false,
+                ZoneOffsetTransitionRule.TimeDefinition.UTC, off0, off1, off0
+        );
+        final long[] out = new long[3];
+
+        final ZoneRules cutoff2025 = ZoneRules.of(
+                off0,
+                off0,
+                List.of(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(2025, 1, 10, 0, 0), offM1, off0)),
+                List.of(spring, autumn)
+        );
+        final TimeZoneRulesNanos rules2025 = new TimeZoneRulesNanos(cutoff2025);
+        final long feb2025 = Nanos.toNanos(2025, false, 2, 1, 0, 0);
+        Assert.assertTrue(rules2025.getLocalTransitionFreeRange(feb2025, out));
+        Assert.assertEquals(Nanos.toNanos(2025, false, 1, 10, 1, 0) + 1L, out[0]);
+        Assert.assertEquals(Nanos.toNanos(2025, false, 3, 30, 1, 0), out[1]);
+        Assert.assertEquals(0L, out[2]);
+
+        final ZoneRules cutoff2051 = ZoneRules.of(
+                off0,
+                off0,
+                List.of(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(2051, 1, 10, 0, 0), offM1, off0)),
+                List.of(spring, autumn)
+        );
+        final TimeZoneRulesNanos rules2051 = new TimeZoneRulesNanos(cutoff2051);
+        final long feb2051 = Nanos.toNanos(2051, false, 2, 1, 0, 0);
+        Assert.assertTrue(rules2051.getLocalTransitionFreeRange(feb2051, out));
+        Assert.assertEquals(Nanos.toNanos(2051, false, 1, 10, 1, 0) + 1L, out[0]);
+        Assert.assertEquals(Nanos.toNanos(2051, false, 3, 26, 1, 0), out[1]);
+        Assert.assertEquals(0L, out[2]);
     }
 
     @Test

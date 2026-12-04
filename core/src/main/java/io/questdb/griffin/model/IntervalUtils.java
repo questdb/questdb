@@ -136,7 +136,7 @@ public final class IntervalUtils {
     private static final FiberLocal<LongList> tlCompileStaticIntervals = new FiberLocal<>(LongList::new);
     private static final FiberLocal<LongList> tlCompileTmp = new FiberLocal<>(LongList::new);
     private static final FiberLocal<StringSink> tlDateVarSink = new FiberLocal<>(StringSink::new);
-    // Scratch [safeLocalLo, safeLocalHi, offset] buffer for multi-interval localIntervalsToUtc() calls without a caller cache
+    // Scratch [safeLocalLo, safeLocalHi, offset] buffer for uncached localIntervalsToUtc() calls without a caller cache
     private static final FiberLocal<long[]> tlDstRunBuf = new FiberLocal<>(() -> new long[3]);
     private static final FiberLocal<FlyweightCharSequence> tlExchangeCs = new FiberLocal<>(FlyweightCharSequence::new);
     private static final FiberLocal<LongList> tlExchangeFilterTemp = new FiberLocal<>(LongList::new);
@@ -3782,11 +3782,11 @@ public final class IntervalUtils {
             int writeIndex,
             long lo,
             long hi,
-            @Nullable long[] runBuf
+            long[] runBuf
     ) {
-        final long safeLocalLo = runBuf != null ? runBuf[0] : Long.MAX_VALUE;
-        final long safeLocalHi = runBuf != null ? runBuf[1] : Long.MIN_VALUE;
-        final long cachedOffset = runBuf != null ? runBuf[2] : 0;
+        final long safeLocalLo = runBuf[0];
+        final long safeLocalHi = runBuf[1];
+        final long cachedOffset = runBuf[2];
 
         // the first instant whose local time is lo or later
         long start = Long.MIN_VALUE;
@@ -3850,7 +3850,7 @@ public final class IntervalUtils {
                     hiTransition = nextTransition;
                     end = hi - offsetAfterNextTransition;
                 }
-            } else if (runBuf != null && tzRules.getLocalTransitionFreeRange(hi, runBuf)) {
+            } else if (tzRules.getLocalTransitionFreeRange(hi, runBuf)) {
                 end = hi - runBuf[2];
             } else {
                 final long offset = tzRules.getLocalOffset(hi);
@@ -8019,19 +8019,6 @@ public final class IntervalUtils {
             applyFixedOffsetToUtc(tzRules.getOffset(0), intervals, startIndex, true);
             return true;
         }
-        // Single-interval uncached fast path skips FiberLocal lookup when no cross-interval cache exists.
-        if (nextDstCache == null && size - startIndex == 2) {
-            final long lo = intervals.getQuick(startIndex);
-            final long hi = intervals.getQuick(startIndex + 1);
-            if (lo > hi || convertLocalIntervalToUtcSlow(tzRules, intervals, startIndex, lo, hi, null) == startIndex) {
-                intervals.setPos(startIndex);
-                return false;
-            }
-            if (intervals.size() > size) {
-                unionBracketExpandedIntervals(intervals, startIndex);
-            }
-            return false;
-        }
         // Every local time x in [safeLocalLo, safeLocalHi) maps bijectively to UTC via
         // x - cachedOffset: constant offset, no DST gap, no fall-back repeat, no subtraction
         // overflow, and strictly excluding Long.MIN_VALUE / Long.MAX_VALUE.
@@ -8070,7 +8057,7 @@ public final class IntervalUtils {
                 writeIndex += 2;
                 continue;
             }
-            if (lo != Long.MIN_VALUE && hi != Long.MAX_VALUE && tzRules.getLocalTransitionFreeRange(lo, runBuf)) {
+            if (lo != Long.MIN_VALUE && tzRules.getLocalTransitionFreeRange(lo, runBuf)) {
                 if (initialSafeLo == Long.MAX_VALUE) {
                     initialSafeLo = runBuf[0];
                 } else if (runBuf[0] != initialSafeLo) {
@@ -8079,6 +8066,7 @@ public final class IntervalUtils {
                 safeLocalLo = runBuf[0];
                 safeLocalHi = runBuf[1];
                 cachedOffset = runBuf[2];
+                // safeLocalHi <= Long.MAX_VALUE, so hi == Long.MAX_VALUE never takes this fast path
                 if (hi < safeLocalHi) {
                     intervals.setQuick(writeIndex, lo - cachedOffset);
                     intervals.setQuick(writeIndex + 1, hi - cachedOffset);

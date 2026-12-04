@@ -619,8 +619,11 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     }
 
     private Transition[] getTransitions(int year) {
-        if (year >= L1_CACHE_YEAR_LO && year < L1_CACHE_YEAR_HI) {
-            return transitionsL1Cache[year - L1_CACHE_YEAR_LO];
+        if (transitionsL1Cache != null && year >= L1_CACHE_YEAR_LO && year < L1_CACHE_YEAR_HI) {
+            final Transition[] transitions = transitionsL1Cache[year - L1_CACHE_YEAR_LO];
+            if (transitions != null) {
+                return transitions;
+            }
         }
         if (year > maxYear) {
             return EMPTY_TRANSITIONS;
