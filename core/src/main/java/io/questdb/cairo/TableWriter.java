@@ -569,6 +569,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private long lastPartitionTimestamp;
     private long lastWalCommitTimestampMicros;
     private LifecycleManager lifecycleManager;
+    // The logical partition getCachedLiveFloor() resolved last, [liveFloorCacheLo, liveFloorCacheHi).
+    private long liveFloorCacheHi = Long.MIN_VALUE;
+    private long liveFloorCacheLo = Long.MIN_VALUE;
     private long lockFd = -2;
     // Set by makePartitionPlain() when it declined only because the durable-epoch pin holds the range: the
     // compaction passes then take no decline backoff, since the next save point is what frees it.
@@ -11999,6 +12002,21 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     /**
+     * {@link #getCachedLogicalPartitionFloor(long)} for the floor of the live range, through a cache entry of its own.
+     * With rows dated after the wall clock, the live floor is the partition holding the wall clock, not the one the
+     * commit writes, and a single entry for both would miss twice on every commit.
+     */
+    private long getCachedLiveFloor(long timestamp) {
+        if (timestamp >= liveFloorCacheLo && timestamp < liveFloorCacheHi) {
+            return liveFloorCacheLo;
+        }
+        final long floor = txWriter.getLogicalPartitionTimestamp(timestamp);
+        liveFloorCacheLo = floor;
+        liveFloorCacheHi = txWriter.getNextLogicalPartitionTimestamp(floor);
+        return floor;
+    }
+
+    /**
      * {@link TxReader#getLogicalPartitionTimestamp(long)} through a one-entry cache of the logical partition it
      * resolved last. Each commit asks for the floor of the same partition several times, and a MONTH or YEAR floor is
      * calendar arithmetic. The timestamp must not be {@link Long#MIN_VALUE}.
@@ -16071,8 +16089,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // The live range starts at the partition holding the TTL reference timestamp, not the newest
         // one: with future-dated rows present, the partition covering the current time is still live
         // and its writes must restart the IDLE window. This is TableUtils.getStoragePolicyLiveFloor,
-        // through the floor cache.
-        final long liveFloor = getCachedLogicalPartitionFloor(TableUtils.getMaxTimestamp(
+        // through the live floor's own cache entry.
+        final long liveFloor = getCachedLiveFloor(TableUtils.getMaxTimestamp(
                 txWriter,
                 timestampDriver,
                 commitMicros,
