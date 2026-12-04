@@ -927,6 +927,12 @@ public final class DecimalTransformerFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            ArithmeticUnaryFunction.super.cursorClosed();
+            transformer.cursorClosed();
+        }
+
+        @Override
         public Function getArg() {
             return value;
         }

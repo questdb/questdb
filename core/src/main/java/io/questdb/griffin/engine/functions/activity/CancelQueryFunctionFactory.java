@@ -80,6 +80,11 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            queryIdFunc.cursorClosed();
+        }
+
+        @Override
         public boolean getBool(Record rec) {
             long queryId = queryIdFunc.getLong(rec);
             if (queryId < 0) {

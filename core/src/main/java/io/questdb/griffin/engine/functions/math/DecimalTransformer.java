@@ -47,6 +47,14 @@ public interface DecimalTransformer extends QuietCloseable {
     }
 
     /**
+     * Passes {@link io.questdb.cairo.sql.Function#cursorClosed()} on to the functions this
+     * transformer reads its parameters from. The function that applies the transformer calls it
+     * from its own cursorClosed().
+     */
+    default void cursorClosed() {
+    }
+
+    /**
      * Returns the name of this transformer, typically used for function naming
      * and error reporting.
      *

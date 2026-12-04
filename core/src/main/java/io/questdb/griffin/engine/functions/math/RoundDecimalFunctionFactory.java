@@ -215,6 +215,11 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            scale.cursorClosed();
+        }
+
+        @Override
         public String getName() {
             return "round";
         }
