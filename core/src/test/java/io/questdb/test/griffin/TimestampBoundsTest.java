@@ -641,6 +641,92 @@ public class TimestampBoundsTest extends AbstractCairoTest {
     }
 
     /**
+     * Legacy {@code TIMESTAMP_NS} rows near {@code Long.MAX_VALUE} must survive finite
+     * {@code BETWEEN} and {@code and_offset} calendar predicates whose forward evaluation wraps past
+     * {@code Long.MAX_VALUE} into {@code [lo, hi]}:
+     * <ul>
+     *   <li>non-positive fixed timezone shifts ({@code Europe/London} {@code stride = 0},
+     *       {@code Pacific/Kiritimati} {@code stride = -1h}) whose initial {@code ts + offset}
+     *       wraps into negative historic {@code firstWall};</li>
+     *   <li>positive calendar shifts with and without a timezone ({@code 'M'} and {@code 'y'}) whose
+     *       inverted lower bound clamps to {@code Long.MIN_VALUE} or lands within the 4-day
+     *       Gregorian leap/month duration spread.</li>
+     * </ul>
+     */
+    @Test
+    public void testDesignatedNanosTimestampOutOfBoundsRowSurvivesDateaddBetweenAndPushdown() throws Exception {
+        Assume.assumeFalse(walEnabled);
+        assertMemoryLeak(() -> {
+            seedLegacyCeilTopBucketRows();
+            final String row4 = """
+                    x\tts
+                    4\t2262-04-11T23:47:16.854775806Z
+                    """;
+            final String allRows = """
+                    x\tts
+                    1\t2024-01-01T00:00:00.000000000Z
+                    2\t2262-04-11T23:46:59.999999999Z
+                    3\t2262-04-11T23:47:00.000000000Z
+                    4\t2262-04-11T23:47:16.854775806Z
+                    """;
+            final String[][] cases = {
+                    {
+                            "dateadd('s', 0, {c}, 'Europe/London') BETWEEN (-9_223_368_426_854_775_808L)::TIMESTAMP_NS AND '2024-01-01'",
+                            allRows
+                    },
+                    {
+                            "dateadd('h', -1, {c}, 'Pacific/Kiritimati') BETWEEN (-9_223_307_236_854_775_808L)::TIMESTAMP_NS AND '2024-01-01'",
+                            allRows
+                    },
+                    {
+                            "dateadd('M', 1, {c}, 'America/New_York') BETWEEN (-9_220_776_674_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    },
+                    {
+                            "dateadd('M', 1, {c}, 'Pacific/Kiritimati') BETWEEN (-9_220_691_876_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    },
+                    {
+                            "dateadd('y', 1, {c}, 'America/New_York') BETWEEN (-9_191_832_674_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    },
+                    {
+                            "dateadd('y', 2, {c}) BETWEEN (-9_160_213_636_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    },
+                    {
+                            "dateadd('M', 6, {c}) BETWEEN (-9_207_560_836_854_775_811L)::TIMESTAMP_NS AND '2024-01-01'",
+                            row4
+                    }
+            };
+            for (String[] tc : cases) {
+                final String sql = "SELECT x, ts FROM legacy_ceil WHERE " + tc[0].replace("{c}", "ts");
+                assertSqlCursors("SELECT x, ts FROM legacy_ceil WHERE " + tc[0].replace("{c}", "ts2"), sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: legacy_ceil")
+                        .withPlanContaining("filter:")
+                        .returns(tc[1]);
+            }
+
+            // Subquery and_offset pushdown: 2262-04-11 + 2y includes leap day 2264-02-29 and wraps to
+            // 1679-09-22, so subtracting 2y leaves lo at Long.MIN_VALUE + 1d (within Gregorian spread).
+            final String pushdownSql = "SELECT count() FROM (SELECT dateadd('y', 2, ts) tt FROM legacy_ceil) WHERE tt IN '1679-09-22'";
+            assertSqlCursors(
+                    "SELECT count() FROM (SELECT dateadd('y', 2, ts2) tt FROM legacy_ceil) WHERE tt IN '1679-09-22'",
+                    pushdownSql
+            );
+            assertQuery(pushdownSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: legacy_ceil")
+                    .returns("count\n3\n");
+        });
+    }
+
+    /**
      * A legacy row above the nano ceiling must survive a predicate the interval scan is free to
      * prune, which is why {@code NanosTimestampDriver.getMaxDesignatedTimestamp()} reports
      * {@code Long.MAX_VALUE} rather than {@code CommonUtils.MAX_TIMESTAMP}. That value is the

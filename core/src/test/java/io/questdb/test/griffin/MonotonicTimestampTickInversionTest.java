@@ -3608,6 +3608,52 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testCalendarAddOutOfRangeAndCalendarDoubleOpenProbe() throws Exception {
+        final TimestampDriver.TimestampAddMethod nanoAddYears = NanosTimestampDriver.INSTANCE.getAddMethod('y');
+        final TimestampDriver.TimestampAddMethod nanoAddMonths = NanosTimestampDriver.INSTANCE.getAddMethod('M');
+        final long y2020 = NanosTimestampDriver.INSTANCE.parseFloorLiteral("2020-01-01T00:00:00.000000000Z");
+
+        // units == 0
+        Assert.assertFalse(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2020, y2020, 0));
+        Assert.assertTrue(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2020, Numbers.LONG_NULL, 0));
+
+        // units == 1 (non-wrapping vs single wrap)
+        Assert.assertFalse(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2020, nanoAddYears.add(y2020, 1), 1));
+        final long y2261 = NanosTimestampDriver.INSTANCE.parseFloorLiteral("2261-12-31T23:59:59.999999999Z");
+        Assert.assertTrue(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2261, nanoAddYears.add(y2261, 1), 1));
+
+        // units > 1 (non-wrapping, single wrap, and multi-wrap landing above base)
+        Assert.assertFalse(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2020, nanoAddYears.add(y2020, 5), 5));
+        Assert.assertTrue(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2020, nanoAddYears.add(y2020, 300), 300));
+        final long multiWrapYears = nanoAddYears.add(y2020, 585);
+        Assert.assertTrue("expected +585y in nanos to wrap above base", multiWrapYears > y2020);
+        Assert.assertTrue(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2020, multiWrapYears, 585));
+        final long multiWrapMonths = nanoAddMonths.add(y2020, 7_020);
+        Assert.assertTrue("expected +7020M in nanos to wrap above base", multiWrapMonths > y2020);
+        Assert.assertTrue(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddMonths, y2020, multiWrapMonths, 7_020));
+
+        // units < 0 (valid, clamped LONG_NULL, and defense-in-depth upward wrap)
+        Assert.assertFalse(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2020, nanoAddYears.add(y2020, -10), -10));
+        Assert.assertTrue(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2020, nanoAddYears.add(y2020, -400), -400));
+        Assert.assertTrue(MonotonicTimestampFunction.calendarAddOutOfRange(nanoAddYears, y2020, y2020 + 1, -1));
+
+        // Double-open probe [LONG_NULL, Long.MAX_VALUE] stays SUPERSET for negative calendar TZ
+        // shifts even when isLowerNearMin holds, keeping runtime-bound deferral alive.
+        assertMemoryLeak(() -> {
+            final ObjList<Function> args = new ObjList<>();
+            args.add(CharConstant.newInstance('y'));
+            args.add(IntConstant.newInstance(-350));
+            args.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP_NANO));
+            args.add(StrConstant.newInstance("Asia/Tokyo"));
+            try (Function fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, args, positions(4), configuration, sqlExecutionContext)) {
+                final MonotonicTimestampFunction m = (MonotonicTimestampFunction) fn;
+                final Interval io = new Interval();
+                assertInverted(m, io, MonotonicTimestampFunction.SUPERSET, Numbers.LONG_NULL, Long.MAX_VALUE, Numbers.LONG_NULL, Long.MAX_VALUE);
+            }
+        });
+    }
+
     /**
      * Creates table t with a row every stepMicros from the given time, the timestamp ts, its copy ts2,
      * which is not designated, and v, which counts the rows from one.

@@ -211,17 +211,25 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             // calendar units add a further +/-1 unit of day-clamping slack.
             final long margin = timestampDriver.fromDays(2);
             final long fixedShift = isCalendar ? 0L : rawShift;
-            final boolean isLowerNearMin = isLowerNearMin(minTimestamp, maxTimestamp, fixedShift, margin);
-            final boolean canOverflow = !isCalendar && fixedShift > 0 && maxTimestamp >= Long.MAX_VALUE - fixedShift - margin;
-            // Even with stride <= 0, the initial +offset to local time or a DST fall-back
-            // (offset(x) - localOffset(added)) can yield a positive forward shift near Long.MAX_VALUE.
-            // When fixedShift > 0 can wrap local time past Long.MAX_VALUE into historic LMT, bound
-            // the zone delta by margin so finite intervals near Long.MIN_VALUE + fixedShift decline.
+            final boolean isLowerNearMin = isCalendar
+                    ? isCalendarLowerNearMin(minTimestamp, margin)
+                    : isLowerNearMin(minTimestamp, maxTimestamp, fixedShift, margin);
+            final long maxTailOffset = timeZoneRules.getMaxTailOffset();
+            final boolean canOverflow = (!isCalendar && fixedShift > 0)
+                    ? maxTimestamp >= Long.MAX_VALUE - fixedShift - margin
+                    : maxTailOffset > 0 && maxTimestamp > Long.MAX_VALUE - maxTailOffset;
+            // Even with stride <= 0 or calendar units, the initial +offset to local time or a DST
+            // fall-back (offset(x) - localOffset(added)) can yield a positive forward shift near
+            // Long.MAX_VALUE. When local time can wrap past Long.MAX_VALUE into historic LMT
+            // (firstWall), bound the zone delta by margin so finite intervals near Long.MIN_VALUE
+            // (+ fixedShift) decline.
             final long zoneMaxPos = maxZonePosForwardShift(margin, isLowerNearMin);
             final long maxPosForwardShift = maxPosForwardShift(fixedShift, canOverflow ? margin : zoneMaxPos);
             final long maxNegForwardShift = maxNegForwardShift(fixedShift, margin, isLowerNearMin);
             if ((stride > 0 && io.getLo() == Numbers.LONG_NULL && io.getHi() != Long.MAX_VALUE)
                     || (stride < 0 && (minTimestamp < 0 || isLowerNearMin) && io.getLo() != Numbers.LONG_NULL && io.getHi() == Long.MAX_VALUE)
+                    || (isCalendar && stride < 0 && isLowerNearMin && io.getLo() != Numbers.LONG_NULL
+                    && (io.getLo() < Long.MIN_VALUE + margin || io.getHi() >= Long.MAX_VALUE - margin + 1))
                     || MonotonicTimestampFunction.shiftWrapsIntoRange(maxPosForwardShift, io.getLo(), io.getHi(), minTimestamp, maxTimestamp)
                     || MonotonicTimestampFunction.shiftWrapsIntoRange(maxNegForwardShift, io.getLo(), io.getHi(), minTimestamp, maxTimestamp)) {
                 return NONE;
@@ -234,26 +242,37 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             long hi = io.getHi();
             if (lo != Numbers.LONG_NULL) {
                 long w = periodAddFunction.add(lo, -stride);
-                if (addOverflows(lo, w, -stride)) {
+                if (isCalendar
+                        ? MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, lo, w, -stride)
+                        : addOverflows(lo, w, -stride)) {
                     return NONE;
                 }
                 if (isCalendar) {
                     final long c = periodAddFunction.add(w, -1);
-                    if (c >= w) {
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, w, c, -1)) {
                         return NONE;
                     }
                     w = c;
                 }
-                lo = w < Long.MIN_VALUE + margin ? Numbers.LONG_NULL : w - margin;
+                if (w < Long.MIN_VALUE + margin) {
+                    if (isCalendar && stride > 0 && hi != Long.MAX_VALUE) {
+                        return NONE;
+                    }
+                    lo = Numbers.LONG_NULL;
+                } else {
+                    lo = w - margin;
+                }
             }
             if (hi != Long.MAX_VALUE) {
                 long w = periodAddFunction.add(hi, -stride);
-                if (addOverflows(hi, w, -stride)) {
+                if (isCalendar
+                        ? MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, hi, w, -stride)
+                        : addOverflows(hi, w, -stride)) {
                     return NONE;
                 }
                 if (isCalendar) {
                     final long c = periodAddFunction.add(w, 1);
-                    if (c <= w) {
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, w, c, 1)) {
                         return NONE;
                     }
                     w = c;
@@ -342,6 +361,19 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
                 return zoneMaxPos;
             }
             return shift > Long.MAX_VALUE - zoneMaxPos ? Long.MAX_VALUE : shift + zoneMaxPos;
+        }
+
+        private boolean isCalendarLowerNearMin(long minTimestamp, long margin) {
+            if (minTimestamp < Long.MIN_VALUE + margin) {
+                return true;
+            }
+            if (stride >= 0) {
+                return false;
+            }
+            final long minBase = minTimestamp - margin;
+            final long minShifted = periodAddFunction.add(minBase, stride);
+            return MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, minBase, minShifted, stride)
+                    || minShifted < Long.MIN_VALUE + margin;
         }
 
         private long maxZonePosForwardShift(long margin, boolean isLowerNearMin) {

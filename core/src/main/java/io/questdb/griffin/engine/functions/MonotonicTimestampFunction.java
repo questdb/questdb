@@ -60,6 +60,28 @@ public interface MonotonicTimestampFunction {
     int EXACT = 2;
 
     /**
+     * Returns whether {@code result = addMethod.add(base, units)} left the representable timestamp
+     * range for a calendar unit ({@code 'M'}, {@code 'y'}). Negative calendar shifts clamp
+     * underflow to {@link Numbers#LONG_NULL}; positive shifts wrap modulo {@code 2^64} and can
+     * land above {@code base} again when {@code units} exceeds one full domain span, where
+     * reversing {@code -units} unconditionally underflows to {@link Numbers#LONG_NULL}.
+     */
+    static boolean calendarAddOutOfRange(
+            TimestampDriver.TimestampAddMethod addMethod,
+            long base,
+            long result,
+            int units
+    ) {
+        if (result == Numbers.LONG_NULL) {
+            return true;
+        }
+        if (units > 0) {
+            return result <= base || (units > 1 && addMethod.add(result, -units) == Numbers.LONG_NULL);
+        }
+        return units < 0 && result >= base;
+    }
+
+    /**
      * The {@link #shiftWrapsIntoRange} counterpart for a CALENDAR add ({@code 'M'}, {@code 'y'}),
      * whose per-timestamp shift is not a constant and so cannot be measured against a ceiling.
      * A positive calendar add near the domain max overflows the long boundary and wraps to a low

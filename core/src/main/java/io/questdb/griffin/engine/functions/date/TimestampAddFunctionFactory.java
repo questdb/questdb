@@ -169,16 +169,22 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
                 }
                 if (lo != Numbers.LONG_NULL) {
                     final long m = periodAddFunction.add(lo, -stride);
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, lo, m, -stride)) {
+                        return NONE;
+                    }
                     final long w = periodAddFunction.add(m, -1);
-                    if (addOverflows(lo, m, -stride) || w >= m) {
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, m, w, -1)) {
                         return NONE;
                     }
                     lo = w;
                 }
                 if (hi != Long.MAX_VALUE) {
                     final long m = periodAddFunction.add(hi, -stride);
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, hi, m, -stride)) {
+                        return NONE;
+                    }
                     final long w = periodAddFunction.add(m, 1);
-                    if (addOverflows(hi, m, -stride) || w <= m) {
+                    if (MonotonicTimestampFunction.calendarAddOutOfRange(periodAddFunction, m, w, 1)) {
                         return NONE;
                     }
                     hi = w;
@@ -203,10 +209,6 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
         @Override
         public void toPlan(PlanSink sink) {
             sink.val("dateadd('").val(period).val("',").val(stride).val(',').val(timestampFunc).val(')');
-        }
-
-        private static boolean addOverflows(long base, long result, int units) {
-            return units > 0 ? result <= base : units < 0 && result >= base;
         }
     }
 

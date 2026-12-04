@@ -67,6 +67,11 @@ import java.time.temporal.ChronoUnit;
  * functions need a position for error reporting.
  */
 public class RuntimeIntervalModelBuilder implements Mutable {
+    // Across a 400-year Gregorian cycle, equal calendar strides differ in elapsed days by at most
+    // 3 days for 'y' and 4 days for 'M'. A positive calendar shift that wraps past Long.MAX_VALUE
+    // can therefore land up to 4 days above Long.MIN_VALUE + stride without lo - stride clamping to
+    // Long.MIN_VALUE; declining within 5 days of Long.MIN_VALUE prevents dropping wrapped rows.
+    private static final int MAX_CALENDAR_WRAP_SLACK_DAYS = 5;
     // The widest day-of-month clamp: Jan 31, 30 and 29 all fold onto Feb 28, so a shifted upper
     // bound can hide at most three days of timestamps that still satisfy the predicate. 'y' clamps
     // only Feb 29 onto Feb 28 and needs a single day, so this covers both non-injective units.
@@ -988,17 +993,9 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return base;
         }
         final long result = addMethod.add(base, offset);
-        // A positive offset that lowers the value has overflowed; a negative one that raises it has
-        // underflowed.
-        if (offset > 0 && result < base) {
-            // The boundary wrapped past the end of the range, whichever side it guards.
+        if (MonotonicTimestampFunction.calendarAddOutOfRange(addMethod, base, result, offset)) {
             isOffsetOutOfRange = true;
-            return Long.MAX_VALUE;
-        }
-        if (offset < 0 && result > base) {
-            // The boundary wrapped below the start of the range, whichever side it guards.
-            isOffsetOutOfRange = true;
-            return Numbers.LONG_NULL;
+            return offset > 0 ? Long.MAX_VALUE : Numbers.LONG_NULL;
         }
         return result;
     }
@@ -1379,6 +1376,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
                     lo = applyOffset(srcLo, addMethod, offset);
                     hi = applyOffset(srcHi, addMethod, offset);
                     if (isOffsetOutOfRange) {
+                        return false;
+                    }
+                    if (stride > 0 && srcHi != Long.MAX_VALUE
+                            && lo < Long.MIN_VALUE + timestampDriver.from(MAX_CALENDAR_WRAP_SLACK_DAYS, ChronoUnit.DAYS)) {
                         return false;
                     }
                 }

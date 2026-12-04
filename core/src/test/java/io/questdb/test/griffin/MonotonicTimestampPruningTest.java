@@ -827,6 +827,357 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateAddTimezoneNonPositiveAndCalendarWrapBoundaries() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Positive-tail zones with negative historic firstWall (Pacific/Kiritimati, Asia/Manila,
+            //    Europe/London): even with stride <= 0 or calendar units, timestamp + offset wraps past
+            //    Long.MAX_VALUE and subtracting firstWall pushes the output past Long.MIN_VALUE + zoneMaxPos.
+            execute("CREATE TABLE t_hi (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("INSERT INTO t_hi VALUES ('9999-12-31T23:59:59.999999Z', '9999-12-31T23:59:59.999999Z');");
+            final String expectedHi = """
+                    ts
+                    9999-12-31T23:59:59.999999Z
+                    """;
+            final String[] microWrapPredicates = {
+                    // Fixed stride <= 0 wrapping via x + offset into negative firstWall
+                    "dateadd('h', -1, dateadd('d', 103_819_094, {c}), 'Pacific/Kiritimati') BETWEEN (-9_223_371_972_054_775_808L)::timestamp AND '2024-01-01'",
+                    "dateadd('h', 0, dateadd('d', 103_819_094, {c}), 'Pacific/Kiritimati') BETWEEN (-9_223_371_972_054_775_808L)::timestamp AND '2024-01-01'",
+                    "dateadd('h', 0, dateadd('d', 103_819_094, {c}), 'Asia/Manila') BETWEEN (-9_223_372_000_000_000_000L)::timestamp AND '2024-01-01'",
+                    // Calendar stride <= 0 wrapping via x + offset into negative firstWall
+                    "dateadd('y', -1, dateadd('d', 103_819_094, {c}), 'Asia/Manila') BETWEEN (-9_223_371_993_654_775_808L)::timestamp AND '2024-01-01'",
+                    "dateadd('y', 0, dateadd('d', 103_819_094, {c}), 'Pacific/Kiritimati') BETWEEN (-9_223_371_972_054_775_808L)::timestamp AND '2024-01-01'",
+                    // Calendar stride > 0 with finite lo near Long.MIN_VALUE + stride
+                    "dateadd('y', 1, dateadd('d', 103_819_094, {c}), 'Pacific/Kiritimati') BETWEEN (-9_223_340_497_254_775_808L)::timestamp AND '2024-01-01'",
+                    "dateadd('M', 1, dateadd('d', 103_819_094, {c}), 'Pacific/Kiritimati') BETWEEN (-9_223_369_315_254_775_808L)::timestamp AND '2024-01-01'"
+            };
+            for (String predicate : microWrapPredicates) {
+                final String sql = "SELECT ts FROM t_hi WHERE " + predicate.replace("{c}", "ts");
+                assertSqlCursors("SELECT ts FROM t_hi WHERE " + predicate.replace("{c}", "ts2"), sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: t_hi")
+                        .withPlanContaining("filter:")
+                        .returns(expectedHi);
+            }
+
+            // Runtime bind variable exercises TimestampMonotonicInverter on the same non-positive wrap.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, -9_223_371_972_054_775_808L);
+            assertQuery("SELECT ts FROM t_hi WHERE dateadd('h', -1, dateadd('d', 103_819_094, ts), 'Pacific/Kiritimati') BETWEEN $1 AND '2024-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns(expectedHi);
+
+            // Europe/London in April 2262 (BST +1h, firstWall -75s) wraps via ts::TIMESTAMP_NS with stride 0.
+            execute("CREATE TABLE t_cast (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("INSERT INTO t_cast VALUES ('2262-04-11T23:47:16.000000Z', '2262-04-11T23:47:16.000000Z');");
+            final String londonCastSql = "SELECT ts FROM t_cast WHERE dateadd('s', 0, ts::TIMESTAMP_NS, 'Europe/London') BETWEEN (-9_223_368_426_854_775_808L)::timestamp_ns AND '2024-01-01'";
+            assertSqlCursors(
+                    "SELECT ts FROM t_cast WHERE dateadd('s', 0, ts2::TIMESTAMP_NS, 'Europe/London') BETWEEN (-9_223_368_426_854_775_808L)::timestamp_ns AND '2024-01-01'",
+                    londonCastSql
+            );
+            assertQuery(londonCastSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: t_cast")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            ts
+                            2262-04-11T23:47:16.000000Z
+                            """);
+
+            // 2. Direct TIMESTAMP_NS calendar wraparound (negative stride clamping to Long.MIN_VALUE and
+            //    shifting via -firstWall, plus positive stride and_offset pushdown).
+            execute("CREATE TABLE t_ns_cal (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_ns_cal VALUES
+                        ('1970-09-21T12:00:00.000000000Z', '1970-09-21T12:00:00.000000000Z'),
+                        ('2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        ('2261-12-31T23:59:59.999999999Z', '2261-12-31T23:59:59.999999999Z')
+                    """);
+            final String[][] nsNegativeCalendarCases = {
+                    {
+                            "dateadd('y', -350, {c}, 'Asia/Tokyo') >= '1900-01-01'",
+                            "ts\n1970-09-21T12:00:00.000000000Z\n2024-01-01T00:00:00.000000000Z\n2261-12-31T23:59:59.999999999Z\n"
+                    },
+                    {
+                            "dateadd('y', -350, {c}, 'Asia/Tokyo') BETWEEN '1900-01-01' AND (9_223_372_036_854_775_806L)::timestamp_ns",
+                            "ts\n1970-09-21T12:00:00.000000000Z\n2024-01-01T00:00:00.000000000Z\n2261-12-31T23:59:59.999999999Z\n"
+                    },
+                    {
+                            "dateadd('y', -350, {c}, 'America/New_York') BETWEEN '1677-09-21T03:00:00.000000000Z' AND '1900-01-01'",
+                            "ts\n1970-09-21T12:00:00.000000000Z\n2024-01-01T00:00:00.000000000Z\n"
+                    },
+                    {
+                            "dateadd('y', -293, {c}, 'America/Sitka') >= '1960-01-01'",
+                            "ts\n1970-09-21T12:00:00.000000000Z\n2261-12-31T23:59:59.999999999Z\n"
+                    },
+                    // Multi-wrap positive -stride on hi/lo (> 584y span) declines cleanly for both TZ and 3-arg forms
+                    {
+                            "dateadd('y', -585, {c}, 'America/New_York') BETWEEN '2000-01-01' AND '2020-01-01'",
+                            "ts\n"
+                    },
+                    {
+                            "dateadd('y', -585, {c}) BETWEEN '2000-01-01' AND '2020-01-01'",
+                            "ts\n"
+                    },
+                    // Calendar lo within margin of Long.MIN_VALUE after subtracting stride + 1 unit declines for finite hi
+                    {
+                            "dateadd('y', 1, {c}, 'America/New_York') BETWEEN '1679-09-22T00:00:00.000000000Z' AND '2024-01-01'",
+                            "ts\n1970-09-21T12:00:00.000000000Z\n"
+                    }
+            };
+            for (String[] tc : nsNegativeCalendarCases) {
+                final String sql = "SELECT ts FROM t_ns_cal WHERE " + tc[0].replace("{c}", "ts");
+                assertSqlCursors("SELECT ts FROM t_ns_cal WHERE " + tc[0].replace("{c}", "ts2"), sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: t_ns_cal")
+                        .withPlanContaining("filter:")
+                        .returns(tc[1]);
+            }
+
+            // Open-upper calendar query whose inverted lo sits within margin of Long.MIN_VALUE clamps lo to MIN
+            // and still scans every matching row.
+            final String openUpperNearMin = "SELECT ts FROM t_ns_cal WHERE dateadd('y', 1, ts, 'America/New_York') >= '1679-09-22T00:00:00.000000000Z'";
+            assertSqlCursors(
+                    "SELECT ts FROM t_ns_cal WHERE dateadd('y', 1, ts2, 'America/New_York') >= '1679-09-22T00:00:00.000000000Z'",
+                    openUpperNearMin
+            );
+            assertQuery(openUpperNearMin)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            ts
+                            1970-09-21T12:00:00.000000000Z
+                            2024-01-01T00:00:00.000000000Z
+                            """);
+
+            // Subquery and_offset pushdown for 3-arg calendar dateadd must decline when applyOffset clamps to LONG_NULL
+            // or multi-wraps, instead of dropping legal 2261-12-31 rows.
+            final String andOffsetWrapSql = "SELECT count() FROM (SELECT dateadd('y', 1, ts) tt FROM t_ns_cal) WHERE tt IN '1678-06'";
+            assertSqlCursors(
+                    "SELECT count() FROM (SELECT dateadd('y', 1, ts2) tt FROM t_ns_cal) WHERE tt IN '1678-06'",
+                    andOffsetWrapSql
+            );
+            assertQuery(andOffsetWrapSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: t_ns_cal")
+                    .returns("count\n1\n");
+
+            final String andOffsetMultiWrapSql = "SELECT count() FROM (SELECT dateadd('y', -585, ts) tt FROM t_ns_cal) WHERE tt IN '2020-01'";
+            assertSqlCursors(
+                    "SELECT count() FROM (SELECT dateadd('y', -585, ts2) tt FROM t_ns_cal) WHERE tt IN '2020-01'",
+                    andOffsetMultiWrapSql
+            );
+            assertQuery(andOffsetMultiWrapSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: t_ns_cal")
+                    .returns("count\n0\n");
+
+            // Nested calendar queries exercising minTimestamp < Long.MIN_VALUE + margin and minShifted < Long.MIN_VALUE + margin
+            final String nestedLowMinSql = "SELECT ts FROM t_ns_cal WHERE dateadd('y', 1, dateadd('d', -106_751, ts), 'America/New_York') >= '1970-01-01'";
+            assertSqlCursors(
+                    "SELECT ts FROM t_ns_cal WHERE dateadd('y', 1, dateadd('d', -106_751, ts2), 'America/New_York') >= '1970-01-01'",
+                    nestedLowMinSql
+            );
+            assertQuery(nestedLowMinSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            ts
+                            2261-12-31T23:59:59.999999999Z
+                            """);
+
+            final String minShiftedClampSql = "SELECT ts FROM t_ns_cal WHERE dateadd('M', -3_507, dateadd('d', -9, ts), 'Asia/Tokyo') >= '1900-01-01'";
+            assertSqlCursors(
+                    "SELECT ts FROM t_ns_cal WHERE dateadd('M', -3_507, dateadd('d', -9, ts2), 'Asia/Tokyo') >= '1900-01-01'",
+                    minShiftedClampSql
+            );
+            assertQuery(minShiftedClampSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: t_ns_cal")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            ts
+                            2261-12-31T23:59:59.999999999Z
+                            """);
+
+            final String minShiftedNearMinSql = "SELECT ts FROM t_ns_cal WHERE dateadd('M', -3_507, dateadd('d', -8, ts), 'Asia/Tokyo') >= '1900-01-01'";
+            assertSqlCursors(
+                    "SELECT ts FROM t_ns_cal WHERE dateadd('M', -3_507, dateadd('d', -8, ts2), 'Asia/Tokyo') >= '1900-01-01'",
+                    minShiftedNearMinSql
+            );
+            assertQuery(minShiftedNearMinSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: t_ns_cal")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            ts
+                            2261-12-31T23:59:59.999999999Z
+                            """);
+
+            // 3. Calendar and fixed-unit bound-widening overflow/underflow guards on both lo and hi.
+            final String allNsRows = """
+                    ts
+                    1970-09-21T12:00:00.000000000Z
+                    2024-01-01T00:00:00.000000000Z
+                    2261-12-31T23:59:59.999999999Z
+                    """;
+            final String[][] boundOverflowCases = {
+                    // 3-arg calendar lo: m = add(lo, -1) in range, w = add(m, -1) underflows to LONG_NULL
+                    {
+                            "dateadd('y', 1, {c}) BETWEEN '1679-01-01' AND '2025-01-01'",
+                            """
+                                    ts
+                                    1970-09-21T12:00:00.000000000Z
+                                    2024-01-01T00:00:00.000000000Z
+                                    """
+                    },
+                    // 3-arg calendar hi: m = add(hi, +1) overflows directly
+                    {
+                            "dateadd('y', -1, {c}) <= '2262-01-01'",
+                            allNsRows
+                    },
+                    // 3-arg calendar hi: m = add(hi, +1) in range, w = add(m, +1) overflows
+                    {
+                            "dateadd('y', -1, {c}) <= '2261-01-01'",
+                            allNsRows
+                    },
+                    // 4-arg calendar hi: w = add(hi, +1) in range, c = add(w, +1) overflows
+                    {
+                            "dateadd('y', -1, {c}, 'America/New_York') BETWEEN '2024-01-01' AND '2261-01-01'",
+                            """
+                                    ts
+                                    2261-12-31T23:59:59.999999999Z
+                                    """
+                    },
+                    // 4-arg fixed lo and hi: addOverflows on non-calendar SUPERSET widening
+                    {
+                            "dateadd('d', -100, {c}, 'America/New_York') >= '2262-02-01'",
+                            "ts\n"
+                    },
+                    {
+                            "dateadd('d', -100, {c}, 'America/New_York') BETWEEN '2024-01-01' AND '2262-02-01'",
+                            """
+                                    ts
+                                    2261-12-31T23:59:59.999999999Z
+                                    """
+                    }
+            };
+            for (String[] tc : boundOverflowCases) {
+                final String sql = "SELECT ts FROM t_ns_cal WHERE " + tc[0].replace("{c}", "ts");
+                assertSqlCursors("SELECT ts FROM t_ns_cal WHERE " + tc[0].replace("{c}", "ts2"), sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: t_ns_cal")
+                        .withPlanContaining("filter:")
+                        .returns(tc[1]);
+            }
+
+            // Positive fixed timezone shift with canOverflow == true declines on open-upper bound.
+            final String posFixedOverflowSql = "SELECT ts FROM t_hi WHERE dateadd('h', 1, dateadd('d', 103_819_094, ts), 'Pacific/Kiritimati') >= '2024-01-01'";
+            assertSqlCursors(
+                    "SELECT ts FROM t_hi WHERE dateadd('h', 1, dateadd('d', 103_819_094, ts2), 'Pacific/Kiritimati') >= '2024-01-01'",
+                    posFixedOverflowSql
+            );
+            assertQuery(posFixedOverflowSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: t_hi")
+                    .withPlanContaining("filter:")
+                    .returns("ts\n");
+
+            // 4. Plan-preservation checks: normal fixed shifts (including DST SUPERSET and non-calendar /
+            //    non-positive-calendar lo clamping near Long.MIN_VALUE), normal calendar queries, and
+            //    safe subquery and_offset shapes keep Interval forward scan.
+            assertQuery("SELECT ts FROM t_hi WHERE dateadd('h', -1, ts, 'Pacific/Kiritimati') BETWEEN '2024-01-01' AND '2024-06-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_hi")
+                    .withPlanNotContaining("filter:")
+                    .returns("ts\n");
+            assertQuery("SELECT ts FROM t_hi WHERE dateadd('h', 1, ts, 'America/New_York') BETWEEN '2024-03-01' AND '2024-04-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_hi")
+                    .withPlanContaining("filter:")
+                    .returns("ts\n");
+            assertQuery("SELECT ts FROM t_hi WHERE dateadd('h', 1, ts, 'America/New_York') BETWEEN (-9_223_371_900_000_000_000L)::timestamp AND '2024-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_hi")
+                    .withPlanContaining("filter:")
+                    .returns("ts\n");
+            assertQuery("SELECT ts FROM t_hi WHERE dateadd('M', 0, ts, 'America/New_York') BETWEEN (-9_223_369_272_054_775_808L)::timestamp AND '2024-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_hi")
+                    .withPlanContaining("filter:")
+                    .returns("ts\n");
+            assertQuery("SELECT ts FROM t_ns_cal WHERE dateadd('y', 1, ts) BETWEEN '2024-01-01' AND '2026-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_ns_cal")
+                    .returns("""
+                            ts
+                            2024-01-01T00:00:00.000000000Z
+                            """);
+            assertQuery("SELECT ts FROM t_ns_cal WHERE dateadd('y', 1, ts, 'America/New_York') BETWEEN '2024-01-01' AND '2026-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_ns_cal")
+                    .returns("""
+                            ts
+                            2024-01-01T00:00:00.000000000Z
+                            """);
+            assertQuery("SELECT ts FROM t_ns_cal WHERE dateadd('y', -350, ts, 'Asia/Tokyo') BETWEEN '1800-01-01' AND '1950-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: t_ns_cal")
+                    .returns("""
+                            ts
+                            2261-12-31T23:59:59.999999999Z
+                            """);
+            assertQuery("SELECT ts FROM t_ns_cal WHERE dateadd('y', -350, ts, 'Asia/Tokyo') BETWEEN '1800-01-01' AND '1910-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_ns_cal")
+                    .returns("ts\n");
+            assertQuery("SELECT count() FROM (SELECT dateadd('y', 1, ts) tt FROM t_ns_cal) WHERE tt IN '2025-01'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t_ns_cal")
+                    .returns("count\n1\n");
+            assertQuery("SELECT count() FROM (SELECT dateadd('y', -1, ts) tt FROM t_ns_cal) WHERE tt IN '2023-01'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t_ns_cal")
+                    .returns("count\n1\n");
+            assertQuery("SELECT count() FROM (SELECT dateadd('y', 1, ts) tt FROM t_ns_cal) WHERE tt >= '1678-09-22'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: t_ns_cal")
+                    .returns("count\n2\n");
+        });
+    }
+
+    @Test
     public void testDateAddTimezoneSpringForwardSuperset() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tz (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY;");
