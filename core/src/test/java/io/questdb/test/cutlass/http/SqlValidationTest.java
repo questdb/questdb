@@ -25,6 +25,7 @@
 package io.questdb.test.cutlass.http;
 
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -319,6 +320,50 @@ public class SqlValidationTest extends AbstractCairoTest {
                             }
                         }
                 );
+    }
+
+    @Test
+    public void testValidationDynamicPivotNowAndToday() throws Exception {
+        final long day1Noon = MicrosFormatUtils.parseTimestamp("2026-06-14T12:00:00.000000Z");
+        final long day2Noon = MicrosFormatUtils.parseTimestamp("2026-06-15T12:00:00.000000Z");
+        setCurrentMicros(day2Noon);
+        execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t VALUES
+                ('2026-06-14T10:00:00.000000Z', 'day1', 10),
+                ('2026-06-15T10:00:00.000000Z', 'day2', 20)
+                """);
+        final String nowSql = "SELECT * FROM t PIVOT (sum(v) FOR sym IN (SELECT sym FROM t WHERE ts <= now()))";
+        final String notInTodaySql = "SELECT * FROM t PIVOT (sum(v) FOR sym IN (SELECT sym FROM t WHERE ts NOT IN '$today'))";
+        final String inTodaySql = "SELECT * FROM t PIVOT (sum(v) FOR sym IN (SELECT sym FROM t WHERE ts IN '$today'))";
+        final String expectedNow = "{\"query\":\"" + nowSql + "\",\"columns\":[{\"name\":\"day1\",\"type\":\"LONG\"},{\"name\":\"day2\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedNotInToday = "{\"query\":\"" + notInTodaySql + "\",\"columns\":[{\"name\":\"day1\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedInToday = "{\"query\":\"" + inTodaySql + "\",\"columns\":[{\"name\":\"day2\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+
+        getSimpleTester().withMicrosecondClock(() -> currentMicros).run((_, _) -> {
+            // Fresh connection with no prior /exec (nowMicros would be 0 without initNow()).
+            try (TestHttpClient client = new TestHttpClient()) {
+                client.assertGet("/api/v1/sql/validate", expectedNow, nowSql);
+            }
+            try (TestHttpClient client = new TestHttpClient()) {
+                client.assertGet("/api/v1/sql/validate", expectedNotInToday, notInTodaySql);
+            }
+
+            // Reused keep-alive connection whose prior request ran on day 1.
+            try (TestHttpClient client = new TestHttpClient()) {
+                client.setKeepConnection(true);
+                currentMicros = day1Noon;
+                client.assertGet(
+                        "/exec",
+                        "{\"query\":\"SELECT 1\",\"columns\":[{\"name\":\"1\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}",
+                        "SELECT 1"
+                );
+                currentMicros = day2Noon;
+                client.assertGet("/api/v1/sql/validate", expectedNow, nowSql);
+                client.assertGet("/api/v1/sql/validate", expectedNotInToday, notInTodaySql);
+                client.assertGet("/api/v1/sql/validate", expectedInToday, inTodaySql);
+            }
+        });
     }
 
     @Test

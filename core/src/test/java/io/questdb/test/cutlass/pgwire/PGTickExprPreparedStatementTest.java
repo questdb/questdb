@@ -39,17 +39,16 @@ import org.junit.Assert;
 import org.junit.Test;
 import org.postgresql.util.PSQLException;
 
-import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 
 /**
- * The extended protocol compiles a statement at Parse, with the "now" of the last statement that
- * the connection ran, and sets "now" at the Execute that runs it. A tick expression whose date
- * variables resolve against that stale "now" fails nothing as the statement compiles, and the
- * statement runs against the "now" of the Execute.
+ * The extended protocol compiles a statement at Parse using the "now" of Parse, and sets "now"
+ * again at the Execute that runs it. A tick expression whose date variables resolve against an
+ * earlier Parse-time "now" fails nothing as the statement compiles, and the statement runs against
+ * the "now" of each Execute.
  */
 public class PGTickExprPreparedStatementTest extends BasePGTest {
     private static final long NOW_0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
@@ -500,10 +499,11 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
     @Test
     public void testStatementPreparedBeforeRangeStartRunsAfterIt() throws Exception {
         // At 03:00 the range from 09:30 to "now" starts after it ends, and from "now" to 1024 days
-        // after today, 09:00 comes 1025 times, one more than the limit. A connection whose last
-        // statement ran at 03:00 prepares statements with these at 12:00, which the JIT compiles,
-        // opening their interval scans at 03:00. The statements run at 12:00, every time. At 03:00
-        // on the next day, they fail when they run, and the connection keeps answering.
+        // after today, 09:00 comes 1025 times, one more than the limit. Parsing and describing the
+        // reversed-range statement and its EXPLAIN at 03:00 triggers the JIT compile probe at 03:00
+        // without failing, and the statements then run at 12:00 every time. Preparing the limit
+        // statement at 12:00 runs at 12:00, and both fail when run at 03:00 on the next day while
+        // the connection keeps answering.
         sharedQueryWorkerCount = 2;
         try {
             assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
@@ -522,12 +522,11 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
                 final String rangeSql = "SELECT ts, v FROM base WHERE ts IN '$today + 570m..$now' AND v > 0";
                 final String limitSql = "SELECT count() FROM base WHERE ts IN '[$now..$today + 1024d]T09:00' AND v > 0";
 
-                runLastStatementAt0300(connection);
                 try (PreparedStatement range = connection.prepareStatement(rangeSql)) {
+                    describeAt0300ThenAdvanceTo1200(range);
                     for (int i = 0; i < 2; i++) {
                         assertRows(range, "ts[TIMESTAMP],v[INTEGER]\n2024-01-02 10:00:00.0,1\n");
                     }
-                    runLastStatementAt0300(connection);
                     try (PreparedStatement limit = connection.prepareStatement(limitSql)) {
                         // 09:00 on 2024-01-03
                         for (int i = 0; i < 2; i++) {
@@ -542,16 +541,15 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
                     assertRows(range, "ts[TIMESTAMP],v[INTEGER]\n2024-01-03 10:00:00.0,1\n");
                 }
 
-                runLastStatementAt0300(connection);
-                try (
-                        PreparedStatement explain = connection.prepareStatement("EXPLAIN " + rangeSql);
-                        ResultSet rs = explain.executeQuery()
-                ) {
-                    final StringSink plan = new StringSink();
-                    while (rs.next()) {
-                        plan.put(rs.getString(1)).put('\n');
+                try (PreparedStatement explain = connection.prepareStatement("EXPLAIN " + rangeSql)) {
+                    describeAt0300ThenAdvanceTo1200(explain);
+                    try (ResultSet rs = explain.executeQuery()) {
+                        final StringSink plan = new StringSink();
+                        while (rs.next()) {
+                            plan.put(rs.getString(1)).put('\n');
+                        }
+                        TestUtils.assertContains(plan, JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter");
                     }
-                    TestUtils.assertContains(plan, JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter");
                 }
             });
         } finally {
@@ -577,14 +575,12 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
     }
 
     /**
-     * Runs a statement on the connection at 03:00, which sets the "now" that the connection compiles
-     * its next statement at, then moves the clock to 12:00.
+     * Triggers Parse + Describe at 03:00 so the compiler probes the statement at 03:00, then moves
+     * the clock to 12:00 for Execute.
      */
-    private static void runLastStatementAt0300(Connection connection) throws SQLException {
+    private static void describeAt0300ThenAdvanceTo1200(PreparedStatement statement) throws SQLException {
         currentMicros = NOW_0300;
-        try (Statement statement = connection.createStatement()) {
-            statement.execute("SELECT 1");
-        }
+        Assert.assertNotNull(statement.getMetaData());
         currentMicros = NOW_1200;
     }
 }
