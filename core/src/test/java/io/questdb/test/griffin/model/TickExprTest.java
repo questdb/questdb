@@ -18402,10 +18402,6 @@ public class TickExprTest {
     }
 
     /**
-     * Returns the minute at the time of the day, an interval at microsecond precision, after a
-     * comma.
-     */
-    /**
      * Returns a configuration with the given number of intervals after which a date range merges each
      * day's intervals into the ones so far, and the given limit on the merged intervals.
      */
@@ -18423,6 +18419,10 @@ public class TickExprTest {
         };
     }
 
+    /**
+     * Returns the minute at the time of the day, an interval at microsecond precision, after a
+     * comma.
+     */
     private static String minute(String date, String time) {
         return ",{lo=" + date + 'T' + time + ":00.000000Z, hi=" + date + 'T' + time + ":59.999999Z}";
     }

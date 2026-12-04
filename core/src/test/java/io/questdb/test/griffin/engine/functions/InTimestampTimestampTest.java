@@ -6808,9 +6808,6 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 + timestampType + ")) ts, x v FROM long_sequence(3_106)) TIMESTAMP(ts) PARTITION BY MONTH";
     }
 
-    /**
-     * Makes the engine use the test tick calendars, XNYS and XHKG, see {@link TestTickCalendarService}.
-     */
     private static void createWorkerCloneTickTable(CairoEngine eng, SqlExecutionContext ctx, boolean wal) throws SqlException {
         final String tableName = wal ? "t_wal" : "t";
         eng.execute("CREATE TABLE " + tableName + """
@@ -6916,6 +6913,9 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         };
     }
 
+    /**
+     * Makes the engine use the test tick calendars, XNYS and XHKG, see {@link TestTickCalendarService}.
+     */
     private static void useTickCalendar() {
         factoryProvider = new DefaultFactoryProvider() {
             @Override
@@ -7028,13 +7028,6 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         }
     }
 
-    /**
-     * Asserts that the tick expression fails the query at its position, in the interval scan and in
-     * the row filter, both as a literal and as a bind variable. SQL compiles a literal with a date
-     * variable and parses a bind variable, so a malformed expression must fail on both paths rather
-     * than select rows on one of them. The table has a row every hour from 2024-01-01 to 2024-01-04,
-     * and "now" is 2024-01-02T10:00Z.
-     */
     /**
      * Asserts that a query with the tick expression fails when it compiles, before it runs, at the
      * position of the expression: in the interval scan, under NOT IN, in the row filter, on another
@@ -7168,6 +7161,13 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * Asserts that the tick expression fails the query at its position, in the interval scan and in
+     * the row filter, both as a literal and as a bind variable. SQL compiles a literal with a date
+     * variable and parses a bind variable, so a malformed expression must fail on both paths rather
+     * than select rows on one of them. The table has a row every hour from 2024-01-01 to 2024-01-04,
+     * and "now" is 2024-01-02T10:00Z.
+     */
     private void assertMalformedTickExprFails(String tickExpr, String expectedError) throws Exception {
         assertMemoryLeak(() -> {
             createHourlyTable();

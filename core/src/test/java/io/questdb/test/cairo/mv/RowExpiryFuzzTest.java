@@ -150,15 +150,15 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
     }
 
     /**
-     * Independent oracle: the ids the policy keeps, sorted, formatted as an {@code assertSql} block.
-     */
-    /**
      * The UTC day of a timestamp in microseconds, as a tick expression that holds exactly that day.
      */
     private static String dayOf(long tsMicros) {
         return LocalDate.ofEpochDay(Math.floorDiv(tsMicros, 86_400_000_000L)).toString();
     }
 
+    /**
+     * Independent oracle: the ids the policy keeps, sorted, formatted as an {@code assertSql} block.
+     */
     private static String expectedIds(Mode mode, int[] id, String[] k, double[] v, boolean[] vNull, long[] ts, String[] s) {
         // INDEPENDENT formulation for the keep-max/min/window modes: compute each group's extreme in a
         // SEPARATE precomputation pass (a plain max/min reduction over the non-null values per group), then
