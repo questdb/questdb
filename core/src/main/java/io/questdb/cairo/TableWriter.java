@@ -541,6 +541,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     // so a change no WAL replay can redo must be followed by a save point. Set once the constructor has settled
     // the commit mode; the table's WAL flag changes only across a restart.
     private boolean enrolledAdaptive;
+    // The logical partition getCachedLogicalPartitionFloor() resolved last, [floorCacheLo, floorCacheHi).
+    private long floorCacheHi = Long.MIN_VALUE;
+    private long floorCacheLo = Long.MIN_VALUE;
     // Mirrors the hasParquetPartitions flag last published to the metadata cache, so
     // commit00() only takes the global metadata-cache write lock when the flag flips.
     private boolean hasNotifiedParquetPartitions;
@@ -11995,6 +11998,30 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    /**
+     * {@link TxReader#getLogicalPartitionTimestamp(long)} through a one-entry cache of the logical partition it
+     * resolved last. Each commit asks for the floor of the same partition several times, and a MONTH or YEAR floor is
+     * calendar arithmetic. The timestamp must not be {@link Long#MIN_VALUE}.
+     */
+    private long getCachedLogicalPartitionFloor(long timestamp) {
+        if (timestamp >= floorCacheLo && timestamp < floorCacheHi) {
+            return floorCacheLo;
+        }
+        final long floor = txWriter.getLogicalPartitionTimestamp(timestamp);
+        floorCacheLo = floor;
+        floorCacheHi = txWriter.getNextLogicalPartitionTimestamp(floor);
+        return floor;
+    }
+
+    /**
+     * {@link TxReader#getNextLogicalPartitionTimestamp(long)} of the logical partition holding the timestamp, through
+     * the cache of {@link #getCachedLogicalPartitionFloor(long)}.
+     */
+    private long getCachedNextLogicalPartitionTimestamp(long timestamp) {
+        getCachedLogicalPartitionFloor(timestamp);
+        return floorCacheHi;
+    }
+
     private CharSequence getColumnNameSafe(int columnIndex) {
         try {
             return metadata.getColumnName(columnIndex);
@@ -13119,18 +13146,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
      * Whether every physical partition whose logical floor lies in {@code [floorLo, floorHi]} is
      * read-only, and at least one exists. No commit can land rows in such partitions: the O3 read-only
      * skip drops them. Non-WAL in-order rows become no-op rows, and WAL in-order rows are routed to
-     * that same O3 skip by the isLastPartitionReadOnly() gates. Walks from the tail, so the cost is
-     * bounded by the partitions at or after {@code floorLo}.
+     * that same O3 skip by the isLastPartitionReadOnly() gates. Walks down from the last partition of
+     * {@code floorHi}'s logical partition, which a binary search finds, so the cost is bounded by the
+     * partitions in the range, not by those past it, such as future-dated ones.
      */
     private boolean isFloorRangeReadOnly(long floorLo, long floorHi) {
+        // The partitions below this index are the ones that start before the logical partition after floorHi.
+        final int index = txWriter.findAttachedPartitionIndexByLoTimestamp(getCachedNextLogicalPartitionTimestamp(floorHi));
         boolean hasPartition = false;
-        for (int i = txWriter.getPartitionCount() - 1; i > -1; i--) {
-            final long floor = txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i));
-            if (floor < floorLo) {
+        for (int i = (index > -1 ? index : -index - 1) - 1; i > -1; i--) {
+            if (getCachedLogicalPartitionFloor(txWriter.getPartitionTimestampByIndex(i)) < floorLo) {
                 break;
-            }
-            if (floor > floorHi) {
-                continue;
             }
             if (!txWriter.isPartitionReadOnly(i)) {
                 return false;
@@ -15934,7 +15960,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private long prepareActivePartitionFloorCommit() {
         final long activeTimestamp = txWriter.getMaxTimestamp();
         final long activePartitionFloor = activeTimestamp != Long.MIN_VALUE
-                ? txWriter.getLogicalPartitionTimestamp(activeTimestamp)
+                ? getCachedLogicalPartitionFloor(activeTimestamp)
                 : Long.MIN_VALUE;
         if (activePartitionFloor != committedActivePartitionFloor) {
             txWriter.setActivePartitionLastCommitMicros(configuration.getMicrosecondClock().getTicks());
@@ -16039,24 +16065,23 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     private void prepareDataCommit(long commitMicros) {
-        if (maxTimestampSinceLastCommit == Long.MIN_VALUE) {
+        if (maxTimestampSinceLastCommit == Long.MIN_VALUE || txWriter.getMaxTimestamp() == Long.MIN_VALUE) {
             return;
         }
         // The live range starts at the partition holding the TTL reference timestamp, not the newest
         // one: with future-dated rows present, the partition covering the current time is still live
-        // and its writes must restart the IDLE window. See TableUtils.getStoragePolicyLiveFloor.
-        final long liveFloor = TableUtils.getStoragePolicyLiveFloor(
+        // and its writes must restart the IDLE window. This is TableUtils.getStoragePolicyLiveFloor,
+        // through the floor cache.
+        final long liveFloor = getCachedLogicalPartitionFloor(TableUtils.getMaxTimestamp(
                 txWriter,
                 timestampDriver,
                 commitMicros,
                 configuration.isTtlWallClockEnabled()
-        );
-        final long commitFloor = txWriter.getLogicalPartitionTimestamp(maxTimestampSinceLastCommit);
+        ));
+        final long commitFloor = getCachedLogicalPartitionFloor(maxTimestampSinceLastCommit);
         // A frozen live range took none of this commit's rows, so the commit is not activity there.
         // Restamping it would restart the IDLE window of partitions that did not change.
-        if (liveFloor != Long.MIN_VALUE
-                && commitFloor >= liveFloor
-                && !isFloorRangeReadOnly(liveFloor, commitFloor)) {
+        if (commitFloor >= liveFloor && !isFloorRangeReadOnly(liveFloor, commitFloor)) {
             txWriter.setActivePartitionLastCommitMicros(commitMicros);
         }
     }
@@ -20653,6 +20678,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         .$(", actualFixedSize=").$(fixedRowCount)
                         .I$();
 
+                // The repair changes the live range: restart its IDLE window. Without a stamp, a storage policy would
+                // read the table as one no commit of this release has touched, idle since the policy job started.
+                txWriter.setActivePartitionLastCommitMicros(configuration.getMicrosecondClock().getTicks());
                 txWriter.reset(
                         fixedRowCount,
                         transientRowCount,

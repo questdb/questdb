@@ -173,6 +173,100 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivityStampIgnoresReadOnlyLiveFloorBelowFutureDays() throws Exception {
+        // Future-dated days lie past the live day. A commit finds the days of its floor range by binary search, not by a
+        // walk from the newest day: rows aimed at a read-only live day restart nothing, rows for a writable day between
+        // it and the future days do.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2024-01-02T01:00:00.000000Z'),
+                            (2, '2024-01-05T00:00:00.000000Z'),
+                            (3, '2024-01-06T00:00:00.000000Z'),
+                            (4, '2024-01-07T00:00:00.000000Z')
+                        """);
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                try (TableWriter writer = getWriter(token)) {
+                    writer.getTxWriter().setPartitionReadOnly(0, true);
+                    writer.bumpPartitionTableVersion();
+                    // The O3 read-only skip drops the row.
+                    appendRow(writer, "2024-01-02T02:00:00.000000Z", 5);
+                    writer.commit();
+                }
+                assertActivityStamp(token, firstCommitMicros);
+
+                final long betweenCommitMicros = liveDay + 14 * Micros.HOUR_MICROS;
+                setCurrentMicros(betweenCommitMicros);
+                try (TableWriter writer = getWriter(token)) {
+                    appendRow(writer, "2024-01-03T00:00:00.000000Z", 6);
+                    writer.commit();
+                }
+                assertActivityStamp(token, betweenCommitMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-02T01:00:00.000000Z
+                                6\t2024-01-03T00:00:00.000000Z
+                                2\t2024-01-05T00:00:00.000000Z
+                                3\t2024-01-06T00:00:00.000000Z
+                                4\t2024-01-07T00:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampRestartsOnPartitionRepair() throws Exception {
+        // A writer that opens a table whose _txn lists a partition directory that is gone rewrites _txn without its
+        // rows. That changes the live range, so the activity stamp restarts at the repair: a storage policy reads an
+        // unset stamp as a table no commit of this release has touched, idle since the policy job started.
+        assertMemoryLeak(() -> {
+            final long liveHour = MicrosTimestampDriver.floor("2024-01-01T10:00:00.000000Z");
+            setCurrentMicros(liveHour);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T09:30:00.000000Z'), (2, '2024-01-01T10:00:00.000000Z')");
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, liveHour);
+
+                final long lostHour = MicrosTimestampDriver.floor("2024-01-01T09:00:00.000000Z");
+                final long nameTxn;
+                try (TableReader reader = engine.getReader(token)) {
+                    nameTxn = reader.getTxFile().getPartitionNameTxn(reader.getTxFile().getPartitionIndex(lostHour));
+                }
+                engine.releaseAllReaders();
+                engine.releaseAllWriters();
+                try (Path path = new Path().of(configuration.getDbRoot()).concat(token)) {
+                    TableUtils.setPathForNativePartition(path, ColumnType.TIMESTAMP, PartitionBy.HOUR, lostHour, nameTxn);
+                    Assert.assertTrue(configuration.getFilesFacade().rmdir(path));
+                }
+
+                final long repairMicros = liveHour + 5 * Micros.MINUTE_MICROS;
+                setCurrentMicros(repairMicros);
+                try (TableWriter writer = getWriter(token)) {
+                    Assert.assertEquals(repairMicros, writer.getTxWriter().getActivePartitionLastCommitMicros());
+                }
+                assertActivityStamp(token, repairMicros);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testAddColumnAndOpenWriterByDay() throws Exception {
         testAddColumnAndOpenWriter(PartitionBy.DAY, 1000);
     }
@@ -3916,6 +4010,12 @@ public class TableWriterTest extends AbstractCairoTest {
         final TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor(timestamp));
         row.putLong(0, x);
         row.append();
+    }
+
+    private static void assertActivityStamp(TableToken token, long expectedMicros) {
+        try (TableReader reader = engine.getReader(token)) {
+            Assert.assertEquals(expectedMicros, reader.getTxFile().getActivePartitionLastCommitMicros());
+        }
     }
 
     // The parquet last partition keeps its native append columns closed: no column file appears next to data.parquet.

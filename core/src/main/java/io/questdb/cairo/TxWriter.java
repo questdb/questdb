@@ -659,7 +659,8 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             ObjList<? extends SymbolCountProvider> symbolCountProviders
     ) {
         recordStructureVersion++;
-        this.activePartitionLastCommitMicros = Numbers.LONG_NULL;
+        // Keeps the active-partition stamp: the table keeps rows, and an unset stamp reads as a table no commit of this
+        // release has touched. The caller restarts the window if the reset changes the live range.
         this.fixedRowCount = fixedRowCount;
         this.maxTimestamp = maxTimestamp;
         this.transientRowCount = transientRowCount;
@@ -750,10 +751,14 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
      * exactly the value a reader loads from the commit.
      */
     public void setActivePartitionLastCommitMicros(long commitMicros) {
-        activePartitionLastCommitMicros = Math.max(
-                activePartitionLastCommitMicros,
-                activePartitionLastCommitSecondsToMicros(activePartitionLastCommitMicrosToSeconds(commitMicros))
-        );
+        // The stamp holds whole seconds, so a commit no later than it leaves it as it is: skip the conversions, which
+        // every commit within the same second would otherwise pay.
+        if (commitMicros > activePartitionLastCommitMicros) {
+            activePartitionLastCommitMicros = Math.max(
+                    activePartitionLastCommitMicros,
+                    activePartitionLastCommitSecondsToMicros(activePartitionLastCommitMicrosToSeconds(commitMicros))
+            );
+        }
     }
 
     public void setColumnVersion(long newVersion) {
