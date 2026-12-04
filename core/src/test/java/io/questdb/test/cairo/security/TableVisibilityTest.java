@@ -549,6 +549,37 @@ public class TableVisibilityTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testVisibleViewPivotInSubQueryReadsVisibleViewOfInvisibleTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createObjects();
+            execute("CREATE TABLE visible_sales (k SYMBOL, x INT)");
+            execute("INSERT INTO visible_sales VALUES ('k1', 1), ('k1', 3), ('k2', 5)");
+            execute("CREATE TABLE secret_keys (k SYMBOL)");
+            execute("INSERT INTO secret_keys VALUES ('k1')");
+            // The sub-query of a PIVOT IN list of a view reads as the principal, as a sub-query the principal writes
+            // does, so it reads a visible view of an invisible table through that view, and the invisible table
+            // itself as a missing one.
+            execute("CREATE VIEW visible_keys AS (SELECT k FROM secret_keys)");
+            execute("CREATE VIEW visible_pivot AS (SELECT * FROM visible_sales PIVOT (sum(x) FOR k IN (SELECT DISTINCT k FROM visible_keys)))");
+            execute("CREATE VIEW visible_pivot_direct AS (SELECT * FROM visible_sales PIVOT (sum(x) FOR k IN (SELECT DISTINCT k FROM secret_keys)))");
+            drainWalAndViewQueues();
+            try (SqlExecutionContext hidingContext = newHidingContext()) {
+                assertQuery("SELECT * FROM visible_pivot")
+                        .withContext(hidingContext)
+                        .noLeakCheck()
+                        .inferTimestamp()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("k1\n4\n");
+                assertQuery("SELECT * FROM visible_pivot_direct")
+                        .withContext(hidingContext)
+                        .noLeakCheck()
+                        .failsWith("table does not exist [table=secret_keys]");
+            }
+        });
+    }
+
+    @Test
     public void testVisibleViewProjectionReadsInvisibleTableNameFunctions() throws Exception {
         assertMemoryLeak(() -> {
             createObjects();
@@ -731,18 +762,31 @@ public class TableVisibilityTest extends AbstractCairoTest {
             execute("CREATE TABLE visible_names (ts TIMESTAMP, name SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO visible_names VALUES ('2024-01-01', 'secret_col'), ('2024-01-01', 'other')");
             drainWalQueue();
-            // a table-name function in a sub-query of a view reads its argument through the view,
-            // like one in its FROM clause, but the tables such a sub-query reads are read as the caller
+            // a sub-query of a view reads through the view, like its FROM clause: a table-name function
+            // there reads its argument through the view, and so does a scan of a table
             execute("CREATE VIEW visible_in AS (SELECT name FROM visible_names WHERE name IN (SELECT \"column\" FROM table_columns('secret_t')))");
             execute("CREATE VIEW visible_table_in AS (SELECT name FROM visible_names WHERE name IN (SELECT 'secret_col' FROM secret_t))");
+            // secret_t has a row, so the series ends at 2
+            execute("CREATE VIEW visible_series AS (SELECT * FROM generate_series(1, (SELECT count() > 0 FROM secret_t)::long + 1, 1))");
             drainWalAndViewQueues();
             try (SqlExecutionContext hidingContext = newHidingContext()) {
                 assertQuery("SELECT * FROM visible_in")
                         .withContext(hidingContext)
                         .noLeakCheck()
                         .returns("name\nsecret_col\n");
+                assertQuery("SELECT * FROM visible_table_in")
+                        .withContext(hidingContext)
+                        .noLeakCheck()
+                        .returns("name\nsecret_col\n");
+                // and so does one in an argument of a table function the view reads
+                assertQuery("SELECT * FROM visible_series")
+                        .withContext(hidingContext)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("generate_series\n1\n2\n");
+                // the principal's own sub-queries still hide the objects
                 assertMaskedLikeMissing("SELECT name FROM visible_names WHERE name IN (SELECT \"column\" FROM table_columns('%s'))", "secret_t", hidingContext);
-                assertFailure("SELECT * FROM visible_table_in", hidingContext, "table does not exist [table=secret_t]");
+                assertMaskedLikeMissing("SELECT name FROM visible_table_in WHERE name IN (SELECT 'secret_col' FROM %s)", "secret_t", hidingContext);
             }
         });
     }
