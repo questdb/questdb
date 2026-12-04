@@ -1949,7 +1949,7 @@ public final class PostingIndexUtils {
      * Number of stride blocks for the given key count.
      */
     public static int strideCount(int keyCount) {
-        return (keyCount + DENSE_STRIDE - 1) / DENSE_STRIDE;
+        return (int) (((long) keyCount + DENSE_STRIDE - 1) / DENSE_STRIDE);
     }
 
     /**

@@ -20,6 +20,11 @@ inputs and the contract your answer follows.
   names, you may edit files and restore files from another revision with
   `git checkout <rev> -- <files>`; never commit, switch or create branches
   there. Write files only there and to the output paths your task names.
+- Wait for a probe, build or test inside the shell call that runs it, with a
+  timeout that fits what is left of your budget. If the harness caps that
+  timeout below the job's length, block on the job as CLAUDE.md
+  "Long-running commands" shows. Never poll it with `sleep`, `tail` or
+  `grep`.
 - Back each claim about behavior with an executed probe and quote its
   output. Mark what you did not check as `unknown`.
 - Return exactly what your task's contract asks for.
