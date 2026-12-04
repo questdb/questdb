@@ -231,6 +231,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     // COMPACTION_NONE because it must NOT earn the decline backoff: the next save point moves the pin, not time,
     // so the partition stays eligible for the first commit after it.
     private static final int COMPACTION_WAITING_FOR_SAVE_POINT = 7;
+    // A WAL block that writes delta-active partitions takes transactions of at most this many rows. The block sorts
+    // all its rows, 40 to 160 ns a row by how its transactions overlap, while Delta publishes one transaction's
+    // internally sorted rows without sorting them, for about 50 us a transaction: batching pays below a few hundred
+    // to a thousand rows a transaction.
+    private static final int DELTA_BLOCK_MAX_TXN_ROWS = 500;
     private static final long IGNORE = -1L;
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
     @SuppressWarnings("FieldMayBeFinal")
@@ -488,6 +493,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private final Uuid uuid = new Uuid();
     private final LowerCaseCharSequenceIntHashMap validationMap = new LowerCaseCharSequenceIntHashMap();
     private final WalBlockBudgetImpl walBlockBudget = new WalBlockBudgetImpl();
+    // The delta-active partitions whose catalogs a block's formation has asked for their committed seqTxn.
+    private final IntHashSet walBlockQueriedDeltaPartitions = new IntHashSet();
+    // Each row's transaction as its offset from the block's first, indexed by O3 row; recorded only while a block
+    // that may write a delta-active partition applies.
+    private final DirectIntList walBlockRowTxnOffsets = new DirectIntList(0, MemoryTag.NATIVE_O3);
     private final long writerId;
     private ObjList<? extends MemoryA> activeColumns;
     private ObjList<Runnable> activeNullSetters;
@@ -6937,6 +6947,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // The whole block applies as one O3 operation that stamps every touched partition with one
         // seqTxn, so use the block's last (the committed seqTxn).
         walApplySeqTxn = startSeqTxn + blockTransactionCount - 1;
+        // Delta publication keeps each row's transaction, which the block's apply records below. The block
+        // creates the catalogs its transactions may write first, as a single transaction's apply does.
+        final boolean writesDelta = walTxnRangeOverlapsDeltaActivePartition(startSeqTxn, walApplySeqTxn);
+        if (writesDelta) {
+            initDeltaPartitionsOfBlock(startSeqTxn, walApplySeqTxn);
+        }
         segmentCopyInfo.clear();
         walTxnDetails.prepareCopySegments(startSeqTxn, blockTransactionCount, segmentCopyInfo, denseSymbolMapWriters.size() > 0);
         if (isLastPartitionClosed()) {
@@ -6992,6 +7008,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 // There is only one segment
                 o3Lo = segmentCopyInfo.getRowLo(0);
                 o3LoHi = o3Lo + segmentCopyInfo.getTotalRows();
+                if (writesDelta) {
+                    fillWalBlockRowTxnOffsets(o3LoHi);
+                }
                 MemoryCR tsColumn = o3Columns.get(getPrimaryColumnIndex(metadata.getTimestampIndex()));
                 timestampAddr = tsColumn.addressOf(0);
                 txWriter.setLagMinTimestamp(segmentCopyInfo.getMinTimestamp());
@@ -6999,7 +7018,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 copiedToMemory = false;
             } else {
                 o3Lo = 0;
-                o3LoHi = processWalCommitBlock_sortWalSegmentTimestamps();
+                o3LoHi = processWalCommitBlock_sortWalSegmentTimestamps(writesDelta);
                 timestampAddr = o3TimestampMem.getAddress();
                 copiedToMemory = true;
             }
@@ -7070,6 +7089,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             if (tempDirectMemList != null) {
                 tempDirectMemList.resetCapacity();
             }
+            // Outside a block apply the copy info names no transaction, see o3CommitDeltaPartition.
+            segmentCopyInfo.clear();
+            walBlockRowTxnOffsets.resetCapacity();
         }
     }
 
@@ -7938,16 +7960,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             );
             return 1;
         }
-        // Delta publication assigns one seqTxn to every captured row. Apply transactions
-        // separately to preserve snapshot visibility. The range test is conservative:
-        // a false positive only reduces batching.
-        if (walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
-            pressureControl.updateInflightTxnBlockLength(
-                    1,
-                    Math.max(1, walTxnDetails.getSegmentRowHi(seqTxn) - walTxnDetails.getSegmentRowLo(seqTxn))
-            );
-            return 1;
-        }
         // In-order optimization applies only when commit timestamps >= inOrderMinTimestamp.
         // For native last partition: use the partition's max timestamp, so only appending data is optimized.
         // For parquet last partition: use Long.MAX_VALUE to disable optimization entirely,
@@ -7958,7 +7970,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // records what it wrote in the geometry.
         long inOrderMinTimestamp = isLastPartitionAppendBlocked() ? Long.MAX_VALUE : txWriter.getMaxTimestamp();
         final long maxBlockBytes = configuration.getWalApplyBlockSize();
-        int blockSize = walTxnDetails.calculateInsertTransactionBlock(
+        final int formedBlockSize = walTxnDetails.calculateInsertTransactionBlock(
                 seqTxn,
                 pressureControl,
                 getWalMaxBlockRows(),
@@ -7966,13 +7978,30 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 isCommitDedupMode(),
                 maxBlockBytes > 0 ? walBlockBudget.of(maxBlockBytes) : null
         );
-        // Cap a multi-transaction block before the first future transaction that may touch a
-        // delta-active partition, so that transaction starts its own size-1 apply.
-        for (int k = 1; k < blockSize; k++) {
-            if (walTxnRangeOverlapsDeltaActivePartition(seqTxn + k, seqTxn + k)) {
-                blockSize = k;
-                break;
+        int blockSize = formedBlockSize;
+        if (walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
+            // Delta publication keeps each row's transaction, so a block of small transactions writes delta-active
+            // partitions as it writes native ones. The range test is conservative: a false positive only costs a
+            // block's row transactions and catalog lookups.
+            blockSize = endBlockAtDeltaAcknowledgedSeqTxn(seqTxn, endBlockAtLargeTxn(seqTxn, blockSize));
+        } else {
+            // The Delta gate admits each apply by its first transaction, see ApplyWal2TableJob. A block that
+            // starts without Delta ends before the first transaction that may touch a delta-active partition,
+            // which starts the next block once the gate admits it.
+            for (int k = 1; k < blockSize; k++) {
+                if (walTxnRangeOverlapsDeltaActivePartition(seqTxn + k, seqTxn + k)) {
+                    blockSize = k;
+                    break;
+                }
             }
+        }
+        if (blockSize < formedBlockSize) {
+            // Pressure control sizes the block after an out-of-memory failure by the one this apply takes
+            long rowCount = 0;
+            for (long txn = seqTxn, n = seqTxn + blockSize; txn < n; txn++) {
+                rowCount += walTxnDetails.getSegmentRowHi(txn) - walTxnDetails.getSegmentRowLo(txn);
+            }
+            pressureControl.updateInflightTxnBlockLength(blockSize, Math.max(1, rowCount));
         }
         return blockSize;
     }
@@ -8465,6 +8494,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         publishHasParquetPartitions();
         // Bookmark masterRef to track how many rows is in uncommitted state
         this.committedMasterRef = masterRef;
+    }
+
+    private void commitDeltaCatalogInit() {
+        // Before the commit: a reader below its txn reads the native base with no catalog pin.
+        engine.getTableSequencerAPI().getTxnTracker(tableToken).setDeltaCatalogInitTxn(txWriter.getTxn() + 1);
+        // Publish complete, empty catalogs before applying any rows; keep the WAL seqTxn.
+        commitTxWriter();
     }
 
     /**
@@ -10754,6 +10790,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             Misc.free(path);
             Misc.free(o3TimestampMem);
             Misc.free(o3TimestampMemCpy);
+            Misc.free(walBlockRowTxnOffsets);
             Misc.free(ownMessageBus);
             if (tempMem16b != 0) {
                 tempMem16b = Unsafe.free(tempMem16b, 16, MemoryTag.NATIVE_TABLE_WRITER);
@@ -11023,6 +11060,57 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         return true;
     }
 
+    /**
+     * Ends a block whose first transaction may write a delta-active partition at the smallest seqTxn, at or after
+     * the block's first, up to which a catalog its transactions may write acknowledges a replay. A catalog ahead
+     * of the table rolls back at its next publication and takes the replay again, but no lower than its base, or
+     * than the end of a compaction output an earlier version wrote across a save point: it acknowledges those
+     * transactions. A replayed block then holds that partition's rows of those transactions, which publication
+     * acknowledges, and when it is longer, rows of later ones too, which publication refuses.
+     */
+    private int endBlockAtDeltaAcknowledgedSeqTxn(long seqTxn, int blockSize) {
+        final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
+        if (blockSize == 1 || deltaWriter == null) {
+            return blockSize;
+        }
+        final IntHashSet queried = walBlockQueriedDeltaPartitions;
+        queried.clear();
+        for (int k = 0; k < blockSize; k++) {
+            final long txn = seqTxn + k;
+            if (walTxnDetails.getSegmentRowHi(txn) == walTxnDetails.getSegmentRowLo(txn)) {
+                // No rows, no timestamps
+                continue;
+            }
+            final long maxTs = walTxnDetails.getMaxTimestamp(txn);
+            for (
+                    int i = findPartitionIndexFrom(walTxnDetails.getMinTimestamp(txn)), n = txWriter.getPartitionCount();
+                    i < n && txWriter.getPartitionTimestampByIndex(i) <= maxTs;
+                    i++
+            ) {
+                if (txWriter.isPartitionDeltaActive(i) && queried.add(i)) {
+                    final long acknowledgedSeqTxn = deltaWriter.getWalAcknowledgedSeqTxn(this, i);
+                    if (acknowledgedSeqTxn >= seqTxn) {
+                        blockSize = (int) Math.min(blockSize, acknowledgedSeqTxn - seqTxn + 1);
+                    }
+                }
+            }
+        }
+        return blockSize;
+    }
+
+    /**
+     * Ends a block that writes delta-active partitions before its first transaction of more than
+     * {@link #DELTA_BLOCK_MAX_TXN_ROWS} rows. A first transaction that large applies alone.
+     */
+    private int endBlockAtLargeTxn(long seqTxn, int blockSize) {
+        for (int k = 0; k < blockSize; k++) {
+            if (walTxnDetails.getSegmentRowHi(seqTxn + k) - walTxnDetails.getSegmentRowLo(seqTxn + k) > DELTA_BLOCK_MAX_TXN_ROWS) {
+                return Math.max(k, 1);
+            }
+        }
+        return blockSize;
+    }
+
     private void enforceTtl(long wallClockMicros) {
         final int ttl = metadata.getTtlHoursOrMonths();
         if (ttl == 0) {
@@ -11087,6 +11175,26 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    /**
+     * Records each row's transaction, as its offset from the block's first, for a block applied without the
+     * sort: one segment's transactions in order, at their own segment rows, which are the block's O3 rows below
+     * {@code rowHi}.
+     */
+    private void fillWalBlockRowTxnOffsets(long rowHi) {
+        if (segmentCopyInfo.getTotalRows() == 0) {
+            return;
+        }
+        walBlockRowTxnOffsets.setCapacity(rowHi);
+        final long offsetsAddr = walBlockRowTxnOffsets.getAddress();
+        for (int txn = 0, n = (int) segmentCopyInfo.getTxnCount(); txn < n; txn++) {
+            final long row = segmentCopyInfo.getTxnSegmentRowOffset(txn);
+            final long txnRowCount = segmentCopyInfo.getTxnRowCount(txn);
+            assert row + txnRowCount <= rowHi;
+            Vect.setMemoryInt(offsetsAddr + row * Integer.BYTES, segmentCopyInfo.getTxnRelativeSeqTxn(txn), txnRowCount);
+        }
+        walBlockRowTxnOffsets.setPos(rowHi);
+    }
+
     private long findMinSplitPartitionTimestamp() {
         for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
             long partitionTimestamp = txWriter.getPartitionTimestampByIndex(i);
@@ -11133,6 +11241,25 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
         }
         return -1;
+    }
+
+    /**
+     * Returns the index of the first attached partition that may hold {@code timestamp} or a later one: the
+     * partition holding it, else the next.
+     */
+    private int findPartitionIndexFrom(long timestamp) {
+        // A binary search skips the partitions that end at or before the timestamp. Example: partitions 01-01,
+        // 01-03 and timestamp 01-02 start at 01-03.
+        int i = txWriter.findAttachedPartitionIndexByLoTimestamp(timestamp);
+        if (i < 0) {
+            // Not found: the partition before the insertion point holds the timestamp only if its logical
+            // partition ends after it.
+            i = -i - 2;
+            if (i < 0 || txWriter.getNextLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i)) <= timestamp) {
+                i++;
+            }
+        }
+        return i;
     }
 
     // Finds the Parquet column that queries decode for the table column, matching
@@ -12838,9 +12965,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     private void initDeltaPartitions(long minTimestamp, long maxTimestamp) {
+        if (initDeltaPartitionsInRange(minTimestamp, maxTimestamp)) {
+            commitDeltaCatalogInit();
+        }
+    }
+
+    /**
+     * Initializes the catalogs of the delta-active partitions in {@code [minTimestamp, maxTimestamp]} that have
+     * none, and returns whether it did; the caller commits them with {@link #commitDeltaCatalogInit()}.
+     */
+    private boolean initDeltaPartitionsInRange(long minTimestamp, long maxTimestamp) {
         // O(1) exit for tables without delta-active partitions: skips the walk on each WAL apply.
         if (minTimestamp > maxTimestamp || !txWriter.hasAnyDeltaActive()) {
-            return;
+            return false;
         }
         int i = txWriter.findAttachedPartitionIndexByLoTimestamp(minTimestamp);
         if (i < 0) {
@@ -12853,18 +12990,29 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
             final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
             if (deltaWriter == null) {
-                return;
+                return hasInitialized;
             }
             deltaWriter.initialize(this, i);
             txWriter.setPartitionHasDelta(i, true);
             txWriter.bumpPartitionTableVersion();
             hasInitialized = true;
         }
+        return hasInitialized;
+    }
+
+    /**
+     * Initializes the catalogs a WAL block may write, by each transaction's range as a single transaction's
+     * apply does: the block's whole range can span delta-active partitions that none of them writes.
+     */
+    private void initDeltaPartitionsOfBlock(long startSeqTxn, long lastSeqTxn) {
+        boolean hasInitialized = false;
+        for (long seqTxn = startSeqTxn; seqTxn <= lastSeqTxn; seqTxn++) {
+            if (walTxnDetails.getSegmentRowHi(seqTxn) > walTxnDetails.getSegmentRowLo(seqTxn)) {
+                hasInitialized |= initDeltaPartitionsInRange(walTxnDetails.getMinTimestamp(seqTxn), walTxnDetails.getMaxTimestamp(seqTxn));
+            }
+        }
         if (hasInitialized) {
-            // Before the commit: a reader below its txn reads the native base with no catalog pin.
-            engine.getTableSequencerAPI().getTxnTracker(tableToken).setDeltaCatalogInitTxn(txWriter.getTxn() + 1);
-            // Publish complete, empty catalogs before applying any rows; keep the WAL seqTxn.
-            commitTxWriter();
+            commitDeltaCatalogInit();
         }
     }
 
@@ -15121,8 +15269,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     /**
-     * Publishes one WAL transaction's timestamp-ordered O3 slice before its
-     * {@code _txn} commit. Catalog activation already set {@code has_delta};
+     * Publishes one WAL transaction's timestamp-ordered O3 slice, or a block's with each row's
+     * transaction, before its {@code _txn} commit. Catalog activation already set {@code has_delta};
      * this commit exposes the Runs. Publication follows the configured commit mode.
      * Without a Delta writer, this path logs and drops the rows as for a read-only
      * partition; the partition switch requires a Delta-capable enterprise build.
@@ -15145,6 +15293,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             return;
         }
         assert txWriter.getPartitionHasDeltaByRawIndex(partitionIndexRaw);
+        // A block apply's copy info names its first transaction; outside one it names none.
+        final long firstSeqTxn = segmentCopyInfo.getStartTxn() > 0 ? segmentCopyInfo.getStartTxn() : walApplySeqTxn;
+        final boolean isBlock = firstSeqTxn < walApplySeqTxn;
+        if (isBlock && walBlockRowTxnOffsets.size() == 0) {
+            // Publishing without them would give every row the block's last transaction.
+            throw CairoException.critical(0)
+                    .put("WAL block reached a delta-active partition without its rows' transactions [table=")
+                    .put(tableToken.getTableName())
+                    .put(", seqTxn=").put(firstSeqTxn).put("..").put(walApplySeqTxn)
+                    .put(']');
+        }
         deltaWriter.writeCommit(
                 this,
                 partitionTimestamp,
@@ -15154,6 +15313,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 srcOooLo,
                 srcOooHi,
                 walApplySeqTxn,
+                firstSeqTxn,
+                isBlock ? walBlockRowTxnOffsets.getAddress() + srcOooLo * Integer.BYTES : 0,
                 walApplyCommitTimestamp
         );
         final long minTimestamp = getTimestampIndexValue(sortedTimestampsAddr, srcOooLo);
@@ -16850,6 +17011,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private boolean processWalCommit(Path walPath, long seqTxn, TableWriterPressureControl pressureControl, long commitToTimestamp, long wallClockMicros) {
         // Stamp native partitions touched by this transaction with its seqTxn (read by o3ConsumePartitionUpdateSink).
         walApplySeqTxn = seqTxn;
+        // Also the retry of a failed block, which may have failed before its cleanup could run.
+        segmentCopyInfo.clear();
+        walBlockRowTxnOffsets.resetCapacity();
         int walId = walTxnDetails.getWalId(seqTxn);
         long txnMinTs = walTxnDetails.getMinTimestamp(seqTxn);
         long txnMaxTs = walTxnDetails.getMaxTimestamp(seqTxn);
@@ -17120,7 +17284,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     // The name of the method starts from processWalCommitBlock to keep the methods close together after code formatting
-    private long processWalCommitBlock_sortWalSegmentTimestamps() {
+    private long processWalCommitBlock_sortWalSegmentTimestamps(boolean writesDelta) {
         int timestampIndex = metadata.getTimestampIndex();
 
         // For each column, we will need a dense list of column addresses
@@ -17167,6 +17331,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
             // calculateInsertTransactionBlock() caps every block that reaches this sort to fit the sort key
             assert !WalTxnDetails.isTxnBlockSortKeyOverflow(minTs, maxTs, segmentCopyInfo.getTxnCount());
+            // The sort keeps each row's transaction, as delta-active partitions need: they forbid deduplication,
+            // so a block that writes one takes the shuffle format, which records it.
+            assert !(writesDelta && needsDedup);
+            final long txnDestAddr;
+            if (writesDelta) {
+                walBlockRowTxnOffsets.setCapacity(totalRows);
+                txnDestAddr = walBlockRowTxnOffsets.getAddress();
+            } else {
+                txnDestAddr = 0;
+            }
             long indexFormat = Vect.radixSortManySegmentsIndexAsc(
                     timestampAddr,
                     o3TimestampMemCpy.addressOf(0),
@@ -17180,7 +17354,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     minTs,
                     maxTs,
                     totalRows,
-                    needsDedup ? Vect.DEDUP_INDEX_FORMAT : Vect.SHUFFLE_INDEX_FORMAT
+                    needsDedup ? Vect.DEDUP_INDEX_FORMAT : Vect.SHUFFLE_INDEX_FORMAT,
+                    needsDedup ? 0 : txnDestAddr
             );
 
             // the result of the sort is sort index. The format of the index is different
@@ -17197,6 +17372,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                         .I$();
 
                 throw CairoException.txnApplyBlockError(tableToken);
+            }
+            if (txnDestAddr != 0) {
+                walBlockRowTxnOffsets.setPos(totalRows);
             }
 
             if (isDeduplicationEnabled()) {
@@ -20563,6 +20741,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 // Composite as well as parquet: this parks the block in the file region a relocated piece owns.
                 || isLastPartitionAppendBlocked()
                 || isLastPartitionReadOnly()
+                // A delta-active last partition takes no direct appends: its rows must go
+                // through the O3 path, which routes them into the table-scoped delta.
+                || txWriter.isPartitionDeltaActiveByPartitionTimestamp(lastPartitionTimestamp)
                 || !isCommitPlainInsert()
                 || txWriter.getMaxTimestamp() > blockMin
                 || txWriter.getPartitionTimestampByTimestamp(blockMin) != lastPartitionTimestamp
@@ -23498,18 +23679,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             return false;
         }
 
-        // WAL apply calls this per transaction, so a binary search skips the partitions that
-        // end at or before minTs. Example: partitions 01-01, 01-03 and minTs 01-02 start at 01-03.
-        int i = txWriter.findAttachedPartitionIndexByLoTimestamp(minTs);
-        if (i < 0) {
-            // Not found: the partition before the insertion point holds minTs only if its logical partition ends after it.
-            i = -i - 2;
-            if (i < 0 || txWriter.getNextLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i)) <= minTs) {
-                i++;
-            }
-        }
-
-        for (int n = txWriter.getPartitionCount(); i < n; i++) {
+        // WAL apply calls this per transaction, so it skips the partitions before minTs.
+        for (int i = findPartitionIndexFrom(minTs), n = txWriter.getPartitionCount(); i < n; i++) {
             if (txWriter.getPartitionTimestampByIndex(i) > maxTs) {
                 return false;
             }

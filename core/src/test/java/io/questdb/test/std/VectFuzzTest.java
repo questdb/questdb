@@ -67,6 +67,8 @@ import static io.questdb.std.Vect.BIN_SEARCH_SCAN_UP;
 public class VectFuzzTest {
     @ClassRule
     public static final TemporaryFolder temp = new TemporaryFolder();
+    // Fills the cells around a native output buffer; a write outside the buffer changes it.
+    private static final int GUARD = 0xDEADBEEF;
     private Rnd rnd = new Rnd();
 
     @Before
@@ -2414,6 +2416,11 @@ public class VectFuzzTest {
                 segmentAddresses.add(Unsafe.malloc(rowsPerSegment * 2L * Long.BYTES, MemoryTag.NATIVE_DEFAULT));
             }
             long lagBuf = Unsafe.malloc(lagRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            // One guard cell on each side of the rows' transactions.
+            long txnDestGuarded = Unsafe.malloc((totalRows + 2) * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
+            long txnDest = txnDestGuarded + Integer.BYTES;
+            Unsafe.putInt(txnDestGuarded, GUARD);
+            Unsafe.putInt(txnDest + totalRows * Integer.BYTES, GUARD);
 
             try (TableWriterSegmentCopyInfo segmentCopyInfo = new TableWriterSegmentCopyInfo()) {
 
@@ -2447,8 +2454,11 @@ public class VectFuzzTest {
                         startTs,
                         maxTs,
                         totalRows,
-                        Vect.SHUFFLE_INDEX_FORMAT
+                        Vect.SHUFFLE_INDEX_FORMAT,
+                        txnDest
                 );
+                Assert.assertEquals("write below the rows' transactions", GUARD, Unsafe.getInt(txnDestGuarded));
+                Assert.assertEquals("write past the rows' transactions", GUARD, Unsafe.getInt(txnDest + totalRows * Integer.BYTES));
 
                 if (expectedFailure < 0) {
                     Assert.assertEquals(indexFormat, expectedFailure);
@@ -2487,7 +2497,9 @@ public class VectFuzzTest {
                         Assert.assertEquals(r % divider, segmentId);
                     }
                     Assert.assertEquals(segmentRow, r / divider);
-
+                    // Each row's transaction, as addTxn() numbered it above; a lag row belongs to none.
+                    final long expectedTxn = segmentId == segmentCount ? 0 : (segmentRow / rowsPerCommit) * segmentCount + segmentId;
+                    Assert.assertEquals(Long.toString(r), expectedTxn, Unsafe.getInt(txnDest + r * Integer.BYTES));
                 }
 
             } finally {
@@ -2495,6 +2507,7 @@ public class VectFuzzTest {
                     Unsafe.free(segmentAddresses.get(s), rowsPerSegment * 2 * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
                 }
                 Unsafe.free(lagBuf, lagRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(txnDestGuarded, (totalRows + 2) * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
                 Unsafe.free(buf1, allocationSize, MemoryTag.NATIVE_DEFAULT);
                 Unsafe.free(buf2, allocationSize, MemoryTag.NATIVE_DEFAULT);
             }
