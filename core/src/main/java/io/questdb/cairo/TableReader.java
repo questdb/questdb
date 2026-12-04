@@ -897,6 +897,9 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     public void goPassive() {
+        if (partitionFrameStateFactory != null) {
+            partitionFrameStateFactory.releaseQueryMemory();
+        }
         memoryTracker = null;
         if (!isActive()) {
             return;
@@ -1123,6 +1126,9 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     public void setMemoryTracker(@Nullable MemoryTracker memoryTracker) {
+        if (this.memoryTracker != memoryTracker && partitionFrameStateFactory != null) {
+            partitionFrameStateFactory.releaseQueryMemory();
+        }
         this.memoryTracker = memoryTracker;
     }
 

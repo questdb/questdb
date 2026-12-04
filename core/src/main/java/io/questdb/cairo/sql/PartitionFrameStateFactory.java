@@ -113,6 +113,12 @@ public interface PartitionFrameStateFactory extends QuietCloseable {
     void readStats(long state, PartitionDeltaStats target);
 
     /**
+     * Releases any native buffers charged to the reader's current query memory tracker.
+     */
+    default void releaseQueryMemory() {
+    }
+
+    /**
      * Destroys the state owned by TableReader. No other component owns the handle.
      */
     void destroy(long state);
