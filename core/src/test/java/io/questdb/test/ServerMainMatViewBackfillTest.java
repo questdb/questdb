@@ -87,14 +87,14 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
 
     @Test
     public void testBackfillRightAfterLimitAddedDuringRunningRefresh() throws Exception {
-        // A view without REFRESH LIMIT over a base of thousands of hourly rows with gaps, a few hours wide and whole
+        // A view without REFRESH LIMIT over a base of a few hundred hourly rows with gaps, a few hours wide and whole
         // days, starts a refresh that reads no limit: its initial build after CREATE ... REFRESH IMMEDIATE, or a
         // REFRESH ... FULL once it is built. ALTER adds a limit right away, after a FULL took the view's latch. Once
         // the ALTER applies, backfills land inside the base's range, in its gaps and below its first row while the
         // refresh runs, and 20 more after it ends. The view refreshes one bucket per commit, so a refresh runs for
-        // thousands of commits. Oracle: every refusal is the managed-zone refusal, and once the refresh ends and the
-        // view's WAL applies, every accepted backfill is in the view exactly once at its timestamp, and no refused one
-        // is.
+        // hundreds of commits over seconds, far longer than the ALTER takes to apply. Oracle: every refusal is the
+        // managed-zone refusal, and once the refresh ends and the view's WAL applies, every accepted backfill is in the
+        // view exactly once at its timestamp, and no refused one is.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final int rounds = Integer.getInteger(BACKFILL_FUZZ_ROUNDS_PROPERTY, 3);
         TestUtils.assertMemoryLeak(() -> {
@@ -112,15 +112,15 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     final String baseName = "base_" + round;
                     final String viewName = "v_" + round;
                     final String viewSql = "select sym, last(price) price, ts from " + baseName + " sample by 1h";
-                    // hourly rows over 100 days from 2024-01-01, without the first six hours of every 37 and every
-                    // ninth day, so that partitions are missing too
+                    // 364 hourly rows over 20 days from 2024-01-01, without the first six hours of every 37 and
+                    // days 4 and 13, so that partitions are missing too
                     final long baseLo = parseFloorPartialTimestamp("2024-01-01T00:00");
                     serverMain.execute("create table " + baseName + " (sym symbol, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
                     serverMain.execute("insert into " + baseName + " select 'a', x, (" + baseLo + " + x * " + HOUR_MICROS + ")::timestamp"
-                            + " from long_sequence(2400) where x % 37 >= 6 and (x / 24) % 9 <> 4");
+                            + " from long_sequence(480) where x % 37 >= 6 and (x / 24) % 9 <> 4");
                     serverMain.awaitTxn(baseName, 1);
                     final long baseMin = baseLo + 6 * HOUR_MICROS;
-                    final long baseMax = baseLo + 2400 * HOUR_MICROS;
+                    final long baseMax = baseLo + 480 * HOUR_MICROS;
                     final boolean isFull = rnd.nextBoolean();
                     final MatViewState viewState;
                     // the view's refresh sequence before the FULL, which moves it as it ends; the initial build ends
@@ -162,7 +162,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                             case 0 -> baseMin - (1 + rnd.nextInt(48 * 60)) * 60_000_000L;
                             // in a gap of a few hours or of a day
                             case 1 -> {
-                                final long gapDay = 4 + 9L * rnd.nextInt(11);
+                                final long gapDay = 4 + 9L * rnd.nextInt(2);
                                 yield baseLo + gapDay * 24 * HOUR_MICROS + rnd.nextInt(24 * 60) * 60_000_000L;
                             }
                             // anywhere inside the base's range
@@ -319,7 +319,9 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         // refusal is the managed-zone refusal. An ALTER that extends the limit recomputes the newly managed zone and
         // may overwrite the backfills accepted under a shorter limit, as documented, so those count at most once; a
         // backfill accepted under the new limit or a longer one keeps its bucket frozen under it. An ALTER that removes
-        // the limit may overwrite every backfill accepted before it, as documented, so those count at most once too.
+        // the limit may overwrite every backfill accepted before it, as documented, so those count at most once too,
+        // after the oracle checked them right before the removal, once the refreshes caught up and the view's WAL
+        // applied.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final int steps = 100 * Integer.getInteger(BACKFILL_FUZZ_ROUNDS_PROPERTY, 3);
         TestUtils.assertMemoryLeak(() -> {
@@ -358,10 +360,17 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                 int fullRefreshCount = 0;
                 int limitChangeCount = 0;
                 int limitRemovalCount = 0;
+                // the backfills that a check before a removal found in the view exactly once
+                int checkedBeforeRemovalCount = 0;
                 for (int i = 0; i < steps; i++) {
                     final int op = rnd.nextInt(16);
                     if ((op == 7 && rnd.nextInt(4) == 0) || (i == steps / 2 && limitRemovalCount == 0)) {
-                        // the limit goes and comes back, with a refresh that reads no limit in between
+                        // the limit goes and comes back, with a refresh that reads no limit in between; the removal
+                        // may overwrite the backfills accepted before it, so the oracle checks them first, once the
+                        // refreshes caught up and the view's WAL applied. The DEFERRED view has no refresh to catch up
+                        // with before the loop's first base commit or REFRESH FULL starts its first one.
+                        awaitRefreshed(engine, "price_1h", viewState.getLastRefreshBaseTxn() == -1 ? -1 : seqTxn(engine, "base_price"), true);
+                        checkedBeforeRemovalCount += assertBandBackfillRows(serverMain, accepted, mayBeOverwritten);
                         mayBeOverwritten.addAll(accepted.keySet());
                         alterRefreshLimit(serverMain, viewState, 0);
                         if (rnd.nextBoolean()) {
@@ -466,6 +475,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                         .$(", fullRefreshes=").$(fullRefreshCount)
                         .$(", limitChanges=").$(limitChangeCount)
                         .$(", limitRemovals=").$(limitRemovalCount)
+                        .$(", checkedBeforeRemoval=").$(checkedBeforeRemovalCount)
                         .$(", periodSwitches=").$(periodSwitchCount)
                         .$(", periodHiChanges=").$(periodHiChangeCount)
                         .I$();
@@ -477,28 +487,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                 Assert.assertTrue(limitRemovalCount > 0);
 
                 awaitRefreshed(engine, "price_1h", seqTxn(engine, "base_price"), true);
-                final Map<String, Integer> counts = new HashMap<>();
-                try (
-                        RecordCursorFactory factory = engine.select("select sym, ts from price_1h where sym != 'a'", serverMain.getSqlExecutionContext());
-                        RecordCursor cursor = factory.getCursor(serverMain.getSqlExecutionContext())
-                ) {
-                    final Record record = cursor.getRecord();
-                    while (cursor.hasNext()) {
-                        final String sym = record.getSymA(0).toString();
-                        final Long acceptedTs = accepted.get(sym);
-                        Assert.assertNotNull("a refused backfill is in the view: " + sym, acceptedTs);
-                        Assert.assertEquals("backfill " + sym, (long) acceptedTs, record.getTimestamp(1));
-                        counts.merge(sym, 1, Integer::sum);
-                    }
-                }
-                for (Map.Entry<String, Long> e : accepted.entrySet()) {
-                    final int count = counts.getOrDefault(e.getKey(), 0);
-                    if (mayBeOverwritten.contains(e.getKey())) {
-                        Assert.assertTrue("backfill " + e.getKey() + " twice", count <= 1);
-                    } else {
-                        Assert.assertEquals("accepted backfill lost or duplicated: " + e.getKey() + " at " + Micros.toUSecString(e.getValue()), 1, count);
-                    }
-                }
+                assertBandBackfillRows(serverMain, accepted, mayBeOverwritten);
             }
         });
     }
@@ -1161,6 +1150,36 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
             Assert.assertTrue("SET REFRESH LIMIT did not apply in time", System.currentTimeMillis() < deadline);
             Os.sleep(1);
         }
+    }
+
+    // Every accepted backfill of the band fuzz is in price_1h exactly once at its timestamp, and no refused one is; one
+    // that a later ALTER may overwrite counts at most once. Returns how many count exactly once.
+    private static int assertBandBackfillRows(TestServerMain serverMain, Map<String, Long> accepted, Set<String> mayBeOverwritten) throws Exception {
+        final Map<String, Integer> counts = new HashMap<>();
+        try (
+                RecordCursorFactory factory = serverMain.getEngine().select("select sym, ts from price_1h where sym != 'a'", serverMain.getSqlExecutionContext());
+                RecordCursor cursor = factory.getCursor(serverMain.getSqlExecutionContext())
+        ) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                final String sym = record.getSymA(0).toString();
+                final Long acceptedTs = accepted.get(sym);
+                Assert.assertNotNull("a refused backfill is in the view: " + sym, acceptedTs);
+                Assert.assertEquals("backfill " + sym, (long) acceptedTs, record.getTimestamp(1));
+                counts.merge(sym, 1, Integer::sum);
+            }
+        }
+        int exactlyOnceCount = 0;
+        for (Map.Entry<String, Long> e : accepted.entrySet()) {
+            final int count = counts.getOrDefault(e.getKey(), 0);
+            if (mayBeOverwritten.contains(e.getKey())) {
+                Assert.assertTrue("backfill " + e.getKey() + " twice", count <= 1);
+            } else {
+                Assert.assertEquals("accepted backfill lost or duplicated: " + e.getKey() + " at " + Micros.toUSecString(e.getValue()), 1, count);
+                exactlyOnceCount++;
+            }
+        }
+        return exactlyOnceCount;
     }
 
     // Waits until the count query returns the expected count, as the WAL apply catches up.
