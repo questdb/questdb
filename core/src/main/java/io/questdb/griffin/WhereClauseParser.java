@@ -630,6 +630,17 @@ public final class WhereClauseParser implements Mutable {
         }
     }
 
+    private static char parseUnitToken(CharSequence unitToken) {
+        final int len = unitToken != null ? unitToken.length() : 0;
+        if (len == 3 && unitToken.charAt(0) == '\'' && unitToken.charAt(2) == '\'') {
+            return unitToken.charAt(1);
+        }
+        if (len == 1) {
+            return unitToken.charAt(0);
+        }
+        return 0;
+    }
+
     /**
      * The partition scheme the extracted intervals will be evaluated against, or
      * {@link PartitionBy#NONE} when there is no reader to ask.
@@ -755,19 +766,8 @@ public final class WhereClauseParser implements Mutable {
             return false;  // Reject bind variables, columns, etc.
         }
         CharSequence unitToken = unitNode.token;
-        if (unitToken == null || unitToken.isEmpty()) {
-            return false;  // Reject empty tokens
-        }
-        char unit;
-        int len = unitToken.length();
-        if (len == 3 && unitToken.charAt(0) == '\'' && unitToken.charAt(2) == '\'') {
-            // Quoted single char: 'h'
-            unit = unitToken.charAt(1);
-        } else if (len == 1) {
-            // Unquoted single char: h
-            unit = unitToken.charAt(0);
-        } else {
-            // Reject multi-char tokens like 'ms', ':v', etc.
+        final char unit = parseUnitToken(unitToken);
+        if (unit == 0) {
             return false;
         }
 
@@ -792,6 +792,30 @@ public final class WhereClauseParser implements Mutable {
             // bad unit to the function compiler, which reports "invalid time period".
             rebuildAndOffsetResidual(node, predicate, unitToken, -offsetValue);
             return false;
+        }
+
+        // An inner predicate whose timestamp operand is a non-literal expression (e.g. ts - K,
+        // ts + K, ts::TIMESTAMP_NS, to_timezone(ts, ...)) would otherwise enter
+        // analyzeMonotonicTimestamp() with a bare column leaf, hiding the enclosing and_offset
+        // shift(s) from shiftInputFloor(), shiftInputCeiling(), hasOpenLowerCastUnderflow(), and
+        // isNested checks. At the outermost wrapper, rebuild the full dateadd(...) AST in place
+        // and delegate once to removeAndIntrinsics() so the real TimestampAdd function sits at
+        // the leaf of the monotonic chain and every wrap, cast, and timezone guard matches the
+        // un-pushed spelling.
+        if (!isInsideAndOffset && isNonLiteralTimestampPredicate(predicate)) {
+            rebuildAndOffsetResidual(node, predicate, unitToken, -offsetValue);
+            return removeAndIntrinsics(
+                    timestampDriver,
+                    translator,
+                    model,
+                    node,
+                    m,
+                    functionParser,
+                    metadata,
+                    executionContext,
+                    isKeyColumnSuppressed,
+                    reader
+            );
         }
 
         // Calendar months and years clamp the day of month - addMonths(2022-03-31, -1) and
@@ -1694,6 +1718,9 @@ public final class WhereClauseParser implements Mutable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) {
+        // Outermost analyzeAndOffset() rebuilds non-literal timestamp predicates into dateadd(...)
+        // before setting isInsideAndOffset, so monotonic inversion never runs under a hidden shift.
+        assert !isInsideAndOffset;
         Function head = compileMonotonicChain(operandNode, functionParser, metadata, executionContext);
         if (head == null) {
             return false;
@@ -1873,6 +1900,9 @@ public final class WhereClauseParser implements Mutable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) {
+        // Outermost analyzeAndOffset() rebuilds non-literal timestamp predicates into dateadd(...)
+        // before setting isInsideAndOffset, so monotonic inversion never runs under a hidden shift.
+        assert !isInsideAndOffset;
         Function head = compileMonotonicChain(operandNode, functionParser, metadata, executionContext);
         if (head == null) {
             return false;
@@ -3299,6 +3329,52 @@ public final class WhereClauseParser implements Mutable {
         final boolean isIdentity = tempMonotonicChain.size() == 0;
         Misc.free(head);
         return isIdentity;
+    }
+
+    private boolean isNonLiteralTimestampExpr(ExpressionNode expr) {
+        return expr.type != ExpressionNode.LITERAL && referencesTimestamp(expr);
+    }
+
+    private boolean isNonLiteralTimestampPredicate(ExpressionNode predicate) {
+        // Unwrap nested well-formed and_offset wrappers to inspect the innermost predicate.
+        ExpressionNode inner = predicate;
+        while (inner.type == ExpressionNode.FUNCTION
+                && Chars.equalsIgnoreCase(inner.token, "and_offset")
+                && inner.args.size() == 3) {
+            final ExpressionNode innerPred = inner.args.getQuick(2);
+            final ExpressionNode unitNode = inner.args.getQuick(1);
+            final ExpressionNode offsetNode = inner.args.getQuick(0);
+            if (unitNode.type != ExpressionNode.CONSTANT
+                    || parseUnitToken(unitNode.token) == 0
+                    || offsetNode.type != ExpressionNode.CONSTANT) {
+                return false;
+            }
+            // Both unit and offset are constants, so the outer referencesTimestamp() check
+            // guarantees innerPred still references the designated timestamp.
+            assert referencesTimestamp(innerPred);
+            try {
+                Numbers.parseInt(offsetNode.token);
+            } catch (NumericException e) {
+                return false;
+            }
+            inner = innerPred;
+        }
+        assert inner.token != null;
+        return switch (intrinsicOps.get(inner.token)) {
+            case INTRINSIC_OP_EQUAL,
+                 INTRINSIC_OP_GREATER,
+                 INTRINSIC_OP_GREATER_EQ,
+                 INTRINSIC_OP_LESS,
+                 INTRINSIC_OP_LESS_EQ ->
+                    isNonLiteralTimestampExpr(inner.lhs) || isNonLiteralTimestampExpr(inner.rhs);
+            case INTRINSIC_OP_BETWEEN ->
+                    isNonLiteralTimestampExpr(inner.args.getLast());
+            case INTRINSIC_OP_IN ->
+                    inner.paramCount == 2
+                            && inner.rhs.type == ExpressionNode.CONSTANT
+                            && isNonLiteralTimestampExpr(inner.lhs);
+            default -> false;
+        };
     }
 
     private boolean isNull(ExpressionNode node) {
