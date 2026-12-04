@@ -344,7 +344,8 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
                 postAggregationCircuitBreaker,
                 postAggregationDoneLatch,
                 postAggregationStartedCounter,
-                // The workers may stay busy reducing later frames, so the owner must not wait for them.
+                // The workers may stay busy reducing later frames, so the owner merges shards rather than wait for
+                // them, unless it is under a CPU limit, see GroupByMergeShardJob.mergeShards().
                 true,
                 NUM_SHARDS
         );
