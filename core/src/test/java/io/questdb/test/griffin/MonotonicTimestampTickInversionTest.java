@@ -3220,6 +3220,169 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickLowerLimitAndEmptyStaticProbeBounds() throws Exception {
+        // Empty static intervals (sLo > sHi, such as ';0s' on Long.MIN_VALUE + 1 or Long.MAX_VALUE)
+        // must not pollute computeProbeBounds(), and a non-empty lower envelope at Long.MIN_VALUE
+        // (Numbers.LONG_NULL) must fail closed in isTickInversionExact() instead of asserting under
+        // -ea or masquerading as an open-lower sentinel under -da.
+        assertMemoryLeak(() -> {
+            final long nowMicros = parseMicros("2024-06-15T12:00:00.000000Z");
+            final long nowNanos = nowMicros * 1_000L;
+            final long todayStartNanos = NanosTimestampDriver.INSTANCE.startOfDay(nowNanos, 0);
+            final long todayEndNanos = NanosTimestampDriver.INSTANCE.endOfDay(todayStartNanos);
+
+            // 1. computeProbeBounds() ignores empty static intervals (sLo > sHi) so neither
+            //    Long.MIN_VALUE + 1;0s nor Long.MAX_VALUE;0s distorts the probe envelope.
+            final Interval out = new Interval();
+            assertComputeProbeBounds("[$today, 1677-09-21T00:12:43.145224193;0s]", nowNanos, out, true);
+            Assert.assertEquals(todayStartNanos, out.getLo());
+            Assert.assertEquals(todayEndNanos, out.getHi());
+
+            assertComputeProbeBounds("[$today, 2262-04-11T23:47:16.854775807;0s]", nowNanos, out, true);
+            Assert.assertEquals(todayStartNanos, out.getLo());
+            Assert.assertEquals(todayEndNanos, out.getHi());
+
+            assertComputeProbeBounds(
+                    "[$today, 1677-09-21T00:12:43.145224193;0s, 1677-09-21T00:12:43.145224193;10s]",
+                    nowNanos,
+                    out,
+                    true
+            );
+            Assert.assertEquals(Long.MIN_VALUE + 1L, out.getLo());
+            Assert.assertEquals(todayEndNanos, out.getHi());
+
+            setCurrentMicros(nowMicros);
+            try {
+                execute("CREATE TABLE t_ns (v INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t_ns VALUES
+                            (1, '2024-06-10T12:00:00.000000000Z', '2024-06-10T12:00:00.000000000Z'),
+                            (1, '2024-06-15T12:00:00.000000000Z', '2024-06-15T12:00:00.000000000Z')""");
+                execute("CREATE TABLE t_us (v INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t_us VALUES
+                            (1, '2024-06-10T12:00:00.000000Z', '2024-06-10T12:00:00.000000Z'),
+                            (1, '2024-06-15T12:00:00.000000Z', '2024-06-15T12:00:00.000000Z')""");
+                execute("CREATE TABLE wal_ns (v INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("""
+                        INSERT INTO wal_ns VALUES
+                            (1, '2024-06-10T12:00:00.000000000Z'),
+                            (1, '2024-06-15T12:00:00.000000000Z')""");
+                execute("CREATE TABLE wal_us (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("""
+                        INSERT INTO wal_us VALUES
+                            (1, '2024-06-10T12:00:00.000000Z'),
+                            (1, '2024-06-15T12:00:00.000000Z')""");
+                drainWalQueue();
+
+                try (SqlExecutionContextImpl fixedCtx = new SqlExecutionContextImpl(engine, 1)) {
+                    fixedCtx.with(securityContext, bindVariableService, null);
+                    fixedCtx.setNowAndFixClock(nowMicros, ColumnType.TIMESTAMP_MICRO);
+
+                    // 2. Empty static intervals at MIN+1 and MAX keep the filter-free fast path.
+                    final Object[][] filterFreeCases = {
+                            {"t_ns", "to_timezone({ts}, 'America/New_York') IN '[$today, 1677-09-21T00:12:43.145224193;0s]'", 1L},
+                            {"t_ns", "to_timezone({ts}, 'America/New_York') IN '[$today, 1677-09-21T00:12:43.145224193];0s'", 0L},
+                            {"t_ns", "to_timezone({ts}, 'America/New_York') IN '[$today, 2262-04-11T23:47:16.854775807;0s]'", 1L},
+                            {"t_us", "{ts}::TIMESTAMP_NS IN '[$today, 1677-09-21T00:12:43.145224193;0s]'", 1L},
+                            {"t_us", "{ts}::TIMESTAMP_NS IN '[$today, 1677-09-21T00:12:43.145224193];0s'", 0L}
+                    };
+                    for (Object[] c : filterFreeCases) {
+                        final String table = (String) c[0];
+                        final String predicate = (String) c[1];
+                        final String expected = "count\n" + c[2] + "\n";
+                        final String sql = "SELECT count() FROM " + table + " WHERE " + predicate.replace("{ts}", "ts");
+                        try (RecordCursorFactory factory = select(sql, fixedCtx)) {
+                            planSink.of(factory, fixedCtx);
+                            Assert.assertFalse("expected no row filter [sql=" + sql + "]\n" + planSink.getSink(), Chars.contains(planSink.getSink(), "ilter"));
+                            assertFactory(factory).withContext(fixedCtx).noRandomAccess().expectSize().returns(expected);
+                        }
+                        final String controlSql = "SELECT count() FROM " + table + " WHERE " + predicate.replace("{ts}", "ts2");
+                        try (RecordCursorFactory controlFactory = select(controlSql, fixedCtx)) {
+                            assertFactory(controlFactory).withContext(fixedCtx).noRandomAccess().expectSize().returns(expected);
+                        }
+                    }
+
+                    // 3. Compound ';0s' + near-MIN non-empty interval keeps the residual filter.
+                    assertRowFilterAndRowsWithContext(
+                            "t_ns",
+                            "to_timezone({ts}, 'America/New_York') IN '[$today, 1677-09-21T00:12:43.145224193;0s, 1677-09-21T00:12:43.145224193;10s]'",
+                            fixedCtx,
+                            1L
+                    );
+
+                    // 4. Non-empty lower bounds clamped/stepped to Long.MIN_VALUE keep the residual
+                    //    filter instead of asserting (-ea) or failing scan open (-da).
+                    final String[] nsMinLowerPredicates = {
+                            "to_timezone({ts}, 'America/New_York') IN '[$today, 1970-09-21;1d;-293y;2]'",
+                            "to_timezone({ts}, 'America/New_York') IN '[$today, 1970-01-01;1d;-300y;2]'",
+                            "to_timezone({ts}, 'America/New_York') IN '[$today, 1970-01-01;1d;-3600M;2]'",
+                            "to_timezone({ts}, 'America/New_York') IN '[$today, 1677-09-21T00:12:44.145224192;1s;-1s;2]'",
+                            "dateadd('h', 1, {ts}) IN '[$today, 1970-01-01;1d;-300y;2]'",
+                            "to_utc({ts}, 'America/New_York') IN '[$today, 1970-01-01;1d;-300y;2]'"
+                    };
+                    for (String predicate : nsMinLowerPredicates) {
+                        assertRowFilterAndRowsWithContext("t_ns", predicate, fixedCtx, 1L);
+                    }
+
+                    assertRowFilterAndRowsWithContext(
+                            "t_us",
+                            "to_timezone({ts}, 'America/New_York') IN '[$today, 1970-01-01;1d;-400000y;2]'",
+                            fixedCtx,
+                            1L
+                    );
+                    assertRowFilterAndRowsWithContext(
+                            "t_us",
+                            "{ts}::TIMESTAMP_NS IN '[$today, 1970-01-01;1d;-300y;2]'",
+                            fixedCtx,
+                            1L
+                    );
+                }
+
+                // 5. WAL UPDATE applies matching rows instead of silently updating 0 rows under
+                //    lenient background evaluation.
+                execute("UPDATE wal_ns SET v = 2 WHERE to_timezone(ts, 'America/New_York') IN '[$today, 1677-09-21T00:12:43.145224193;0s, 1677-09-21T00:12:43.145224193;10s]'");
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wal_ns")));
+                assertQuery("SELECT v FROM wal_ns ORDER BY ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                v
+                                1
+                                2
+                                """);
+
+                execute("UPDATE wal_ns SET v = 3 WHERE to_timezone(ts, 'America/New_York') IN '[$today, 1970-01-01;1d;-300y;2]'");
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wal_ns")));
+                assertQuery("SELECT v FROM wal_ns ORDER BY ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                v
+                                1
+                                3
+                                """);
+
+                execute("UPDATE wal_us SET v = 3 WHERE to_timezone(ts, 'America/New_York') IN '[$today, 1970-01-01;1d;-400000y;2]'");
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wal_us")));
+                assertQuery("SELECT v FROM wal_us ORDER BY ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                v
+                                1
+                                3
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testTickUpperLimitMaxValueKeepsFilterAndAvoidsError() throws Exception {
         // When a TICK expression's upper bound reaches Long.MAX_VALUE (directly, via a negative
         // numeric offset clamp, or via a duration ending at Long.MAX_VALUE - 1), compile-time

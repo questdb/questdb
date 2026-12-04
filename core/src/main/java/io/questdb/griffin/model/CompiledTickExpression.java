@@ -634,8 +634,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             } else if (tag == TAG_STATIC) {
                 final long sLo = ir.getQuick(pos + 1);
                 final long sHi = ir.getQuick(pos + 2);
-                staticLo = Math.min(staticLo, Math.min(sLo, sHi));
-                staticHi = Math.max(staticHi, Math.max(sLo, sHi));
+                if (sLo <= sHi) {
+                    staticLo = Math.min(staticLo, sLo);
+                    staticHi = Math.max(staticHi, sHi);
+                }
                 pos += 3;
             } else {
                 final long endWord = ir.getQuick(pos + 1);

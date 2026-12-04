@@ -3504,10 +3504,10 @@ public final class WhereClauseParser implements Mutable {
                 envHi = Math.max(envHi, hi);
             }
         }
-        assert envLo != Numbers.LONG_NULL;
-        // A closed TICK upper end at Long.MAX_VALUE would masquerade as an open-upper sentinel in
-        // probeTickInversionExact(), bypassing limit checks and masking interior ends.
-        if (envHi == Long.MAX_VALUE) {
+        // Closed TICK ends at Long.MIN_VALUE or Long.MAX_VALUE would masquerade as open-lower /
+        // open-upper sentinels in probeTickInversionExact(), bypassing limit checks and masking
+        // interior ends.
+        if (envLo == Numbers.LONG_NULL || envHi == Long.MAX_VALUE) {
             return false;
         }
         tempInIntervals.clear();
