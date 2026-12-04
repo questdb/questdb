@@ -68,7 +68,7 @@ public class QwpSchemaIntIpv4E2ETest extends AbstractQwpWebSocketTest {
                         LineSenderSchemaException.class,
                         () -> sender.intColumn("bad", 1)
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
 
                 sender.table("schema_int_ipv4")
                         .stringColumn("marker", "omitted")

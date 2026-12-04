@@ -122,7 +122,7 @@ public class QwpSchemaLong256E2ETest extends AbstractQwpWebSocketTest {
                         LineSenderSchemaException.class,
                         () -> sender.long256Column("bad", 9, 10, 11, 12)
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
                 sender.long256Column("value", 13, 14, 15, 16)
                         .stringColumn("marker", "C")
                         .at(2_000_000L, ChronoUnit.MICROS);

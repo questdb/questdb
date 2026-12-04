@@ -1101,32 +1101,32 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             execute("CREATE TABLE " + table + " (v DATE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
 
             try (QwpWebSocketSender sender = connectWs(port)) {
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).boolColumn("v", true),
                         "inputType=BOOLEAN", "targetType=DATE");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).charColumn("v", 'A'),
                         "inputType=CHAR", "targetType=DATE");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).decimalColumn("v", Decimal64.fromLong(100, 2)),
                         "inputType=DECIMAL64", "targetType=DATE");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).doubleColumn("v", 3.14),
                         "inputType=DOUBLE", "targetType=DATE");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).floatColumn("v", 1.5f),
                         "inputType=FLOAT", "targetType=DATE");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).long256Column("v", 1, 0, 0, 0),
                         "inputType=LONG256", "targetType=DATE");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).symbol("v", "hello"),
                         "inputType=SYMBOL", "targetType=DATE");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).timestampColumn("v", 1_645_747_200_000_000L, ChronoUnit.MICROS),
                         "inputType=TIMESTAMP", "targetType=DATE");
                 UUID uuid = UUID.fromString("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).uuidColumn(
                                 "v", uuid.getLeastSignificantBits(), uuid.getMostSignificantBits()),
                         "inputType=UUID", "targetType=DATE");
@@ -1440,16 +1440,16 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             execute("CREATE TABLE test_da_sym_err (v SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE TABLE test_da_ts_err (v TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             try (QwpWebSocketSender sender = connectWs(port)) {
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table("test_da_int_err").doubleArray("v", new double[]{1.0, 2.0}),
                         "table=test_da_int_err", "column=v", "inputType=DOUBLE_ARRAY", "targetType=INT");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table("test_da_str_err").doubleArray("v", new double[]{1.0, 2.0}),
                         "table=test_da_str_err", "column=v", "inputType=DOUBLE_ARRAY", "targetType=STRING");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table("test_da_sym_err").doubleArray("v", new double[]{1.0, 2.0}),
                         "table=test_da_sym_err", "column=v", "inputType=DOUBLE_ARRAY", "targetType=SYMBOL");
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table("test_da_ts_err").doubleArray("v", new double[]{1.0, 2.0}),
                         "table=test_da_ts_err", "column=v", "inputType=DOUBLE_ARRAY", "targetType=TIMESTAMP");
             }
@@ -1461,7 +1461,7 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
         runInContext((port) -> {
             execute("CREATE TABLE test_da_from_str (v DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             try (QwpWebSocketSender sender = connectWs(port)) {
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table("test_da_from_str").stringColumn("v", "not an array"),
                         "table=test_da_from_str", "column=v", "inputType=STRING", "targetType=DOUBLE[]");
             }
@@ -1474,7 +1474,7 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             String table = "test_qwp_arr_dim_err";
             execute("CREATE TABLE " + table + " (v DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             try (QwpWebSocketSender sender = connectWs(port)) {
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(table).doubleArray("v", new double[][]{{1.0, 2.0}, {3.0, 4.0}}),
                         "table=" + table, "column=v", "inputType=DOUBLE_ARRAY",
                         "sourceDims=2", "targetDims=1");
@@ -1496,7 +1496,7 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
                     TimeUnit.MILLISECONDS.toNanos(Integer.MAX_VALUE - 1L))) {
                 sender.table(existing).doubleArray("v", new double[]{1.0, 2.0})
                         .at(1_000_000, ChronoUnit.MICROS);
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table(existing).doubleArray("v", new double[][]{{3.0, 4.0}}),
                         "table=" + existing, "column=v", "sourceDims=2", "targetDims=1");
 
@@ -2335,7 +2335,7 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
         runInContext((port) -> {
             execute("CREATE TABLE test_vc_arr_err (v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             try (QwpWebSocketSender sender = connectWs(port)) {
-                assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> sender.table("test_vc_arr_err").doubleArray("v", new double[]{1.0}),
                         "table=test_vc_arr_err", "column=v", "inputType=DOUBLE_ARRAY", "targetType=VARCHAR");
             }
@@ -4920,7 +4920,7 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
                             .longColumn("id", 42);
                     Assert.fail("Expected schema-directed UUID/LONG rejection");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     Assert.assertTrue(e.getMessage(), e.getMessage().contains("table=" + table));
                     Assert.assertTrue(e.getMessage(), e.getMessage().contains("column=id"));
                     Assert.assertTrue(e.getMessage(), e.getMessage().contains("inputType=LONG"));
@@ -5281,7 +5281,7 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
 
         try (QwpWebSocketSender sender = connectWs(port)) {
             sender.table(tableName).longColumn("marker", 1);
-            assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> sender.binaryColumn("v", payload),
                     "table=" + tableName, "column=v", "inputType=BINARY", "targetType=" + targetType);
             sender.longColumn("marker", 2).at(2_000_000, ChronoUnit.MICROS);
@@ -5306,14 +5306,16 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     ) {
         LineSenderSchemaException error = Assert.assertThrows(LineSenderSchemaException.class, action::run);
         Assert.assertEquals(reason, error.getReason());
-        Assert.assertFalse(error.isRetryable());
+        boolean expectedRetryable = reason == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE
+                || reason == LineSenderSchemaException.Reason.SCHEMA_CHANGED;
+        Assert.assertEquals(expectedRetryable, error.isRetryable());
         for (String messagePart : messageParts) {
             Assert.assertTrue(error.getMessage(), error.getMessage().contains(messagePart));
         }
     }
 
     private static void assertUnsupportedGeoHash(Runnable action, String table, String inputType) {
-        assertSchemaError(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+        assertSchemaError(LineSenderSchemaException.Reason.INVALID_VALUE,
                 action,
                 "table=" + table, "column=v", "inputType=" + inputType, "targetType=GEOHASH");
     }

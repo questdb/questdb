@@ -70,7 +70,7 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
                         LineSenderSchemaException.class,
                         () -> binding.symbol("bad", "B")
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
                 table.cancelCurrentRow();
                 table.rollbackUncommittedColumns();
 

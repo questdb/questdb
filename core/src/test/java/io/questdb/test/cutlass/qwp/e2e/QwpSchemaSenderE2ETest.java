@@ -244,6 +244,7 @@ public class QwpSchemaSenderE2ETest extends AbstractQwpWebSocketTest {
                                 .stringColumn("id", "not-a-uuid")
                 );
                 Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, invalid.getReason());
+                Assert.assertTrue(invalid.isRetryable());
 
                 // The frame keeps UUID wire values; the refreshed cache lets the next
                 // batch adopt VARCHAR without another lookup.

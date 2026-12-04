@@ -282,7 +282,7 @@ public class QwpSchemaBooleanE2ETest extends AbstractQwpWebSocketTest {
                 table.nextRow();
                 LineSenderSchemaException unsupported = Assert.assertThrows(LineSenderSchemaException.class,
                         () -> binding.boolColumn("unsupported", true));
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, unsupported.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, unsupported.getReason());
                 table.cancelCurrentRow();
                 table.rollbackUncommittedColumns();
                 binding.boolColumn("value", true);

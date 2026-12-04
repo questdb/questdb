@@ -214,11 +214,11 @@ public class QwpSchemaCharE2ETest extends AbstractQwpWebSocketTest {
                 sender.stringColumn("value", "C-tail").stringColumn("marker", "C").at(2, ChronoUnit.MICROS);
                 LineSenderSchemaException wrong = Assert.assertThrows(LineSenderSchemaException.class,
                         () -> sender.charColumn("wrong", 'X'));
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, wrong.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, wrong.getReason());
                 sender.stringColumn("marker", "failed-designated");
                 LineSenderSchemaException designated = Assert.assertThrows(LineSenderSchemaException.class,
                         () -> sender.charColumn("ts", 'X'));
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, designated.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, designated.getReason());
                 sender.stringColumn("marker", "D").at(3, ChronoUnit.MICROS);
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(fsn >= 0);

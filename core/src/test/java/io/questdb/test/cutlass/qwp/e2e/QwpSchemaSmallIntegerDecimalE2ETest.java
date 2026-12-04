@@ -115,7 +115,7 @@ public class QwpSchemaSmallIntegerDecimalE2ETest extends AbstractQwpWebSocketTes
                         LineSenderSchemaException.class,
                         () -> sender.intColumn("bad", 1)
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
 
                 sender.shortColumn("value", (short) -7)
                         .stringColumn("marker", "C")

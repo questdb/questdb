@@ -121,7 +121,7 @@ public class QwpSchemaNativeDecimalE2ETest extends AbstractQwpWebSocketTest {
                         LineSenderSchemaException.class,
                         () -> sender.decimalColumn("ts", new Decimal64(1, 0))
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, designated.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, designated.getReason());
                 sender.decimalColumn("value", new Decimal64(0, 1))
                         .stringColumn("marker", "D")
                         .at(5, ChronoUnit.MICROS);

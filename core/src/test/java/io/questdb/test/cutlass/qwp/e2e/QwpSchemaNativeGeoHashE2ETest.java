@@ -117,7 +117,8 @@ public class QwpSchemaNativeGeoHashE2ETest extends AbstractQwpWebSocketTest {
                         LineSenderSchemaException.class,
                         () -> sender.geoHashColumn("g8", 1, 7)
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
+                Assert.assertFalse(error.isRetryable());
                 sender.geoHashColumn("g20", 0x12345, 20)
                         .geoHashColumn("g8", 0, 8)
                         .stringColumn("marker", "C")

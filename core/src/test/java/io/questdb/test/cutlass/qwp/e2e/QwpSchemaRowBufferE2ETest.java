@@ -130,14 +130,14 @@ public class QwpSchemaRowBufferE2ETest extends AbstractQwpWebSocketTest {
                         LineSenderSchemaException.class,
                         () -> binding.longColumn("id", 1)
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, wrongTarget.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, wrongTarget.getReason());
                 table.cancelCurrentRow();
                 table.rollbackUncommittedColumns();
                 LineSenderSchemaException unsupported = Assert.assertThrows(
                         LineSenderSchemaException.class,
                         () -> binding.longColumn("unsupported", 1)
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, unsupported.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, unsupported.getReason());
                 table.cancelCurrentRow();
                 table.rollbackUncommittedColumns();
 

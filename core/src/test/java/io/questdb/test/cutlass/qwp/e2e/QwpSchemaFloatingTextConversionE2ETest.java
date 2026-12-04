@@ -105,7 +105,7 @@ public class QwpSchemaFloatingTextConversionE2ETest extends AbstractQwpWebSocket
                         LineSenderSchemaException.class,
                         () -> sender.doubleColumn("bad", 2.5)
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
                 Assert.assertFalse(error.isRetryable());
                 Assert.assertTrue(error.getMessage(), error.getMessage().contains("column=bad"));
                 Assert.assertTrue(error.getMessage(), error.getMessage().contains("inputType=DOUBLE"));
@@ -142,6 +142,7 @@ public class QwpSchemaFloatingTextConversionE2ETest extends AbstractQwpWebSocket
                         () -> sender.stringColumn("marker", "B").stringColumn("value", "not-a-number")
                 );
                 Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, invalid.getReason());
+                Assert.assertTrue(invalid.isRetryable());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(fsn >= 0);
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 10_000));

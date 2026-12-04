@@ -118,7 +118,7 @@ public class QwpSchemaBinaryE2ETest extends AbstractQwpWebSocketTest {
                             LineSenderSchemaException.class,
                             () -> binding.binaryColumn("bad", ptr, 4)
                     );
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, bad.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, bad.getReason());
                     table.cancelCurrentRow();
                     table.rollbackUncommittedColumns();
 

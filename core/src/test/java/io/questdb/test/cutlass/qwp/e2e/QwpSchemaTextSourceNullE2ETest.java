@@ -216,7 +216,7 @@ public class QwpSchemaTextSourceNullE2ETest extends AbstractQwpWebSocketTest {
                     LineSenderSchemaException.class,
                     () -> sender.uuidColumn("v", lo, hi)
             );
-            Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
+            Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
             Assert.assertFalse(error.isRetryable());
             Assert.assertTrue(error.getMessage(), error.getMessage().contains("table=" + tableName));
             Assert.assertTrue(error.getMessage(), error.getMessage().contains("column=v"));

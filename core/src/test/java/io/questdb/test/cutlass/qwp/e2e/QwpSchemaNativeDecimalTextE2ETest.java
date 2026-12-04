@@ -122,7 +122,7 @@ public class QwpSchemaNativeDecimalTextE2ETest extends AbstractQwpWebSocketTest 
                         LineSenderSchemaException.class,
                         () -> sender.decimalColumn("bad", new Decimal64(1, 0))
                 );
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
                 Assert.assertFalse(error.isRetryable());
                 Assert.assertTrue(error.getMessage(), error.getMessage().contains("column=bad"));
                 Assert.assertTrue(error.getMessage(), error.getMessage().contains("inputType=DECIMAL64"));

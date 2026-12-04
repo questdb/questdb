@@ -156,6 +156,7 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
                     Assert.fail("expected the stale BOOLEAN snapshot to reject a LONG");
                 } catch (LineSenderSchemaException e) {
                     Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
+                    Assert.assertTrue(e.isRetryable());
                 }
                 sender.table("stale_conversion").longColumn("v", 42).atNow();
                 Assert.assertTrue(sender.drain(10_000));
@@ -191,6 +192,7 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
                     Assert.fail("expected the stale INT snapshot to reject the value");
                 } catch (LineSenderSchemaException e) {
                     Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
+                    Assert.assertTrue(e.isRetryable());
                 }
                 sender.table("stale_range").longColumn("v", 3_000_000_000L).atNow();
                 Assert.assertTrue(sender.drain(10_000));
@@ -221,6 +223,7 @@ public class QwpSchemaFeedbackEvolutionE2ETest extends AbstractQwpWebSocketTest 
                 LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
                         () -> sender.table("open_batch_alter").doubleColumn("v", 2.5));
                 Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                Assert.assertTrue(changed.isRetryable());
 
                 sender.table("open_batch_alter").doubleColumn("v", 2.5).atNow();
                 Assert.assertTrue(sender.drain(10_000));

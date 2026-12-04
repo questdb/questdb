@@ -77,7 +77,7 @@ public class QwpSchemaDoubleArrayE2ETest extends AbstractQwpWebSocketTest {
                 sender.stringColumn("marker", "failed-B");
                 LineSenderSchemaException rankError = Assert.assertThrows(LineSenderSchemaException.class,
                         () -> sender.doubleArray("value", new double[]{99.0}));
-                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, rankError.getReason());
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, rankError.getReason());
                 Assert.assertTrue(rankError.getMessage(), rankError.getMessage().contains("sourceDims=1"));
                 Assert.assertTrue(rankError.getMessage(), rankError.getMessage().contains("targetDims=2"));
                 sender.doubleArray("value", new double[][]{{3.0}, {4.0}})

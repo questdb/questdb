@@ -127,6 +127,7 @@ public class QwpSchemaOutageE2ETest extends AbstractCairoTest {
                             () -> sender.table(UNSEEN_TABLE)
                     );
                     Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, e.getReason());
+                    Assert.assertTrue(e.isRetryable());
                     // The known table's snapshot is cached, so it stays writable offline.
                     sender.table(KNOWN_TABLE).longColumn("id", 2).atNow();
 

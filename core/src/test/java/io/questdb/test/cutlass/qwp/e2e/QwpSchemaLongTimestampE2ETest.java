@@ -161,7 +161,7 @@ public class QwpSchemaLongTimestampE2ETest extends AbstractQwpWebSocketTest {
                             LineSenderSchemaException.class,
                             () -> sender.longColumn("bad", 1)
                     );
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, invalid.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, invalid.getReason());
 
                     sender.longColumn("value", Long.MAX_VALUE)
                             .stringColumn("marker", "C")
