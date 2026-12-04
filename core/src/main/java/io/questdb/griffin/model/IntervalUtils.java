@@ -4673,7 +4673,7 @@ public final class IntervalUtils {
                         int rangeOpPos = findRangeOperator(seq, elementStart, elementEnd);
 
                         if (rangeOpPos >= 0) {
-                            if (suffixStart < suffixTimeEnd && !suffixTimeUsed) {
+                            if (suffixStart < suffixHeadEnd && !suffixTimeUsed) {
                                 if (isDayElementCandidate(seq, elementStart, elementEnd)) {
                                     listHasDayElement = 1;
                                 } else {
@@ -4704,7 +4704,7 @@ public final class IntervalUtils {
                                         rangeOpPos,
                                         lim,
                                         suffixStart,
-                                        suffixTimeEnd,
+                                        suffixHeadEnd,
                                         globalTzMarker,
                                         globalTzLo,
                                         globalTzHi,
@@ -4872,13 +4872,13 @@ public final class IntervalUtils {
                         }
                     }
                     boolean elementHasTime = elementTimeStart >= 0;
-                    if (suffixStart < suffixTimeEnd) {
+                    if (suffixStart < suffixHeadEnd) {
                         if (!elementHasTime) {
                             suffixTimeUsed = true;
                             if (activeExchangeSchedule != null || globalDurationSemicolon < 0 || isDurationAfterCalendar) {
                                 hasSuffixTimeWithoutDuration = true;
                             }
-                        } else if (!suffixTimeUsed) {
+                        } else if (suffixStart < suffixTimeEnd && !suffixTimeUsed) {
                             if (listHasDayElement < 0) {
                                 listHasDayElement = hasDayElementInDateList(seq, contentStart, contentEnd) ? 1 : 0;
                             }
@@ -5286,7 +5286,7 @@ public final class IntervalUtils {
             int rangeOpPos,
             int lim,
             int suffixStart,
-            int suffixTimeEnd,
+            int suffixHeadEnd,
             int globalTzMarker,
             int globalTzLo,
             int globalTzHi,
@@ -5380,7 +5380,7 @@ public final class IntervalUtils {
             // fails a day, on the date of the start, and so does a duration, after the time part. Both
             // fail it whatever the order of the range: that order depends on "now", and SQL checks a
             // literal against the "now" it compiles at, not the one it runs at.
-            if (suffixStart < suffixTimeEnd) {
+            if (suffixStart < suffixHeadEnd) {
                 if (validatePointInTimeSuffixNow) {
                     sink.clear();
                     appendDate(timestampDriver, startTimestamp, sink);
@@ -5393,7 +5393,7 @@ public final class IntervalUtils {
                             sink.length(),
                             seq,
                             suffixStart,
-                            suffixTimeEnd,
+                            suffixHeadEnd,
                             durationSemicolon >= 0,
                             errorPos,
                             mergeRange
@@ -5427,10 +5427,6 @@ public final class IntervalUtils {
             final long fallbackDay = DateExpressionEvaluator.isFullDayInRange(timestampDriver, firstDay) ? firstDay : endDay;
             if (!hasElementCalendar && mergeRange.emptyRangeFallbackDay == Numbers.LONG_NULL) {
                 mergeRange.emptyRangeFallbackDay = fallbackDay;
-            }
-            int suffixHeadEnd = durationSemicolon >= 0 ? durationSemicolon : lim;
-            if (globalTzMarker >= 0 && globalTzMarker < suffixHeadEnd) {
-                suffixHeadEnd = globalTzMarker;
             }
             if (suffixStart < suffixHeadEnd && (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty())) {
                 sink.clear();
@@ -5903,10 +5899,6 @@ public final class IntervalUtils {
             );
             if (!hasElementCalendar && mergeRange.emptyRangeFallbackDay == Numbers.LONG_NULL) {
                 mergeRange.emptyRangeFallbackDay = startTimestamp;
-            }
-            int suffixHeadEnd = durationSemicolon >= 0 ? durationSemicolon : lim;
-            if (globalTzMarker >= 0 && globalTzMarker < suffixHeadEnd) {
-                suffixHeadEnd = globalTzMarker;
             }
             if (suffixStart < suffixHeadEnd && (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty())) {
                 sink.clear();

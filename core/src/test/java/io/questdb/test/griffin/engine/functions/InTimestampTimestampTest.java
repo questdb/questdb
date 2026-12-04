@@ -6933,6 +6933,111 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPointInTimeRangeMalformedSpaceSeparatedHeadSuffixFailsSql() throws Exception {
+        // Point-in-time TICK date-variable ranges with whitespace-separated trailing text after ']'
+        // must fail with SqlException across designated timestamps, non-designated timestamps,
+        // constant LHS, literals, STRING/VARCHAR bind variables, JIT on/off, and both TIMESTAMP and
+        // TIMESTAMP_NS, while valid '@TZ' and active-day space-separated lists continue working.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            final long mondayNoon = MicrosFormatUtils.parseTimestamp("2025-01-27T12:00:00.000000Z");
+            final long mondayMidnight = MicrosFormatUtils.parseTimestamp("2025-01-27T00:00:00.000000Z");
+            final long saturdayNoon = MicrosFormatUtils.parseTimestamp("2025-01-25T12:00:00.000000Z");
+            execute("CREATE TABLE tm (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tm VALUES
+                        (1, '2025-01-27T00:30:00.000000Z', '2025-01-27T00:30:00.000000Z'),
+                        (2, '2025-01-27T10:00:00.000000Z', '2025-01-27T10:00:00.000000Z'),
+                        (3, '2025-01-27T12:30:00.000000Z', '2025-01-27T12:30:00.000000Z'),
+                        (4, '2025-01-27T15:00:00.000000Z', '2025-01-27T15:00:00.000000Z'),
+                        (5, '2025-01-27T19:00:00.000000Z', '2025-01-27T19:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE tn (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tn VALUES
+                        (1, '2025-01-27T00:30:00.000000000Z', '2025-01-27T00:30:00.000000000Z'),
+                        (2, '2025-01-27T10:00:00.000000000Z', '2025-01-27T10:00:00.000000000Z'),
+                        (3, '2025-01-27T12:30:00.000000000Z', '2025-01-27T12:30:00.000000000Z'),
+                        (4, '2025-01-27T15:00:00.000000000Z', '2025-01-27T15:00:00.000000000Z'),
+                        (5, '2025-01-27T19:00:00.000000000Z', '2025-01-27T19:00:00.000000000Z')
+                    """);
+            try {
+                final String[][] literalCases = {
+                        {"[$now..$now+1h#Mon] garbage", "Invalid date: 2025-01-27 garbage"},
+                        {"[$now..$now+1h#Mon] T99:99", "Invalid date: 2025-01-27 T99:99"},
+                        {"[$now..$now+1h@UTC] garbage", "Invalid date: 2025-01-27 garbage"},
+                        {"[$now..$now+1h] T[99:99]", "Invalid date: 2025-01-27 T99:99"},
+                        {"[$now..$now+1h] T[09:00,10:00]", "Invalid date: 2025-01-27 T09:00"},
+                        {"[$now..$now+1h] garbage[x]", "Expected number in bracket expansion"},
+                        {"[$now..$now+1h] garbage;1h;1d;3", "Invalid date: 2025-01-27 garbage"},
+                        {"[$today+9h..$today+17h#workday] America/New_York", "Invalid date: 2025-01-27 America/New_York"},
+                        {"[$now..$now+1h#Mon] @UTC", "Invalid date: 2025-01-27 "},
+                        {"[$now..$now+1h#Mon] ", "Invalid date: 2025-01-27 "}
+                };
+                final String[][] bindCases = {
+                        {"noon", "[$today+0h..$today+1h] garbage", "Invalid date: 2025-01-27 garbage"},
+                        {"noon", "[$today+18h..$today+24h] America/New_York", "Invalid date: 2025-01-27 America/New_York"},
+                        {"midnight", "[$now..$now+1h] garbage", "Invalid date: 2025-01-27 garbage"}
+                };
+                final String[][] tables = {
+                        {"tm", "'2025-01-27T12:30:00.000000Z'::TIMESTAMP"},
+                        {"tn", "'2025-01-27T12:30:00.000000000Z'::TIMESTAMP_NS"}
+                };
+                for (String[] table : tables) {
+                    setCurrentMicros(mondayNoon);
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        for (String[] c : literalCases) {
+                            for (String col : new String[]{"ts", "ts2"}) {
+                                final String sql = "SELECT id FROM " + table[0] + " WHERE " + col + " IN '" + c[0] + "'";
+                                assertExceptionNoLeakCheck(sql, sql.indexOf('\''), c[1]);
+                            }
+                            final String constSql = "SELECT " + table[1] + " IN '" + c[0] + "'";
+                            assertExceptionNoLeakCheck(constSql, constSql.indexOf("IN '") + 3, c[1]);
+                        }
+                        for (String[] c : bindCases) {
+                            setCurrentMicros("midnight".equals(c[0]) ? mondayMidnight : mondayNoon);
+                            for (boolean isVarchar : new boolean[]{false, true}) {
+                                setTickExprBindVariable(c[1], isVarchar);
+                                for (String col : new String[]{"ts", "ts2"}) {
+                                    final String sql = "SELECT id FROM " + table[0] + " WHERE " + col + " IN $1";
+                                    assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), c[2]);
+                                }
+                                final String constSql = "SELECT " + table[1] + " IN $1";
+                                assertExceptionNoLeakCheck(constSql, constSql.indexOf("$1"), c[2]);
+                            }
+                        }
+                    }
+
+                    // Tables keep answering valid '@TZ' and active-day space-separated lists cleanly.
+                    setCurrentMicros(mondayNoon);
+                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                    bindVariableService.clear();
+                    assertQuery("SELECT id FROM " + table[0] + " WHERE ts IN '[$today+9h..$today+17h#workday]@America/New_York'")
+                            .noLeakCheck().returns("id\n4\n5\n");
+                    assertQuery("SELECT id FROM " + table[0] + " WHERE ts IN '[$now..$now+1h#Mon, $today] [00..17]:[00..59]:00.000Z;1h'")
+                            .noLeakCheck().returns("id\n1\n2\n3\n4\n");
+
+                    // Per-element calendar active day with non-'T' head marks hasSuffixTimeWithoutDuration
+                    // while a non-calendar active day with ';1h' still triggers empty calendar cap validation.
+                    setCurrentMicros(saturdayNoon);
+                    final long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+                    assertQuery("SELECT id FROM " + table[0] + " WHERE ts IN '[$today..$today + 0bd#XNYS, $today#XNYS] 15:00;1h'")
+                            .noLeakCheck().returns("id\n");
+                    Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+                    final String calCapSql = "SELECT id FROM " + table[0] + " WHERE ts IN '[$today..$today + 0bd#XNYS, $today] [00..17]:[00..59]:00.000Z;1h'";
+                    assertExceptionNoLeakCheck(calCapSql, calCapSql.indexOf('\''), "Bracket expansion produces too many intervals (max 1024)");
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     private static void addTickExprBindCase(ObjList<BindVarTuple> cases, String tickExpr, String expectedRow) {
         cases.add(BindVarTuple.ok(
                 tickExpr,

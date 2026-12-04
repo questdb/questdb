@@ -10382,6 +10382,161 @@ public class TickExprTest {
     }
 
     @Test
+    public void testDateVariablePointInTimeRangeRejectsMalformedSpaceSeparatedHeadSuffix() throws SqlException {
+        // Point-in-time date-variable ranges must validate non-'T' head suffixes after ']'
+        // (such as whitespace-prefixed trailing text, malformed times, or omitted '@' timezones)
+        // on both parseTickExpr() and COMPILE_NONE literals, while active day siblings mark the
+        // head suffix consumed so post-loop deferred validation does not rerun or break duration
+        // merging on space-separated times.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long mondayNoon = timestampDriver.parseFloorLiteral("2025-01-27T12:00:00.000000Z");
+        final long mondayMidnight = timestampDriver.parseFloorLiteral("2025-01-27T00:00:00.000000Z");
+        final long saturdayNoon = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. COMPILE_NONE literals and parseTickExpr() reject every malformed space-separated head suffix.
+        final String[][] compileNoneFailures = {
+                {"[$now..$now+1h#Mon] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h#Mon] T99:99", "Invalid date: 2025-01-27 T99:99"},
+                {"[$now..$now+1h@UTC] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h] T[99:99]", "Invalid date: 2025-01-27 T99:99"},
+                {"[$now..$now+1h] T[09:00,10:00]", "Invalid date: 2025-01-27 T09:00"},
+                {"[$now..$now+1h] garbage[x]", "Expected number in bracket expansion"},
+                {"[$now..$now+1h] garbage;1h;1d;3", "Invalid date: 2025-01-27 garbage"},
+                {"[$today+9h..$today+17h#workday] America/New_York", "Invalid date: 2025-01-27 America/New_York"},
+                {"[$now..$now+1h#Mon, $now+2h..$now+3h#Mon] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h#Mon] @UTC", "Invalid date: 2025-01-27 "},
+                {"[$now..$now+1h@UTC] #Mon", "Invalid date: 2025-01-27 "},
+                {"[$now..$now+1h#Mon] ;1h", "Invalid date: 2025-01-27 "},
+                {"[$now..$now+1h#Mon] ", "Invalid date: 2025-01-27 "},
+                {"[$now..$now+1h#Mon]\tgarbage", "Invalid date: 2025-01-27\tgarbage"},
+                {"[$now..$now+1h#Mon]\ngarbage", "Invalid date: 2025-01-27\ngarbage"},
+                {"[$now..$now+1h#Mon] garbage@UTC", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h#Mon] garbage;1h", "Invalid date: 2025-01-27 garbage"},
+                {"[$now..$now+1h#Mon] garbage;1x", "Invalid date: 2025-01-27 garbage"}
+        };
+        for (String[] c : compileNoneFailures) {
+            assertParseFailsAtEveryCheckLevel(c[0], mondayNoon, c[1]);
+            assertValidateFailsWith(c[0], mondayNoon, c[1]);
+        }
+
+        // 2. COMPILE_IR shapes fail at compile time and also fail parseTickExpr() at any clock,
+        // including exact-midnight and midnight-landing sub-day shifts.
+        final String[][] compileIrFailures = {
+                {"[$now..$now+1h] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$today+0h..$today+1h] garbage", "Invalid date: 2025-01-27 garbage"},
+                {"[$today+18h..$today+24h] America/New_York", "Invalid date: 2025-01-27 America/New_York"}
+        };
+        for (String[] c : compileIrFailures) {
+            assertParseFailsAtEveryCheckLevel(c[0], mondayNoon, c[1]);
+            assertParseFailsAtEveryCheckLevel(c[0], mondayMidnight, c[1]);
+            assertCompileError(c[0], "Expected 'T' time override, got:  ");
+        }
+
+        // 3. Reversed point-in-time ranges preserve range-order precedence under TICK_CHECK_ALL
+        // and reject the malformed head suffix before ';duration' under lower check levels and validate().
+        for (String expr : new String[]{"[$now+1h..$now#Mon] garbage", "[$now+1h..$now#Mon] garbage;1x"}) {
+            assertParseFails(expr, mondayNoon, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
+            assertParseFails(expr, mondayNoon, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, "Invalid date: 2025-01-27 garbage");
+            assertParseFails(expr, mondayNoon, 0, 7, "Invalid date: 2025-01-27 garbage");
+            assertValidateFailsWith(expr, mondayNoon, "Invalid date: 2025-01-27 garbage");
+        }
+
+        // 4. Mixed lists where an active day element consumes a space-separated time head mark the
+        // head consumed so post-loop deferred validation does not rerun or break duration merging.
+        final String expectedMergedDayAndRange = forTimestampType("[{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-27T18:58:59.999999Z}]");
+        final String expectedSatMerged = forTimestampType("[{lo=2025-01-25T00:00:00.000000Z, hi=2025-01-25T18:58:59.999999Z}]");
+        long callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParsedAtEveryCheckLevel(expectedMergedDayAndRange, "[$now..$now+1h#Mon, $today] [00..17]:[00..59]:00.000Z;1h", mondayNoon);
+        assertCompiledEvaluatesTo(expectedMergedDayAndRange, "[$now..$now+1h#Mon, $today] [00..17]:[00..59]:00.000Z;1h", mondayNoon, false);
+        assertParsedAtEveryCheckLevel(expectedSatMerged, "[$today..$today+0bd, $today] [00..17]:[00..59]:00.000Z;1h", saturdayNoon);
+        out.clear();
+        IntervalUtils.parseTickExpr(
+                timestampDriver, configuration,
+                "[$now..$now+1h#Mon, $today] [00..15]:[00..59]:00", 0, "[$now..$now+1h#Mon, $today] [00..15]:[00..59]:00".length(),
+                0, out, sink, mondayNoon
+        );
+        Assert.assertEquals(900, out.size() / 2);
+        out.clear();
+        IntervalUtils.parseTickExpr(
+                timestampDriver, configuration,
+                "[$today..$today+0bd, $today] [00..15]:[00..59]:00", 0, "[$today..$today+0bd, $today] [00..15]:[00..59]:00".length(),
+                0, out, sink, saturdayNoon
+        );
+        Assert.assertEquals(960, out.size() / 2);
+        Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // 5. All-point-in-time range lists, mixed lists, reversed/empty day ranges, and single
+        // timed elements validate space-separated and 'T' suffixes at most once without skipping
+        // errors or duplicating validation.
+        final String expectedTwoRanges = forTimestampType(
+                "[{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T13:00:00.000000Z},"
+                        + "{lo=2025-01-27T14:00:00.000000Z, hi=2025-01-27T15:00:00.000000Z}]"
+        );
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        final String twoRangesSpaceTime = "[$now..$now+1h#Mon, $now+2h..$now+3h#Mon] 09:00";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, twoRangesSpaceTime, 0, twoRangesSpaceTime.length(), 0, out, sink, mondayNoon);
+        TestUtils.assertEquals(expectedTwoRanges, intervalToString(timestampDriver, out));
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        final String expectedTwoRangesAndDay = forTimestampType(
+                "[{lo=2025-01-27T09:00:00.000000Z, hi=2025-01-27T09:00:00.000000Z},"
+                        + "{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T13:00:00.000000Z},"
+                        + "{lo=2025-01-27T14:00:00.000000Z, hi=2025-01-27T15:00:00.000000Z}]"
+        );
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        assertParsedAtEveryCheckLevel(expectedTwoRangesAndDay, "[$now..$now+1h#Mon, $now+2h..$now+3h#Mon, $today] 09:00", mondayNoon);
+        Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        final String expectedSatRangeOnly = forTimestampType("[{lo=2025-01-25T12:00:00.000000Z, hi=2025-01-25T13:00:00.000000Z}]");
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        final String satMixedEmpty = "[$now..$now+1h#Sat, $today..$today+0bd] [00..17]:[00..59]:00.000Z;1h";
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, satMixedEmpty, 0, satMixedEmpty.length(), 0, out, sink, saturdayNoon);
+        TestUtils.assertEquals(expectedSatRangeOnly, intervalToString(timestampDriver, out));
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // Reversed day ranges (without range-order check) and empty weekend business-day ranges
+        // still reject space-separated malformed heads and succeed cleanly when no head exists.
+        assertParsed("[]", "[$tomorrow..$today]", mondayNoon, 0);
+        assertParseFails("[$tomorrow..$today] garbage", mondayNoon, 0, 7, "Invalid date: 2025-01-28 garbage");
+        assertParseFails("[$now..$now+1h#Mon, $tomorrow..$today] garbage", mondayNoon, 0, 7, "Invalid date: 2025-01-27 garbage");
+        assertParsedAtEveryCheckLevel("[]", "[$today..$today+0bd]", saturdayNoon);
+        assertParseFailsAtEveryCheckLevel("[$today..$today+0bd] garbage", saturdayNoon, "Invalid date: 2025-01-25 garbage");
+
+        // Single timed elements keep validating 'T' suffixes once and still reject non-'T' heads.
+        final String expectedNoonPoint = forTimestampType("[{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T12:00:00.000000Z}]");
+        final String expectedTwoPoints = forTimestampType(
+                "[{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T12:00:00.000000Z},"
+                        + "{lo=2025-01-27T13:00:00.000000Z, hi=2025-01-27T13:00:00.000000Z}]"
+        );
+        assertParsedAtEveryCheckLevel(expectedNoonPoint, "[$now]", mondayNoon);
+        assertParsedAtEveryCheckLevel(forTimestampType("[{lo=2025-01-27T00:00:00.000000Z, hi=2025-01-27T23:59:59.999999Z}]"), "[$today]", mondayNoon);
+        assertParseFailsAtEveryCheckLevel("[2025-01-27T10:00] garbage", mondayNoon, "Invalid date: 2025-01-27T10:00 garbage");
+        callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+        out.clear();
+        IntervalUtils.parseTickExpr(timestampDriver, configuration, "[$now, $now+1h]T09:00", 0, "[$now, $now+1h]T09:00".length(), 0, out, sink, mondayNoon);
+        TestUtils.assertEquals(expectedTwoPoints, intervalToString(timestampDriver, out));
+        Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+
+        // 6. Valid non-space forms and static space-separated date lists continue to succeed.
+        final String expectedMonRange = forTimestampType("[{lo=2025-01-27T12:00:00.000000Z, hi=2025-01-27T13:00:00.000000Z}]");
+        assertParsedAtEveryCheckLevel(expectedMonRange, "[$now..$now+1h#Mon]T09:00", mondayNoon);
+        assertParsedAtEveryCheckLevel(expectedMonRange, "[$now..$now+1h#Mon]@UTC", mondayNoon);
+        assertParsedAtEveryCheckLevel(expectedMonRange, "[$now..$now+1h#Mon];1h", mondayNoon);
+        assertParsedAtEveryCheckLevel(
+                forTimestampType(
+                        "[{lo=2025-01-27T09:00:00.000000Z, hi=2025-01-27T09:00:00.000000Z},"
+                                + "{lo=2025-01-28T09:00:00.000000Z, hi=2025-01-28T09:00:00.000000Z}]"
+                ),
+                "[2025-01-27, 2025-01-28] 09:00",
+                mondayNoon
+        );
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDateVariablePointInTimeWithMalformedTimeFails() {
         // A point in time keeps its own time and ignores the time part of the expression, but a
         // malformed time part still fails the expression, the same as when a day takes it. The parser,
