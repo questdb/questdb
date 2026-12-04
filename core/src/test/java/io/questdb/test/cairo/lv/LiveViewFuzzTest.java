@@ -773,9 +773,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // nanoseconds. The recompute oracle holds as over a microsecond base. Every other variant
         // indexes sym, the odd or the even ones by the run's draw, so its segment repairs weigh a
         // keyed read, and a one-row index open price lets a segment as small as a fuzz run's price
-        // one. The batch asserts it repaired segments and weighed a keyed read of at least one. It
-        // does not assert a priced one: the walk counts a segment it cannot price as unpriced, and
-        // in some draws the indexed variants repair only such segments.
+        // one. The batch asserts it repaired segments and weighed a keyed read of at least one
+        // closed segment. It does not assert a priced one: the walk counts a segment it cannot
+        // price as unpriced, and in some draws the indexed variants repair only such segments.
+        //
+        // About one indexed run in fifteen repairs no closed segment at all: most of its rows
+        // land before CREATE or below its START FROM boundary, and its late rows reach only the
+        // open segment. When every indexed variant of the batch misses, the batch adds indexed
+        // runs until one weighs a closed segment's keyed read, at most maxExtraIndexedRuns of
+        // them, so a change that takes every indexed run off the closed-segment repair still
+        // fails the batch.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
         if (rnd.nextBoolean()) {
@@ -783,16 +790,20 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
         final int indexedVariantParity = rnd.nextInt(2);
+        final int maxExtraIndexedRuns = 6;
         assertMemoryLeak(() -> {
             for (int v = 0; v < ANCHORED_VARIANT_COUNT; v++) {
                 runAnchoredFuzz(rnd, v, 120 + rnd.nextInt(180), rnd.nextBoolean(), rnd.nextBoolean(), true, v % 2 == indexedVariantParity);
+            }
+            for (int run = 0; run < maxExtraIndexedRuns && closedSegmentKeyedReads() == 0; run++) {
+                runAnchoredFuzz(rnd, rnd.nextInt(ANCHORED_VARIANT_COUNT), 120 + rnd.nextInt(180), rnd.nextBoolean(), rnd.nextBoolean(), true, true);
             }
         });
         coverage.log(LOG, "anchored nanos");
         coverage.assertReachedStat(LiveViewRefreshStats.SEGMENT_REPAIR_COUNT);
         Assert.assertTrue(
-                "no indexed variant weighed a keyed read of a segment\n" + coverage.table(),
-                coverage.get(LiveViewRefreshStats.KEYED_SCAN_PRICED_COUNT) + coverage.get(LiveViewRefreshStats.KEYED_SCAN_UNPRICED_COUNT) > 0
+                "no indexed run weighed a keyed read of a closed segment\n" + coverage.table(),
+                closedSegmentKeyedReads() > 0
         );
     }
 
@@ -6453,6 +6464,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             drainJob(job);
         }
         drainWalQueue();
+    }
+
+    // The closed segments whose keyed read the batch's segment repairs weighed, priced or not.
+    private long closedSegmentKeyedReads() {
+        return coverage.get(LiveViewRefreshStats.KEYED_SCAN_PRICED_COUNT) + coverage.get(LiveViewRefreshStats.KEYED_SCAN_UNPRICED_COUNT);
     }
 
     // Differential fuzz for an anchored window variant. Mirrors runFuzz's
