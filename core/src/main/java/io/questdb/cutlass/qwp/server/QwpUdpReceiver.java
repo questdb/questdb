@@ -169,7 +169,10 @@ public class QwpUdpReceiver extends SynchronizedJob implements Closeable {
             );
 
             this.messageHeader = new QwpMessageHeader();
-            this.messageCursor = new QwpMessageCursor(configuration.getMaxRowsPerTable());
+            this.messageCursor = new QwpMessageCursor(
+                    configuration.getMaxRowsPerTable(),
+                    engine.getConfiguration().getMaxFileNameLength()
+            );
             // Each table keeps its schema parse on its cache entry, bounded like the
             // tables this receiver holds open.
             this.messageCursor.setSchemaCache(tudCache);

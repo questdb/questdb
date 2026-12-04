@@ -49,6 +49,7 @@ import io.questdb.std.str.Utf8s;
 public class QwpTableHeader {
 
     private final QwpVarint.DecodeResult decodeResult = new QwpVarint.DecodeResult();
+    private final int maxNameLength;
     private final int maxRowCount;
     private final DirectUtf8String tableNameUtf8 = new DirectUtf8String();
     private int bytesConsumed;
@@ -61,10 +62,23 @@ public class QwpTableHeader {
     }
 
     public QwpTableHeader(int maxRowCount) {
+        this(maxRowCount, QwpConstants.MAX_TABLE_NAME_LENGTH);
+    }
+
+    /**
+     * @param maxRowCount   maximum row count accepted in a table block
+     * @param maxNameLength maximum table name length in bytes, normally the
+     *                      server's {@code cairo.max.file.name.length}
+     */
+    public QwpTableHeader(int maxRowCount, int maxNameLength) {
         if (maxRowCount < 1 || maxRowCount > QwpConstants.DEFAULT_MAX_ROWS_PER_TABLE) {
             throw new IllegalArgumentException("maxRowCount must be between 1 and " + QwpConstants.DEFAULT_MAX_ROWS_PER_TABLE);
         }
+        if (maxNameLength < 1) {
+            throw new IllegalArgumentException("maxNameLength must be positive");
+        }
         this.maxRowCount = maxRowCount;
+        this.maxNameLength = maxNameLength;
     }
 
     /**
@@ -128,10 +142,10 @@ public class QwpTableHeader {
                     "empty table name"
             );
         }
-        if (decodeResult.value > QwpConstants.MAX_TABLE_NAME_LENGTH) {
+        if (decodeResult.value > maxNameLength) {
             throw QwpParseException.create(
                     QwpParseException.ErrorCode.INVALID_TABLE_NAME,
-                    "table name too long: " + decodeResult.value + " bytes (max " + QwpConstants.MAX_TABLE_NAME_LENGTH + ")"
+                    "table name too long: " + decodeResult.value + " bytes (max " + maxNameLength + ")"
             );
         }
         int nameLenInt = (int) decodeResult.value;
