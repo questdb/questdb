@@ -368,6 +368,26 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     }
 
     /**
+     * Returns {@code true} when a browser page may authenticate a QWP WebSocket
+     * upgrade with the {@code questdb.qwp.authorization.*} credential subprotocol:
+     * its Origin is the origin of the Host the upgrade was sent to, as
+     * {@link #isSameOrigin} decides, or one listed in qwp.browser.allowed.origins.
+     * Unlike a session cookie, which the browser attaches by itself, the credential
+     * reaches the server only from a page that already holds it, so admitting the
+     * server's own origin, such as the web console's, opens no cross-site path. A
+     * request without Origin comes from a client that can send an Authorization
+     * header instead.
+     */
+    public static boolean isBrowserCredentialOrigin(
+            Utf8Sequence origin,
+            Utf8Sequence host,
+            boolean secureConnection,
+            BrowserAllowedOrigins allowedOrigins
+    ) {
+        return origin != null && (isSameOrigin(origin, host, secureConnection) || allowedOrigins.isAllowed(origin));
+    }
+
+    /**
      * Checks if the Connection header contains "upgrade".
      *
      * @param connectionHeader the value of the Connection header

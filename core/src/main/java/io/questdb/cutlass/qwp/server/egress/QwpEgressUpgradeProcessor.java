@@ -653,8 +653,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     @Override
     public boolean isBrowserCredentialAccepted(HttpConnectionContext context) {
         final HttpRequestHeader requestHeader = context.getRequestHeader();
-        return httpConfiguration.getQwpBrowserAllowedOrigins().isAllowed(requestHeader.getHeader(HttpConstants.HEADER_ORIGIN))
-                && selectBrowserWebSocketProtocol(requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL)) != null;
+        return QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                requestHeader.getHeader(HttpConstants.HEADER_ORIGIN),
+                requestHeader.getHeader(HttpConstants.HEADER_HOST),
+                isSecureConnection(context),
+                httpConfiguration.getQwpBrowserAllowedOrigins()
+        ) && selectBrowserWebSocketProtocol(requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL)) != null;
     }
 
     @Override
