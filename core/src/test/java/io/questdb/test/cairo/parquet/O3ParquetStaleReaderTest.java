@@ -4867,12 +4867,14 @@ public class O3ParquetStaleReaderTest extends AbstractCairoTest {
                                 .sizeMayVary()
                                 .withPlanContaining(indexDefinition.contains("INCLUDE") ? "CoveringIndex on: s" : "Index forward scan on: s")
                                 .returns(expectedStaleIndexQueryResult(0, isNanos, SYM_BASE_ROWS, SYM_APPEND_ROWS));
+                        // ORDER BY ts DESC takes the index's backward scan even over a covering index:
+                        // the covering scan reads forward only, see SqlCodeGenerator
                         assertQuery(STALE_INDEX_QUERIES[5])
                                 .noLeakCheck()
                                 .inferTimestamp()
                                 .inferRandomAccess()
                                 .sizeMayVary()
-                                .withPlanContaining(indexDefinition.contains("INCLUDE") ? "CoveringIndex on: s" : "Index backward scan on: s")
+                                .withPlanContaining("Index backward scan on: s")
                                 .returns(expectedStaleIndexQueryResult(5, isNanos, SYM_BASE_ROWS, SYM_APPEND_ROWS));
                     }
                 }
