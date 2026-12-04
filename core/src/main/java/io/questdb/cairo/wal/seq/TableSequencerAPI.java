@@ -418,22 +418,15 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     /**
-     * Initialises the table's txn tracker from its applied and sequenced txns. When WAL transactions are
-     * pending, it also sets the table's {@link io.questdb.cairo.pool.RecentWriteTracker} floor to the
-     * sequenced txn: those transactions were written before tracking started, so applying them must not
-     * subtract rows from the pending WAL row count that it never added. Every caller needs the floor, and
-     * the first caller to initialise the tracker is the only one that can set it.
+     * Initialises the table's txn tracker from disk. Rows already in the WAL at startup were never
+     * added to the pending row count. A rescan after a failed apply must still count newer writes.
      *
      * @return true when the table has pending WAL transactions
      */
     public boolean initTxnTracker(TableToken tableToken, long writerTxn, long seqTxn) {
         final SeqTxnTracker seqTxnTracker = getSeqTxnTracker(tableToken);
-        final boolean isSuspended = isSuspended(tableToken);
-        if (seqTxnTracker.initTxns(writerTxn, seqTxn, isSuspended)) {
-            engine.getRecentWriteTracker().setFloorSeqTxn(tableToken, seqTxnTracker.getSeqTxn());
-            return true;
-        }
-        return false;
+        seqTxnTracker.initWalRowCountFloor(engine.getRecentWriteTracker(), tableToken, writerTxn, seqTxn);
+        return seqTxnTracker.initTxns(writerTxn, seqTxn, isSuspended(tableToken));
     }
 
     // Writer close/tick can run under the sequencer write lock (e.g. RESUME WAL).
