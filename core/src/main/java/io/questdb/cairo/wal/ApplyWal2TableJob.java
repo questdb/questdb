@@ -55,6 +55,7 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableMetadataChange;
 import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.cairo.wal.seq.TableWriterPressureControlImpl;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
@@ -351,6 +352,17 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         }
     }
 
+    // A distressed writer wraps the failure that distressed it in a CairoError; returns that failure
+    @Nullable
+    private static CairoException findCairoException(Throwable throwable) {
+        for (Throwable t = throwable; t != null; t = t.getCause()) {
+            if (t instanceof CairoException e) {
+                return e;
+            }
+        }
+        return null;
+    }
+
     // The boundary floor that a rewrite of the view's _mv.s carries: the live state's, or none on a view without live
     // state, see persistMatViewBackfillFrontier().
     private static long frozenBoundaryFloor(@Nullable MatViewState state) {
@@ -472,7 +484,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             OperationExecutor operationExecutor,
             Path tempPath,
             WorkerContext runStatus,
-            TableWriterPressureControl pressureControl
+            TableWriterPressureControlImpl pressureControl
     ) {
         final TableSequencerAPI tableSequencerAPI = engine.getTableSequencerAPI();
         // Long-lived, never-evicted per-table home for the live-view dedup-base signal.
@@ -530,6 +542,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         final long seqTxn = transactionLogCursor.getTxn();
 
                         lastAttemptSeqTxn = seqTxn;
+                        pressureControl.onApplyStart();
                         if (seqTxn != writer.getAppliedSeqTxn() + 1) {
                             throw CairoException.critical(0)
                                     .put("unexpected sequencer transaction, expected ").put(writer.getAppliedSeqTxn() + 1)
@@ -889,7 +902,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         TelemetryWalTask.store(walTelemetry, event, tableToken.getTableId(), walId, seqTxn, rowCount, physicalRowCount, latencyUs, minTimestamp, maxTimestamp);
     }
 
-    private void handleWalApplyFailure(TableToken tableToken, Throwable throwable, SeqTxnTracker txnTracker) {
+    /**
+     * @param isOomCounted true when the apply passed its out-of-memory error to the pressure control while it
+     *                     held the table writer
+     */
+    private void handleWalApplyFailure(TableToken tableToken, Throwable throwable, SeqTxnTracker txnTracker, boolean isOomCounted) {
         // Every apply path ends here: a failed data sync that no handler below has seen stops the engine instead
         // of suspending the table, so a resumed apply cannot build on pages the kernel dropped
         engine.handleDataSyncFailure(throwable);
@@ -906,10 +923,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             return;
         }
 
-        if (throwable instanceof CairoException cairoException) {
+        final CairoException cairoException = findCairoException(throwable);
+        if (cairoException != null) {
             if (cairoException.isOutOfMemory()) {
                 if (txnTracker != null) {
-                    txnTracker.getMemPressureControl().onOutOfMemory();
+                    if (!isOomCounted) {
+                        txnTracker.getMemPressureControl().onOutOfMemoryWithoutWriter();
+                    }
                     if (txnTracker.getMemPressureControl().isReadyToProcess()) {
                         engine.notifyWalTxnRepublisher(tableToken);
                         return;
@@ -1841,6 +1861,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     ) {
         final Path tempPath = Path.PATH.get();
         SeqTxnTracker txnTracker = null;
+        boolean isOomCounted = false;
         this.isLastApplyStoppedByDeltaPressure = false;
         this.lastAttemptSeqTxn = -1;
         try {
@@ -1864,7 +1885,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // A run for the idle save point alone has nothing to apply, so any holder of the writer is a
                 // normal one: the request is asked again at a later purge pass.
                 final boolean idleRunOnly = txnTracker.isIdleEpochRequested() && txnTracker.getSeqTxn() <= txnTracker.getWriterTxn();
-                TableWriterPressureControl pressureControl = txnTracker.getMemPressureControl();
+                TableWriterPressureControlImpl pressureControl = txnTracker.getMemPressureControl();
                 TableWriter writer = null;
                 try {
                     writer = engine.getWriterUnsafe(updatedToken, WAL_2_TABLE_WRITE_REASON);
@@ -1873,6 +1894,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         // rely on CheckWalTransactionsJob to notify us when to apply transactions
                         return;
                     }
+                    pressureControl.onApplyStart();
                     applyOutstandingWalTransactions(tableToken, writer, engine, operationExecutor, tempPath, runStatus, pressureControl);
                     // A role switch during the batch is reconciled before the writer goes back to the pool: the
                     // table may get no next batch, and a notification dropped while the writer was busy is not
@@ -1929,6 +1951,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // It is safer to create new TableWriter after exceptions.
                     if (writer != null) {
                         writer.markDistressed();
+                        final CairoException cairoException = findCairoException(th);
+                        if (cairoException != null && cairoException.isOutOfMemory()) {
+                            // Once the writer is back in the pool, another apply of the table can take it and
+                            // reset the in-flight counts, so this apply counts its error first
+                            pressureControl.onOutOfMemory();
+                            isOomCounted = true;
+                        }
                     }
                     throw th;
                 } finally {
@@ -1937,8 +1966,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 if (engine.getTableSequencerAPI().updateWriterTxns(tableToken, writerTxn, dirtyWriterTxn)) {
                     if (isLastApplyStoppedByDeltaPressure) {
                         if (queueDriven) {
-                            // The paced scan re-notifies the still-initialised tracker. A reset would make
-                            // the scan raise the RecentWriteTracker floor over the stopped transactions.
+                            // The paced scan will re-notify the table while its writer still lags.
                             engine.notifyWalTxnRepublisher();
                         }
                     } else {
@@ -1954,7 +1982,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 }
             }
         } catch (Throwable ex) {
-            handleWalApplyFailure(tableToken, ex, txnTracker);
+            handleWalApplyFailure(tableToken, ex, txnTracker, isOomCounted);
         }
     }
 

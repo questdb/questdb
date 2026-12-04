@@ -72,6 +72,7 @@ import org.junit.Test;
 
 public class FullFwdPartitionFrameCursorTest extends AbstractCairoTest {
     private static final Log LOG = LogFactory.getLog(FullFwdPartitionFrameCursorTest.class);
+    private static final int WORK_STEALING_BUSY_FIRST_COLUMN = 5;
     private static final int WORK_STEALING_BUSY_QUEUE = 2;
     private static final int WORK_STEALING_CAS_FLAP = 4;
     private static final int WORK_STEALING_DONT_TEST = 0;
@@ -332,6 +333,11 @@ public class FullFwdPartitionFrameCursorTest extends AbstractCairoTest {
     @Test
     public void testParallelIndexByDayBusy() throws Exception {
         testParallelIndex(PartitionBy.DAY, 1000000, 5, WORK_STEALING_BUSY_QUEUE);
+    }
+
+    @Test
+    public void testParallelIndexByDayBusyFirstColumn() throws Exception {
+        testParallelIndex(PartitionBy.DAY, 1_000_000, 5, WORK_STEALING_BUSY_FIRST_COLUMN);
     }
 
     @Test
@@ -1512,6 +1518,18 @@ public class FullFwdPartitionFrameCursorTest extends AbstractCairoTest {
                         @Override
                         public long next() {
                             return -1;
+                        }
+                    };
+                    break;
+                case WORK_STEALING_BUSY_FIRST_COLUMN:
+                    // The second round of the three indexed columns finds the queue full for the first column
+                    // only, after the first round published and stole both queued columns
+                    pubSeq = new MPSequence(1024) {
+                        private int callCount;
+
+                        @Override
+                        public long next() {
+                            return callCount++ == 2 ? -1 : super.next();
                         }
                     };
                     break;

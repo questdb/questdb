@@ -1081,6 +1081,53 @@ public class LiveViewMatViewBaseTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAnUnlocalizedRepairOverAMatViewReportsNoLostRows() throws Exception {
+        // A late base row has the mat view's incremental refresh replace the bucket it lands in, below
+        // the live view's newest row and its only root, which the seed sealed there. lag IGNORE NULLS
+        // bounds no repair, so the live view rebuilds from its boundary. A mat view's refreshes remove
+        // rows legitimately, so nothing tells a removal from a loss there, and the repair reports no
+        // lost rows, as the restatement guard stands down over a mat view.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mvbase AS (SELECT ts, k, avg(v) AS av FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO base (ts, k, v) VALUES
+                        ('2026-01-01T00:10:00.000000Z', 'a', 1.0),
+                        ('2026-01-01T01:10:00.000000Z', 'a', 2.0),
+                        ('2026-01-01T02:10:00.000000Z', 'a', 4.0)
+                    """);
+            drainWalAndMatViewQueues(engine);
+            final String viewSql = "SELECT ts, k, av, lag(av, 1) IGNORE NULLS OVER (PARTITION BY k ORDER BY ts "
+                    + "ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS p FROM mvbase";
+            execute("CREATE LIVE VIEW lv_on_mv FLUSH EVERY 100ms START FROM BEGINNING AS " + viewSql);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv_on_mv");
+                driveRefreshToQuiescence(job);
+                execute("INSERT INTO base (ts, k, v) VALUES ('2026-01-01T00:20:00.000000Z', 'a', 3.0)");
+                drainWalAndMatViewQueues(engine);
+                driveRefreshToQuiescence(job);
+            }
+            assertQuery("SELECT checkpoint_repair_last_disposition, o3_lost_rows_rebuild_count FROM live_views() WHERE view_name = 'lv_on_mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            checkpoint_repair_last_disposition\to3_lost_rows_rebuild_count
+                            boundary rebuild\t0
+                            """);
+            TestUtils.assertSqlCursors(
+                    engine,
+                    sqlExecutionContext,
+                    "(" + viewSql + ") ORDER BY ts, k",
+                    "(lv_on_mv) ORDER BY ts, k",
+                    LOG,
+                    true
+            );
+            assertNoRefreshFaults("lv_on_mv");
+            execute("DROP LIVE VIEW lv_on_mv");
+        });
+    }
+
+    @Test
     public void testPlainBaseTruncateStillFreezesAndContinues() throws Exception {
         // The mat-view carve-out above must not disturb freeze-and-continue for a plain
         // base: a user TRUNCATE retires settled data, and the view keeps its emitted rows,
