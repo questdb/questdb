@@ -1,0 +1,28 @@
+# The cache entry that holds the release Rust library (libquestdbr) for the test legs of a PR
+# build. Compiling it takes about 2.5 minutes in every leg; the key is a hash of all that goes
+# into it: the Rust sources (the pattern also matches dot directories, so .cargo/config.toml is
+# in), core/pom.xml, and the two CI templates that choose how the library is built. A job that
+# hits tests against the cached library without compiling, so an input missing from the key
+# means testing a stale library. If a flag that changes the library ever comes from somewhere
+# else, such as a pipeline variable, change the first segment of the key with it.
+#
+# Two kinds of job use the entry, and both must resolve the same key, which is why it lives here:
+#   - the test legs (steps.yml) restore it and, on a miss, save the library Maven compiled;
+#   - the x86-64 job of BuildRustLibrary (rust-build-job.yml) saves the library it compiled.
+# A run reads the entries of its own branch and, for a PR, of the target branch; it writes only
+# to its own scope, and an entry never changes once saved. A push to master runs the
+# BuildRustLibrary job alone (test-pipeline.yml), so master's scope holds the library of every
+# master commit and a PR hits from its first build on.
+parameters:
+  - name: condition
+    type: string
+    default: succeeded()
+
+steps:
+  - task: Cache@2
+    displayName: "Cache Rust library"
+    continueOnError: true
+    inputs:
+      key: '"qdbr-release" | "$(RUSTC_HOST_TRIPLE)" | "$(RUSTC_RELEASE)" | "$(LINUX_GLIBC_VERSION)" | core/rust/** | core/pom.xml | ci/templates/steps.yml | ci/templates/rust-build-job.yml'
+      path: $(Pipeline.Workspace)/qdbr-cache
+    condition: ${{ parameters.condition }}

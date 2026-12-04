@@ -360,9 +360,13 @@ public class IndexScanChoiceRecordCursorFactory extends AbstractRecordCursorFact
             return table.getSymbolCount();
         }
 
+        // One wrapper serves every execution, and bind() points it at the symbol table of the arm that runs, which
+        // can be another table instance each time. A generation is stable only for one instance, so the wrapper
+        // reports none: a caller that caches keys by table identity and generation, such as StaticSymbolKeys,
+        // must resolve them again on every execution.
         @Override
         public long getSymbolTableGeneration() {
-            return table.getSymbolTableGeneration();
+            return NO_SYMBOL_TABLE_GENERATION;
         }
 
         @Override

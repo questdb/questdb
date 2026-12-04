@@ -40,7 +40,6 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -156,12 +155,21 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         private final CharSequenceHashSet deferredSet;
         private final IntList deferredValuePositions;
         private final ObjList<Function> deferredValues;
-        private final IntHashSet intSet = new IntHashSet();
-        private final IntList resolvedKeys = new IntList();
         private final TestFunc intTest = this::testAsInt;
+        private final StaticSymbolKeys keys = new StaticSymbolKeys();
         private final CharSequenceHashSet set;
         private final TestFunc strTest = this::testAsString;
+        // the bitset testAsBitSet() reads: ownBitSet, or the owner's, lent by offerStateTo()
         private SymbolKeyBitSet bitSet;
+        // keys.getKeysVersion() that ownBitSet was last built for, or -1
+        private long bitSetKeysVersion = -1;
+        // whether the keys of bitSetKeysVersion fit the bitset cap, and so ownBitSet holds them
+        private boolean isBitSetFit;
+        // whether offerStateTo() lent this per-worker copy the owner's keys and test until the next init()
+        private boolean isKeyTestLent;
+        // the owner's bitset offerStateTo() lent, or null when the owner tests its keys by the hash set
+        private SymbolKeyBitSet lentBitSet;
+        private SymbolKeyBitSet ownBitSet;
         private TestFunc testFunc;
 
         public Func(
@@ -224,37 +232,27 @@ public class InSymbolFunctionFactory implements FunctionFactory {
             }
 
             final StaticSymbolTable symbolTable = arg.getStaticSymbolTable();
+            final boolean isKeyTestLent = this.isKeyTestLent;
+            final SymbolKeyBitSet lentBitSet = this.lentBitSet;
+            this.isKeyTestLent = false;
+            this.lentBitSet = null;
+            final boolean isResolved = keys.of(symbolTable, set);
             if (symbolTable != null) {
-                // Keys are resolved once per execution, against the symbol table the cursor reads,
-                // so a rebound variable or a symbol added since the factory was compiled resolves
-                // afresh. A value the table does not hold resolves to VALUE_NOT_FOUND and matches
-                // no row either way.
-                resolvedKeys.clear();
-                int maxKey = -1;
-                for (int i = 0, n = set.size(); i < n; i++) {
-                    maxKey = Math.max(maxKey, addResolvedKey(symbolTable.keyOf(set.get(i))));
-                }
-                if (deferredValues != null) {
+                if (isResolved && deferredValues != null) {
                     for (int i = 0, n = deferredValues.size(); i < n; i++) {
-                        final Function func = deferredValues.getQuick(i);
-                        maxKey = Math.max(maxKey, addResolvedKey(symbolTable.keyOf(deferredValueToString(func))));
+                        keys.add(symbolTable.keyOf(deferredValueToString(deferredValues.getQuick(i))));
                     }
                 }
-                if (bitSetMaxKeys >= 0 && SymbolKeyBitSet.fitsCap(maxKey, bitSetMaxKeys)) {
-                    if (bitSet == null) {
-                        bitSet = new SymbolKeyBitSet();
+                if (isKeyTestLent) {
+                    // a per-worker copy tests the owner's keys as the owner does, see offerStateTo()
+                    if (lentBitSet != null) {
+                        bitSet = lentBitSet;
+                        testFunc = bitSetTest;
+                    } else {
+                        testFunc = intTest;
                     }
-                    bitSet.reset(maxKey);
-                    for (int i = 0, n = resolvedKeys.size(); i < n; i++) {
-                        bitSet.add(resolvedKeys.getQuick(i));
-                    }
-                    testFunc = bitSetTest;
                 } else {
-                    intSet.clear();
-                    for (int i = 0, n = resolvedKeys.size(); i < n; i++) {
-                        intSet.add(resolvedKeys.getQuick(i));
-                    }
-                    testFunc = intTest;
+                    chooseKeyTest();
                 }
             } else {
                 if (deferredValues != null) {
@@ -289,6 +287,18 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void offerStateTo(Function that) {
+            if ((testFunc == intTest || testFunc == bitSetTest) && that instanceof Func thatFunc) {
+                keys.offerTo(thatFunc.keys);
+                // The copy tests by this function's bitset, which stays unchanged until this function's next
+                // init(), as the keys do.
+                thatFunc.isKeyTestLent = true;
+                thatFunc.lentBitSet = testFunc == bitSetTest ? bitSet : null;
+            }
+            UnaryFunction.super.offerStateTo(that);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(arg);
             boolean hasLiterals = set != null && set.size() > 0;
@@ -303,9 +313,35 @@ public class InSymbolFunctionFactory implements FunctionFactory {
             }
         }
 
-        private int addResolvedKey(int key) {
-            resolvedKeys.add(key);
-            return key;
+        // Tests the keys by the bitset when it is enabled and every key fits its cap, otherwise by the hash set
+        // of the keys. The bitset is built again only when the keys changed since it was last built.
+        private void chooseKeyTest() {
+            if (bitSetMaxKeys >= 0) {
+                final long keysVersion = keys.getKeysVersion();
+                if (keysVersion != bitSetKeysVersion) {
+                    bitSetKeysVersion = keysVersion;
+                    int maxKey = -1;
+                    for (int i = 0, n = keys.size(); i < n; i++) {
+                        maxKey = Math.max(maxKey, keys.getKey(i));
+                    }
+                    isBitSetFit = SymbolKeyBitSet.fitsCap(maxKey, bitSetMaxKeys);
+                    if (isBitSetFit) {
+                        if (ownBitSet == null) {
+                            ownBitSet = new SymbolKeyBitSet();
+                        }
+                        ownBitSet.reset(maxKey);
+                        for (int i = 0, n = keys.size(); i < n; i++) {
+                            ownBitSet.add(keys.getKey(i));
+                        }
+                    }
+                }
+                if (isBitSetFit) {
+                    bitSet = ownBitSet;
+                    testFunc = bitSetTest;
+                    return;
+                }
+            }
+            testFunc = intTest;
         }
 
         private boolean testAsBitSet(Record rec) {
@@ -313,7 +349,7 @@ public class InSymbolFunctionFactory implements FunctionFactory {
         }
 
         private boolean testAsInt(Record rec) {
-            return intSet.contains(arg.getInt(rec));
+            return keys.contains(arg.getInt(rec));
         }
 
         private boolean testAsString(Record rec) {

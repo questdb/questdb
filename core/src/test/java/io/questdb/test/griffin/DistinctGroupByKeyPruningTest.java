@@ -100,12 +100,14 @@ public class DistinctGroupByKeyPruningTest extends AbstractCairoTest {
             createQuote(engine, sqlExecutionContext);
             final String query = "WITH a AS (" + A + ") SELECT DISTINCT sym FROM a";
             setProperty(PropertyKey.CAIRO_SQL_DISTINCT_GROUPBY_KEY_PRUNING_ENABLED, "false");
+            // the time bucket key makes the unpruned group by a stream GROUP BY, the pruned one is keyed by sym alone
             assertPlan(
                     query,
                     """
                             GroupBy vectorized: false
                               keys: [sym]
-                                Async JIT Group By workers: 1
+                                Async JIT Stream Group By workers: 1
+                                  segmentKey: timestamp_floor('minute',ts)
                                   keys: [sym,minute]
                                   keyFunctions: [timestamp_floor('minute',ts)]
                                   filter: sym in [A,B,C,Z]

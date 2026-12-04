@@ -230,6 +230,11 @@ public class IndexKeyPageFrameCursor implements PageFrameCursor {
     }
 
     @Override
+    public void releaseConsumedFrames() {
+        base.releaseConsumedFrames();
+    }
+
+    @Override
     public void releaseOpenPartitions() {
         base.releaseOpenPartitions();
     }

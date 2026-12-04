@@ -146,6 +146,7 @@ import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.DirectUtf8StringZ;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.SingleCharCharSequence;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -1786,6 +1787,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
 
             txWriter.bumpTruncateVersion();
+            if (tableToken.isWal()) {
+                // Ahead of the commit that publishes the partition: a live view over this table
+                // never consumes the attached rows, and must know they are there by the time a
+                // reader can see them. A commit that fails afterwards leaves an attach on record
+                // that never landed, which costs such a view a keyed repair and nothing else.
+                engine.getTableSequencerAPI().getTxnTracker(tableToken).recordPartitionAttach(txWriter.getTruncateVersion());
+            }
 
             columnVersionWriter.commit();
             txWriter.setColumnVersion(columnVersionWriter.getVersion());
@@ -4173,7 +4181,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     public int getSymbolIndexNoTransientCountUpdate(int columnIndex, CharSequence symValue) {
-        return symbolMapWriters.getQuick(columnIndex).put(symValue, SymbolValueCountCollector.NOOP);
+        return putSymbol(columnIndex, symValue, SymbolValueCountCollector.NOOP);
     }
 
     public MapWriter getSymbolMapWriter(int columnIndex) {
@@ -4781,9 +4789,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    // The JIT inlines newRow0() into newRow() only while its bytecode stays within FreqInlineSize, 325 bytes by
+    // default: keep the steps that rarely run in helpers, such as newRowOpenPartition() and newRowSwitchPartition().
+    // TableWriterNewRowInliningTest checks the size.
     private Row newRow0(long timestamp) {
         if (rowAction != ROW_ACTION_NO_TIMESTAMP) {
             timestampDriver.validateBounds(timestamp);
+        }
+        if ((masterRef & 1) != 0) {
+            // The caller left its previous row unfinished: no append() or cancel(), or its newRow() failed after the
+            // row started. Cancel it before choosing the path of this row, because the cancel restores what the path
+            // depends on: rowAction - the cancel of the first out-of-order row of the transaction leaves O3 mode, the
+            // cancel of the only row of an empty table removes its partition - and the max timestamp of txWriter.
+            rowCancel();
         }
         switch (rowAction) {
             case ROW_ACTION_NO_PARTITION:
@@ -4797,44 +4815,31 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                             .put("cannot insert rows out of order to non-partitioned table [table=").put(path)
                             .put("]; add PARTITION BY so the writer sorts the rows on commit, or order the rows by the designated timestamp");
                 }
-                bumpMasterRef();
+                masterRef++;
                 updateMaxTimestamp(timestamp);
                 break;
             case ROW_ACTION_NO_TIMESTAMP:
-                bumpMasterRef();
+                masterRef++;
                 break;
             case ROW_ACTION_O3:
-                bumpMasterRef();
+                masterRef++;
                 o3TimestampSetter(timestamp);
                 return row;
             case ROW_ACTION_OPEN_PARTITION:
-                if (metadata.isWalEnabled()) {
-                    // A WAL table is written through its WalWriter and applied by ApplyWal2TableJob, which
-                    // always goes through the O3 path. Nothing appends rows to it in place: the last
-                    // partition is deliberately left closed, so this would write through unmapped columns
-                    // and over the file rows a relocated piece owns.
-                    throw CairoException.nonCritical().put("cannot append rows directly to a WAL table [table=")
-                            .put(tableToken.getTableName()).put(']');
-                }
-                if (isLastPartitionParquetRow(timestamp)) {
-                    bumpMasterRef();
+                if (newRowOpenPartition(timestamp)) {
+                    masterRef++;
                     return newRowO3(timestamp);
                 }
-                if (txWriter.getMaxTimestamp() == Long.MIN_VALUE) {
-                    txWriter.setMinTimestamp(timestamp);
-                    initLastPartition(txWriter.getPartitionTimestampByTimestamp(timestamp));
-                }
-                rowAction = ROW_ACTION_SWITCH_PARTITION;
                 // fall thru
             case ROW_ACTION_SWITCH_PARTITION:
-                bumpMasterRef();
+                masterRef++;
                 if (timestamp > partitionTimestampHi || timestamp < txWriter.getMaxTimestamp()) {
                     if (timestamp < txWriter.getMaxTimestamp()) {
                         return newRowO3(timestamp);
                     }
 
                     if (PartitionBy.isPartitioned(partitionBy)) {
-                        switchPartition(txWriter.getPartitionTimestampByTimestamp(timestamp));
+                        newRowSwitchPartition(timestamp);
                     }
                 }
                 if (lastOpenPartitionIsReadOnly) {
@@ -5384,6 +5389,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     @Override
     public void rollback() {
+        // a failed commit leaves the files it grew without a _txn change, also when the writer is distressed
+        if (distressed || o3InError || inTransaction()) {
+            engine.getTableDiskSizeCache().evict(tableToken);
+        }
         checkDistressed();
         if (o3InError || inTransaction()) {
             // Only a rollback that rolls something back: the pool calls this on every return, with nothing in
@@ -6973,6 +6982,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // The whole block applies as one O3 operation that stamps every touched partition with one
         // seqTxn, so use the block's last (the committed seqTxn).
         walApplySeqTxn = startSeqTxn + blockTransactionCount - 1;
+        // WalTxnDetails stamps FORCE_FULL_COMMIT on a transaction with a non-default dedup mode and
+        // on its predecessor, so a block always applies under the default mode. A NO_DEDUP
+        // transaction applied here would be deduplicated, and an UPSERT_NEW one inserted beside the
+        // rows it replaces.
+        assert isBlockDedupModeDefault(startSeqTxn, blockTransactionCount);
         segmentCopyInfo.clear();
         walTxnDetails.prepareCopySegments(startSeqTxn, blockTransactionCount, segmentCopyInfo, denseSymbolMapWriters.size() > 0);
         if (isLastPartitionClosed()) {
@@ -7945,14 +7959,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         assert txWriter.getMetadataVersion() == metadata.getMetadataVersion();
     }
 
-    private void bumpMasterRef() {
-        if ((masterRef & 1) == 0) {
-            masterRef++;
-        } else {
-            cancelRowAndBump();
-        }
-    }
-
     private void bumpMetadataAndColumnStructureVersion() {
         columnVersionWriter.commit();
         txWriter.setColumnVersion(columnVersionWriter.getVersion());
@@ -8022,11 +8028,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
         }
         return blockSize;
-    }
-
-    private void cancelRowAndBump() {
-        rowCancel();
-        masterRef++;
     }
 
     private void checkColumnName(CharSequence name) {
@@ -13087,6 +13088,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         path.trimTo(partitionDirLen);
     }
 
+    private boolean isBlockDedupModeDefault(long startSeqTxn, int blockTransactionCount) {
+        for (long seqTxn = startSeqTxn, n = startSeqTxn + blockTransactionCount; seqTxn < n; seqTxn++) {
+            if (walTxnDetails.getDedupMode(seqTxn) != WalUtils.WAL_DEDUP_MODE_DEFAULT) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Returns true when the writer must leave superseded column version files to {@link ColumnPurgeJob} instead of
      * deleting them now: a reader pinned before the last committed txn, or a backup checkpoint, may still reference
@@ -14247,13 +14257,68 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
     private Row newRowO3(long timestamp) {
         LOG.info().$("switched to o3 [table=").$(tableToken).I$();
-        txWriter.beginPartitionSizeUpdate();
-        o3OpenColumns();
-        o3InError = false;
-        o3MasterRef = masterRef;
-        rowAction = ROW_ACTION_O3;
-        o3TimestampSetter(timestamp);
+        try {
+            txWriter.beginPartitionSizeUpdate();
+            o3OpenColumns();
+            o3InError = false;
+            o3MasterRef = masterRef;
+            rowAction = ROW_ACTION_O3;
+            o3TimestampSetter(timestamp);
+        } catch (Throwable th) {
+            // The first out-of-order row of the transaction could not start: o3OpenColumns() ran out of memory for
+            // the O3 buffer of a STRING or BINARY column, or o3TimestampSetter() for the O3 buffer of the designated
+            // timestamp (fixed-size, VARCHAR and array columns allocate nothing before it). Take the start back whole,
+            // so that the writer stays in order and usable and no row is in progress: the masterRef bump of
+            // newRow0(), and the switch to O3 mode once made; before it, clearO3() changes nothing. Left in progress,
+            // the row would make rollback() distress the writer, as it does for a row whose put failed, and before
+            // o3MasterRef is set, commit() would cancel it as an in-order row, which drops the last row that txWriter
+            // did count.
+            masterRef--;
+            clearO3();
+            throw th;
+        }
         return row;
+    }
+
+    // newRow0() calls this for the first row after the writer sets rowAction to ROW_ACTION_OPEN_PARTITION. The call
+    // keeps code that rarely runs out of newRow0(), which must stay small enough to inline. Returns true, and changes
+    // nothing, when the row lands in a parquet last partition, which takes no in-order appends (see
+    // isLastPartitionParquetRow()): newRow0() then starts the row on the O3 path.
+    private boolean newRowOpenPartition(long timestamp) {
+        if (metadata.isWalEnabled()) {
+            // A WAL table is written through its WalWriter and applied by ApplyWal2TableJob, which always goes
+            // through the O3 path. Nothing appends rows to it in place: the last partition is deliberately left
+            // closed, so this would write through unmapped columns and over the file rows a relocated piece owns.
+            throw CairoException.nonCritical().put("cannot append rows directly to a WAL table [table=")
+                    .put(tableToken.getTableName()).put(']');
+        }
+        if (isLastPartitionParquetRow(timestamp)) {
+            return true;
+        }
+        if (txWriter.getMaxTimestamp() == Long.MIN_VALUE) {
+            txWriter.setMinTimestamp(timestamp);
+            initLastPartition(txWriter.getPartitionTimestampByTimestamp(timestamp));
+        }
+        rowAction = ROW_ACTION_SWITCH_PARTITION;
+        return false;
+    }
+
+    // newRow0() calls this for a row past the end of the open partition. The call keeps code that rarely runs out of
+    // newRow0(), which must stay small enough to inline.
+    private void newRowSwitchPartition(long timestamp) {
+        try {
+            switchPartition(txWriter.getPartitionTimestampByTimestamp(timestamp));
+        } catch (Throwable th) {
+            // The switch to the next partition failed part way: txWriter, the partition bounds and the open column
+            // files can disagree now, so the writer must not commit. Mark it distressed, as the steps of the switch
+            // that expect to fail already do. newRow0() has bumped masterRef, but txWriter has not counted the row:
+            // take the bump back. Left odd, masterRef would make the next newRow(), or a Row.cancel() by a caller
+            // that keeps the writer, cancel the row through rowCancel(), which rewinds a row that txWriter did
+            // count: the last one, or the first of the partition still open.
+            distressed = true;
+            masterRef--;
+            throw th;
+        }
     }
 
     /**
@@ -14321,6 +14386,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 ff.munmap(parquetMetaAddr, parquetMetaSize, MemoryTag.MMAP_PARQUET_METADATA_READER);
             }
             path.trimTo(partitionDirLen);
+        }
+    }
+
+    // Tells PartitionOverwriteControl that the writer is about to change the columns of the last open partition from
+    // row rowCount on, see setAppendPosition() and rewindAppendPosition()
+    private void notifyLastOpenPartitionMutates(long rowCount) {
+        final PartitionOverwriteControl overwriteControl = engine.getPartitionOverwriteControl();
+        if (overwriteControl.isEnabled()) {
+            overwriteControl.notifyPartitionMutates(
+                    tableToken,
+                    timestampType,
+                    lastOpenPartitionTs,
+                    lastOpenPartitionTxnName,
+                    rowCount,
+                    getMinColumnNameTxn(lastOpenPartitionTs)
+            );
         }
     }
 
@@ -17098,20 +17179,32 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     Math.min(txnMinTs, txWriter.getLagMinTimestamp()),
                     Math.max(txnMaxTs, txWriter.getLagMaxTimestamp())
             );
-            return processWalCommit(
-                    walPath,
-                    inOrder,
-                    rowLo,
-                    rowHi,
-                    txnMinTs,
-                    txnMaxTs,
-                    mapDiffCursor,
-                    commitToTimestamp,
-                    walIdSegmentId,
-                    isLastSegmentUsage,
-                    pressureControl,
-                    wallClockMicros
-            );
+            // isCommitDedupMode() reads the commit's own mode; left at the default, a NO_DEDUP
+            // commit on a dedup-keyed table would collapse the rows it asked to keep. The
+            // FORCE_FULL_COMMIT stamp keeps such a commit out of a block, but not away from rows an
+            // earlier DEFAULT-mode commit left in the WAL lag, which this apply flushes under its
+            // own mode. LiveViewRefreshJob avoids that by committing every forward block of a
+            // dedup-keyed view as NO_DEDUP; a new NO_DEDUP producer must establish the same
+            // property.
+            this.dedupMode = dedupMode;
+            try {
+                return processWalCommit(
+                        walPath,
+                        inOrder,
+                        rowLo,
+                        rowHi,
+                        txnMinTs,
+                        txnMaxTs,
+                        mapDiffCursor,
+                        commitToTimestamp,
+                        walIdSegmentId,
+                        isLastSegmentUsage,
+                        pressureControl,
+                        wallClockMicros
+                );
+            } finally {
+                this.dedupMode = WalUtils.WAL_DEDUP_MODE_DEFAULT;
+            }
         }
     }
 
@@ -20954,6 +21047,44 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
+    // The key of value in the map of the SYMBOL column, the symbol count collected as the map does unless collector
+    // says otherwise. A put that fails part way takes back what it wrote; a map that cannot take it back closes and
+    // throws CairoError, and the writer must not be used again.
+    private int putSymbol(int columnIndex, CharSequence value, @Nullable SymbolValueCountCollector collector) {
+        final MapWriter mapWriter = symbolMapWriters.getQuick(columnIndex);
+        try {
+            return collector == null ? mapWriter.put(value) : mapWriter.put(value, collector);
+        } catch (CairoError e) {
+            distressed = true;
+            throw e;
+        }
+    }
+
+    // Moves each column that a cancelled row moved back to the start of row rowCount. Only a column past its row
+    // start moves, into a page that holds bytes the column wrote, so the cancel needs no disk space.
+    private void rewindAppendPosition(long rowCount) {
+        notifyLastOpenPartitionMutates(rowCount);
+        try {
+            for (int i = 0; i < columnCount; i++) {
+                final int columnType = metadata.getColumnType(i);
+                if (columnType > 0) { // Not deleted
+                    final long pos = Math.max(0, rowCount - getColumnTop(i));
+                    if (ColumnType.isVarSize(columnType)) {
+                        ColumnType.getDriver(columnType).rewindAppendPosition(pos, getSecondaryColumn(i), getPrimaryColumn(i));
+                    } else {
+                        final MemoryMA dataMem = getPrimaryColumn(i);
+                        final long offset = pos << ColumnType.pow2SizeOf(columnType);
+                        if (dataMem.getAppendOffset() != offset) {
+                            dataMem.jumpTo(offset);
+                        }
+                    }
+                }
+            }
+        } catch (CairoException e) {
+            throwDistressException(e);
+        }
+    }
+
     private void rewriteAndSwapMetadata(TableWriterMetadata metadata) {
         final int metadataEffectiveCommitMode = metaSwapCommitMode(getFlushCommitMode());
         // create new _meta.swp
@@ -22126,22 +22257,74 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     private void setAppendPosition(final long rowCount, boolean doubleAllocate) {
-        final PartitionOverwriteControl overwriteControl = engine.getPartitionOverwriteControl();
-        if (overwriteControl.isEnabled()) {
-            overwriteControl.notifyPartitionMutates(
-                    tableToken,
-                    timestampType,
-                    lastOpenPartitionTs,
-                    lastOpenPartitionTxnName,
-                    rowCount,
-                    getMinColumnNameTxn(lastOpenPartitionTs)
-            );
-        }
+        notifyLastOpenPartitionMutates(rowCount);
 
         long recordLength = 0;
         for (int i = 0; i < columnCount; i++) {
             recordLength += setColumnAppendPosition(i, rowCount, doubleAllocate);
         }
+        if (rowCount > 0) {
+            avgRecordSize = recordLength / rowCount;
+            avgRecordSizeMeasured = true;
+        } else {
+            avgRecordSize = Math.max(avgRecordSize, recordLength);
+        }
+    }
+
+    // Positions the reopened previous partition's columns at rowCount without mapping or growing any file.
+    // switchPartition() truncated those files to the OS page, so jumping into them during rowCancel() would
+    // re-allocate a full dataAppendPageSize per column and distress the writer on a full disk. Each column
+    // maps its page lazily on the next put, while getAppendOffset() stays exact for commit(), close() and O3.
+    private void setAppendPositionNoMap(final long rowCount) {
+        notifyLastOpenPartitionMutates(rowCount);
+
+        long recordLength = 0;
+        try {
+            for (int i = 0; i < columnCount; i++) {
+                final int columnType = metadata.getColumnType(i);
+                if (columnType > 0) { // Not deleted
+                    final MemoryMA dataMem = getPrimaryColumn(i);
+                    final long pos = Math.max(0, rowCount - getColumnTop(i));
+                    if (ColumnType.isVarSize(columnType)) {
+                        final MemoryMA auxMem = getSecondaryColumn(i);
+                        final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
+                        final long auxOffset = driver.getAuxVectorSize(pos);
+                        final long dataOffset;
+                        if (pos > 0) {
+                            dataOffset = driver.getDataVectorSizeAtFromFd(ff, auxMem.getFd(), pos - 1);
+                            auxMem.jumpToNoMap(auxOffset);
+                        } else {
+                            dataOffset = 0;
+                            if (auxOffset > 0) {
+                                final long auxLen = ff.length(auxMem.getFd());
+                                if (auxLen < 0) {
+                                    throw CairoException.critical(ff.errno())
+                                            .put("could not read aux file size [fd=").put(auxMem.getFd()).put(']');
+                                }
+                                if (auxLen < auxOffset) {
+                                    // Defensive: an open native partition already holds STRING/BINARY's 0L sentinel.
+                                    auxMem.jumpTo(0);
+                                    driver.configureAuxMemMA(auxMem);
+                                } else {
+                                    auxMem.jumpToNoMap(auxOffset);
+                                }
+                            } else {
+                                auxMem.jumpToNoMap(0);
+                            }
+                        }
+                        dataMem.jumpToNoMap(dataOffset);
+                        recordLength += dataOffset + auxOffset - driver.getMinAuxVectorSize();
+                    } else {
+                        final long dataOffset = pos << ColumnType.pow2SizeOf(columnType);
+                        dataMem.jumpToNoMap(dataOffset);
+                        recordLength += dataOffset;
+                    }
+                }
+            }
+        } catch (CairoException e) {
+            throwDistressException(e);
+        }
+
         if (rowCount > 0) {
             avgRecordSize = recordLength / rowCount;
             avgRecordSizeMeasured = true;
@@ -24183,8 +24366,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     private void updateMaxTimestamp(long timestamp) {
+        try {
+            this.timestampSetter.accept(timestamp);
+        } catch (Throwable th) {
+            // The designated timestamp is the first value of the row, and its column could not take it, e.g. the
+            // disk is full when the column file needs a new page. newRow0() has bumped masterRef, but txWriter
+            // has not counted the row: take the bump back. Left odd, masterRef would make the next newRow() or
+            // commit() cancel the row through rowCancel(), which drops the last row that txWriter did count.
+            masterRef--;
+            throw th;
+        }
         txWriter.updateMaxTimestamp(timestamp);
-        this.timestampSetter.accept(timestamp);
     }
 
     private void updateO3ColumnTops() {
@@ -24798,7 +24990,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                     try {
                         txWriter.setMaxTimestamp(rollbackToMaxTimestamp);
                         openPartition(rollbackToMaxTimestamp, rollbackToTransientRowCount);
-                        setAppendPosition(rollbackToTransientRowCount, false);
+                        setAppendPositionNoMap(rollbackToTransientRowCount);
                     } catch (Throwable e) {
                         freeColumns(false);
                         throw e;
@@ -24820,23 +25012,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             }
         } else {
             txWriter.cancelRow();
-            // we are staying within the same partition, prepare append positions for row count
-            boolean rowChanged = metadata.getTimestampIndex() >= 0; // adding new row already writes timestamp
-            if (!rowChanged) {
-                // verify if any of the columns have been changed
-                // if not - we don't have to do
-                for (int i = 0; i < columnCount; i++) {
-                    if (rowValueIsNotNull.getQuick(i) == masterRef) {
-                        rowChanged = true;
-                        break;
-                    }
-                }
-            }
-
-            // if no column has been changed we take easy option and do nothing
-            if (rowChanged) {
-                setAppendPosition(dirtyTransientRowCount - 1, false);
-            }
+            // We are staying within the same partition. The designated timestamp, the puts that returned, a put that
+            // failed part way and the NULLs that rowAppend() writes until one of them fails can each have moved a
+            // column: rewindAppendPosition() moves back those that moved and maps no page the files lack. A column
+            // that the row left at the end of a page keeps that page, rather than map, and allocate, the next one, so
+            // that a cancel on a full disk keeps the writer usable and the rows of its transaction.
+            rewindAppendPosition(dirtyTransientRowCount - 1);
         }
         rowValueIsNotNull.fill(0, columnCount, --masterRef);
 
@@ -25575,13 +25756,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
         @Override
         public void putSym(int columnIndex, CharSequence value) {
-            getPrimaryColumn(columnIndex).putInt(symbolMapWriters.getQuick(columnIndex).put(value));
+            getPrimaryColumn(columnIndex).putInt(putSymbol(columnIndex, value, null));
             setRowValueNotNull(columnIndex);
         }
 
         @Override
         public void putSym(int columnIndex, char value) {
-            getPrimaryColumn(columnIndex).putInt(symbolMapWriters.getQuick(columnIndex).put(value));
+            getPrimaryColumn(columnIndex).putInt(putSymbol(columnIndex, SingleCharCharSequence.get(value), null));
             setRowValueNotNull(columnIndex);
         }
 

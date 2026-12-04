@@ -110,7 +110,6 @@ public class AsyncAsOfJoinRecordCursorFactory extends AbstractRecordCursorFactor
     private static final PageFrameReducer JOIN = AsyncAsOfJoinRecordCursorFactory::join;
     // a master row whose key has no slave row in the span: resolved from the prevailing scan
     private static final long PREVAILING = -2;
-    private final SCSequence collectSubSeq = new SCSequence();
     private final @Nullable CharSequence selectReason;
     private final int workerCount;
     private AsyncAsOfJoinRecordCursor cursor;
@@ -244,7 +243,9 @@ public class AsyncAsOfJoinRecordCursorFactory extends AbstractRecordCursorFactor
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final int masterOrder = masterFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
         final int slaveOrder = slaveFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
-        final PageFrameSequence<AsyncAsOfJoinAtom> masterFrameSequence = execute(executionContext, collectSubSeq, masterOrder);
+        // Without a collect subscriber the sequence tracks completions, so a consumer that stops reading never holds
+        // the shard's queue.
+        final PageFrameSequence<AsyncAsOfJoinAtom> masterFrameSequence = execute(executionContext, null, masterOrder);
         try {
             cursor.of(masterFrameSequence, slaveOrder, executionContext);
             return cursor;

@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.cast.*;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.std.Decimals;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
@@ -68,9 +69,9 @@ public class CaseCommon {
             return arg;
         }
         if (isNull(argType)) {
-            // Close the argument the NULL constant replaces: a CASE whose every branch is NULL owns
-            // its conditions, which can hold native memory. A caller that frees the argument again
-            // after an error finds nothing left to free.
+            // Close the argument the NULL constant replaces, should it hold native memory. An
+            // all-NULL CASE already folds to the NULL literal in getCaseFunction(). A caller that
+            // frees the argument again after an error finds nothing left to free.
             Misc.free(arg);
             return Constants.getNullConstant(toType);
         }
@@ -196,6 +197,14 @@ public class CaseCommon {
      * @param branches the values it returns: every THEN and the ELSE, as the picker returns them
      */
     static Function getCaseFunction(int position, int returnType, CaseFunctionPicker picker, ObjList<Function> args, CaseBranches.Values branches) throws SqlException {
+        if (isNull(returnType)) {
+            // Every THEN and ELSE value is NULL, so the CASE returns NULL on every row, whatever its
+            // conditions say. Return the NULL literal, as null + x returns a NULL constant: a parent
+            // then resolves and reads the CASE as it does NULL, e.g. (CASE ... END)::int binds
+            // cast(oV). Nothing reads the conditions any more, so free them here.
+            Misc.freeObjList(args);
+            return NullConstant.NULL;
+        }
         if (isGeoHash(returnType)) {
             return switch (tagOf(returnType)) {
                 case GEOBYTE -> new GeoByteCaseFunction(returnType, picker, args, branches);
@@ -391,7 +400,6 @@ public class CaseCommon {
         constructors.extendAndSet(DECIMAL128, (position, picker, args, returnType, branches) -> new DecimalCaseFunction(returnType, picker, args, branches));
         constructors.extendAndSet(DECIMAL256, (position, picker, args, returnType, branches) -> new DecimalCaseFunction(returnType, picker, args, branches));
         constructors.extendAndSet(VARCHAR, (position, picker, args, returnType, branches) -> new VarcharCaseFunction(picker, args, branches));
-        constructors.extendAndSet(NULL, (position, picker, args, returnType, branches) -> new NullCaseFunction(args, branches));
         constructors.setPos(NULL + 1);
     }
 }

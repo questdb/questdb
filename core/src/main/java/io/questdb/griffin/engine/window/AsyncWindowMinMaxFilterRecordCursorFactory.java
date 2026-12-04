@@ -1656,6 +1656,11 @@ public class AsyncWindowMinMaxFilterRecordCursorFactory extends AbstractRecordCu
         }
 
         @Override
+        public void releaseConsumedFrames() {
+            delegate.releaseConsumedFrames();
+        }
+
+        @Override
         public void releaseOpenPartitions() {
             delegate.releaseOpenPartitions();
         }

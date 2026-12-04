@@ -38,19 +38,33 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestMatchFunctionFactory;
 import io.questdb.griffin.engine.join.MaterializedRecordCursorFactory;
+import io.questdb.mp.CarrierIdentity;
+import io.questdb.mp.continuation.Fiber;
+import io.questdb.mp.continuation.FiberRuntime;
+import io.questdb.mp.continuation.FiberRuntimeState;
+import io.questdb.mp.continuation.FiberTask;
+import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.Os;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.CustomisableRunnable;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -58,6 +72,12 @@ import org.junit.runners.Parameterized;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Parents that rewind their input, nested loop joins and negative LIMIT, read a stream GROUP BY through a copy,
@@ -69,6 +89,10 @@ import java.util.Collection;
  */
 @RunWith(Parameterized.class)
 public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
+    // A base whose rows the tests can count with test_latched_counter(), x = 1 to 1000 and y = 2x, and a limit that a
+    // copy of it fits well within.
+    private static final String LAX_COPY_BASE = "SELECT x, x * 2 y FROM long_sequence(1000) WHERE test_latched_counter()";
+    private static final long LAX_COPY_LIMIT = 1_048_576;
     private static final String CROSS_JOIN = "SELECT m.x, s.* FROM m CROSS JOIN ($sub) s ORDER BY x, $keys";
     private static final String FULL_JOIN = "SELECT m.x, s.* FROM m FULL JOIN ($sub) s ON s.s < m.x * 30 ORDER BY x, $keys";
     private static final String HORIZON_JOIN = "SELECT h.offset, count() n, sum(s.s) total, sum(q.x) qx "
@@ -189,7 +213,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                 for (boolean isCopiedInBatches : new boolean[]{false, true}) {
                     final String label = rowCount + " rows, batches: " + isCopiedInBatches;
                     try (
-                            RecordCursorFactory copy = strictCopy(compiler, context, "SELECT x FROM long_sequence(" + rowCount + ")", isCopiedInBatches);
+                            RecordCursorFactory copy = copy(compiler, context, "SELECT x FROM long_sequence(" + rowCount + ")", true, isCopiedInBatches);
                             RecordCursor cursor = copy.getCursor(context)
                     ) {
                         final Record record = cursor.getRecord();
@@ -225,7 +249,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256);
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 10_000);
         run((engine, compiler, context) -> {
-            try (RecordCursorFactory copy = strictCopy(compiler, context, "SELECT x, x * 2 y, x * 3 z FROM long_sequence(1_000)", true)) {
+            try (RecordCursorFactory copy = copy(compiler, context, "SELECT x, x * 2 y, x * 3 z FROM long_sequence(1_000)", true, true)) {
                 long rowCount = 0;
                 try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
                     context.setMemoryTracker(tracker);
@@ -273,14 +297,506 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             createTables(engine, context);
             final String[] subquery = withNegativeLimit(SUBQUERIES[1]);
             Assert.assertEquals(0, assertMaterialized(engine, context, CROSS_JOIN, subquery, null, true, true));
-            // The join reuses the copy under the limit rather than copying the rows of the limit again.
+            // The copy under the limit can give up under the memory limit and stream its base, so the join keeps its
+            // own copy of the limit's rows.
             final String plan = TestUtils.printSqlToString(
                     engine,
                     context,
                     "EXPLAIN " + CROSS_JOIN.replace("$sub", subquery[0]).replace("$keys", subquery[2]),
                     new StringSink()
             );
-            Assert.assertEquals(plan, plan.indexOf("Materialize"), plan.lastIndexOf("Materialize"));
+            Assert.assertTrue(plan, plan.matches("(?s).*\n( *)Materialize\n\\1  +Limit .*\n( *)Materialize\n.*"));
+        });
+    }
+
+    @Test
+    public void testCrossJoinCopiesNegativeLimitThatStreams() throws Exception {
+        // Under the memory limit, the copy under LIMIT -100 gives up and streams its base, so each rewind runs the
+        // stream GROUP BY again. The join keeps its own copy of the limit's rows, so the stream runs as often under one
+        // outer row as under five, and every outer row joins the same 100 rows. Small pages let the copy of 100 rows
+        // fit the limit that the copy of 10,000 rows breaches. Workers allocate frame results against the same limit
+        // meanwhile, and one that reaches it frees the copy rather than fail the query. The query registry keeps a
+        // tracker of the MAT_VIEW_REFRESH workload, where it would put one of its own in place of a QUERY tracker.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 65_536);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 4096);
+        run((engine, compiler, context) -> {
+            createTables(engine, context);
+            engine.execute(
+                    """
+                            CREATE TABLE big AS (
+                                SELECT timestamp_sequence('2024-01-01', 1_000_000L) ts, x v FROM long_sequence(10_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
+                    context
+            );
+            final String sql = "SELECT count() n, sum(s.c) c, sum(s.s) s FROM %s o CROSS JOIN "
+                    + "(SELECT ts, count() c, sum(v) s FROM big WHERE test_latched_counter() GROUP BY ts LIMIT -100) s";
+            try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
+                context.setMemoryTracker(tracker);
+                final AtomicLong maxUsed = new AtomicLong();
+                final TestLatchedCounterFunctionFactory.Callback usageSampler = new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        maxUsed.accumulateAndGet(tracker.getUsed(), Math::max);
+                        return true;
+                    }
+                };
+                try {
+                    // The last 100 buckets hold one row each, v = 9_901 to 10_000.
+                    final int oneRowReads = countFilterCalls(engine, context, sql.formatted("(SELECT * FROM m WHERE x = 1)"), """
+                            n\tc\ts
+                            100\t100\t995050
+                            """, usageSampler);
+                    final int fiveRowReads = countFilterCalls(engine, context, sql.formatted("m"), """
+                            n\tc\ts
+                            500\t500\t4975250
+                            """, usageSampler);
+                    Assert.assertEquals(oneRowReads, fiveRowReads);
+                    // The queries charged the tracker, and gave back all they charged.
+                    Assert.assertTrue(maxUsed.get() > 0);
+                    Assert.assertEquals(0, tracker.getUsed());
+                } finally {
+                    context.setMemoryTracker(null);
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLaxCopyCountsRowsInEveryState() throws Exception {
+        // calculateSize() and skipRows() copy the base rows they pass, replay the copied ones, and stream once the copy
+        // is gone.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            final RecordCursor.Counter counter = new RecordCursor.Counter();
+            cursor.calculateSize(null, counter);
+            Assert.assertEquals(1000, counter.get());
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+            // Replays the copy, which holds every row.
+            cursor.toTop();
+            counter.clear();
+            cursor.calculateSize(null, counter);
+            Assert.assertEquals(1000, counter.get());
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+            cursor.toTop();
+            counter.set(10);
+            cursor.skipRows(counter, Long.MAX_VALUE);
+            Assert.assertEquals(0, counter.get());
+            assertLaxRows(cursor, 990, 11);
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+        }));
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            // A rewind in the middle of the first pass, then a count that replays 100 rows and copies the rest.
+            assertLaxRows(cursor, 100, 1);
+            cursor.toTop();
+            final RecordCursor.Counter counter = new RecordCursor.Counter();
+            cursor.calculateSize(null, counter);
+            Assert.assertEquals(1000, counter.get());
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+            // A count that copies until an allocation frees the copy, then streams.
+            cursor.toTop();
+            counter.clear();
+            counter.set(500);
+            cursor.skipRows(counter, Long.MAX_VALUE);
+            Assert.assertEquals(0, counter.get());
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+        }));
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            assertLaxRows(cursor, 100, 1);
+            final long size = LAX_COPY_LIMIT - tracker.getUsed() + 1;
+            final long ptr = allocate(tracker, size, false);
+            try {
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                cursor.calculateSize(null, counter);
+                Assert.assertEquals(900, counter.get());
+                cursor.toTop();
+                counter.set(990);
+                cursor.skipRows(counter, Long.MAX_VALUE);
+                Assert.assertEquals(0, counter.get());
+                assertLaxRows(cursor, 10, 991);
+                Assert.assertFalse(cursor.hasNext());
+                Assert.assertEquals(size, tracker.getUsed());
+            } finally {
+                Unsafe.free(ptr, size, MemoryTag.NATIVE_DEFAULT, tracker);
+            }
+        }));
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            // Skipping past the end, on the first pass and on a replay, leaves the rows it could not skip.
+            final RecordCursor.Counter counter = new RecordCursor.Counter();
+            counter.set(1500);
+            cursor.skipRows(counter, Long.MAX_VALUE);
+            Assert.assertEquals(500, counter.get());
+            cursor.toTop();
+            counter.set(1200);
+            cursor.skipRows(counter, Long.MAX_VALUE);
+            Assert.assertEquals(200, counter.get());
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+        }));
+    }
+
+    @Test
+    public void testLaxCopyFreedByAllocationOnAnotherThread() throws Exception {
+        assertLaxCopyFreedByAllocation(true);
+    }
+
+    @Test
+    public void testLaxCopyFreedByAllocationOnOwnerThread() throws Exception {
+        assertLaxCopyFreedByAllocation(false);
+    }
+
+    @Test
+    public void testLaxCopyFreedByOwnAppendOnFiberMovingBetweenCarriers() throws Exception {
+        // The owner's fiber moves to the other carrier at every base row, and the copy's own append passes the limit.
+        // Under C2 the owner then failed to see the copy's lock as its own, and spun forever.
+        Assume.assumeTrue(workerCount == 0);
+        final int rowCount = 20_000;
+        final int roundCount = 20;
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 131_072);
+        run((engine, compiler, context) -> {
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (Fiber.isMounted()) {
+                        Fiber.yieldCooperatively();
+                    }
+                    return true;
+                }
+            });
+            try (
+                    MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH);
+                    RecordCursorFactory copy = copy(compiler, context, "SELECT x FROM long_sequence(" + rowCount + ") WHERE test_latched_counter()", false, false)
+            ) {
+                context.setMemoryTracker(tracker);
+                try {
+                    runOnCarriersInTurn(() -> {
+                        final RecordCursor.Counter counter = new RecordCursor.Counter();
+                        for (int round = 0; round < roundCount; round++) {
+                            try (RecordCursor cursor = copy.getCursor(context)) {
+                                if ((round & 1) == 0) {
+                                    final Record record = cursor.getRecord();
+                                    for (int x = 1; x <= rowCount; x++) {
+                                        Assert.assertTrue(cursor.hasNext());
+                                        Assert.assertEquals(x, record.getLong(0));
+                                    }
+                                    Assert.assertFalse(cursor.hasNext());
+                                } else {
+                                    counter.clear();
+                                    cursor.calculateSize(null, counter);
+                                    Assert.assertEquals(rowCount, counter.get());
+                                }
+                                // The append that passed the limit freed the copy.
+                                Assert.assertEquals(0, tracker.getUsed());
+                            }
+                        }
+                    });
+                    Assert.assertEquals(rowCount * roundCount, TestLatchedCounterFunctionFactory.getCount());
+                } finally {
+                    context.setMemoryTracker(null);
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+                Assert.assertEquals(0, tracker.getReclaimerCount());
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testLaxCopyFreedOnceRowIsCopied() throws Exception {
+        // A thread that frees the copy while the owner copies a row waits for the row, then frees the copy. The probe
+        // reclaimer, which the tracker asks before the copy, tells the owner that the thread is about to wait.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
+        run((engine, compiler, context) -> {
+            final CountDownLatch isAsked = new CountDownLatch(1);
+            final MemoryTracker.Reclaimer probe = isAsked::countDown;
+            final AtomicLong size = new AtomicLong();
+            final AtomicReference<Thread> allocator = new AtomicReference<>();
+            final AtomicLong ptr = new AtomicLong();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final AtomicReference<MemoryTracker> trackerRef = new AtomicReference<>();
+            // The copy reads the flag column as it copies row 50, under its lock.
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (rec.getLong(0) == 50 && allocator.get() == null) {
+                        final MemoryTracker tracker = trackerRef.get();
+                        size.set(LAX_COPY_LIMIT - tracker.getUsed() + 1);
+                        final Thread thread = new Thread(() -> {
+                            try {
+                                ptr.set(Unsafe.malloc(size.get(), MemoryTag.NATIVE_DEFAULT, tracker));
+                            } catch (Throwable th) {
+                                failure.set(th);
+                            }
+                        });
+                        allocator.set(thread);
+                        thread.start();
+                        try {
+                            Assert.assertTrue(isAsked.await(30, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                        while (thread.getState() != Thread.State.BLOCKED) {
+                            Assert.assertTrue("allocator did not wait for copy lock", thread.isAlive() && System.nanoTime() < deadline);
+                            Os.pause();
+                        }
+                    }
+                    return true;
+                }
+            });
+            try (
+                    MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH);
+                    RecordCursorFactory copy = copy(compiler, context, "SELECT x, test_latched_counter() flag FROM long_sequence(1000)", false, false)
+            ) {
+                trackerRef.set(tracker);
+                context.setMemoryTracker(tracker);
+                Assert.assertTrue(tracker.addReclaimer(probe));
+                try (RecordCursor cursor = copy.getCursor(context)) {
+                    final Record record = cursor.getRecord();
+                    for (int x = 1; x <= 1000; x++) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(x, record.getLong(0));
+                        if (x == 50) {
+                            // Let the thread free the copy before the loop exhausts the base and stops reclaims.
+                            allocator.get().join();
+                            Assert.assertNull(failure.get());
+                            Assert.assertEquals(size.get(), tracker.getUsed());
+                        }
+                    }
+                    Assert.assertFalse(cursor.hasNext());
+                    // The thread freed the copy, so the cursor streamed the rest of the base.
+                    Assert.assertEquals(size.get(), tracker.getUsed());
+                    Assert.assertEquals(1, tracker.getReclaimerCount());
+                } finally {
+                    final Thread thread = allocator.get();
+                    if (thread != null) {
+                        thread.join();
+                    }
+                    tracker.removeReclaimer(probe);
+                    context.setMemoryTracker(null);
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    if (ptr.get() != 0) {
+                        Unsafe.free(ptr.get(), size.get(), MemoryTag.NATIVE_DEFAULT, tracker);
+                    }
+                }
+                Assert.assertEquals(0, tracker.getReclaimerCount());
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testLaxCopyReplayedOnceComplete() throws Exception {
+        // Once the copy holds every base row, a rewind replays it, and no allocation frees it.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            assertLaxRows(cursor, 1000, 1);
+            Assert.assertFalse(cursor.hasNext());
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+            final long copyBytes = tracker.getUsed();
+            try {
+                allocate(tracker, LAX_COPY_LIMIT - copyBytes + 1, true);
+                Assert.fail("expected the copy to keep its memory");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+            }
+            cursor.toTop();
+            assertLaxRows(cursor, 1000, 1);
+            Assert.assertFalse(cursor.hasNext());
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+            Assert.assertEquals(copyBytes, tracker.getUsed());
+        }));
+    }
+
+    @Test
+    public void testLaxCopyKeepsCopyForReclaimerCalledLate() throws Exception {
+        // A thread that took the copy from the tracker as a reclaimer right before the owner stopped reclaims may call it
+        // later. The copy must stay then: a free that landed while the owner replays the copy after a rewind would cut
+        // the replay short, and the rewind would miss rows.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            Assert.assertEquals(1, tracker.getReclaimerCount());
+            final MemoryTracker.Reclaimer reclaimer = (MemoryTracker.Reclaimer) cursor;
+            assertLaxRows(cursor, 1000, 1);
+            Assert.assertFalse(cursor.hasNext());
+            // The copy holds every base row, so the owner stopped reclaims.
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+            final long copyBytes = tracker.getUsed();
+            reclaimer.reclaim();
+            Assert.assertEquals(copyBytes, tracker.getUsed());
+            cursor.toTop();
+            assertLaxRows(cursor, 1000, 1);
+            Assert.assertFalse(cursor.hasNext());
+            // The rewind replayed the copy, and the base was read once.
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+        }));
+    }
+
+    @Test
+    public void testLaxCopyHasNoRandomAccess() throws Exception {
+        // A lax copy may stream its base, so it gives no random access. Its state size is the copy's while it copies,
+        // and the base's once it streams.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            Assert.assertThrows(UnsupportedOperationException.class, cursor::getRecordB);
+            Assert.assertThrows(UnsupportedOperationException.class, () -> cursor.recordAt(cursor.getRecord(), 0));
+            assertLaxRows(cursor, 100, 1);
+            Assert.assertEquals(100, cursor.preComputedStateSize());
+            final long size = LAX_COPY_LIMIT - tracker.getUsed() + 1;
+            final long ptr = allocate(tracker, size, false);
+            try {
+                Assert.assertEquals(0, cursor.preComputedStateSize());
+                // Another allocation past the limit finds the copy gone, and fails.
+                try {
+                    allocate(tracker, LAX_COPY_LIMIT - size + 1, true);
+                    Assert.fail("expected the per-query limit to reject the allocation");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                assertLaxRows(cursor, 900, 101);
+                Assert.assertFalse(cursor.hasNext());
+            } finally {
+                Unsafe.free(ptr, size, MemoryTag.NATIVE_DEFAULT, tracker);
+            }
+        }));
+    }
+
+    @Test
+    public void testLaxCopyKeepsCopyWhenTrackerHoldsNoMoreReclaimers() throws Exception {
+        // A tracker that holds as many reclaimers as it can takes no more: the copy then counts as any memory, and an
+        // allocation past the limit fails rather than free it.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
+        run((engine, compiler, context) -> {
+            TestLatchedCounterFunctionFactory.reset(null);
+            final ObjList<MemoryTracker.Reclaimer> probes = new ObjList<>();
+            try (
+                    MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH);
+                    RecordCursorFactory copy = copy(compiler, context, LAX_COPY_BASE, false, false)
+            ) {
+                for (int i = 0; i < MemoryTracker.MAX_RECLAIMER_COUNT; i++) {
+                    final MemoryTracker.Reclaimer probe = () -> {
+                    };
+                    probes.add(probe);
+                    Assert.assertTrue(tracker.addReclaimer(probe));
+                }
+                context.setMemoryTracker(tracker);
+                try (RecordCursor cursor = copy.getCursor(context)) {
+                    assertLaxRows(cursor, 100, 1);
+                    Assert.assertEquals(MemoryTracker.MAX_RECLAIMER_COUNT, tracker.getReclaimerCount());
+                    try {
+                        allocate(tracker, LAX_COPY_LIMIT - tracker.getUsed() + 1, true);
+                        Assert.fail("expected the copy to keep its memory");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    }
+                    assertLaxRows(cursor, 900, 101);
+                    cursor.toTop();
+                    assertLaxRows(cursor, 1000, 1);
+                    Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+                } finally {
+                    context.setMemoryTracker(null);
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    for (int i = 0, n = probes.size(); i < n; i++) {
+                        tracker.removeReclaimer(probes.getQuick(i));
+                    }
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testLaxCopyRerunsRecomputingBase() throws Exception {
+        // A lax copy streams its base once it gives up, so a rewind reruns a stream GROUP BY under it, but not a table.
+        run((engine, compiler, context) -> {
+            createTables(engine, context);
+            for (boolean isStrict : new boolean[]{true, false}) {
+                try (RecordCursorFactory copy = copy(compiler, context, "SELECT ts, sym, sum(v) s FROM t SAMPLE BY 1h", isStrict, false)) {
+                    Assert.assertTrue(copy.getBaseFactory().isRewindRecomputing());
+                    Assert.assertEquals(!isStrict, copy.isRewindRecomputing());
+                }
+                try (RecordCursorFactory copy = copy(compiler, context, "SELECT * FROM t", isStrict, false)) {
+                    Assert.assertFalse(copy.getBaseFactory().isRewindRecomputing());
+                    Assert.assertFalse(copy.isRewindRecomputing());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLaxCopyRewoundMidwayReplaysThenCopiesOn() throws Exception {
+        // A rewind in the middle of the first pass replays the rows copied so far, which no allocation frees meanwhile,
+        // and then copies the base from where it stopped. An allocation then frees the copy, and the next rewind runs
+        // the base again.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            assertLaxRows(cursor, 100, 1);
+            cursor.toTop();
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+            assertLaxRows(cursor, 100, 1);
+            Assert.assertEquals(100, TestLatchedCounterFunctionFactory.getCount());
+            assertLaxRows(cursor, 100, 101);
+            Assert.assertEquals(200, TestLatchedCounterFunctionFactory.getCount());
+            Assert.assertEquals(1, tracker.getReclaimerCount());
+            final long size = LAX_COPY_LIMIT - tracker.getUsed() + 1;
+            final long ptr = allocate(tracker, size, true);
+            try {
+                assertLaxRows(cursor, 800, 201);
+                Assert.assertFalse(cursor.hasNext());
+                cursor.toTop();
+                assertLaxRows(cursor, 1000, 1);
+                Assert.assertEquals(2000, TestLatchedCounterFunctionFactory.getCount());
+                Assert.assertEquals(size, tracker.getUsed());
+            } finally {
+                Unsafe.free(ptr, size, MemoryTag.NATIVE_DEFAULT, tracker);
+            }
+        }));
+    }
+
+    @Test
+    public void testLaxCopyUnderUnlimitedTrackerReplays() throws Exception {
+        // No allocation can pass a limit, so the copy is no reclaimer: it copies every row and replays them.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 0);
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            assertLaxRows(cursor, 100, 1);
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+            Assert.assertTrue(tracker.getUsed() > 0);
+            assertLaxRows(cursor, 900, 101);
+            Assert.assertFalse(cursor.hasNext());
+            cursor.toTop();
+            assertLaxRows(cursor, 1000, 1);
+            Assert.assertFalse(cursor.hasNext());
+            Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+        }));
+    }
+
+    @Test
+    public void testLaxCopyWithoutTrackerReplays() throws Exception {
+        // In a context without a memory tracker, as SqlExecutionContext has by default, nothing can free the copy, and
+        // a rewind replays it.
+        run((engine, compiler, context) -> {
+            TestLatchedCounterFunctionFactory.reset(null);
+            try (
+                    SqlExecutionContextImpl untracked = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public MemoryTracker getMemoryTracker() {
+                            return null;
+                        }
+
+                        @Override
+                        public void setMemoryTracker(MemoryTracker tracker) {
+                        }
+                    }.with(context.getSecurityContext());
+                    RecordCursorFactory copy = copy(compiler, untracked, LAX_COPY_BASE, false, false);
+                    RecordCursor cursor = copy.getCursor(untracked)
+            ) {
+                assertLaxRows(cursor, 1000, 1);
+                Assert.assertFalse(cursor.hasNext());
+                cursor.toTop();
+                assertLaxRows(cursor, 1000, 1);
+                Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
         });
     }
 
@@ -533,7 +1049,9 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testMemoryLimitStreamsExactRows() throws Exception {
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 65_536);
+        // The query registry keeps a tracker of the MAT_VIEW_REFRESH workload, where it would put one of its own in place of
+        // a QUERY tracker, so the assertions below read the tracker that the queries charged.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 65_536);
         run((engine, compiler, context) -> {
             createTables(engine, context);
             engine.execute(
@@ -544,7 +1062,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     context
             );
             final String sub = "SELECT ts, count() c, sum(v) s FROM big GROUP BY ts";
-            try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.QUERY)) {
+            try (MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
                 context.setMemoryTracker(tracker);
                 try {
                     assertQuery("SELECT count() n, sum(s.c) c, sum(s.s) s, min(s.ts) lo, max(s.ts) hi, "
@@ -552,7 +1070,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                             .withEngine(engine)
                             .withContext(context)
                             .noLeakCheck()
-                            .failsWith("query memory limit exceeded [workload=QUERY");
+                            .failsWith("query memory limit exceeded [workload=MAT_VIEW_REFRESH");
                     Assert.assertEquals(0, tracker.getUsed());
                     assertQuery("SELECT count() n, sum(c) c, sum(s) s, min(ts) lo, max(ts) hi FROM (" + sub + " ORDER BY ts LIMIT -9000)")
                             .withEngine(engine)
@@ -683,6 +1201,31 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStrictCopySkipsRows() throws Exception {
+        // A strict copy copies the rows it skips, replays them after a rewind, and leaves the rows it could not skip.
+        run((engine, compiler, context) -> {
+            TestLatchedCounterFunctionFactory.reset(null);
+            try (
+                    RecordCursorFactory copy = copy(compiler, context, LAX_COPY_BASE, true, false);
+                    RecordCursor cursor = copy.getCursor(context)
+            ) {
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                counter.set(10);
+                cursor.skipRows(counter, Long.MAX_VALUE);
+                Assert.assertEquals(0, counter.get());
+                assertLaxRows(cursor, 990, 11);
+                cursor.toTop();
+                counter.set(1500);
+                cursor.skipRows(counter, Long.MAX_VALUE);
+                Assert.assertEquals(500, counter.get());
+                Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
     public void testSpliceJoin() throws Exception {
         run((engine, compiler, context) -> {
             createTables(engine, context);
@@ -717,6 +1260,35 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
     /**
      * Returns the number of rewinds that reached the stream GROUP BY.
      */
+    // An allocation of the query that would pass the memory limit frees the copy first, from any thread, and the cursor
+    // streams the base from then on, so a rewind runs the base again.
+    private void assertLaxCopyFreedByAllocation(boolean isOtherThread) throws Exception {
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, LAX_COPY_LIMIT);
+        run((engine, compiler, context) -> withLaxCopy(engine, compiler, context, LAX_COPY_BASE, (tracker, cursor) -> {
+            assertLaxRows(cursor, 100, 1);
+            Assert.assertEquals(1, tracker.getReclaimerCount());
+            final long copyBytes = tracker.getUsed();
+            Assert.assertTrue(copyBytes > 0);
+            // Fits only once the copy is gone.
+            final long size = LAX_COPY_LIMIT - copyBytes + 1;
+            final long ptr = allocate(tracker, size, isOtherThread);
+            try {
+                Assert.assertEquals(size, tracker.getUsed());
+                assertLaxRows(cursor, 900, 101);
+                Assert.assertFalse(cursor.hasNext());
+                Assert.assertEquals(0, tracker.getReclaimerCount());
+                Assert.assertEquals(1000, TestLatchedCounterFunctionFactory.getCount());
+                cursor.toTop();
+                assertLaxRows(cursor, 1000, 1);
+                Assert.assertEquals(2000, TestLatchedCounterFunctionFactory.getCount());
+                // Nothing is copied while the cursor streams.
+                Assert.assertEquals(size, tracker.getUsed());
+            } finally {
+                Unsafe.free(ptr, size, MemoryTag.NATIVE_DEFAULT, tracker);
+            }
+        }));
+    }
+
     private int assertMaterialized(
             CairoEngine engine,
             SqlExecutionContext context,
@@ -777,6 +1349,41 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
         Assert.assertEquals(sql, countRewinds(compiler, context, input), countRewinds(compiler, context, sql));
     }
 
+    // Allocates against the tracker on the calling thread or on another one, and returns the address.
+    private static long allocate(MemoryTracker tracker, long size, boolean isOtherThread) throws Exception {
+        if (!isOtherThread) {
+            return Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker);
+        }
+        final AtomicLong ptr = new AtomicLong();
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread thread = new Thread(() -> {
+            try {
+                ptr.set(Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker));
+            } catch (Throwable th) {
+                failure.set(th);
+            }
+        });
+        thread.start();
+        thread.join();
+        if (failure.get() != null) {
+            if (failure.get() instanceof CairoException e) {
+                throw e;
+            }
+            throw new AssertionError(failure.get());
+        }
+        return ptr.get();
+    }
+
+    // Reads rowCount rows of LAX_COPY_BASE, the first with x = firstX.
+    private static void assertLaxRows(RecordCursor cursor, int rowCount, long firstX) {
+        final Record record = cursor.getRecord();
+        for (int i = 0; i < rowCount; i++) {
+            Assert.assertTrue(cursor.hasNext());
+            Assert.assertEquals(firstX + i, record.getLong(0));
+            Assert.assertEquals(2 * (firstX + i), record.getLong(1));
+        }
+    }
+
     private static int countRewinds(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             final int topCount = TestMatchFunctionFactory.getTopCounter();
@@ -787,6 +1394,25 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             }
             return TestMatchFunctionFactory.getTopCounter() - topCount;
         }
+    }
+
+    // Runs the query once and returns how often its filter ran, after checking the result.
+    private static int countFilterCalls(CairoEngine engine, SqlExecutionContext context, String sql, String expected) throws SqlException {
+        return countFilterCalls(engine, context, sql, expected, null);
+    }
+
+    private static int countFilterCalls(
+            CairoEngine engine,
+            SqlExecutionContext context,
+            String sql,
+            String expected,
+            @Nullable TestLatchedCounterFunctionFactory.Callback callback
+    ) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(callback);
+        final String actual = TestUtils.printSqlToString(engine, context, sql, new StringSink());
+        final int calls = TestLatchedCounterFunctionFactory.getCount();
+        TestUtils.assertEquals(sql, expected, actual);
+        return calls;
     }
 
     private static void createTables(CairoEngine engine, SqlExecutionContext context) throws SqlException {
@@ -810,18 +1436,11 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
         );
     }
 
-    /**
-     * The stream subquery in timestamp order, for a time-series join: a stream GROUP BY designates its key as
-     * the timestamp under SAMPLE BY or an ORDER BY that leads with the key, and claims no order otherwise.
-     */
-    private static String[] orderedByTimestamp(String[] subquery) {
-        return subquery[0].contains("SAMPLE BY") ? subquery : new String[]{subquery[0] + " ORDER BY ts", subquery[1], subquery[2]};
-    }
-
-    private static RecordCursorFactory strictCopy(
+    private static RecordCursorFactory copy(
             SqlCompiler compiler,
             SqlExecutionContext context,
             String sql,
+            boolean isStrict,
             boolean isCopiedInBatches
     ) throws SqlException {
         final RecordCursorFactory base = compiler.compile(sql, context).getRecordCursorFactory();
@@ -834,7 +1453,95 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
             Misc.free(base);
             throw th;
         }
-        return new MaterializedRecordCursorFactory(configuration, base, recordSink, true, false, isCopiedInBatches);
+        return new MaterializedRecordCursorFactory(configuration, base, recordSink, isStrict, false, isCopiedInBatches);
+    }
+
+    /**
+     * The stream subquery in timestamp order, for a time-series join: a stream GROUP BY designates its key as
+     * the timestamp under SAMPLE BY or an ORDER BY that leads with the key, and claims no order otherwise.
+     */
+    private static String[] orderedByTimestamp(String[] subquery) {
+        return subquery[0].contains("SAMPLE BY") ? subquery : new String[]{subquery[0] + " ORDER BY ts", subquery[1], subquery[2]};
+    }
+
+    // Runs the body on a fiber that two carriers resume in turn, so that it moves at each yield.
+    private static void runOnCarriersInTurn(TestUtils.LeakProneCode body) throws Exception {
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final FiberTask task = new FiberTask() {
+            @Override
+            protected boolean runStep() {
+                try {
+                    body.run();
+                } catch (Throwable th) {
+                    failure.set(th);
+                }
+                return true;
+            }
+        };
+        final FiberRuntime runtime = new FiberRuntime(1, 1);
+        final AtomicInteger turn = new AtomicInteger();
+        final AtomicBoolean isStopped = new AtomicBoolean();
+        final Thread[] carriers = new Thread[2];
+        for (int i = 0; i < carriers.length; i++) {
+            final int carrier = i;
+            carriers[i] = new Thread(() -> {
+                CarrierIdentity.bind();
+                try {
+                    if (carrier == 0 && runtime.launch(task) != LaunchResult.LAUNCHED) {
+                        throw new AssertionError("could not launch the fiber");
+                    }
+                    while (!isStopped.get()) {
+                        if (turn.get() == carrier) {
+                            runtime.drain(1);
+                            if (task.isDone()) {
+                                isStopped.set(true);
+                            }
+                            turn.set(1 - carrier);
+                        } else {
+                            Os.pause();
+                        }
+                    }
+                } catch (Throwable th) {
+                    failure.compareAndSet(null, th);
+                    isStopped.set(true);
+                } finally {
+                    CarrierIdentity.unbind();
+                }
+            }, "carrier-" + i);
+            carriers[i].start();
+        }
+        for (Thread carrier : carriers) {
+            carrier.join();
+        }
+        runtime.beginQuiesce();
+        while (runtime.state() != FiberRuntimeState.CLOSED) {
+            runtime.drain(64);
+        }
+        runtime.closeAfterDrained();
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
+    }
+
+    // Opens a lax copy of base under a memory tracker; test_latched_counter() counts the base rows read. The tracker is
+    // a materialized view refresh's, which the query registration of the base keeps, where it would replace one of a
+    // query with its own.
+    private static void withLaxCopy(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String base, LaxCopyTest test) throws Exception {
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (
+                MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(context.getSecurityContext(), 42, MemoryTrackerWorkload.MAT_VIEW_REFRESH);
+                RecordCursorFactory copy = copy(compiler, context, base, false, false)
+        ) {
+            context.setMemoryTracker(tracker);
+            try (RecordCursor cursor = copy.getCursor(context)) {
+                test.run(tracker, cursor);
+            } finally {
+                context.setMemoryTracker(null);
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+            Assert.assertEquals(0, tracker.getUsed());
+        }
     }
 
     private static String[] withNegativeLimit(String[] subquery) {
@@ -843,5 +1550,10 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
 
     private void run(CustomisableRunnable runnable) throws Exception {
         assertMemoryLeak(() -> TestUtils.execute(workerCount == 0 ? null : new TestWorkerPool(workerCount), runnable, configuration, LOG));
+    }
+
+    @FunctionalInterface
+    private interface LaxCopyTest {
+        void run(MemoryTracker tracker, RecordCursor cursor) throws Exception;
     }
 }

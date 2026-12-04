@@ -421,6 +421,12 @@ public class IndexGatherPageFrameCursor implements PageFrameCursor {
         return this;
     }
 
+    // the frames are the inner cursor's, as next() returns them
+    @Override
+    public void releaseConsumedFrames() {
+        inner.releaseConsumedFrames();
+    }
+
     @Override
     public long size() {
         return -1;

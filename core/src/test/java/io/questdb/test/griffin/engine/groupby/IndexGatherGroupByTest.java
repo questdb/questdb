@@ -34,6 +34,7 @@ import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.idx.PostingIndexFwdReader;
 import io.questdb.cairo.pool.PoolListener;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -48,6 +49,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.engine.functions.bool.InSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
@@ -1415,6 +1417,77 @@ public class IndexGatherGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSymbolInAboveChoiceSurvivesReaderSwap() throws Exception {
+        // A symbol IN filter above an index-or-scan choice reads the keys of its list through the
+        // choice's static symbol table, one object that each execution points at the symbol table
+        // of the arm that runs. The cached statement runs again after a commit that adds symbols,
+        // 'B' among them, which the first execution resolved to no key: the pooled reader reloads,
+        // and the filter must resolve its keys again and build its bitset from the new keys, or
+        // it drops the rows of 'B'.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL, sym2 SYMBOL INDEX TYPE POSTING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            // sym 'C' is key 0 and 'A' key 1; no 'B' yet
+            execute("""
+                    INSERT INTO t SELECT
+                        CASE WHEN x % 2 = 0 THEN 'A' ELSE 'C' END,
+                        CASE WHEN x % 4 < 2 THEN 'K' ELSE 'L' END,
+                        (x * 1_000_000_000L)::TIMESTAMP
+                    FROM long_sequence(400)
+                    """);
+            setFeatures(false, true);
+            // Without the LIMIT, the optimiser pushes the IN list below the GROUP BY, into both arms
+            // of the choice, where it reads the table's symbol table directly. The LIMIT keeps it
+            // above the choice, so that it filters the rows of the choice.
+            final String sql = "SELECT count() FROM (SELECT sym, count() c FROM t WHERE sym2 = 'K' GROUP BY sym LIMIT 100) WHERE sym IN ('A','B')";
+            final StringSink plan = new StringSink();
+            printSql("EXPLAIN " + sql, plan);
+            final String planText = plan.toString();
+            final int filterAt = planText.indexOf("filter: sym in [A,B]");
+            Assert.assertTrue(planText, filterAt > -1);
+            Assert.assertTrue(planText, planText.indexOf("Index Or Scan") > filterAt);
+            try (RecordCursorFactory factory = select(sql)) {
+                Assert.assertNotNull(findChoice(factory));
+                TestUtils.assertEquals("count\n1\n", print(factory));
+                final Function filter = findFilter(factory);
+                Assert.assertTrue(InSymbolFunctionFactory.isBitSetInUse(filter));
+                // 'D', 'E' and 'B' take keys 2, 3 and 4, past the keys of the first execution
+                execute("""
+                        INSERT INTO t VALUES
+                            ('D', 'K', '1970-01-02T00:00:00.000000Z'),
+                            ('E', 'K', '1970-01-02T00:00:01.000000Z'),
+                            ('B', 'K', '1970-01-02T00:00:02.000000Z')
+                        """);
+                final String actual = print(factory);
+                TestUtils.assertEquals(runToString(engine, sqlExecutionContext, sql), actual);
+                TestUtils.assertEquals("count\n2\n", actual);
+                Assert.assertTrue(InSymbolFunctionFactory.isBitSetInUse(filter));
+
+                // The next execution runs on another reader, whose symbol table has the generation and
+                // the size of the last one but other keys: TRUNCATE rewrites the symbol table, which the
+                // same five symbols fill in another order, and the reader the statement used stays busy,
+                // so the statement opens a new one. The choice's static symbol table is the same object
+                // for both readers, so its keys must not be trusted by generation and size: 'A' keeps
+                // key 1, 'B' moves from key 4 to key 0, and key 4 is now 'E', which has no row of sym2 'K'.
+                execute("TRUNCATE TABLE t");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('B', 'K', '1970-01-01T00:00:01.000000Z'),
+                            ('A', 'K', '1970-01-01T00:00:02.000000Z'),
+                            ('C', 'K', '1970-01-01T00:00:03.000000Z'),
+                            ('D', 'K', '1970-01-01T00:00:04.000000Z'),
+                            ('E', 'L', '1970-01-01T00:00:05.000000Z')
+                        """);
+                try (TableReader busy = getReader("t")) {
+                    Assert.assertEquals(5, busy.getSymbolMapReader(0).getSymbolCount());
+                    final String afterTruncate = print(factory);
+                    TestUtils.assertEquals(runToString(engine, sqlExecutionContext, sql), afterTruncate);
+                    TestUtils.assertEquals("count\n2\n", afterTruncate);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testTimeBucketGroupByWithSymbolInOnPostingColumn() throws Exception {
         // A GROUP BY of the designated timestamp and a symbol, over a symbol IN list that a POSTING
         // index serves. Over a plain scan it is a stream GROUP BY: no_index takes it. use_index takes
@@ -1714,6 +1787,15 @@ public class IndexGatherGroupByTest extends AbstractCairoTest {
             f = f.getBaseFactory();
         }
         return null;
+    }
+
+    private static Function findFilter(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f.getFilter() != null) {
+                return f.getFilter();
+            }
+        }
+        throw new AssertionError("no filter in the plan");
     }
 
     private static IndexGatherRecordCursorFactory findGather(RecordCursorFactory factory) {
