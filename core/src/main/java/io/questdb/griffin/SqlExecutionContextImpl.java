@@ -140,6 +140,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private long requestFd = -1;
     private boolean streamGroupByEnabled;
     private TableFunctionView tableFunctionView;
+    private byte tickEvaluationMode = IntervalUtils.TICK_EVAL_DEFAULT;
     private boolean useSimpleCircuitBreaker;
     private boolean validationOnly = false;
     private SecurityContext validationSecurityContext;
@@ -474,6 +475,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public TableFunctionView getTableFunctionView() {
         return tableFunctionView;
+    }
+
+    @Override
+    public byte getTickEvaluationMode() {
+        return tickEvaluationMode;
     }
 
     @Override
@@ -920,6 +926,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void setTickEvaluationMode(byte mode) {
+        this.tickEvaluationMode = mode;
+    }
+
+    @Override
     public void setUseSimpleCircuitBreaker(boolean value) {
         this.useSimpleCircuitBreaker = value;
     }
@@ -1061,6 +1072,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         // setLiveViewCompile also clears the mirrored windowContext flag.
         setLiveViewCompile(false);
         this.tableFunctionView = null;
+        this.tickEvaluationMode = IntervalUtils.TICK_EVAL_DEFAULT;
         isCompileProbe = false;
         isCompilingWorkerClone = false;
         isMetadataProbe = false;

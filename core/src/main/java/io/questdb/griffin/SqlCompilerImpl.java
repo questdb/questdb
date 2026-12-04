@@ -113,6 +113,7 @@ import io.questdb.griffin.model.ExportModel;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.InsertModel;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.QueryModelWrapper;
@@ -9125,22 +9126,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (function == null || !ColumnType.isBoolean(function.getType())) {
                 throw SqlException.$(lexer.lastTokenPosition(), "boolean expression expected");
             }
-            // WAL client compile (not WAL apply) and /api/v1/sql/validate probe the filter at
-            // compile time, where "now" need not be the execution or WAL commit clock (for
-            // example PG Parse or /api/v1/sql/validate). Non-WAL execution evaluates
-            // filterPartitions() synchronously here and stays strict.
-            final boolean isCompileProbe = (tableMetadata.isWalEnabled() && !executionContext.isWalApplication())
-                    || executionContext.isValidationOnly();
-            final boolean wasCompileProbe = executionContext.isCompileProbe();
-            if (isCompileProbe) {
-                executionContext.setCompileProbe(true);
-            }
+            // WAL client compile (not WAL apply) and /api/v1/sql/validate probe the filter at a
+            // clock that may precede the execution or WAL commit clock (for example PG Parse or
+            // /api/v1/sql/validate), so they defer only TICK_CHECK_RANGE_ORDER while still
+            // rejecting malformed, empty, invalid-timezone, and over-limit runtime constants.
+            // Both non-WAL execution and WAL apply run filterPartitions() immediately and stay
+            // strict so a bad predicate never turns NOT IN into match-all.
+            final byte tickMode = (tableMetadata.isWalEnabled() && !executionContext.isWalApplication())
+                    || executionContext.isValidationOnly()
+                    ? IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER
+                    : IntervalUtils.TICK_EVAL_STRICT;
+            final byte prevTickMode = executionContext.getTickEvaluationMode();
+            executionContext.setTickEvaluationMode(tickMode);
             try {
                 function.init(null, executionContext);
             } finally {
-                if (isCompileProbe) {
-                    executionContext.setCompileProbe(wasCompileProbe);
-                }
+                executionContext.setTickEvaluationMode(prevTickMode);
             }
             return function;
         } catch (Throwable th) {

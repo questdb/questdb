@@ -84,7 +84,31 @@ public final class IntervalUtils {
      * Without it, such a range adds no interval.
      */
     public static final int TICK_CHECK_RANGE_ORDER = 1;
+    /**
+     * Marks a range-order failure as WAL-recoverable so WAL apply of
+     * {@code ALTER TABLE ... PARTITION WHERE} fails closed without dropping partitions or
+     * suspending the table when a clock-dependent range starts after it ends at commit time.
+     */
+    public static final int TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER = 1 << 4;
     public static final int TICK_CHECK_ALL = TICK_CHECK_RANGE_ORDER | TICK_CHECK_INTERVAL_LIMIT;
+    /**
+     * Default TICK evaluation mode: follows {@link SqlExecutionContext#isBackgroundJob()} and
+     * {@link SqlExecutionContext#isCompileProbe()}.
+     */
+    public static final byte TICK_EVAL_DEFAULT = 0;
+    /**
+     * Defers only {@link #TICK_CHECK_RANGE_ORDER} while keeping syntax, timezone, interval-limit,
+     * and overflow checks strict. Partition filter compilation sets this for WAL client compile
+     * and {@code /api/v1/sql/validate}.
+     */
+    public static final byte TICK_EVAL_DEFER_RANGE_ORDER = 2;
+    /**
+     * Forces strict TICK evaluation regardless of {@link SqlExecutionContext#isBackgroundJob()} or
+     * {@link SqlExecutionContext#isCompileProbe()}. Partition filter compilation sets this for
+     * synchronous non-WAL execution and WAL apply so a bad predicate never becomes match-all under
+     * {@code NOT IN}.
+     */
+    public static final byte TICK_EVAL_STRICT = 1;
 
     static final String MAX_EXPANDED_LEAVES_ERROR_PREFIX = "Interval expansion exceeds maximum leaf count";
     static final int PRE_INTERSECT_OK = 1;
@@ -730,9 +754,25 @@ public final class IntervalUtils {
      * checked it when the SQL compiled, and a bind or row value that does not parse, or that has
      * more intervals than the limit, resolves to no interval. The statement reports each of these
      * when it runs.
+     * <p>
+     * A non-default {@link SqlExecutionContext#getTickEvaluationMode()} overrides this to false
+     * so partition filter DDL never silently turns a bad expression into NULL or an empty set.
      */
     public static boolean isTickEvaluationLenient(SqlExecutionContext executionContext) {
-        return executionContext.isBackgroundJob() || executionContext.isCompileProbe();
+        return executionContext.getTickEvaluationMode() == TICK_EVAL_DEFAULT
+                && (executionContext.isBackgroundJob() || executionContext.isCompileProbe());
+    }
+
+    /**
+     * Returns whether TICK evaluation enforces {@link #TICK_CHECK_RANGE_ORDER} in the context.
+     * {@link #TICK_EVAL_STRICT} always enforces it, {@link #TICK_EVAL_DEFER_RANGE_ORDER} always
+     * defers it, and {@link #TICK_EVAL_DEFAULT} enforces it outside background jobs and compile
+     * probes.
+     */
+    public static boolean isTickRangeOrderChecked(SqlExecutionContext executionContext) {
+        final byte mode = executionContext.getTickEvaluationMode();
+        return mode == TICK_EVAL_STRICT
+                || (mode == TICK_EVAL_DEFAULT && !executionContext.isBackgroundJob() && !executionContext.isCompileProbe());
     }
 
     /**
@@ -1547,6 +1587,16 @@ public final class IntervalUtils {
     public static void subtract(LongList intervals, int divider) {
         IntervalUtils.invert(intervals, divider);
         IntervalUtils.intersectInPlace(intervals, divider);
+    }
+
+    /**
+     * Returns {@link #TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER} when WAL apply evaluates a strict
+     * partition filter, and {@code 0} otherwise.
+     */
+    public static int tickWalRecoverableRangeOrderFlag(SqlExecutionContext executionContext) {
+        return executionContext.isWalApplication() && executionContext.getTickEvaluationMode() == TICK_EVAL_STRICT
+                ? TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER
+                : 0;
     }
 
     /**
@@ -5318,7 +5368,11 @@ public final class IntervalUtils {
         final long rangeHi = isEndDay ? timestampDriver.endOfDay(endDay) : endTimestamp;
         final boolean isPointInTimeRange = !isStartDay && !isEndDay;
         if (rangeLo > rangeHi && (checks & TICK_CHECK_RANGE_ORDER) != 0) {
-            throw SqlException.$(errorPos + rangeOpPos - elementStart, "Invalid date range: start is after end");
+            final int pos = errorPos + rangeOpPos - elementStart;
+            throw ((checks & TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER) != 0
+                    ? SqlException.walRecoverable(pos)
+                    : SqlException.position(pos))
+                    .put("Invalid date range: start is after end");
         }
         boolean suffixTimeHandled = false;
         if (isPointInTimeRange) {

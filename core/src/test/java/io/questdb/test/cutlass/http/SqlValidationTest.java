@@ -418,6 +418,39 @@ public class SqlValidationTest extends AbstractCairoTest {
                                 "{\"query\":\"" + maxAt0300 + "\",\"error\":\"Date range expansion produces too many intervals (max 1024)\",\"position\":" + maxAt0300.indexOf('\'') + "}",
                                 maxAt0300
                         );
+
+                        // Malformed, invalid-timezone, and over-limit runtime-constant partition
+                        // filters fail /api/v1/sql/validate while a valid reversed runtime-const
+                        // range still validates cleanly at 03:00.
+                        final String badRuntimeWal = "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN to_str(now(), 'yyyy/MM/dd')";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badRuntimeWal + "\",\"error\":\"Invalid date: 2024/01/02\",\"position\":" + badRuntimeWal.indexOf("to_str") + "}",
+                                badRuntimeWal
+                        );
+                        final String badRuntimeNonWal = "ALTER TABLE t_nonwal DROP PARTITION WHERE ts NOT IN to_str(now(), 'yyyy/MM/dd')";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badRuntimeNonWal + "\",\"error\":\"Invalid date: 2024/01/02\",\"position\":" + badRuntimeNonWal.indexOf("to_str") + "}",
+                                badRuntimeNonWal
+                        );
+                        final String badTzRuntimeWal = "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN concat(to_str(now(), 'yyyy-MM-dd'), '@Invalid/Zone')";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badTzRuntimeWal + "\",\"error\":\"invalid timezone: Invalid/Zone\",\"position\":" + badTzRuntimeWal.indexOf("concat") + "}",
+                                badTzRuntimeWal
+                        );
+                        final String overLimitRuntimeWal = "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN concat('[$today..$today + ', to_str(now(), 'yyyy'), 'd]T09:00')";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + overLimitRuntimeWal + "\",\"error\":\"Date range expansion produces too many intervals (max 1024)\",\"position\":" + overLimitRuntimeWal.indexOf("concat") + "}",
+                                overLimitRuntimeWal
+                        );
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"queryType\":\"ALTER TABLE\"}",
+                                "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN concat('$today + 570m..', CASE WHEN now() > 0 THEN '$now' ELSE '$now' END)"
+                        );
                     }
                 });
 

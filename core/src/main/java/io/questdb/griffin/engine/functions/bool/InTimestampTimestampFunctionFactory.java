@@ -480,7 +480,10 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 }
                 // A value that does not parse fails the query, the way a literal does. The parser can
                 // point into the value, which is not part of the SQL text.
-                throw CairoException.nonCritical().position(rightPosition).put(e.getFlyweightMessage());
+                throw (e.isWalRecoverable()
+                        ? CairoException.partitionManipulationRecoverable()
+                        : CairoException.nonCritical())
+                        .position(rightPosition).put(e.getFlyweightMessage());
             }
             return negated != isInIntervals(intervals, ts);
         }
@@ -503,13 +506,16 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             now = executionContext.getNow(timestampDriver.getTimestampType());
             // the values of an EXPIRE ROWS policy evaluate leniently, see ExpiryPolicyFunction
             isLenient = isExpiryPolicy || IntervalUtils.isTickEvaluationLenient(executionContext);
+            final boolean checkRangeOrder = !isExpiryPolicy && IntervalUtils.isTickRangeOrderChecked(executionContext);
             // the interval limit still applies, as nothing checked the value before;
             // contexts that disallow non-deterministic functions (materialized/live view refresh)
             // have no query "now" and must not resolve date variables against epoch 0
             final int disallowDateVars = !isExpiryPolicy && !executionContext.allowNonDeterministicFunctions()
                     ? IntervalUtils.TICK_CHECK_NO_DATE_VARIABLES
                     : 0;
-            checks = (isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL) | disallowDateVars;
+            checks = (checkRangeOrder ? IntervalUtils.TICK_CHECK_ALL : IntervalUtils.TICK_CHECK_INTERVAL_LIMIT)
+                    | disallowDateVars
+                    | IntervalUtils.tickWalRecoverableRangeOrderFlag(executionContext);
         }
 
         @Override
@@ -679,12 +685,15 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                     // policy computes, see ExpiryPolicyFunction. The interval limit still applies,
                     // as nothing checked the value.
                     final boolean isLenient = isExpiryPolicy || IntervalUtils.isTickEvaluationLenient(executionContext);
+                    final boolean checkRangeOrder = !isExpiryPolicy && IntervalUtils.isTickRangeOrderChecked(executionContext);
                     final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
                     final long now = executionContext.getNow(driver.getTimestampType());
                     final int disallowDateVars = !isExpiryPolicy && !executionContext.allowNonDeterministicFunctions()
                             ? IntervalUtils.TICK_CHECK_NO_DATE_VARIABLES
                             : 0;
-                    final int checks = (isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL) | disallowDateVars;
+                    final int checks = (checkRangeOrder ? IntervalUtils.TICK_CHECK_ALL : IntervalUtils.TICK_CHECK_INTERVAL_LIMIT)
+                            | disallowDateVars
+                            | IntervalUtils.tickWalRecoverableRangeOrderFlag(executionContext);
                     try {
                         IntervalUtils.parseTickExprAndIntersect(
                                 driver,

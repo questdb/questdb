@@ -25,6 +25,8 @@
 package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.DefaultFactoryProvider;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.jit.JitUtil;
@@ -56,6 +58,94 @@ import java.util.Properties;
 public class PGTickExprPreparedStatementTest extends BasePGTest {
     private static final long NOW_0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
     private static final long NOW_1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+
+    @Test
+    public void testAlterPartitionDeferredBindFailsClosedAtWalApply() throws Exception {
+        // Deferred PGWire extended-protocol binds on WAL ALTER TABLE ... DROP/DETACH/CONVERT
+        // PARTITION WHERE pass Parse while $1 is null and reach WAL apply with the bound value.
+        // Malformed, empty, invalid-timezone, and over-limit values must fail closed at WAL apply
+        // (suspending the table with every partition intact) rather than turning NOT IN into
+        // match-all. Reversed date-variable ranges at 03:00 fail closed as WAL-recoverable without
+        // suspending, and valid ranges execute at 12:00.
+        assertWithPgServer(CONN_AWARE_EXTENDED_LIMITED, (connection, binary, mode, port) -> {
+            setCurrentMicros(NOW_1200);
+            final String[][] badCases = {
+                    {"pg_b1_drop_mal", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", "not-a-timestamp"},
+                    {"pg_b1_drop_empty", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", ""},
+                    {"pg_b1_drop_tz", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", "2024-01-02@Invalid/Zone"},
+                    {"pg_b1_drop_lim", "TIMESTAMP", "DROP PARTITION WHERE ts NOT IN ?", "[$today..$today + 2000d]T09:00"},
+                    {"pg_b1_drop_notp", "TIMESTAMP", "DROP PARTITION WHERE NOT (ts IN ?)", "not-a-timestamp"},
+                    {"pg_b1_detach_mal", "TIMESTAMP", "DETACH PARTITION WHERE ts NOT IN ?", "not-a-timestamp"},
+                    {"pg_b1_conv_mal", "TIMESTAMP", "CONVERT PARTITION TO PARQUET WHERE ts NOT IN ?", "not-a-timestamp"},
+                    {"pg_b1_pos_mal", "TIMESTAMP", "DROP PARTITION WHERE ts IN ?", "not-a-timestamp"},
+                    {"pg_b1_ns_mal", "TIMESTAMP_NS", "DROP PARTITION WHERE ts NOT IN ?", "not-a-timestamp"}
+            };
+
+            try (Statement st = connection.createStatement()) {
+                for (String[] c : badCases) {
+                    createHourlyWalTable(st, c[0], c[1]);
+                }
+                createHourlyWalTable(st, "pg_b1_rev_bind", "TIMESTAMP");
+                createHourlyWalTable(st, "pg_b1_not_in_lit", "TIMESTAMP");
+            }
+            drainWalQueue();
+
+            for (String[] c : badCases) {
+                try (PreparedStatement ps = connection.prepareStatement("ALTER TABLE " + c[0] + " " + c[2])) {
+                    Assert.assertNotNull(ps.getParameterMetaData());
+                    ps.setString(1, c[3]);
+                    ps.execute();
+                }
+            }
+            drainWalQueue();
+
+            for (String[] c : badCases) {
+                final TableToken token = engine.verifyTableName(c[0]);
+                Assert.assertTrue(c[0] + " must suspend on bad deferred bind", engine.getTableSequencerAPI().isSuspended(token));
+                try (TableReader reader = engine.getReader(token)) {
+                    Assert.assertEquals(c[0] + " partitions intact", 4, reader.getPartitionCount());
+                    Assert.assertEquals(c[0] + " rows intact", 4L, reader.size());
+                    for (int i = 0; i < 4; i++) {
+                        Assert.assertFalse(c[0] + " must not convert to parquet", reader.getTxFile().isPartitionParquet(i));
+                    }
+                }
+            }
+
+            // Reversed date-variable range in a deferred bind at 03:00 drops nothing and keeps the
+            // table unsuspended; re-executing at 12:00 drops only the partitions outside 09:30..12:00.
+            final TableToken revToken = engine.verifyTableName("pg_b1_rev_bind");
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "ALTER TABLE pg_b1_rev_bind DROP PARTITION WHERE ts NOT IN ?"
+            )) {
+                currentMicros = NOW_0300;
+                Assert.assertNotNull(ps.getParameterMetaData());
+                ps.setString(1, "$today + 570m..$now");
+                ps.execute();
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(revToken));
+                assertTableVs(connection, "pg_b1_rev_bind", "v[INTEGER]\n1\n2\n3\n4\n");
+
+                currentMicros = NOW_1200;
+                ps.setString(1, "$today + 570m..$now");
+                ps.execute();
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(revToken));
+                assertTableVs(connection, "pg_b1_rev_bind", "v[INTEGER]\n2\n3\n");
+            }
+
+            // Prepared NOT IN literal parsed at 03:00 and executed at 12:00 drops only partitions
+            // outside 09:30..12:00 (08:00 and 13:00), keeping 10:00 and 11:00.
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "ALTER TABLE pg_b1_not_in_lit DROP PARTITION WHERE ts NOT IN '$today + 570m..$now'"
+            )) {
+                describeParameterAt0300ThenAdvanceTo1200(ps);
+                ps.execute();
+            }
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("pg_b1_not_in_lit")));
+            assertTableVs(connection, "pg_b1_not_in_lit", "v[INTEGER]\n2\n3\n");
+        });
+    }
 
     @Test
     public void testAlterPartitionPreparedBeforeRangeStartRunsAfterIt() throws Exception {

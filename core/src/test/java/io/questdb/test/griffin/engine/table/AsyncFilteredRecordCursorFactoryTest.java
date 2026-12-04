@@ -63,6 +63,7 @@ import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.RingQueue;
@@ -367,6 +368,10 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 // 3. WAL ALTER TABLE ... DROP PARTITION WHERE compile probe (SqlCompilerImpl)
                 setCurrentMicros(now0300);
                 execute(compiler, "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today + 570m..$now'", context);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+                Assert.assertFalse(context.isCompileProbe());
+                execute(compiler, "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN '$today + 570m..$now'", context);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
                 Assert.assertFalse(context.isCompileProbe());
                 drainWalQueue();
                 Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t_wal")));
@@ -388,14 +393,28 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     Assert.assertTrue(context.isCompileProbe());
                     Assert.assertTrue(sqlExecutionContext.isCompileProbe());
                 }
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, context.getTickEvaluationMode());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, sqlExecutionContext.getTickEvaluationMode());
+                setCurrentMicros(now0300);
+                compiler.compile("ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today + 570m..$now'", context);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, context.getTickEvaluationMode());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, sqlExecutionContext.getTickEvaluationMode());
                 context.reset();
                 Assert.assertFalse(context.isCompileProbe());
                 Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
                 context.setCompileProbe(true);
                 context.setCompileProbe(false);
                 Assert.assertFalse(context.isCompileProbe());
                 Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER);
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFAULT);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
             } finally {
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFAULT);
                 context.setCompileProbe(false);
                 context.setJitMode(savedJitMode);
                 setCurrentMicros(-1);
@@ -1986,6 +2005,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public byte getTickEvaluationMode() {
+            return sqlExecutionContext.getTickEvaluationMode();
+        }
+
+        @Override
         public WindowContext getWindowContext() {
             return sqlExecutionContext.getWindowContext();
         }
@@ -2234,6 +2258,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         @Override
         public void setStreamGroupByEnabled(boolean isEnabled) {
             sqlExecutionContext.setStreamGroupByEnabled(isEnabled);
+        }
+
+        @Override
+        public void setTickEvaluationMode(byte mode) {
+            sqlExecutionContext.setTickEvaluationMode(mode);
         }
 
         @Override

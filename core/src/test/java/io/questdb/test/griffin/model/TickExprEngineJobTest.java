@@ -376,6 +376,25 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                                 TestUtils.assertContains(e.getFlyweightMessage(), RANGE_ORDER_ERROR);
                             }
 
+                            // TICK_EVAL_DEFER_RANGE_ORDER (non-lenient, range-order deferred) caches
+                            // empty bounds at reversedNow, hits on repeat, and re-evaluates to fail
+                            // when switched to strict or default at the exact same now.
+                            user.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER);
+                            final long evalsBeforeDefer = CompiledTickExpression.getEvaluateCallCountForTesting();
+                            bounds.init(user);
+                            Assert.assertEquals(0, bounds.getIntervalCount());
+                            Assert.assertEquals(evalsBeforeDefer + 1, CompiledTickExpression.getEvaluateCallCountForTesting());
+                            bounds.init(user);
+                            Assert.assertEquals(evalsBeforeDefer + 1, CompiledTickExpression.getEvaluateCallCountForTesting());
+                            user.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                            try {
+                                bounds.init(user);
+                                Assert.fail("strict mode after deferred range-order init must reject reversed range");
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), RANGE_ORDER_ERROR);
+                            }
+                            user.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFAULT);
+
                             // Valid strict -> lenient -> strict at the same now preserves exact bounds and caches matching pairs.
                             user.setNowAndFixClock(validNow, tsType);
                             bounds.init(user);
@@ -1348,6 +1367,226 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                                 "2025-01-27T14:30:00.000000Z", "2025-01-28T01:00:00.000000Z",
                                 "2025-01-28T14:30:00.000000Z", "2025-01-28T23:00:00.000000Z"
                         );
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTickEvaluationModeHelpersAndWalPartitionExceptions() throws Exception {
+        assertMemoryLeak(() -> {
+            final byte[] modes = {
+                    IntervalUtils.TICK_EVAL_DEFAULT,
+                    IntervalUtils.TICK_EVAL_STRICT,
+                    IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER
+            };
+            for (boolean bg : new boolean[]{false, true}) {
+                for (boolean walApp : new boolean[]{false, true}) {
+                    try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public boolean isBackgroundJob() {
+                            return bg;
+                        }
+
+                        @Override
+                        public boolean isWalApplication() {
+                            return walApp;
+                        }
+                    }) {
+                        ctx.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(configuration), null);
+                        for (boolean probe : new boolean[]{false, true}) {
+                            ctx.setCompileProbe(probe);
+                            for (byte mode : modes) {
+                                ctx.setTickEvaluationMode(mode);
+                                final boolean expectedLenient = mode == IntervalUtils.TICK_EVAL_DEFAULT && (bg || probe);
+                                final boolean expectedRangeOrder = mode == IntervalUtils.TICK_EVAL_STRICT
+                                        || (mode == IntervalUtils.TICK_EVAL_DEFAULT && !bg && !probe);
+                                final int expectedFlag = walApp && mode == IntervalUtils.TICK_EVAL_STRICT
+                                        ? IntervalUtils.TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER
+                                        : 0;
+                                Assert.assertEquals(expectedLenient, IntervalUtils.isTickEvaluationLenient(ctx));
+                                Assert.assertEquals(expectedRangeOrder, IntervalUtils.isTickRangeOrderChecked(ctx));
+                                Assert.assertEquals(expectedFlag, IntervalUtils.tickWalRecoverableRangeOrderFlag(ctx));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // WAL strict partition filter turns clock-dependent CompiledTickExpression failures
+            // (range order, dropped-interval cap, full-day/timestamp overflow, merged cap,
+            // parse/parseFirst reversed range) into WAL-tolerable partitionManipulationRecoverable,
+            // while legacy malformed literals stay non-tolerable.
+            final CairoConfiguration smallCapCfg = tickCalendarConfiguration(8, 16);
+            try (SqlExecutionContextImpl walStrict = new SqlExecutionContextImpl(engine, 1) {
+                @Override
+                public boolean isBackgroundJob() {
+                    return true;
+                }
+
+                @Override
+                public boolean isWalApplication() {
+                    return true;
+                }
+            }) {
+                walStrict.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(configuration), null);
+                walStrict.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+
+                final TimestampDriver micro = MicrosTimestampDriver.INSTANCE;
+                final TimestampDriver nano = NanosTimestampDriver.INSTANCE;
+                final long at0300 = micro.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
+                final long monday = micro.parseFloorLiteral("2024-01-08T12:00:00.000000Z");
+
+                // 1. IR reversed range -> WAL-tolerable
+                walStrict.setNowAndFixClock(at0300, ColumnType.TIMESTAMP_MICRO);
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micro, smallCapCfg, "$today + 570m..$now", 0, 19, 0)) {
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected reversed range failure");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), RANGE_ORDER_ERROR);
+                    }
+                }
+
+                // 2. IR dropped-interval cap -> WAL-tolerable
+                walStrict.setNowAndFixClock(monday, ColumnType.TIMESTAMP_MICRO);
+                final String droppedCapExpr = "[$today..$today + 250bd]T09:00#sat";
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micro, smallCapCfg, droppedCapExpr, 0, droppedCapExpr.length(), 0)) {
+                    Assert.assertFalse(compiled.isParsedOnEvaluation());
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected dropped-interval cap failure");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), LIMIT_ERROR);
+                    }
+                }
+
+                // 3. IR merged-interval cap and expanded-leaves cap -> WAL-tolerable
+                final String mergedCapExpr = "[$today..$today + 30d]T09:00";
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micro, smallCapCfg, mergedCapExpr, 0, mergedCapExpr.length(), 0)) {
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected merged-interval cap failure");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), LIMIT_ERROR);
+                    }
+                }
+                final CairoConfiguration smallLeavesCfg = new DefaultCairoConfiguration(root) {
+                    @Override
+                    public int getSqlIntervalMaxExpandedLeaves() {
+                        return 16;
+                    }
+
+                    @Override
+                    public int getSqlIntervalMaxIntervalsAfterMerge() {
+                        return 16;
+                    }
+                };
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micro, smallLeavesCfg, mergedCapExpr, 0, mergedCapExpr.length(), 0)) {
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected expanded-leaves cap failure");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "Interval expansion exceeds maximum leaf count");
+                    }
+                }
+
+                // 4. Full-day and timestamp overflow in TIMESTAMP_NS -> WAL-tolerable
+                final long dec2Nano = nano.parseFloorLiteral("2026-12-02T12:00:00.000000000Z");
+                walStrict.setNowAndFixClock(dec2Nano, ColumnType.TIMESTAMP_NANO);
+                final String fullDayOverflow = "$today - 127541d";
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nano, smallCapCfg, fullDayOverflow, 0, fullDayOverflow.length(), 0)) {
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected full-day overflow");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "outside valid TIMESTAMP_NS range");
+                    }
+                }
+                final String tsOverflow = "$today - 127540dT03:15@Australia/Sydney;-7d";
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nano, smallCapCfg, tsOverflow, 0, tsOverflow.length(), 0)) {
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected timestamp overflow");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "outside valid TIMESTAMP_NS range");
+                    }
+                }
+
+                // 5. parse() path: reversed range -> WAL-tolerable; malformed legacy literal -> non-tolerable
+                walStrict.setNowAndFixClock(at0300, ColumnType.TIMESTAMP_MICRO);
+                final String parseReversed = "[$today + 570m..$now@+00:00, 2024-01-03]T[09:00,10:00]";
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micro, smallCapCfg, parseReversed, 0, parseReversed.length(), 0)) {
+                    Assert.assertTrue(compiled.isParsedOnEvaluation());
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected parse() reversed range failure");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), RANGE_ORDER_ERROR);
+                    }
+                }
+                final String parseMalformed = "$today;1x";
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micro, smallCapCfg, parseMalformed, 0, parseMalformed.length(), 0)) {
+                    Assert.assertTrue(compiled.isParsedOnEvaluation());
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected parse() malformed failure");
+                    } catch (CairoException e) {
+                        Assert.assertFalse(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "Invalid duration unit: x");
+                    }
+                }
+
+                // 6. parseFirst() path: reversed range -> WAL-tolerable; over-cap -> non-tolerable
+                final String parseFirstReversed = "[$today + 570m..$now, 2025-01-24T[00..23]:[00..59]:00]#XNYS;1m";
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micro, smallCapCfg, parseFirstReversed, 0, parseFirstReversed.length(), 0)) {
+                    Assert.assertTrue(compiled.isParsedOnEvaluation());
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected parseFirst() reversed range failure");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), RANGE_ORDER_ERROR);
+                    }
+                }
+                walStrict.setNowAndFixClock(monday, ColumnType.TIMESTAMP_MICRO);
+                final String parseFirstOverCap = "[$today, 2025-01-24T[00..23]:[00..59]:00]#XNYS;1m";
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micro, smallCapCfg, parseFirstOverCap, 0, parseFirstOverCap.length(), 0)) {
+                    Assert.assertTrue(compiled.isParsedOnEvaluation());
+                    compiled.init(null, walStrict);
+                    intervals.clear();
+                    try {
+                        compiled.evaluate(intervals);
+                        Assert.fail("expected parseFirst() over-cap failure");
+                    } catch (CairoException e) {
+                        Assert.assertFalse(e.isWALTolerable());
+                        TestUtils.assertContains(e.getFlyweightMessage(), LIMIT_ERROR);
                     }
                 }
             }

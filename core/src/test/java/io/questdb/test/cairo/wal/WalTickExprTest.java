@@ -26,6 +26,7 @@ package io.questdb.test.cairo.wal;
 
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.sql.OperationFuture;
@@ -34,6 +35,8 @@ import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.engine.ops.AlterOperation;
+import io.questdb.griffin.engine.ops.AlterOperationBuilder;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.ObjList;
@@ -87,8 +90,9 @@ public class WalTickExprTest extends AbstractCairoTest {
     @Test
     public void testAlterPartitionWhereAt0300WalLenientAndNonWalStrict() throws Exception {
         // At 03:00 the range from 09:30 to "now" starts after it ends. A WAL ALTER compiles cleanly
-        // (matching WAL UPDATE) and applies leniently at commit time without suspending the table,
-        // while a non-WAL ALTER stays strict so IN and NOT IN both fail instead of dropping partitions.
+        // (deferring only range-order) and fails closed as WAL-recoverable at commit time so neither
+        // IN nor NOT IN drops, converts, or detaches any partition or suspends the table, while a
+        // non-WAL ALTER stays strict and fails synchronously at compile time.
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z"));
             final TableToken walToken = createTable(true);
@@ -96,39 +100,55 @@ public class WalTickExprTest extends AbstractCairoTest {
             final String walName = walToken.getTableName();
             final String nonWalName = nonWalToken.getTableName();
 
-            // WAL DROP, CONVERT TO PARQUET, and DETACH compile and apply leniently at 03:00.
-            execute("ALTER TABLE " + walName + " DROP PARTITION WHERE ts IN '" + INVERTED_AT_0300 + "'");
-            Assert.assertFalse(sqlExecutionContext.isCompileProbe());
-            execute("ALTER TABLE " + walName + " CONVERT PARTITION TO PARQUET WHERE ts IN '" + INVERTED_AT_0300 + "'");
-            Assert.assertFalse(sqlExecutionContext.isCompileProbe());
-            execute("ALTER TABLE " + walName + " DETACH PARTITION WHERE ts IN '" + INVERTED_AT_0300 + "'");
-            Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+            // WAL DROP, CONVERT TO PARQUET, and DETACH compile cleanly and leave all partitions
+            // untouched at 03:00 for both IN and NOT IN (no full-table wipeout on NOT IN).
+            for (String op : new String[]{"IN", "NOT IN"}) {
+                execute("ALTER TABLE " + walName + " DROP PARTITION WHERE ts " + op + " '" + INVERTED_AT_0300 + "'");
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                execute("ALTER TABLE " + walName + " CONVERT PARTITION TO PARQUET WHERE ts " + op + " '" + INVERTED_AT_0300 + "'");
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+                execute("ALTER TABLE " + walName + " DETACH PARTITION WHERE ts " + op + " '" + INVERTED_AT_0300 + "'");
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
+                Assert.assertFalse(sqlExecutionContext.isCompileProbe());
+            }
             assertApplied(walToken, "11111");
+            try (TableReader reader = engine.getReader(walToken)) {
+                for (int i = 0, n = reader.getPartitionCount(); i < n; i++) {
+                    Assert.assertFalse("partition must not convert to parquet", reader.getTxFile().isPartitionParquet(i));
+                }
+            }
 
             // A failing function.init() (invalid discrete timestamp bind variable) still fails in
-            // parsePartitionFilter() and restores isCompileProbe.
+            // parsePartitionFilter() and restores tickEvaluationMode and isCompileProbe.
             bindVariableService.clear();
             bindVariableService.setStr(0, "not-a-timestamp");
             bindVariableService.setStr(1, "2024-01-02T00:00:00.000000Z");
             final String badInitSql = "ALTER TABLE " + walName + " DROP PARTITION WHERE ts IN ($1, $2)";
             try {
                 assertExceptionNoLeakCheck(badInitSql, badInitSql.indexOf(')'), "Invalid timestamp: not-a-timestamp");
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
                 Assert.assertFalse(sqlExecutionContext.isCompileProbe());
 
-                // Nested compile probe survives both normal and throwing WAL ALTER compiles.
+                // Nested compile probe and tickEvaluationMode survive normal and throwing compiles.
                 sqlExecutionContext.setCompileProbe(true);
+                sqlExecutionContext.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
                 try {
                     try (SqlCompiler compiler = engine.getSqlCompiler()) {
                         compiler.compile("ALTER TABLE " + walName + " DROP PARTITION WHERE ts IN '" + INVERTED_AT_0300 + "'", sqlExecutionContext);
                         Assert.assertTrue(sqlExecutionContext.isCompileProbe());
+                        Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, sqlExecutionContext.getTickEvaluationMode());
                         try {
                             compiler.compile(badInitSql, sqlExecutionContext);
                             Assert.fail("invalid timestamp bind must fail in function.init()");
                         } catch (Exception expected) {
                             Assert.assertTrue(sqlExecutionContext.isCompileProbe());
+                            Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, sqlExecutionContext.getTickEvaluationMode());
                         }
                     }
                 } finally {
+                    sqlExecutionContext.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFAULT);
                     sqlExecutionContext.setCompileProbe(false);
                 }
             } finally {
@@ -138,32 +158,186 @@ public class WalTickExprTest extends AbstractCairoTest {
             // Non-WAL ALTER stays strict at 03:00: neither IN nor NOT IN may drop any partition.
             final String nonWalIn = "ALTER TABLE " + nonWalName + " DROP PARTITION WHERE ts IN '" + INVERTED_AT_0300 + "'";
             assertExceptionNoLeakCheck(nonWalIn, nonWalIn.indexOf('\''), "Invalid date range: start is after end");
+            Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
             Assert.assertFalse(sqlExecutionContext.isCompileProbe());
             final String nonWalNotIn = "ALTER TABLE " + nonWalName + " DROP PARTITION WHERE ts NOT IN '" + INVERTED_AT_0300 + "'";
             assertExceptionNoLeakCheck(nonWalNotIn, nonWalNotIn.indexOf('\''), "Invalid date range: start is after end");
+            Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, sqlExecutionContext.getTickEvaluationMode());
             Assert.assertFalse(sqlExecutionContext.isCompileProbe());
             assertRows(nonWalName, "11111");
         });
     }
 
     @Test
+    public void testAlterPartitionWhereMalformedAndClockShiftedPredicatesFailClosed() throws Exception {
+        // Malformed, empty, invalid-timezone, and over-limit runtime-constant partition filters
+        // fail synchronously at WAL client compile before entering the WAL, while clock-shifted
+        // reversed ranges, commit-clock overflows, row-varying parse errors, and legacy malformed
+        // WAL ALTERs fail closed at WAL apply without dropping, detaching, or converting partitions.
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        };
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-04T12:00:00.000000Z"));
+            try {
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    final String name = "w_b1_" + tsType.toLowerCase();
+                    execute("CREATE TABLE " + name + " (ts " + tsType + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("INSERT INTO " + name + " VALUES "
+                            + "('2024-01-01T12:00:00.000000Z', 1), "
+                            + "('2024-01-02T12:00:00.000000Z', 2), "
+                            + "('2024-01-03T12:00:00.000000Z', 3)");
+                    drainWalQueue();
+                    final TableToken token = engine.verifyTableName(name);
+                    final long seqBefore = engine.getTableSequencerAPI().lastTxn(token);
+
+                    for (String action : new String[]{"DROP PARTITION", "DETACH PARTITION", "CONVERT PARTITION TO PARQUET"}) {
+                        // 1. Pure-SQL runtime constants: malformed, NOT (...), bad tz, over-limit, positive IN
+                        final String[][] pureCases = {
+                                {"ts NOT IN to_str(now(), 'yyyy/MM/dd')", "to_str", "Invalid date: 2024/01/04"},
+                                {"NOT (ts IN to_str(now(), 'yyyy/MM/dd'))", "to_str", "Invalid date: 2024/01/04"},
+                                {"ts NOT IN concat(to_str(now(), 'yyyy-MM-dd'), '@Invalid/Zone')", "concat", "invalid timezone: Invalid/Zone"},
+                                {"ts NOT IN concat('[$today..$today + ', to_str(now(), 'yyyy'), 'd]T09:00')", "concat", "Date range expansion produces too many intervals (max 1024)"},
+                                {"ts IN to_str(now(), 'yyyy/MM/dd')", "to_str", "Invalid date: 2024/01/04"}
+                        };
+                        for (String[] c : pureCases) {
+                            final String sql = "ALTER TABLE " + name + " " + action + " WHERE " + c[0];
+                            assertExceptionNoLeakCheck(sql, sql.indexOf(c[1]), c[2]);
+                        }
+
+                        // 2. Pre-bound $1, ($1), NOT (ts IN $1), positive IN, STRING & VARCHAR
+                        final String[][] bindCases = {
+                                {"", "Invalid date: "},
+                                {"not-a-timestamp", "Invalid date: not-a-timestamp"},
+                                {"2024-01-02@Invalid/Zone", "invalid timezone: Invalid/Zone"},
+                                {"[$today..$today + 2000d]T09:00", "Date range expansion produces too many intervals (max 1024)"}
+                        };
+                        for (String[] c : bindCases) {
+                            for (boolean isVarchar : new boolean[]{false, true}) {
+                                bindVariableService.clear();
+                                if (isVarchar) {
+                                    bindVariableService.setVarchar(0, new Utf8String(c[0]));
+                                } else {
+                                    bindVariableService.setStr(0, c[0]);
+                                }
+                                try {
+                                    for (String pred : new String[]{"ts NOT IN $1", "ts NOT IN ($1)", "NOT (ts IN $1)", "ts IN $1"}) {
+                                        final String sql = "ALTER TABLE " + name + " " + action + " WHERE " + pred;
+                                        assertExceptionNoLeakCheck(sql, sql.indexOf("$1"), c[1]);
+                                    }
+                                } finally {
+                                    bindVariableService.clear();
+                                }
+                            }
+                        }
+                    }
+
+                    drainWalQueue();
+                    Assert.assertEquals(seqBefore, engine.getTableSequencerAPI().lastTxn(token));
+                    Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+                    assertPartitionState(token, 3, 0, 3);
+                }
+
+                // 3. Valid reversed runtime-const and row-varying ranges at 03:00 fail closed as
+                // WAL-recoverable (0 partitions dropped, table stays unsuspended).
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-04T03:00:00.000000Z"));
+                execute("CREATE TABLE w_b1_rev (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO w_b1_rev VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2), ('2024-01-03T12:00:00.000000Z', 3)");
+                drainWalQueue();
+                final TableToken revToken = engine.verifyTableName("w_b1_rev");
+
+                bindVariableService.clear();
+                bindVariableService.setStr(0, INVERTED_AT_0300);
+                try {
+                    execute("ALTER TABLE w_b1_rev DROP PARTITION WHERE ts NOT IN $1");
+                    execute("ALTER TABLE w_b1_rev DROP PARTITION WHERE ts IN $1");
+                } finally {
+                    bindVariableService.clear();
+                }
+                execute("ALTER TABLE w_b1_rev DROP PARTITION WHERE ts NOT IN concat('$today + 570m..', CASE WHEN now() > 0 THEN '$now' ELSE '$now' END)");
+                // Row-varying EqTimestampStrFunction reversed range at 03:00
+                execute("ALTER TABLE w_b1_rev DROP PARTITION WHERE ts NOT IN concat('$today + 570m..', CASE WHEN ts > 0 THEN '$now' ELSE '$now' END)");
+                // Parse-on-eval and parse-first literals with reversed range at 03:00
+                execute("ALTER TABLE w_b1_rev DROP PARTITION WHERE ts NOT IN '[$today + 570m..$now@+00:00, 2024-01-03]T[09:00,10:00]'");
+                execute("ALTER TABLE w_b1_rev DROP PARTITION WHERE ts NOT IN '[$today + 570m..$now, 2025-01-24]#XNYS;1h'");
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(revToken));
+                assertPartitionState(revToken, 3, 0, 3);
+
+                // 4. Row-varying malformed EqTimestampStrFunction fails closed at WAL apply
+                // (suspends table, 0 partitions dropped).
+                execute("CREATE TABLE w_b1_rowbad (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO w_b1_rowbad VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2), ('2024-01-03T12:00:00.000000Z', 3)");
+                drainWalQueue();
+                final TableToken rowBadToken = engine.verifyTableName("w_b1_rowbad");
+                execute("ALTER TABLE w_b1_rowbad DROP PARTITION WHERE ts NOT IN to_str(ts, 'yyyy/MM/dd')");
+                drainWalQueue();
+                Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(rowBadToken));
+                assertPartitionState(rowBadToken, 3, 0, 3);
+
+                // 5. Commit-clock TIMESTAMP_NS overflow under NOT IN drops 0 partitions and does not suspend.
+                final long dec10 = MicrosFormatUtils.parseTimestamp("2026-12-10T12:00:00.000000Z");
+                final long dec2 = MicrosFormatUtils.parseTimestamp("2026-12-02T12:00:00.000000Z");
+                setCurrentMicros(dec10);
+                execute("CREATE TABLE w_b1_nsover (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO w_b1_nsover VALUES ('2026-12-01T12:00:00.000000000Z', 1), ('2026-12-02T12:00:00.000000000Z', 2), ('2026-12-03T12:00:00.000000000Z', 3)");
+                drainWalQueue();
+                final TableToken nsOverToken = engine.verifyTableName("w_b1_nsover");
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile(
+                            "ALTER TABLE w_b1_nsover DROP PARTITION WHERE ts NOT IN '$today - 127540dT03:15@Australia/Sydney;-7d'",
+                            sqlExecutionContext
+                    );
+                    setCurrentMicros(dec2);
+                    try (OperationFuture fut = cq.execute(null)) {
+                        fut.await();
+                    }
+                }
+                drainWalQueue();
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(nsOverToken));
+                assertPartitionState(nsOverToken, 3, 0, 3);
+
+                // 6. Legacy malformed literal written directly to WAL fails closed (0 partitions dropped).
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-04T12:00:00.000000Z"));
+                execute("CREATE TABLE w_b1_legacy (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO w_b1_legacy VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2), ('2024-01-03T12:00:00.000000Z', 3)");
+                drainWalQueue();
+                final TableToken legacyToken = engine.verifyTableName("w_b1_legacy");
+                writeLegacyAlterDropPartition(legacyToken, "ALTER TABLE w_b1_legacy DROP PARTITION WHERE ts NOT IN '$today;1x'");
+                drainWalQueue();
+                Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(legacyToken));
+                assertPartitionState(legacyToken, 3, 0, 3);
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testAlterWherePastRangeOrderAtCommitTimeKeepsTableApplying() throws Exception {
         // The client compiles the ALTER at 12:00, when the range is valid, and the WAL commits it the
-        // next day at 03:00, when the range starts after it ends. The apply drops nothing.
+        // next day at 03:00, when the range starts after it ends. Both IN and NOT IN fail closed as
+        // WAL-recoverable: 0 partitions dropped, table stays unsuspended.
         assertMemoryLeak(() -> {
-            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-03T12:00:00.000000Z"));
-            final TableToken token = createTable(true);
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final CompiledQuery cq = compiler.compile(
-                        "ALTER TABLE " + token.getTableName() + " DROP PARTITION WHERE ts IN '" + INVERTED_AT_0300 + "'",
-                        sqlExecutionContext
-                );
-                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-04T03:00:00.000000Z"));
-                try (OperationFuture fut = cq.execute(null)) {
-                    fut.await();
+            for (String op : new String[]{"IN", "NOT IN"}) {
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-03T12:00:00.000000Z"));
+                final TableToken token = createTable(true);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile(
+                            "ALTER TABLE " + token.getTableName() + " DROP PARTITION WHERE ts " + op + " '" + INVERTED_AT_0300 + "'",
+                            sqlExecutionContext
+                    );
+                    setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-04T03:00:00.000000Z"));
+                    try (OperationFuture fut = cq.execute(null)) {
+                        fut.await();
+                    }
                 }
+                assertApplied(token, "11111");
             }
-            assertApplied(token, "11111");
         });
     }
 
@@ -472,7 +646,11 @@ public class WalTickExprTest extends AbstractCairoTest {
                             2025-01-24T23:00:10.000000Z\t3
                             """);
 
-            // 3. WAL ALTER TABLE DROP PARTITION
+            // 3. WAL ALTER TABLE DROP PARTITION evaluates partition predicates strictly at apply
+            // time, so the reversed range at 23:00:10Z fails closed as WAL-recoverable before
+            // reaching validateTimeSuffix() (0 calls, 0 merges, table stays unsuspended, no
+            // partitions dropped). A non-reversed point-in-time list still validates its suffix
+            // linearly under strict checks.
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 setCurrentMicros(t225950);
                 sqlExecutionContext.initNow();
@@ -486,8 +664,18 @@ public class WalTickExprTest extends AbstractCairoTest {
             callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
             mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
             drainWalQueue();
-            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            Assert.assertEquals(0L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
             Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wal_suffix_t")));
+
+            execute("ALTER TABLE wal_suffix_t DROP PARTITION WHERE ts IN '[$now]T[00..23]:[00..59]:[00..59].[5,0]'");
+            callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
+            mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+            drainWalQueue();
+            Assert.assertEquals(1L, IntervalUtils.getTimeSuffixValidateCallCountForTesting() - callsBefore);
+            final long alterStrictMergeOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore;
+            Assert.assertTrue("expected linear merge ops in strict WAL ALTER, got " + alterStrictMergeOps, alterStrictMergeOps <= 400_000L);
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wal_suffix_t")));
 
             // 4. CREATE VIEW at 22:59:50Z + COMPILE VIEW at 23:00:10Z (ViewCompilerExecutionContext)
             setCurrentMicros(t225950);
@@ -1576,6 +1764,33 @@ public class WalTickExprTest extends AbstractCairoTest {
             while (walApplyJob.run()) {
                 // drain all
             }
+        }
+    }
+
+    private void writeLegacyAlterDropPartition(TableToken token, String sql) throws Exception {
+        final AlterOperationBuilder builder = new AlterOperationBuilder();
+        try (
+                TableRecordMetadata metadata = sqlExecutionContext.getMetadataForWrite(token);
+                WalWriter writer = engine.getWalWriter(token);
+                AlterOperation operation = builder.ofDropPartition(0, token, metadata.getTableId()).build()
+        ) {
+            operation.withSqlStatement(sql);
+            operation.withContext(sqlExecutionContext);
+            writer.apply(operation, true);
+        }
+    }
+
+    private void assertPartitionState(TableToken token, int expectedParts, int expectedParquet, long expectedRows) {
+        try (TableReader reader = engine.getReader(token)) {
+            Assert.assertEquals(expectedParts, reader.getPartitionCount());
+            Assert.assertEquals(expectedRows, reader.size());
+            int parquetCount = 0;
+            for (int i = 0; i < expectedParts; i++) {
+                if (reader.getTxFile().isPartitionParquet(i)) {
+                    parquetCount++;
+                }
+            }
+            Assert.assertEquals(expectedParquet, parquetCount);
         }
     }
 

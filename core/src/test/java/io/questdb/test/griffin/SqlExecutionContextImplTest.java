@@ -30,6 +30,7 @@ import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cutlass.text.SqlExecutionContextStub;
 import org.junit.Assert;
@@ -139,6 +140,25 @@ public class SqlExecutionContextImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testResetClearsTickEvaluationMode() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)) {
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_STRICT, context.getTickEvaluationMode());
+                context.reset();
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+
+                context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER, context.getTickEvaluationMode());
+                context.with(securityContext, bindVariableService, null);
+                Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+            }
+        });
+    }
+
+    @Test
     public void testResetClearsFixedClock() throws Exception {
         assertMemoryLeak(() -> {
             final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
@@ -201,5 +221,13 @@ public class SqlExecutionContextImplTest extends AbstractCairoTest {
             }
             context.reset();
         });
+    }
+
+    @Test
+    public void testTickEvaluationModeDefaultIsNoOp() {
+        final SqlExecutionContextStub context = new SqlExecutionContextStub(engine);
+        Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
+        context.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+        Assert.assertEquals(IntervalUtils.TICK_EVAL_DEFAULT, context.getTickEvaluationMode());
     }
 }

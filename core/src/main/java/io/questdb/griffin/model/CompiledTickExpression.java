@@ -1151,7 +1151,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         } else {
             // a read checks the expression of an EXPIRE ROWS policy the way the statement that set
             // the policy did, see validate()
-            checks = isExpiryPolicy ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL;
+            final boolean checkRangeOrder = !isExpiryPolicy && IntervalUtils.isTickRangeOrderChecked(executionContext);
+            checks = (checkRangeOrder ? IntervalUtils.TICK_CHECK_ALL : IntervalUtils.TICK_CHECK_INTERVAL_LIMIT)
+                    | IntervalUtils.tickWalRecoverableRangeOrderFlag(executionContext);
         }
     }
 
@@ -1669,7 +1671,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         if (rangeLo > rangeHi) {
             if ((checks & IntervalUtils.TICK_CHECK_RANGE_ORDER) != 0) {
                 out.setPos(outStart);
-                throw CairoException.nonCritical().position(position).put("Invalid date range: start is after end");
+                throw tickEvaluationException(position).put("Invalid date range: start is after end");
             }
             if ((isStartDay || isEndDay) && emptyRangeFallbackDay == Numbers.LONG_NULL) {
                 final long firstDay = isStartDay ? startDay : DateExpressionEvaluator.safeStartOfDay(timestampDriver, start, 0);
@@ -1814,7 +1816,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 if (isLenient) {
                     return Numbers.LONG_NULL;
                 }
-                throw CairoException.nonCritical().position(position)
+                throw tickEvaluationException(position)
                         .put(IntervalUtils.MAX_EXPANDED_LEAVES_ERROR_PREFIX)
                         .put(" (max ").put(maxExpandedLeaves).put(')');
             }
@@ -1848,7 +1850,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 final long exceededLimit = dropTarget.checkDroppedLimit(configuration, checks, maxIntervals, false);
                 if (exceededLimit >= 0) {
                     out.setPos(outStart);
-                    throw CairoException.nonCritical().position(position)
+                    throw tickEvaluationException(position)
                             .put("Date range expansion produces too many intervals (max ").put(exceededLimit).put(')');
                 }
             }
@@ -2001,7 +2003,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         if (isLenient) {
             return false;
         }
-        throw CairoException.nonCritical().position(position)
+        throw tickEvaluationException(position)
                 .put(DateExpressionEvaluator.fullDayRangeErrorMessage(timestampDriver));
     }
 
@@ -2010,7 +2012,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         if (isLenient) {
             return false;
         }
-        throw CairoException.nonCritical().position(position)
+        throw tickEvaluationException(position)
                 .put(DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
     }
 
@@ -2205,7 +2207,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (isLenient) {
                 return;
             }
-            throw CairoException.nonCritical().position(e.getPosition()).put(e.getFlyweightMessage());
+            throw (e.isWalRecoverable()
+                    ? CairoException.partitionManipulationRecoverable()
+                    : CairoException.nonCritical())
+                    .position(e.getPosition()).put(e.getFlyweightMessage());
         }
     }
 
@@ -2239,7 +2244,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             if (isLenient) {
                 return false;
             }
-            throw CairoException.nonCritical().position(e.getPosition()).put(e.getFlyweightMessage());
+            throw (e.isWalRecoverable()
+                    ? CairoException.partitionManipulationRecoverable()
+                    : CairoException.nonCritical())
+                    .position(e.getPosition()).put(e.getFlyweightMessage());
         }
     }
 
@@ -2267,6 +2275,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         );
     }
 
+    private CairoException tickEvaluationException(int pos) {
+        return (checks & IntervalUtils.TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER) != 0
+                ? CairoException.partitionManipulationRecoverable().position(pos)
+                : CairoException.nonCritical().position(pos);
+    }
+
     /**
      * Sorts and merges the intervals from {@code outStart} on, where those before {@code mergedEnd}
      * are the output of the last merge, see {@link IntervalUtils#unionAppendedIntervals}, and fails
@@ -2280,7 +2294,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
         if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
             out.setPos(outStart);
-            throw CairoException.nonCritical().position(position)
+            throw tickEvaluationException(position)
                     .put(expansion).put(" produces too many intervals (max ").put(maxIntervals).put(')');
         }
         return mergeCount;
