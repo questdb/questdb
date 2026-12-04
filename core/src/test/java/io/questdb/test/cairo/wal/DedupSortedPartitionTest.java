@@ -43,8 +43,9 @@ import org.junit.Test;
 /**
  * The dedup sorted bit of a native partition in {@code _txn}: set while the rows of each timestamp are stored in
  * the order of the current dedup keys, and the physical order that goes with it. A dedup commit's rows arrive in
- * key order, so a new partition and an append have it, a merge puts the rows it writes in it, and a partition
- * written without it picks it up when a merge rewrites it. Every change of the dedup setting clears the bit.
+ * key order, so a new partition and an append have it, a merge into a sorted partition keeps it, and an unmarked
+ * partition stays unmarked on a partial merge (picking the bit up only when a merge spans all of its rows). Every
+ * change of the dedup setting clears the bit.
  */
 public class DedupSortedPartitionTest extends AbstractCairoTest {
 
@@ -170,15 +171,14 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
                     2024-01-02T00:00:09.000000Z\t5\ta\t2001
                     """);
 
-            // SKIP keeps the stored rows and still adds the new keys in order. The first day was written in key
-            // order, which the merge finds out about the rows it copies.
+            // SKIP keeps the stored rows and adds the new keys. A partial merge into an unmarked partition leaves
+            // it unmarked, while a merge into a sorted partition keeps key order and the bit.
             execute("ALTER TABLE x DEDUP ENABLE SKIP KEYS(ts, k, s)");
             drainWalQueue();
             assertSortedBits(token, false, false);
             execute("INSERT INTO x VALUES ('2024-01-01T00:00:01', 2, 'a', 3000), ('2024-01-01T00:00:01', 0, 'a', 3001), ('2024-01-01T00:00:01', 200, 'a', 3002)");
             drainWalQueue();
-            assertSortedBits(token, true, false);
-            assertKeyOrder(token);
+            assertSortedBits(token, false, false);
             assertQuery("SELECT * FROM x WHERE ts = '2024-01-01T00:00:01' ORDER BY ts, k, s").noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns("""
                     ts\tk\ts\tv
                     2024-01-01T00:00:01.000000Z\t-5\tz\t1001
@@ -189,6 +189,21 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
                     2024-01-01T00:00:01.000000Z\t3\tb\t1
                     2024-01-01T00:00:01.000000Z\t100\tb\t1000
                     2024-01-01T00:00:01.000000Z\t200\ta\t3002
+                    """);
+
+            execute("INSERT INTO x VALUES ('2024-01-03T00:00:01', 3, 'b', 1), ('2024-01-03T00:00:01', 2, 'a', 2), ('2024-01-03T00:00:02', 5, 'a', 3)");
+            drainWalQueue();
+            assertSortedBits(token, false, false, true);
+            execute("INSERT INTO x VALUES ('2024-01-03T00:00:01', 2, 'a', 3000), ('2024-01-03T00:00:01', 0, 'a', 3001), ('2024-01-03T00:00:01', 200, 'a', 3002)");
+            drainWalQueue();
+            assertSortedBits(token, false, false, true);
+            assertKeyOrder(token, 2);
+            assertQuery("SELECT * FROM x WHERE ts = '2024-01-03T00:00:01'").noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary().returns("""
+                    ts\tk\ts\tv
+                    2024-01-03T00:00:01.000000Z\t0\ta\t3001
+                    2024-01-03T00:00:01.000000Z\t2\ta\t2
+                    2024-01-03T00:00:01.000000Z\t3\tb\t1
+                    2024-01-03T00:00:01.000000Z\t200\ta\t3002
                     """);
         });
     }
@@ -228,18 +243,17 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
             drainWalQueue();
             assertSortedBits(token, false, false);
 
-            // Day two has no two rows with one timestamp: a merge into its middle finds the rows it copies in
-            // order as they are.
+            // Partial merges into unmarked partitions do not scan or widen: both stay unmarked.
             executeBoth("INSERT INTO %s VALUES ('2024-01-02T00:00:50', 7, 'a', -1), ('2024-01-02T00:00:50', 3, 'a', -2)");
-            assertSortedBits(token, false, true);
-            assertKeyOrder(token, 1);
+            executeBoth("INSERT INTO %s VALUES ('2024-01-01T00:00:50', 7, 'a', -3)");
+            assertSortedBits(token, false, false);
             assertOracle();
 
-            // Day one: a merge into one timestamp in the middle. The rows before and after it are out of key
-            // order, so all of them go through the merge.
-            executeBoth("INSERT INTO %s VALUES ('2024-01-01T00:00:50', 7, 'a', -3)");
-            assertSortedBits(token, true, true);
-            assertKeyOrder(token);
+            // A merge that already spans every row of day one (no copied data blocks) sorts the merge index and
+            // sets the bit without widening.
+            executeBoth("INSERT INTO %s VALUES ('2024-01-01T00:00:00', 7, 'a', -4), ('2024-01-01T00:01:39', 7, 'a', -5)");
+            assertSortedBits(token, true, false);
+            assertKeyOrder(token, 0);
             assertOracle();
         });
     }
@@ -250,9 +264,14 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
             createVarSizeKeyTable();
             final TableToken token = engine.verifyTableName("x");
             assertSortedBits(token, false, false);
-            // A new key into a timestamp below the column tops: the merge takes every row of the day, whose
-            // timestamps are out of key order, and writes them in order.
-            execute("INSERT INTO x VALUES ('2024-01-01T00:00:20', 'zz', 's1', -1, 5, 'q')");
+            // A merge spanning day one's first and last timestamps puts every row through the merge index and
+            // writes them in key order across the column tops.
+            execute("""
+                    INSERT INTO x VALUES
+                    ('2024-01-01T00:00:00', 'zz', 's1', -1, 5, 'q'),
+                    ('2024-01-01T00:00:20', 'zz', 's1', -10, 5, 'q'),
+                    ('2024-01-01T00:00:57', 'zz', 's1', -11, 5, 'q')
+                    """);
             drainWalQueue();
             assertSortedBits(token, true, false);
             assertVarSizeKeyOrder();
@@ -270,7 +289,7 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
             assertSortedBits(token, true, false);
             assertVarSizeKeyOrder();
             assertQuery("SELECT count() c, sum(v) v FROM x WHERE ts IN '2024-01-01'").noLeakCheck().inferTimestamp().inferRandomAccess().sizeMayVary()
-                    .returns("c\tv\n247\t" + (200L * 201 / 2 + 40L * 1000 + 40 * 41 / 2 - 28) + "\n");
+                    .returns("c\tv\n249\t" + (200L * 201 / 2 + 40L * 1000 + 40 * 41 / 2 - 49) + "\n");
         });
     }
 
@@ -306,22 +325,20 @@ public class DedupSortedPartitionTest extends AbstractCairoTest {
             drainWalQueue();
             assertSortedBits(token, false, false);
 
-            // A row near the end of day one splits it: the rows before it stay where and as they are, the tail
-            // is written afresh, in key order.
+            // A row near the end of day one splits it: neither part widens, so both stay unmarked.
             executeBoth("INSERT INTO %s VALUES ('2024-01-01T00:16:30', 7, 'a', -1)");
             try (TableReader reader = engine.getReader(token)) {
                 Assert.assertEquals(3, reader.getPartitionCount());
             }
-            assertSortedBits(token, false, true, false);
-            assertKeyOrder(token, 1);
+            assertSortedBits(token, false, false, false);
             assertOracle();
 
             // The same on a partition that is in key order: both parts keep the bit.
             executeBoth("INSERT INTO %s SELECT dateadd('s', ((x - 1) / 4)::INT, '2024-01-03'::TIMESTAMP), 100_000 - x, 's' || (x % 3), x::INT FROM long_sequence(4000)");
             executeBoth("INSERT INTO %s VALUES ('2024-01-04', 1, 'a', 1)");
-            assertSortedBits(token, false, true, false, true, true);
+            assertSortedBits(token, false, false, false, true, true);
             executeBoth("INSERT INTO %s VALUES ('2024-01-03T00:16:30', 7, 'a', -1)");
-            assertSortedBits(token, false, true, false, true, true, true);
+            assertSortedBits(token, false, false, false, true, true, true);
             assertKeyOrder(token, 3);
             assertKeyOrder(token, 4);
             assertOracle();

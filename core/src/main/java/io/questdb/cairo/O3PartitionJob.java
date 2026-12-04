@@ -5338,57 +5338,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 || projectedUnusedBytes > configuration.getPartitionEncoderParquetO3RewriteUnusedMaxBytes();
     }
 
-    /**
-     * Whether the rows of each timestamp in partition rows {@code [rowLo, rowHi]} are in dedup key order, the order
-     * {@link Vect#dedupMergeIndexSortKeys} sorts a merge index in. A scan of the timestamps that reads the key
-     * columns only where a timestamp repeats.
-     */
-    private static boolean isDedupKeyOrdered(
-            long partitionTimestamp,
-            long srcNameTxn,
-            ColumnVersionReader srcColumnVersions,
-            long srcTimestampAddr,
-            long rowLo,
-            long rowHi,
-            ReadOnlyObjList<? extends MemoryCR> oooColumns,
-            DedupColumnCommitAddresses dedupCommitAddresses,
-            long dedupColSinkAddr,
-            TableWriter tableWriter,
-            Path tableRootPath
-    ) {
-        if (rowLo >= rowHi || dedupCommitAddresses == null || dedupCommitAddresses.getColumnCount() == 0) {
-            // One row, or the designated timestamp is the only key: any order is the key order.
-            return true;
-        }
-        final FilesFacade ff = tableWriter.getFilesFacade();
-        final long disorderRow;
-        try {
-            mapDedupKeyColumns(
-                    partitionTimestamp,
-                    srcNameTxn,
-                    srcColumnVersions,
-                    rowHi,
-                    oooColumns,
-                    dedupCommitAddresses,
-                    dedupColSinkAddr,
-                    tableWriter,
-                    tableRootPath
-            );
-            disorderRow = Vect.dedupColumnFindKeyDisorder(
-                    srcTimestampAddr,
-                    rowLo,
-                    rowHi,
-                    dedupCommitAddresses.getColumnCount(),
-                    DedupColumnCommitAddresses.getAddress(dedupColSinkAddr)
-            );
-        } catch (Throwable th) {
-            releaseDedupKeyColumnsQuietly(ff, dedupColSinkAddr, 0, dedupCommitAddresses.getColumnCount());
-            throw th;
-        }
-        releaseDedupKeyColumns(ff, dedupColSinkAddr, dedupCommitAddresses.getColumnCount());
-        return disorderRow < 0;
-    }
-
     // Whether the merge of the first MERGE, which the UPSERT identity check found identical, writes its row groups as
     // stored, see isUpsertIdenticalUpToPartitionMax(). The actions before it copy the row groups before it, so the
     // merge writes it from the output row where it starts in the file
@@ -7558,86 +7507,16 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     }
                 } else {
                     // The partition, or with a split its tail, is written afresh: the merge block through the merge
-                    // index, the data blocks around it as copies of the partition's rows. A partition that is not
-                    // known to be in key order picks the order up here: its copied rows are checked, and when
-                    // they are not in order all rewritten rows go through the merge index instead.
+                    // index, the data blocks around it as copies of the partition's rows. Only keep or claim the
+                    // dedup key order when the source already has it or no copied data block remains; do not scan
+                    // or widen the merge index to retroactively sort an unmarked partition.
                     final boolean isSplit = partitionTimestamp != oldPartitionTimestamp;
-                    final DedupColumnCommitAddresses dedupCommitAddresses = tableWriter.getDedupCommitAddresses();
-                    final Path tempTablePath = Path.getThreadLocal(tableWriter.getConfiguration().getDbRoot()).concat(tableWriter.getTableToken());
-                    boolean isKeyOrdered = isSourceDedupSorted;
-                    if (!isKeyOrdered) {
-                        isKeyOrdered = (prefixType != O3_BLOCK_DATA || isDedupKeyOrdered(
-                                oldPartitionTimestamp, srcNameTxn, tableWriter.getColumnVersionWriter(), srcTimestampAddr,
-                                prefixLo, prefixHi, oooColumns, dedupCommitAddresses, dedupColSinkAddr, tableWriter, tempTablePath
-                        )) && (mergeType != O3_BLOCK_DATA || isDedupKeyOrdered(
-                                oldPartitionTimestamp, srcNameTxn, tableWriter.getColumnVersionWriter(), srcTimestampAddr,
-                                mergeDataLo, mergeDataHi, oooColumns, dedupCommitAddresses, dedupColSinkAddr, tableWriter, tempTablePath
-                        )) && (suffixType != O3_BLOCK_DATA || isDedupKeyOrdered(
-                                oldPartitionTimestamp, srcNameTxn, tableWriter.getColumnVersionWriter(), srcTimestampAddr,
-                                suffixLo, suffixHi, oooColumns, dedupCommitAddresses, dedupColSinkAddr, tableWriter, tempTablePath
-                        ));
-                    }
-                    if (!isKeyOrdered) {
-                        // One merge block over every rewritten row. With a split the prefix stays where it is.
-                        final long widenedDataLo = isSplit ? prefixHi + 1 : 0;
-                        final long widenedRowCount = srcDataMax - widenedDataLo + srcOooHi - srcOooLo + 1;
-                        final long widenedIndexSize = widenedRowCount * TIMESTAMP_MERGE_ENTRY_BYTES;
-                        // The index costs 16 bytes of memory per rewritten row, where the copies cost none: take it
-                        // only when it fits well within the memory budget, otherwise the partition stays unsorted.
-                        final long rssMemLimit = Unsafe.getRssMemLimit();
-                        if (rssMemLimit <= 0 || widenedIndexSize <= (rssMemLimit - Unsafe.getRssMemUsed()) / 2) {
-                            final long mergeDuplicateCount = mergeType == O3_BLOCK_MERGE
-                                    ? mergeOOOHi - mergeOOOLo + 1 + mergeDataHi - mergeDataLo + 1 - timestampMergeIndexSize / TIMESTAMP_MERGE_ENTRY_BYTES
-                                    : 0;
-                            timestampMergeIndexAddr = Unsafe.free(timestampMergeIndexAddr, timestampMergeIndexSize, MemoryTag.NATIVE_O3);
-                            timestampMergeIndexSize = 0;
-                            if (!isSplit) {
-                                // prefixType == O3_BLOCK_NONE with prefixHi >= 0 means a split partition.
-                                prefixType = O3_BLOCK_NONE;
-                                prefixLo = 0;
-                                prefixHi = -1;
-                            }
-                            mergeType = O3_BLOCK_MERGE;
-                            mergeDataLo = widenedDataLo;
-                            mergeDataHi = srcDataMax - 1;
-                            mergeOOOLo = srcOooLo;
-                            mergeOOOHi = srcOooHi;
-                            suffixType = O3_BLOCK_NONE;
-                            suffixLo = -1;
-                            suffixHi = -1;
-                            timestampMergeIndexAddr = Unsafe.malloc(widenedIndexSize, MemoryTag.NATIVE_O3);
-                            timestampMergeIndexSize = widenedIndexSize;
-                            final long dedupRows = getDedupRows(
-                                    oldPartitionTimestamp,
-                                    srcNameTxn,
-                                    tableWriter.getColumnVersionWriter(),
-                                    srcTimestampAddr,
-                                    mergeDataLo,
-                                    mergeDataHi,
-                                    sortedTimestampsAddr,
-                                    mergeOOOLo,
-                                    mergeOOOHi,
-                                    oooColumns,
-                                    dedupCommitAddresses,
-                                    dedupColSinkAddr,
-                                    tableWriter,
-                                    tempTablePath,
-                                    timestampMergeIndexAddr
-                            );
-                            // The rows added to the merge share no timestamp with the other side.
-                            assert dedupRows == widenedRowCount - mergeDuplicateCount;
-                            final long dedupIndexSize = dedupRows * TIMESTAMP_MERGE_ENTRY_BYTES;
-                            timestampMergeIndexAddr = Unsafe.realloc(timestampMergeIndexAddr, widenedIndexSize, dedupIndexSize, MemoryTag.NATIVE_O3);
-                            timestampMergeIndexSize = dedupIndexSize;
-                            isKeyOrdered = true;
-                            LOG.info().$("o3 merge takes all rows to put them in dedup key order [table=").$(tableWriter.getTableToken())
-                                    .$(", partition=").$ts(timestampDriver, partitionTimestamp)
-                                    .$(", rows=").$(dedupRows)
-                                    .I$();
-                        }
-                    }
+                    final boolean isKeyOrdered = isSourceDedupSorted
+                            || (prefixType != O3_BLOCK_DATA && mergeType != O3_BLOCK_DATA && suffixType != O3_BLOCK_DATA);
                     if (isKeyOrdered) {
                         if (mergeType == O3_BLOCK_MERGE) {
+                            final DedupColumnCommitAddresses dedupCommitAddresses = tableWriter.getDedupCommitAddresses();
+                            final Path tempTablePath = Path.getThreadLocal(tableWriter.getConfiguration().getDbRoot()).concat(tableWriter.getTableToken());
                             orderDedupMergeIndexKeys(
                                     oldPartitionTimestamp,
                                     srcNameTxn,
