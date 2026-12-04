@@ -2739,6 +2739,92 @@ public class IntervalFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrInDayFilterAllEmpty() throws Exception {
+        // 2024-01-06 is Saturday, 2024-01-07 and 2024-09-01 are Sundays, and 2024-01-08 ($today) is
+        // Monday. When every disjunct of an OR on the designated timestamp expands to no interval,
+        // WhereClauseParser marks the model FALSE so the planner short-circuits to Empty table.
+        assertMemoryLeak(() -> {
+            createDayFilterTable();
+            final String empty = "k\n";
+            final String monday = "k\n3\n";
+            final String emptyPlan = """
+                    SelectedRecord
+                        Empty table
+                    """;
+
+            // All-empty OR trees fold to Empty table
+            assertQuery("SELECT k FROM x WHERE ts IN '2024-01-06#workday' OR ts IN '2024-01-07#workday'")
+                    .noLeakCheck()
+                    .withPlan(emptyPlan)
+                    .returns(empty);
+            assertQuery("SELECT k FROM x WHERE ts IN '2024-01-06#workday' OR ts IN '2024-01-07#workday' OR ts IN '2024-09-01#workday'")
+                    .noLeakCheck()
+                    .withPlan(emptyPlan)
+                    .returns(empty);
+
+            // Empty table short-circuits ANDed residual filters and subqueries in either order
+            assertQuery("SELECT k FROM x WHERE (ts IN '2024-01-06#workday' OR ts IN '2024-01-07#workday') AND k = 1")
+                    .noLeakCheck()
+                    .withPlan(emptyPlan)
+                    .returns(empty);
+            assertQuery("SELECT k FROM x WHERE k = 1 AND (ts IN '2024-01-06#workday' OR ts IN '2024-01-07#workday')")
+                    .noLeakCheck()
+                    .withPlan(emptyPlan)
+                    .returns(empty);
+            assertQuery("SELECT k FROM x WHERE (ts IN '2024-01-06#workday' OR ts IN '2024-01-07#workday') AND k IN (SELECT k FROM x)")
+                    .noLeakCheck()
+                    .withPlan(emptyPlan)
+                    .returns(empty);
+            assertQuery("SELECT k FROM x WHERE k IN (SELECT k FROM x) AND (ts IN '2024-01-06#workday' OR ts IN '2024-01-07#workday')")
+                    .noLeakCheck()
+                    .withPlan(emptyPlan)
+                    .returns(empty);
+            assertQuery("SELECT k FROM x WHERE ts IN '2024-01-08' AND (ts IN '2024-01-06#workday' OR ts IN '2024-01-07#workday')")
+                    .noLeakCheck()
+                    .withPlan(emptyPlan)
+                    .returns(empty);
+
+            // A later non-empty disjunct clears the empty state from earlier empty disjuncts
+            final String emptyThenNonEmpty = "SELECT k FROM x WHERE ts IN '2024-01-06#workday' OR ts IN '2024-01-08#workday'";
+            assertQuery(emptyThenNonEmpty)
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: x")
+                    .returns(monday);
+            assertQuery(emptyThenNonEmpty).noLeakCheck().assertsPlanNotContaining("Filter");
+            assertQuery("SELECT k FROM x WHERE ts IN '2024-01-06#workday' OR ts IN '2024-01-07#workday' OR ts IN '2024-01-08#workday'")
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: x")
+                    .returns(monday);
+            assertQuery("SELECT k FROM x WHERE ts IN '2024-01-06#workday' OR ts IN '$today'")
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: x")
+                    .returns(monday);
+
+            // A non-empty OR preserves a FALSE intrinsic value set by a prior conjunct
+            assertQuery("SELECT k FROM x WHERE (ts IN '2024-01-06#workday' OR ts IN '2024-01-08#workday') AND k < k")
+                    .noLeakCheck()
+                    .withPlan(emptyPlan)
+                    .returns(empty);
+            assertQuery("SELECT k FROM x WHERE k < k AND (ts IN '2024-01-06#workday' OR ts IN '2024-01-08#workday')")
+                    .noLeakCheck()
+                    .withPlan(emptyPlan)
+                    .returns(empty);
+
+            // A dynamic disjunct that is empty at compile time must not fold to Empty table
+            final String dynamicOrSql = "SELECT k FROM x WHERE ts IN '2024-01-06#workday' OR ts IN '$today#weekend'";
+            assertQuery(dynamicOrSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: x")
+                    .returns(empty);
+            try (RecordCursorFactory factory = select(dynamicOrSql)) {
+                assertFactory(factory).withContext(sqlExecutionContext).returns(empty);
+                setCurrentMicros(Micros.toMicros(2024, 1, 6, 1, 0));
+                assertFactory(factory).withContext(sqlExecutionContext).returns("k\n2\n");
+            }
+        });
+    }
+
+    @Test
     public void testOrInDayFilterMonthWithRuntimeInterval() throws Exception {
         // $today is the Monday 2024-01-08. 2024-09-01 is a Sunday, so the first day of
         // '2024-09#workday' fails the filter, but the month still holds Monday 2024-09-02.

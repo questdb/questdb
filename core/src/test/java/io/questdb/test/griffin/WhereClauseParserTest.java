@@ -4216,6 +4216,52 @@ public class WhereClauseParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampInOrAllEmpty() throws Exception {
+        // 2024-01-06 is Saturday, 2024-01-07 and 2024-09-01 are Sundays, and 2024-01-08 is Monday.
+        // Every disjunct expanding to empty marks the model FALSE.
+        IntrinsicModel m = modelOf("timestamp IN '2024-01-06#workday' OR timestamp IN '2024-01-07#workday'");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertTrue(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.FALSE, m.intrinsicValue);
+        assertFilter(m, null);
+        TestUtils.assertEquals("[]", intervalToString(m));
+
+        m = modelOf("timestamp IN '2024-01-06#workday' OR timestamp IN '2024-01-07#workday' OR timestamp IN '2024-09-01#workday'");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertTrue(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.FALSE, m.intrinsicValue);
+        assertFilter(m, null);
+        TestUtils.assertEquals("[]", intervalToString(m));
+
+        // A later non-empty disjunct restores the saved intrinsic value (UNDEFINED).
+        m = modelOf("timestamp IN '2024-01-06#workday' OR timestamp IN '2024-01-08#workday'");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertFalse(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.UNDEFINED, m.intrinsicValue);
+        assertFilter(m, null);
+        TestUtils.assertEquals(
+                replaceTimestampSuffix("[{lo=2024-01-08T00:00:00.000000Z, hi=2024-01-08T23:59:59.999999Z}]"),
+                intervalToString(m)
+        );
+
+        // A non-empty OR preserves FALSE when a prior conjunct already marked the model FALSE.
+        m = modelOf("(timestamp IN '2024-01-06#workday' OR timestamp IN '2024-01-08#workday') AND ts < ts");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertFalse(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.FALSE, m.intrinsicValue);
+
+        // A dynamic disjunct that is empty at compile time leaves the interval set non-empty so
+        // the compiled plan re-evaluates against the clock.
+        setCurrentMicros(MicrosTimestampDriver.floor("2024-01-08T01:00:00.000000Z"));
+        m = modelOf("timestamp IN '2024-01-06#workday' OR timestamp IN '$today#weekend'");
+        Assert.assertTrue(m.hasIntervalFilters());
+        Assert.assertFalse(m.isIntervalSetEmpty());
+        Assert.assertEquals(IntrinsicModel.UNDEFINED, m.intrinsicValue);
+        assertFilter(m, null);
+        TestUtils.assertEquals("[]", intervalToString(m));
+    }
+
+    @Test
     public void testTimestampInOrConstantFunctionCloseFailureClosesOnce() throws Exception {
         ThrowingCloseFunction function = new ThrowingCloseFunction(true, false, null, new RuntimeException("injected close failure"));
         try {
