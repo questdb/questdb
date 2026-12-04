@@ -189,6 +189,46 @@ public class AsyncAsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantFalseWindowJoinSlave() throws Exception {
+        // The slave is a WINDOW JOIN whose ON clause folds to false: the rows of its master with the aggregate
+        // columns spliced on after them. The splice offers time frames, but no concurrent time frame cursor, since
+        // page frames carry no memory for the spliced columns. So Async AsOf Join declines it, even when the hint
+        // asks for it, and the serial join returns the rows. count() reports 0 for an empty window, so the splice
+        // runs in its empty-value mode; max() reports NULL.
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4);
+            TestUtils.execute(
+                    pool,
+                    (engine, compiler, ctx) -> {
+                        engine.execute("CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
+                        engine.execute("INSERT INTO quotes SELECT '2024-01-01'::timestamp + x * 1_000_000L, 'f' || (x % 10), x FROM long_sequence(20_000)", ctx);
+                        engine.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
+                        engine.execute("INSERT INTO trades SELECT '2024-01-01'::timestamp + x * 7_000_000L, 'f' || (x % 12), x FROM long_sequence(3_000)", ctx);
+                        // the same join over the table itself runs in parallel: only the splice keeps it serial
+                        assertParallel(engine, ctx, "SELECT /*+ asof_parallel(t q) */ t.ts, t.sym, q.bid, q.ts qts FROM trades t ASOF JOIN quotes q ON (sym)", true);
+                        final String range = " RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW";
+                        final String[][] splices = {
+                                {"count()", "ExtraEmptyValueColumnRecord"},
+                                {"max(p.bid)", "ExtraNullColumnRecord"}
+                        };
+                        for (String[] splice : splices) {
+                            final String slave = "(SELECT w.*, " + splice[0] + " n FROM (SELECT ts, sym, bid FROM quotes) w "
+                                    + "WINDOW JOIN quotes p ON (1 = 0)" + range + ") q";
+                            final String body = " t.ts, t.sym, q.bid, q.n, q.ts qts FROM trades t ASOF JOIN " + slave + " ON (sym)";
+                            final String hinted = "SELECT /*+ asof_parallel(t q) */" + body;
+                            TestUtils.assertSqlCursors(engine, ctx, "SELECT /*+ asof_linear(t q) */" + body, hinted, LOG);
+                            assertNotVacuous(engine, ctx, hinted, "qts");
+                            assertPlanContains(engine, ctx, hinted, splice[1]);
+                            assertParallel(engine, ctx, hinted, false);
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
+        });
+    }
+
+    @Test
     public void testToleranceBoundary() throws Exception {
         // a slave row exactly TOLERANCE before the master row joins, one microsecond older does not;
         // in the span scan, the walk and the automatic choice alike

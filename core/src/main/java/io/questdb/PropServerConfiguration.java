@@ -39,6 +39,8 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.auth.AuthUtils;
+import io.questdb.cutlass.http.BrowserAllowedOrigins;
+import io.questdb.cutlass.http.HttpAllowedHosts;
 import io.questdb.cutlass.http.HttpContextConfiguration;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpServerConfiguration;
@@ -55,7 +57,6 @@ import io.questdb.cutlass.line.udp.LineUdpReceiverConfiguration;
 import io.questdb.cutlass.pgwire.PGConfiguration;
 import io.questdb.cutlass.qwp.codec.QwpResultBatchBuffer;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
-import io.questdb.cutlass.qwp.server.QwpBrowserAllowedOrigins;
 import io.questdb.cutlass.qwp.server.QwpUdpReceiverConfiguration;
 import io.questdb.cutlass.text.CsvFileIndexer;
 import io.questdb.cutlass.text.TextConfiguration;
@@ -291,6 +292,8 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int fileOperationRetryCount;
     private final FilesFacade filesFacade;
     private final FactoryProviderFactory fpf;
+    private final HttpAllowedHosts httpAllowedHosts;
+    private final BrowserAllowedOrigins httpBrowserAllowedOrigins;
     private final PropHttpContextConfiguration httpContextConfiguration;
     private final ObjHashSet<String> httpContextPathExport = new ObjHashSet<>();
     private final ObjHashSet<String> httpContextPathILP = new ObjHashSet<>();
@@ -345,6 +348,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long instanceHashLo;
     private final boolean interruptOnClosedConnection;
     private final boolean ioURingEnabled;
+    private final boolean isBrowserTlsTerminationEnabled;
     private final boolean isQueryTracingEnabled;
     private final boolean isReadOnlyInstance;
     private final int jsonCacheLimit;
@@ -551,8 +555,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlAsOfMultiKeyFastMaxMasterBp;
     private final int sqlAsOfMemoizedDenseRunThreshold;
     private final boolean queryWithinLatestByOptimisationEnabled;
-    private final QwpBrowserAllowedOrigins qwpBrowserAllowedOrigins;
-    private final boolean qwpBrowserTlsTerminationEnabled;
+    private final BrowserAllowedOrigins qwpBrowserAllowedOrigins;
     private final int qwpEgressForcedZstdLevel;
     private final int qwpEgressSymbolDenseMaxKeys;
     private final int qwpMaxRowsPerTable;
@@ -758,6 +761,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int utf8SinkSize;
     private final PropertyValidator validator;
     private final int vectorAggregateQueueCapacity;
+    private final long viewCompileBusyRetryTimeout;
     private final PropViewCompilerPoolConfiguration viewCompilerPoolConfiguration = new PropViewCompilerPoolConfiguration();
     private final long viewCompilerSleepTimeout;
     private final int[] viewCompilerWorkerAffinity;
@@ -1658,6 +1662,26 @@ public class PropServerConfiguration implements ServerConfiguration {
                 throw new ServerConfigurationException("HTTP password is set but username is missing. " +
                         "Use the '" + PropertyKey.HTTP_USER.getPropertyPath() + "' configuration property to set a username.");
             }
+            try {
+                this.httpAllowedHosts = HttpAllowedHosts.parse(getString(properties, env, PropertyKey.HTTP_ALLOWED_HOSTS, ""));
+            } catch (IllegalArgumentException e) {
+                throw new ServerConfigurationException(PropertyKey.HTTP_ALLOWED_HOSTS.getPropertyPath() + ": " + e.getMessage());
+            }
+            try {
+                this.httpBrowserAllowedOrigins = BrowserAllowedOrigins.parse(
+                        getString(properties, env, PropertyKey.HTTP_BROWSER_ALLOWED_ORIGINS, "")
+                );
+            } catch (IllegalArgumentException e) {
+                throw new ServerConfigurationException(PropertyKey.HTTP_BROWSER_ALLOWED_ORIGINS.getPropertyPath() + ": " + e.getMessage());
+            }
+            // qwp.browser.tls.termination.enabled is the deprecated name of the setting, which only
+            // the QWP WebSocket upgrades read before every HTTP endpoint compared Origin with Host
+            this.isBrowserTlsTerminationEnabled = getBoolean(
+                    properties,
+                    env,
+                    PropertyKey.BROWSER_TLS_TERMINATION_ENABLED,
+                    getBoolean(properties, env, PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED, false)
+            );
 
             if (loadAdditionalConfigurations && httpServerEnabled) {
                 this.jsonQueryConnectionCheckFrequency = getInt(properties, env, PropertyKey.HTTP_JSON_QUERY_CONNECTION_CHECK_FREQUENCY, 1_000_000);
@@ -1833,6 +1857,10 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.viewCompilerWorkerAffinity = getAffinity(properties, env, PropertyKey.VIEW_COMPILER_WORKER_AFFINITY, viewCompilerWorkerCount);
             this.viewCompilerWorkerYieldThreshold = getLong(properties, env, PropertyKey.VIEW_COMPILER_WORKER_YIELD_THRESHOLD, 1000);
             this.viewCompilerWorkerHaltOnError = getBoolean(properties, env, PropertyKey.VIEW_COMPILER_WORKER_HALT_ON_ERROR, false);
+            this.viewCompileBusyRetryTimeout = getMillis(properties, env, PropertyKey.CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT, 1000);
+            if (viewCompileBusyRetryTimeout < 0) {
+                throw new ServerConfigurationException(PropertyKey.CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT.getPropertyPath() + " must not be negative");
+            }
 
             // Export pool configuration
             this.exportWorkerCount = getInt(properties, env, PropertyKey.EXPORT_WORKER_COUNT, cpuExportWorkers);
@@ -2350,18 +2378,12 @@ public class PropServerConfiguration implements ServerConfiguration {
             });
             this.qwpUdpGroupIPv4Address = getIPv4Address(properties, env, PropertyKey.QWP_UDP_JOIN, "224.1.1.1");
             try {
-                this.qwpBrowserAllowedOrigins = QwpBrowserAllowedOrigins.parse(
+                this.qwpBrowserAllowedOrigins = BrowserAllowedOrigins.parse(
                         getString(properties, env, PropertyKey.QWP_BROWSER_ALLOWED_ORIGINS, "")
                 );
             } catch (IllegalArgumentException e) {
                 throw new ServerConfigurationException(PropertyKey.QWP_BROWSER_ALLOWED_ORIGINS.getPropertyPath() + ": " + e.getMessage());
             }
-            this.qwpBrowserTlsTerminationEnabled = getBoolean(
-                    properties,
-                    env,
-                    PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED,
-                    false
-            );
             this.qwpEgressForcedZstdLevel = getInt(
                     properties,
                     env,
@@ -3459,7 +3481,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             @Nullable Map<String, String> env,
             ConfigPropertyKey key,
             boolean isFiberHostByDefault
-    ) {
+    ) throws ServerConfigurationException {
         return getBoolean(properties, env, key, isFiberHostByDefault)
                 ? WorkerPoolMode.FIBER_HOST
                 : WorkerPoolMode.LEGACY;
@@ -3578,8 +3600,14 @@ public class PropServerConfiguration implements ServerConfiguration {
         return result;
     }
 
-    protected boolean getBoolean(Properties properties, @Nullable Map<String, String> env, ConfigPropertyKey key, boolean defaultValue) {
-        return Boolean.parseBoolean(getString(properties, env, key, Boolean.toString(defaultValue)));
+    protected boolean getBoolean(Properties properties, @Nullable Map<String, String> env, ConfigPropertyKey key, boolean defaultValue) throws ServerConfigurationException {
+        final String value = getString(properties, env, key, Boolean.toString(defaultValue));
+        // Strict validation rejects a value other than true or false; otherwise it reads as false.
+        if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)
+                && Boolean.parseBoolean(getString(properties, env, PropertyKey.CONFIG_VALIDATION_STRICT, "false"))) {
+            throw ServerConfigurationException.forInvalidKey(key.getPropertyPath(), value + ", expected true or false");
+        }
+        return Boolean.parseBoolean(value);
     }
 
     String getCanonicalPath(String path) throws ServerConfigurationException {
@@ -4332,6 +4360,10 @@ public class PropServerConfiguration implements ServerConfiguration {
             registerDeprecated(PropertyKey.PG_UPDATE_CACHE_ENABLED);
             registerDeprecated(PropertyKey.PG_UPDATE_CACHE_BLOCK_COUNT);
             registerDeprecated(PropertyKey.PG_UPDATE_CACHE_ROW_COUNT);
+            registerDeprecated(
+                    PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED,
+                    PropertyKey.BROWSER_TLS_TERMINATION_ENABLED
+            );
         }
 
         public ValidationResult validate(Properties properties) {
@@ -6220,6 +6252,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getViewCompileBusyRetryTimeout() {
+            return viewCompileBusyRetryTimeout;
+        }
+
+        @Override
         public int getViewLexerPoolCapacity() {
             return sqlViewLexerPoolCapacity;
         }
@@ -6944,6 +6981,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public HttpAllowedHosts getAllowedHosts() {
+            return httpAllowedHosts;
+        }
+
+        @Override
         public int getBindIPv4Address() {
             return httpMinBindIPv4Address;
         }
@@ -6951,6 +6993,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getBindPort() {
             return httpMinBindPort;
+        }
+
+        @Override
+        public BrowserAllowedOrigins getBrowserAllowedOrigins() {
+            return httpBrowserAllowedOrigins;
         }
 
         @Override
@@ -7099,6 +7146,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isBrowserTlsTerminationEnabled() {
+            return isBrowserTlsTerminationEnabled;
+        }
+
+        @Override
         public boolean isEnabled() {
             return httpMinServerEnabled;
         }
@@ -7139,6 +7191,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public HttpAllowedHosts getAllowedHosts() {
+            return httpAllowedHosts;
+        }
+
+        @Override
         public int getBindIPv4Address() {
             return httpNetBindIPv4Address;
         }
@@ -7146,6 +7203,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getBindPort() {
             return httpNetBindPort;
+        }
+
+        @Override
+        public BrowserAllowedOrigins getBrowserAllowedOrigins() {
+            return httpBrowserAllowedOrigins;
         }
 
         @Override
@@ -7309,7 +7371,7 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
-        public QwpBrowserAllowedOrigins getQwpBrowserAllowedOrigins() {
+        public BrowserAllowedOrigins getQwpBrowserAllowedOrigins() {
             return qwpBrowserAllowedOrigins;
         }
 
@@ -7392,6 +7454,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isBrowserTlsTerminationEnabled() {
+            return isBrowserTlsTerminationEnabled;
+        }
+
+        @Override
         public boolean isEnabled() {
             return httpServerEnabled;
         }
@@ -7409,11 +7476,6 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isQueryCacheEnabled() {
             return httpSqlCacheEnabled;
-        }
-
-        @Override
-        public boolean isQwpBrowserTlsTerminationEnabled() {
-            return qwpBrowserTlsTerminationEnabled;
         }
 
         @Override

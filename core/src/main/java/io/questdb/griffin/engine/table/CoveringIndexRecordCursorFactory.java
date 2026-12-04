@@ -1118,6 +1118,19 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         return SCAN_DIRECTION_OTHER;
     }
 
+    // Outside LATEST ON, and unless a consumer permitted unordered frames (tryDisableTimestampOrdering()), the cursor
+    // reads ascending frames in row id order. When an open selects the backup instead, the export reads the backup's
+    // rows, so the backup must answer for them as well.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        final int timestampIndex = metadata.getTimestampIndex();
+        return !latestBy
+                && !unorderedFramesPermitted
+                && timestampIndex > -1
+                && columnIndexes.getQuick(timestampIndex) == dfcFactory.getMetadata().getTimestampIndex()
+                && (backup == null || backup.hasTableScanTimestamp());
+    }
+
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;

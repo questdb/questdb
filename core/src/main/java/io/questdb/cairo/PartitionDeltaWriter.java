@@ -24,12 +24,19 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.Path;
 
 public interface PartitionDeltaWriter extends QuietCloseable {
+
+    /**
+     * Stops background work on a removed partition version while old readers finish.
+     */
+    default void cancel(Path partitionDir) {
+    }
 
     @Override
     default void close() {
@@ -49,10 +56,27 @@ public interface PartitionDeltaWriter extends QuietCloseable {
     void initialize(TableWriter writer, int partitionIndex);
 
     /**
+     * Returns whether WAL apply may start the next transaction that can write Delta state.
+     * Implementations may use this boundary to apply back-pressure before the transaction
+     * mutates the table writer.
+     */
+    default boolean isWalApplyReady(TableWriter writer, long seqTxn) {
+        return true;
+    }
+
+    /**
      * Releases the Delta state of a removed partition version before its directory is deleted.
      * Returns false to keep the directory for the next purge pass.
      */
     boolean purge(Path partitionDir);
+
+    /**
+     * Writes the physical base the catalog selects at the writer's current sequence transaction.
+     * The default clears the target, which callers read as "no catalog base".
+     */
+    default void readBaseSource(TableWriter writer, int partitionIndex, PartitionFrameSource target) {
+        target.clear();
+    }
 
     /**
      * Writes the Delta bounds visible at the writer's current sequence transaction.

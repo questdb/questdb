@@ -220,6 +220,14 @@ public class FilterOnValuesRecordCursorFactory extends AbstractPageFrameRecordCu
         return true;
     }
 
+    // The per-key index cursors walk forward, so the heap cursor merges the rows of an ascending frame in row id
+    // order, a case getScanDirection() reports a forward scan for. getScanDirection() also reports forward for a
+    // key-major walk of a single key, which reads that key's rows in table order.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        return isTimestampTableDesignated();
+    }
+
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
