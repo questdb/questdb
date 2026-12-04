@@ -225,6 +225,32 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         return -1;
     }
 
+    /**
+     * Returns the variables the client declared outside the text of the statement it sent, or
+     * {@code null} for none: the assignments of a DECLARE block, without the DECLARE keyword,
+     * such as {@code @from := '2026-01-01', @to := dateadd('d', 1, @from)}. A text without an
+     * assignment declares none as well: an empty one, which the HTTP endpoints pass for a request
+     * without variables, or one of blanks and comments alone. The parser reads them as a DECLARE
+     * block that opens the text {@link #getQueryVariablesSqlText()} returns, when that text is a
+     * statement that reads them: a query, or an INSERT of a query's rows. It never reads them in
+     * another text it parses with this context.
+     * <p>
+     * The parser reads them at {@link SqlParser#QUERY_VARIABLES_POSITION}, which no other text
+     * reaches, so an error in them, however late the compile or the cursor reports it, has a
+     * position at or past it, and every other error a position before it.
+     */
+    default @Nullable CharSequence getQueryVariables() {
+        return null;
+    }
+
+    /**
+     * Returns the text of the statement the client sent {@link #getQueryVariables()} with, or
+     * {@code null} when that returns {@code null}.
+     */
+    default @Nullable CharSequence getQueryVariablesSqlText() {
+        return null;
+    }
+
     Rnd getRandom();
 
     default TableReader getReader(TableToken tableToken, long version) {
@@ -250,6 +276,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     long getRequestFd();
+
+    /**
+     * Returns the variables the client sent with the request this context runs, or {@code null}
+     * for none, for the log lines that show the statements it runs. Unlike
+     * {@link #getQueryVariables()}, they last for the whole request, and the parser never reads
+     * them.
+     */
+    default @Nullable CharSequence getRequestVariables() {
+        return null;
+    }
 
     @NotNull
     SecurityContext getSecurityContext();
@@ -400,10 +436,10 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     /**
      * Returns true while a statement opens a cursor only to check a SELECT, not to hand anyone its
-     * rows: {@code CREATE VIEW} derives the view's column types from it, and
-     * {@code CREATE MATERIALIZED VIEW} and {@code ALTER VIEW} validate their SELECT with it. No
-     * principal is reading data through such a cursor, so view auditing skips it: an audit row for
-     * it would assert an access to rows that nobody asked for.
+     * rows: {@code CREATE MATERIALIZED VIEW} validates its SELECT with it, and a row-expiry policy of a
+     * materialized view is checked against the view with it. {@code CREATE VIEW} and {@code ALTER VIEW}
+     * open no cursor of their SELECT. No principal is reading data through such a cursor, so view
+     * auditing skips it: an audit row for it would assert an access to rows that nobody asked for.
      */
     default boolean isMetadataProbe() {
         return false;
@@ -496,6 +532,8 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default boolean isTableRowCountChangeTolerated() {
         return false;
     }
+
+    boolean isStreamGroupByEnabled();
 
     boolean isTimestampRequired();
 
@@ -696,6 +734,8 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
         }
     }
 
+    void setStreamGroupByEnabled(boolean isEnabled);
+
     // For a materialized view refresh, the compiler reports whether the SELECT it has just parsed has a wildcard
     // in its top-level select list, before the optimiser expands it. The refresh compares the query's column
     // names with the view's only then: without a wildcard the query text fixes what every column computes, and
@@ -724,8 +764,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default void unregisterPageFrameSequence(PageFrameSequence<?> frameSequence) {
     }
 
-    // the view definition, as of the compile, that a table-name function or SHOW statement reads through
-    record TableFunctionView(ViewDefinition definition) {
+    /**
+     * The view definition, as of the compile, that a table-name function, a SHOW statement or a scan reads through.
+     *
+     * @param definition       the definition the parser expanded the view from
+     * @param isReadOverridden whether a value reaches an OVERRIDABLE variable of the view, or of a view it reads, from
+     *                         the declarations in effect where the view is read, those of the statement or of a view
+     *                         whose expression reads it, or from the body of a view it reads, which the view lends
+     *                         only the columns its own plan reads, see {@link ViewDefinition#OTHER_READ_COLUMN_PREFIX}
+     */
+    record TableFunctionView(ViewDefinition definition, boolean isReadOverridden) {
 
         /**
          * Returns whether the view's definition names the object, i.e. whether CREATE VIEW or ALTER
