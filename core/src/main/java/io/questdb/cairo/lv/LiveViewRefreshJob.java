@@ -186,6 +186,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     // Bounds the retry rate without perceptibly delaying convergence (LV cadences are
     // >=100ms); the transient lag clears within a few apply-job ticks.
     private static final long APPLY_LAG_DEFER_BACKOFF_US = 5_000;
+    // How often a read of the apply state of a view's table that keeps failing goes to the log
+    // at ERROR. The scan reads it on every pass, every few milliseconds on an idle pool.
+    private static final long APPLY_STATE_READ_FAULT_LOG_INTERVAL_US = Micros.MINUTE_MICROS;
     // Fixed policy for the config-gated checkpoint compaction pass: a data segment
     // is a compaction source when at most half its bytes are still live, and a pass
     // drains at least two and at most this many such segments so a lone sparse
@@ -5022,17 +5025,43 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * release the base-WAL purge floor, a runtime restore declines, a disk-subset publish
      * leaves the slot unstamped, a lead drain keeps its rows from readers, and the cadence
      * flush of a lead kept from readers restages nothing. The seed resume cannot take
-     * {@code false} for a failure, and asks {@link #isLiveViewWalFullyAppliedOrThrow} instead.
+     * {@code false} for a failure, and asks {@link #isLiveViewWalFullyAppliedOrThrow} instead. So
+     * does the scan's {@link #hasPendingLiveViewApply}, which paces its answer to a failure. A read
+     * that keeps failing goes to the log once a minute ({@link #logApplyStateReadFault}).
      */
     private boolean isLiveViewWalFullyApplied(LiveViewInstance instance) {
         try {
             return isLiveViewWalFullyAppliedOrThrow(instance);
         } catch (Throwable t) {
-            LOG.error().$("could not read live view apply state on restart [view=")
+            logApplyStateReadFault(instance, t);
+            return false;
+        }
+    }
+
+    /**
+     * Logs a failed read of the apply state of the view's table
+     * ({@link #isLiveViewWalFullyAppliedOrThrow}). A read that keeps failing comes back on every
+     * pass of the worker that scans the view, every few milliseconds on an idle pool, and from more
+     * than one caller in a pass. So the first failure goes to the log at ERROR, and after it the
+     * first one a minute or more later, with the count of the failures in between, which go at
+     * debug.
+     *
+     * @return true when this failure went to the log at ERROR
+     */
+    private boolean logApplyStateReadFault(LiveViewInstance instance, Throwable t) {
+        final long nowUs = engine.getConfiguration().getMicrosecondClock().getTicks();
+        final long unloggedFaults = instance.recordApplyStateReadFault(nowUs, APPLY_STATE_READ_FAULT_LOG_INTERVAL_US);
+        if (unloggedFaults < 0) {
+            LOG.debug().$("live view apply state is still unreadable [view=")
                     .$(instance.getDefinition().getViewName())
                     .$(", error=").$(t).I$();
             return false;
         }
+        LOG.error().$("could not read live view apply state [view=")
+                .$(instance.getDefinition().getViewName())
+                .$(", unloggedFailures=").$(unloggedFaults)
+                .$(", error=").$(t).I$();
+        return true;
     }
 
     /**
@@ -19098,6 +19127,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * with an un-flushed lead too - its next FLUSH EVERY tick calls {@code flushLead}, whose
      * {@code applyWalDirect} re-drives the outstanding block anyway, so only a view the scan
      * would otherwise leave idle needs the retry.
+     * <p>
+     * A failed read of the apply state answers true when the failure goes to the log at ERROR
+     * ({@link #logApplyStateReadFault}), and false otherwise. The retry it asks for is safe without
+     * the answer: it lands a pending block once, and finds nothing to do otherwise. But a read that
+     * keeps failing would have it open the view's writer and log itself on every pass; this paces
+     * the retry with the log instead, and the next read that succeeds answers for itself.
      */
     private boolean hasPendingLiveViewApply(LiveViewInstance instance) {
         if (instance.getLeadRowCount() > 0) {
@@ -19106,15 +19141,21 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(instance.getLiveViewToken());
         // Suspension and memory pressure are read off the tracker - both survive an
         // uninitialised writerTxn - but the lag itself goes through
-        // isLiveViewWalFullyApplied, which falls back to the LV table's own _txn when the
+        // isLiveViewWalFullyAppliedOrThrow, which falls back to the LV table's own _txn when the
         // tracker is cold. Reading tracker.getWriterTxn() here instead would report "nothing
         // pending" for a view whose tracker CairoEngine.notifyWalTxnRepublisher has reset,
         // and this scan is the only thing that re-drives a block flushLead could not apply
         // inline, so the view would sit behind its own WAL until an unrelated base commit.
-        return !tracker.isSuspended()
-                && !engine.isWalApplySuspended(instance.getLiveViewToken(), tracker)
-                && tracker.getMemPressureControl().isReadyToProcess()
-                && !isLiveViewWalFullyApplied(instance);
+        if (tracker.isSuspended()
+                || engine.isWalApplySuspended(instance.getLiveViewToken(), tracker)
+                || !tracker.getMemPressureControl().isReadyToProcess()) {
+            return false;
+        }
+        try {
+            return !isLiveViewWalFullyAppliedOrThrow(instance);
+        } catch (Throwable t) {
+            return logApplyStateReadFault(instance, t);
+        }
     }
 
     /**

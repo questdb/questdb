@@ -239,6 +239,11 @@ public class LiveViewInstance implements QuietCloseable {
     // LONG_NULL or a near-future floor, so a stale read costs at most one extra re-drain or a
     // one-tick defer, never a permanently wrong skip.
     private volatile long applyLagDeferUntilUs = Numbers.LONG_NULL;
+    // Wall-clock (micros) at which the refresh job last logged a failed read of the apply state of
+    // the view's table at ERROR, LONG_NULL before the first, and the failed reads since then it
+    // logged at debug only. See recordApplyStateReadFault.
+    private long applyStateReadFaultLoggedUs = Numbers.LONG_NULL;
+    private long applyStateReadFaultsUnlogged;
     // Cumulative count of in-order (forward-append) base rows dropped because their
     // timestamp fell below viewLowerBoundTimestamp. Surfaced via
     // live_views().below_lower_bound_count. Complements o3RejectedCount, which
@@ -1158,6 +1163,25 @@ public class LiveViewInstance implements QuietCloseable {
         adaptiveCheckpointDurationMicros = current >= desired - step
                 ? desired
                 : current + step;
+    }
+
+    /**
+     * Counts a failed read of the apply state of the view's table at {@code nowUs}, and decides
+     * whether it goes to the log at ERROR: the first one does, and after it the first one at least
+     * {@code intervalUs} later. Any worker may call it, without the refresh latch.
+     *
+     * @return the failures since the last one that went to the log, which did not, or -1 when this
+     * one does not go either
+     */
+    public synchronized long recordApplyStateReadFault(long nowUs, long intervalUs) {
+        if (applyStateReadFaultLoggedUs != Numbers.LONG_NULL && nowUs - applyStateReadFaultLoggedUs < intervalUs) {
+            applyStateReadFaultsUnlogged++;
+            return -1;
+        }
+        final long unlogged = applyStateReadFaultsUnlogged;
+        applyStateReadFaultLoggedUs = nowUs;
+        applyStateReadFaultsUnlogged = 0;
+        return unlogged;
     }
 
     /**
