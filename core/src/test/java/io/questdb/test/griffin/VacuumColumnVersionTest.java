@@ -32,6 +32,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -1476,31 +1477,46 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
         final ArrayList<String> directoryRemovals = new ArrayList<>();
         final AtomicReference<String> failingFile = new AtomicReference<>();
         final AtomicInteger failedRemoveCount = new AtomicInteger();
+        // The second commit appends to the middle partition. With the covered-append seal on, it adds a
+        // generation to the sealed files of the first commit, so the old instance keeps s.pv.0. With it
+        // off, the seal rebuilds the sidecars and rotates the chain to s.pv.1.
+        final boolean[] isCoveredAppendDisabledArms = {false, true};
+        final String[] orphanValueFiles = {"s.pv.0", "s.pv.1"};
         assertMemoryLeak(newOrphanPurgeFilesFacade(directoryRemovals, failingFile, failedRemoveCount), () -> {
-            final String context = POSTING_INDEX_CLAUSES[0];
-            final OrphanIndexFiles orphans = createOrphanIndexFiles(context, "BYPASS WAL", "DAY", POSTING_INDEX_CLAUSES[0]);
-            Assert.assertEquals(3, orphans.partitionDirs.length);
-            // VACUUM reads the token 0 in the .pc names of the old instance as txn 0 and purges that txn
-            // too, which removes the same .pc files again; only the old instance owns its .pv files
-            final String orphanValueFile = "s.pv.1";
-            Assert.assertTrue((" " + listFiles("pt", orphans.partitionDirs[1]) + " ").contains(" " + orphanValueFile + " "));
-            failingFile.set(orphans.partitionDirs[1] + Files.SEPARATOR + orphanValueFile);
+            try {
+                for (int arm = 0; arm < isCoveredAppendDisabledArms.length; arm++) {
+                    PostingIndexWriter.COVERING_SEAL_APPEND_DISABLED = isCoveredAppendDisabledArms[arm];
+                    directoryRemovals.clear();
+                    failingFile.set(null);
+                    failedRemoveCount.set(0);
+                    final String context = POSTING_INDEX_CLAUSES[0];
+                    final OrphanIndexFiles orphans = createOrphanIndexFiles(context, "BYPASS WAL", "DAY", POSTING_INDEX_CLAUSES[0]);
+                    Assert.assertEquals(3, orphans.partitionDirs.length);
+                    // VACUUM reads the token 0 in the .pc names of the old instance as txn 0 and purges that txn
+                    // too, which removes the same .pc files again; only the old instance owns its .pv files
+                    final String orphanValueFile = orphanValueFiles[arm];
+                    Assert.assertTrue((" " + listFiles("pt", orphans.partitionDirs[1]) + " ").contains(" " + orphanValueFile + " "));
+                    failingFile.set(orphans.partitionDirs[1] + Files.SEPARATOR + orphanValueFile);
 
-            vacuumTablePt();
-            Assert.assertEquals("[]", directoryRemovals.toString());
-            Assert.assertEquals(1, failedRemoveCount.get());
-            Assert.assertEquals(orphans.liveFiles[0], listFiles("pt", orphans.partitionDirs[0]));
-            Assert.assertEquals(sortedFiles(orphans.liveFiles[1], orphanValueFile), listFiles("pt", orphans.partitionDirs[1]));
-            Assert.assertEquals(orphans.liveFiles[2], listFiles("pt", orphans.partitionDirs[2]));
+                    vacuumTablePt();
+                    Assert.assertEquals("[]", directoryRemovals.toString());
+                    Assert.assertEquals(1, failedRemoveCount.get());
+                    Assert.assertEquals(orphans.liveFiles[0], listFiles("pt", orphans.partitionDirs[0]));
+                    Assert.assertEquals(sortedFiles(orphans.liveFiles[1], orphanValueFile), listFiles("pt", orphans.partitionDirs[1]));
+                    Assert.assertEquals(orphans.liveFiles[2], listFiles("pt", orphans.partitionDirs[2]));
 
-            try (ColumnPurgeJob purgeJob = createPurgeJob()) {
-                runPurgeJob(purgeJob);
-                Assert.assertEquals(0, purgeJob.getOutstandingPurgeTasks());
+                    try (ColumnPurgeJob purgeJob = createPurgeJob()) {
+                        runPurgeJob(purgeJob);
+                        Assert.assertEquals(0, purgeJob.getOutstandingPurgeTasks());
+                    }
+                    orphans.assertLiveFilesOnly("after the retry");
+                    Assert.assertEquals(1, failedRemoveCount.get());
+                    Assert.assertEquals("[]", directoryRemovals.toString());
+                    assertOrphanIndexFilesTableRows(context, true);
+                }
+            } finally {
+                PostingIndexWriter.COVERING_SEAL_APPEND_DISABLED = false;
             }
-            orphans.assertLiveFilesOnly("after the retry");
-            Assert.assertEquals(1, failedRemoveCount.get());
-            Assert.assertEquals("[]", directoryRemovals.toString());
-            assertOrphanIndexFilesTableRows(context, true);
         });
     }
 
