@@ -127,5 +127,17 @@ public class SubTimestampFunctionFactory implements FunctionFactory {
         public boolean isOperator() {
             return true;
         }
+
+        @Override
+        public long minOutputTimestamp() {
+            if (!right.isConstant()) {
+                return Long.MIN_VALUE + 1;
+            }
+            final long k = right.getLong(null);
+            if (k == Numbers.LONG_NULL) {
+                return Long.MIN_VALUE + 1;
+            }
+            return MonotonicTimestampFunction.shiftedFloor(shiftInputFloor(), -k, shiftInputCeiling(getType()));
+        }
     }
 }

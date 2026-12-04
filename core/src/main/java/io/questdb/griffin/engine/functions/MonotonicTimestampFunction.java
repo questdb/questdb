@@ -338,6 +338,21 @@ public interface MonotonicTimestampFunction {
         return inputFloor <= Long.MIN_VALUE - shift ? Long.MIN_VALUE + 1 : inputFloor + shift;
     }
 
+    /**
+     * Returns a sound lower bound (at most {@code 0}) on any non-null output of a named-zone
+     * function whose tail forward shift is bounded above by {@code maxTailPosShift} and whose
+     * negative shift has magnitude at most {@code margin} ({@code > 0}), given
+     * {@code arg in [inputFloor, maxTimestamp]} with {@code inputFloor <= 0}.
+     */
+    static long shiftedZoneFloor(long inputFloor, long maxTailPosShift, long margin, long maxTimestamp) {
+        assert margin > 0;
+        if (inputFloor <= Long.MIN_VALUE + margin
+                || (maxTailPosShift > 0 && maxTailPosShift > Long.MAX_VALUE - maxTimestamp)) {
+            return Long.MIN_VALUE + 1;
+        }
+        return inputFloor - margin;
+    }
+
     private static boolean tryZoneOffsetExact(
             Interval io,
             TimeZoneRules tzRules,

@@ -76,6 +76,11 @@ class OffsetTimestampFunction extends TimestampFunction implements UnaryFunction
     }
 
     @Override
+    public long minOutputTimestamp() {
+        return MonotonicTimestampFunction.shiftedFloor(shiftInputFloor(), offset, shiftInputCeiling(getType()));
+    }
+
+    @Override
     public void toPlan(PlanSink sink) {
         sink.val(timestamp).val('+').val(offset);
     }

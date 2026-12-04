@@ -183,6 +183,16 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory {
         public boolean isExactForFiniteIntervals(Interval scratch) {
             return true;
         }
+
+        @Override
+        public long minOutputTimestamp() {
+            return MonotonicTimestampFunction.shiftedZoneFloor(
+                    shiftInputFloor(),
+                    -tzRules.getMinTailOffset(),
+                    timestampDriver.fromHours(24),
+                    shiftInputCeiling(getType())
+            );
+        }
     }
 
     private static class Func extends TimestampFunction implements BinaryFunction {

@@ -262,6 +262,52 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testZeroOriginFloorBottomUnderflowSubqueryPushdown() throws Exception {
+        // Sub-query dateadd() pushed down through and_offset into a zero-origin timestamp_floor
+        // predicate must retain bottom-bucket underflow-wrapped rows on =, BETWEEN, and dynamic
+        // IN '$today', and reject them on open-lower <= predicates.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseFloorPartialTimestamp("2006-12-21T12:00:00.000000Z"));
+            try {
+                execute("CREATE TABLE tn (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
+                execute("""
+                        INSERT INTO tn VALUES
+                            (1, '2025-01-01T00:00:00.000000000Z', '2025-01-01T00:00:00.000000000Z'),
+                            (2, '2261-12-31T00:00:00.000000000Z', '2261-12-31T00:00:00.000000000Z');""");
+                final String row2 = """
+                        id
+                        2
+                        """;
+                for (String where : new String[]{
+                        "timestamp_floor('100000d', s) = '2006-12-21T23:34:33.709551616Z'::TIMESTAMP_NS",
+                        "timestamp_floor('100000d', s) BETWEEN '2006-12-21' AND '2006-12-22'",
+                        "timestamp_floor('100000d', s) IN '$today'"
+                }) {
+                    final String sql = "SELECT id FROM (SELECT dateadd('d', 150, ts) s, id FROM tn) WHERE " + where;
+                    final String control = "SELECT id FROM (SELECT dateadd('d', 150, ts2) s, id FROM tn) WHERE " + where;
+                    assertSqlCursors(control, sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .withPlanContaining("filter:")
+                            .returns(row2);
+                }
+
+                final String openLower = "SELECT id FROM (SELECT dateadd('d', 150, ts) s, id FROM tn) WHERE timestamp_floor('100000d', s) <= '2000-01-01'";
+                final String openLowerControl = "SELECT id FROM (SELECT dateadd('d', 150, ts2) s, id FROM tn) WHERE timestamp_floor('100000d', s) <= '2000-01-01'";
+                assertSqlCursors(openLowerControl, openLower);
+                assertQuery(openLower)
+                        .noLeakCheck()
+                        .returns("""
+                                id
+                                1
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testCastWrappedDynamicBoundOffsetPredicateRemainsAsFilter() throws Exception {
         // isStaticTimestampPredicate() treats a cast as transparent so that a static bound like
         // null::timestamp still pushes down (see testNullBoundOffsetPushdownReturnsEmpty). That

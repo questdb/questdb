@@ -783,6 +783,31 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         return result;
     }
 
+    private static boolean isFloorNamedTzUnderflowInWallClockRange(
+            TimestampDriver timestampDriver,
+            TimeZoneRules tzRules,
+            TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
+            int stride,
+            long invertBucketWidth,
+            long minTimestamp,
+            long maxTimestamp,
+            int timestampType
+    ) {
+        if (invertBucketWidth <= 1) {
+            return false;
+        }
+        final long margin = timestampDriver.fromHours(48);
+        final long maxPosForwardShift = minTimestamp < Long.MIN_VALUE + margin ? margin : tzRules.getMaxTailOffset();
+        final long firstValidBucket = TimestampFloorFunctions.floorFirstValidBucket(invertBucketWidth);
+        if (!TimestampFloorFunctions.isFloorUnderflowing(firstValidBucket, minTimestamp, maxTimestamp, maxPosForwardShift, -margin)) {
+            return false;
+        }
+        return TimestampFloorFunctions.isWrappedWithinWallClockRange(
+                floorNamedTzWrapped(tzRules, floorFunc, stride, invertBucketWidth),
+                timestampType
+        );
+    }
+
     private static boolean tryFloorNamedTzExact(
             Interval io,
             TimestampDriver timestampDriver,
@@ -950,14 +975,24 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
 
         @Override
         public int invertTimestampIntervals(LongList intervals, int startIndex, Interval scratch) {
-            return isExactForFiniteIntervals(scratch)
+            return isFloorNamedTzExact(invertBucketWidth, effectiveOffset, returnUtc)
                     ? invertFloorNamedTzIntervals(intervals, startIndex, scratch, timestampDriver, tzRules, floorFunc, unit, stride, invertBucketWidth, shiftInputFloor(), shiftInputCeiling(getType()))
                     : super.invertTimestampIntervals(intervals, startIndex, scratch);
         }
 
         @Override
         public boolean isExactForFiniteIntervals(Interval scratch) {
-            return isFloorNamedTzExact(invertBucketWidth, effectiveOffset, returnUtc);
+            return isFloorNamedTzExact(invertBucketWidth, effectiveOffset, returnUtc)
+                    && !isFloorNamedTzUnderflowInWallClockRange(
+                            timestampDriver,
+                            tzRules,
+                            floorFunc,
+                            stride,
+                            invertBucketWidth,
+                            shiftInputFloor(),
+                            shiftInputCeiling(getType()),
+                            getType()
+                    );
         }
 
         @Override
@@ -1094,10 +1129,25 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
 
         @Override
         public boolean isExactForFiniteIntervals(Interval scratch) {
+            final long minTimestamp = shiftInputFloor();
+            final long maxTimestamp = shiftInputCeiling(getType());
             final boolean isOriginWrapping = effectiveOffset != 0
-                    && ((tzOffset > 0 && tzOffset > Long.MAX_VALUE - shiftInputCeiling(getType()))
-                    || (tzOffset < 0 && shiftInputFloor() <= Long.MIN_VALUE - tzOffset));
-            return !isOriginWrapping && MonotonicTimestampFunction.super.isExactForFiniteIntervals(scratch);
+                    && ((tzOffset > 0 && tzOffset > Long.MAX_VALUE - maxTimestamp)
+                    || (tzOffset < 0 && minTimestamp <= Long.MIN_VALUE - tzOffset));
+            if (isOriginWrapping) {
+                return false;
+            }
+            if (!returnUtc && effectiveOffset == 0 && invertBucketWidth > 1) {
+                final long firstValidBucket = TimestampFloorFunctions.floorFirstValidBucket(invertBucketWidth);
+                if (TimestampFloorFunctions.isFloorUnderflowing(
+                        firstValidBucket, minTimestamp, maxTimestamp, Math.max(tzOffset, 0), Math.min(tzOffset, 0)
+                ) && TimestampFloorFunctions.isWrappedWithinWallClockRange(
+                        TimestampFloorFunctions.floorUnderflowWrapped(invertBucketWidth), getType()
+                )) {
+                    return false;
+                }
+            }
+            return MonotonicTimestampFunction.super.isExactForFiniteIntervals(scratch);
         }
 
         @Override
@@ -1213,14 +1263,24 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
 
         @Override
         public int invertTimestampIntervals(LongList intervals, int startIndex, Interval scratch) {
-            return isExactForFiniteIntervals(scratch)
+            return isFloorNamedTzExact(invertBucketWidth, effectiveOffset, returnUtc)
                     ? invertFloorNamedTzIntervals(intervals, startIndex, scratch, timestampDriver, tzRules, floorFunc, unit, stride, invertBucketWidth, shiftInputFloor(), shiftInputCeiling(getType()))
                     : super.invertTimestampIntervals(intervals, startIndex, scratch);
         }
 
         @Override
         public boolean isExactForFiniteIntervals(Interval scratch) {
-            return isFloorNamedTzExact(invertBucketWidth, effectiveOffset, returnUtc);
+            return isFloorNamedTzExact(invertBucketWidth, effectiveOffset, returnUtc)
+                    && !isFloorNamedTzUnderflowInWallClockRange(
+                            timestampDriver,
+                            tzRules,
+                            floorFunc,
+                            stride,
+                            invertBucketWidth,
+                            shiftInputFloor(),
+                            shiftInputCeiling(getType()),
+                            getType()
+                    );
         }
 
         @Override

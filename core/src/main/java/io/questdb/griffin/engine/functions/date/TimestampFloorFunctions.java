@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.date;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -36,6 +37,8 @@ import io.questdb.std.Chars;
 import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.CommonUtils;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.nanotime.Nanos;
 
 /**
  * Functions used by both data_trunc() and timestamp_floor() as these functions have overlapping behaviour.
@@ -81,6 +84,20 @@ final class TimestampFloorFunctions {
                     || minTimestamp + maxNegShift < firstValidBucket;
         }
         return minTimestamp < firstValidBucket;
+    }
+
+    // Reports whether an underflow-wrapped floor output lies within the wall-clock range
+    // (<= 2261-12-31 for nanos, <= 9999-12-31 for micros). Cached dynamic TICK queries
+    // (e.g. $today) can advance onto such an interior point after compile-time probing, so
+    // isExactForFiniteIntervals() returns false to retain the residual row filter.
+    static boolean isWrappedWithinWallClockRange(long wrapped, int timestampType) {
+        if (wrapped == Numbers.LONG_NULL) {
+            return false;
+        }
+        final long maxWallClock = ColumnType.isTimestampNano(timestampType)
+                ? Nanos.endOfYear(NanosTimestampDriver.MAX_NANO_YEAR)
+                : Micros.YEAR_10000 - 1;
+        return wrapped <= maxWallClock;
     }
 
     static boolean preservesOrder(char unit, int stride, int timestampType, long shift) {
@@ -216,8 +233,14 @@ final class TimestampFloorFunctions {
 
         @Override
         public long minOutputTimestamp() {
-            // Fixed-aligned units, months and years map epoch 0 to 0, so non-negative inputs stay non-negative.
-            return ceil != null && shiftInputFloor() >= 0 ? 0L : Long.MIN_VALUE + 1;
+            if (ceil == null) {
+                return Long.MIN_VALUE + 1;
+            }
+            final long inFloor = shiftInputFloor();
+            if (inFloor >= 0) {
+                return 0L;
+            }
+            return isUnderflowing ? Long.MIN_VALUE + 1 : floor.floor(inFloor);
         }
 
         @Override
@@ -356,8 +379,20 @@ final class TimestampFloorFunctions {
         }
 
         @Override
+        public boolean isExactForFiniteIntervals(Interval scratch) {
+            return bucketWidth > 0 && !(isUnderflowing && isWrappedWithinWallClockRange(wrapped, getType()));
+        }
+
+        @Override
         public long minOutputTimestamp() {
-            return bucketWidth > 0 && shiftInputFloor() >= 0 ? 0L : Long.MIN_VALUE + 1;
+            if (bucketWidth == 0) {
+                return Long.MIN_VALUE + 1;
+            }
+            final long inFloor = shiftInputFloor();
+            if (inFloor >= 0) {
+                return 0L;
+            }
+            return isUnderflowing ? Long.MIN_VALUE + 1 : floor.floor(inFloor, stride);
         }
 
         @Override

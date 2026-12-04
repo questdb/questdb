@@ -3507,6 +3507,135 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampFloorComposedMinOutputPreservesPruning() throws Exception {
+        // Non-wrapping inner shifts, fixed/named timezones, and non-underflowing inner floors
+        // report tight lower bounds via minOutputTimestamp() so outer zero-origin floors do not
+        // fall back to full table scans on open-lower <= predicates, while wrapping or non-const
+        // inner shifts remain conservative.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_micro (price DOUBLE, ts TIMESTAMP, ts2 TIMESTAMP, k LONG) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_micro VALUES
+                        (1, '2025-06-15T12:00:00.000000Z', '2025-06-15T12:00:00.000000Z', 7_200_000_000L),
+                        (2, '2026-06-15T12:00:00.000000Z', '2026-06-15T12:00:00.000000Z', 7_200_000_000L);""");
+            final String row2025 = """
+                    price\tts
+                    1.0\t2025-06-15T12:00:00.000000Z
+                    """;
+            for (String predicate : new String[]{
+                    "timestamp_floor('15m', to_timezone({c}, '+02:00')) <= '2026-01-01'",
+                    "timestamp_floor('15m', to_timezone({c}, '-02:00')) <= '2026-01-01'",
+                    "timestamp_floor('15m', to_timezone({c}, 'Europe/Berlin')) <= '2026-01-01'",
+                    "timestamp_floor('15m', to_utc({c}, 'Europe/London')) <= '2026-01-01'",
+                    "timestamp_floor('15m', {c} + 7_200_000_000L) <= '2026-01-01'",
+                    "timestamp_floor('15m', {c} - 7_200_000_000L) <= '2026-01-01'",
+                    "timestamp_floor('d', date_trunc('hour', dateadd('h', -1, {c}))) <= '2026-01-01'",
+                    "timestamp_floor('1d', timestamp_floor('15m', dateadd('h', -1, {c}))) <= '2026-01-01'",
+                    "timestamp_floor('1d', timestamp_floor('15m', dateadd('h', -1, {c}), null)) <= '2026-01-01'",
+                    "timestamp_floor('1d', timestamp_floor('1U', dateadd('h', -1, {c}), null)) <= '2026-01-01'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_micro")
+                        .withPlanNotContaining("filter:")
+                        .returns(row2025);
+            }
+
+            // Non-constant, runtime-constant bind, and null +/- operands stay conservative and keep the residual filter.
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 7_200_000_000L);
+            for (String predicate : new String[]{
+                    "timestamp_floor('15m', {c} + k) <= '2026-01-01'",
+                    "timestamp_floor('15m', {c} - k) <= '2026-01-01'",
+                    "timestamp_floor('15m', {c} + $1) <= '2026-01-01'",
+                    "timestamp_floor('15m', {c} - $1) <= '2026-01-01'",
+                    "timestamp_floor('15m', {c} + null::long) <= '2026-01-01'",
+                    "timestamp_floor('15m', {c} - null::long) <= '2026-01-01'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(predicate.contains("null") ? "price\tts\n" : row2025);
+            }
+
+            // Inputs within 24h of Long.MIN_VALUE into to_timezone/to_utc remain conservative
+            // (shiftedZoneFloor returns Long.MIN_VALUE + 1) and keep wrapped rows.
+            execute("CREATE TABLE t_epoch (price DOUBLE, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("INSERT INTO t_epoch VALUES (1, '1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z');");
+            final String rowEpoch = """
+                    price\tts
+                    1.0\t1970-01-01T00:00:00.000000Z
+                    """;
+            for (String predicate : new String[]{
+                    "timestamp_floor('106741595d', to_timezone(dateadd('d', -106751991, {c}), 'Europe/London')) IN '2026-12-05'",
+                    "timestamp_floor('106741595d', to_utc(dateadd('d', -106751991, {c}), 'Europe/London')) IN '2026-12-05'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_epoch WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_epoch WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_epoch WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(rowEpoch);
+            }
+
+            // On TIMESTAMP_NS, non-positive tail forward shifts stay filter-free on open-lower <=,
+            // while positive tail forward shifts (which can wrap Long.MAX_VALUE) stay conservative.
+            execute("CREATE TABLE t_ns (price DOUBLE, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_ns VALUES
+                        (1, '2025-06-15T12:00:00.000000000Z', '2025-06-15T12:00:00.000000000Z'),
+                        (2, '2026-06-15T12:00:00.000000000Z', '2026-06-15T12:00:00.000000000Z');""");
+            final String row2025Ns = """
+                    price\tts
+                    1.0\t2025-06-15T12:00:00.000000000Z
+                    """;
+            for (String predicate : new String[]{
+                    "timestamp_floor('15m', to_timezone({c}, '-02:00')) <= '2026-01-01'",
+                    "timestamp_floor('15m', to_timezone({c}, 'America/New_York')) <= '2026-01-01'",
+                    "timestamp_floor('15m', to_utc({c}, 'Europe/London')) <= '2026-01-01'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_ns WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_ns WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_ns WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_ns")
+                        .withPlanNotContaining("filter:")
+                        .returns(row2025Ns);
+            }
+            for (String predicate : new String[]{
+                    "timestamp_floor('15m', to_timezone({c}, 'Europe/Berlin')) <= '2026-01-01'",
+                    "timestamp_floor('15m', to_utc({c}, 'America/Los_Angeles')) <= '2026-01-01'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_ns WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_ns WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_ns WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(row2025Ns);
+            }
+        });
+    }
+
+    @Test
     public void testTimezoneOpenLowerWraparoundKeepsFilter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");

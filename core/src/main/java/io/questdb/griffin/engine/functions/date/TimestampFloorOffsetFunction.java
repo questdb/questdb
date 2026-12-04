@@ -150,8 +150,26 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
     }
 
     @Override
+    public boolean isExactForFiniteIntervals(Interval scratch) {
+        return bucketWidth > 0 && !(isUnderflowing && TimestampFloorFunctions.isWrappedWithinWallClockRange(wrapped, getType()));
+    }
+
+    @Override
     public long minOutputTimestamp() {
-        return bucketWidth > 0 && (offset > 0 || (offset == 0 && shiftInputFloor() >= 0)) ? 0L : Long.MIN_VALUE + 1;
+        if (bucketWidth == 0) {
+            return Long.MIN_VALUE + 1;
+        }
+        if (offset > 0) {
+            return 0L;
+        }
+        if (offset == 0) {
+            final long inFloor = shiftInputFloor();
+            if (inFloor >= 0) {
+                return 0L;
+            }
+            return isUnderflowing ? Long.MIN_VALUE + 1 : floor.floor(inFloor, stride, 0);
+        }
+        return Long.MIN_VALUE + 1;
     }
 
     @Override

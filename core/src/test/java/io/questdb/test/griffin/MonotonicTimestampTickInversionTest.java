@@ -52,6 +52,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
+import io.questdb.griffin.engine.functions.columns.LongColumn;
 import io.questdb.griffin.engine.functions.columns.TimestampColumn;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
@@ -66,6 +67,7 @@ import io.questdb.griffin.engine.functions.date.TimestampFloorFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampFloorOffsetFunction;
 import io.questdb.griffin.engine.functions.date.ToTimezoneTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.date.ToUTCTimestampFunctionFactory;
+import io.questdb.griffin.engine.functions.math.SubTimestampFunctionFactory;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.CharSequenceObjHashMap;
@@ -3876,6 +3878,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         try (Function fn = new TimestampFloorFunctionFactory().newInstance(0, args, positions(2), configuration, sqlExecutionContext)) {
                             final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
                             Assert.assertEquals(unitStr, isComposed ? Long.MIN_VALUE + 1 : 0L, floor.minOutputTimestamp());
+                            Assert.assertEquals(unitStr, !(unitStr.equals(bigStride) && isComposed), floor.isExactForFiniteIntervals(io));
                             assertFloorInversionMatchesEval(fn, floor, record, io, inputs, unitStr, timestampType, isComposed, 0L, day, minInput, maxInput);
                         }
                     }
@@ -3888,6 +3891,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         try (Function fn = new TimestampFloorFunctionFactory().newInstance(0, args, positions(2), configuration, sqlExecutionContext)) {
                             final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
                             Assert.assertEquals(nonInvertible, Long.MIN_VALUE + 1, floor.minOutputTimestamp());
+                            Assert.assertFalse(nonInvertible, floor.isExactForFiniteIntervals(io));
                             io.of(0L, day);
                             Assert.assertEquals(nonInvertible, MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
                         }
@@ -3905,18 +3909,24 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", inputArg, unitChar, stride, 0L, timestampType)) {
                             final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
                             Assert.assertEquals("offset0:" + unitStr, isComposed ? Long.MIN_VALUE + 1 : 0L, floor.minOutputTimestamp());
+                            Assert.assertEquals("offset0:" + unitStr, !(unitStr.equals(bigStride) && isComposed), floor.isExactForFiniteIntervals(io));
                             assertFloorInversionMatchesEval(fn, floor, record, io, inputs, "offset0:" + unitStr, timestampType, isComposed, 0L, day, minInput, maxInput);
                         }
                     }
                     try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", buildFloorTestInput(timestampType, isComposed), 'd', 5, day, timestampType)) {
-                        Assert.assertEquals(0L, ((MonotonicTimestampFunction) fn).minOutputTimestamp());
+                        final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                        Assert.assertEquals(0L, floor.minOutputTimestamp());
+                        Assert.assertTrue(floor.isExactForFiniteIntervals(io));
                     }
                     try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", buildFloorTestInput(timestampType, isComposed), 'd', 5, -day, timestampType)) {
-                        Assert.assertEquals(Long.MIN_VALUE + 1, ((MonotonicTimestampFunction) fn).minOutputTimestamp());
+                        final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                        Assert.assertEquals(Long.MIN_VALUE + 1, floor.minOutputTimestamp());
+                        Assert.assertTrue(floor.isExactForFiniteIntervals(io));
                     }
                     try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", buildFloorTestInput(timestampType, isComposed), 'M', 1, day, timestampType)) {
                         final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
                         Assert.assertEquals(Long.MIN_VALUE + 1, floor.minOutputTimestamp());
+                        Assert.assertFalse(floor.isExactForFiniteIntervals(io));
                         io.of(0L, day);
                         Assert.assertEquals(MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
                     }
@@ -3945,6 +3955,9 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                                 args.add(StrConstant.newInstance(tzOffsets[t]));
                                 try (Function fn = factory.newInstance(0, args, positions(5), configuration, sqlExecutionContext)) {
                                     final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                                    final boolean expectedExact = !isReturnUtc
+                                            && !(unitStr.equals(bigStride) && (isComposed || (isNano && tzShiftValues[t] > 0)));
+                                    Assert.assertEquals(unitStr + "@" + tzOffsets[t], expectedExact, floor.isExactForFiniteIntervals(io));
                                     assertFloorInversionMatchesEval(
                                             fn,
                                             floor,
@@ -4001,7 +4014,8 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                                 args.add(StrConstant.newInstance("Europe/London"));
                                 try (Function fn = factory.newInstance(0, args, positions(5), configuration, sqlExecutionContext)) {
                                     final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
-                                    final boolean expectedExactFinite = !isReturnUtc && origin == Numbers.LONG_NULL && !unitStr.equals("1M");
+                                    final boolean isNamedTzExact = !isReturnUtc && origin == Numbers.LONG_NULL && !unitStr.equals("1M");
+                                    final boolean expectedExactFinite = isNamedTzExact && !(unitStr.equals(bigStride) && (isComposed || isNano));
                                     Assert.assertEquals(unitStr, expectedExactFinite, floor.isExactForFiniteIntervals(io));
                                     if (!unitStr.equals("1M")) {
                                         assertFloorInversionMatchesEval(
@@ -4024,7 +4038,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                                     }
                                     // Multi-interval inversion checks: double-open, open-lower, finite mid-winter
                                     // (single DST segment -> EXACT), and extreme Long.MAX_VALUE - 1 (declines).
-                                    if (expectedExactFinite) {
+                                    if (isNamedTzExact) {
                                         intervalBuf.clear();
                                         intervalBuf.add(Numbers.LONG_NULL, Long.MAX_VALUE);
                                         Assert.assertEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampIntervals(intervalBuf, 0, io));
@@ -4076,6 +4090,15 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         Assert.assertEquals(expectedMin, ((MonotonicTimestampFunction) fn).minOutputTimestamp());
                     }
                 }
+
+                // 6. SubTimestampFunctionFactory.Func.minOutputTimestamp() stays conservative on non-constant RHS.
+                try (SubTimestampFunctionFactory.Func subNonConst = new SubTimestampFunctionFactory.Func(
+                        TimestampColumn.newInstance(0, timestampType),
+                        LongColumn.newInstance(1),
+                        timestampType
+                )) {
+                    Assert.assertEquals(Long.MIN_VALUE + 1, subNonConst.minOutputTimestamp());
+                }
             }
         });
     }
@@ -4106,19 +4129,27 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                     Assert.assertEquals(predicate, 1L, rowCount(predicate));
                 }
 
-                // Cached factory compiled on 2026-12-01 (wrapped 2026-12-04 outside probe) must fail
-                // closed rather than silently returning 0 rows when the clock moves onto 2026-12-04.
-                setCurrentMicros(clock20261201);
-                try (RecordCursorFactory factory = select(
-                        "SELECT * FROM t WHERE timestamp_floor('96356d', dateadd('d', 90000, ts)) IN '[$today, $today + 2d]'")) {
-                    setCurrentMicros(clock20261204);
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        Assert.fail("expected out-of-range error on cached factory, got " + cursor.hasNext());
-                    } catch (CairoException e) {
-                        TestUtils.assertContains(e.getFlyweightMessage(), "TICK interval is out of range of the timestamp function");
-                    }
+                // Cached factories compiled on 2026-12-01 (when wrapped 2026-12-04 lies outside the
+                // compile-time probe) retain the residual filter across all five zero-origin floor
+                // implementations so reusing them on 2026-12-04 returns the matching row under both
+                // normal and lenient engine-job contexts rather than throwing or dropping rows.
+                for (String cachedPred : new String[]{
+                        "timestamp_floor('96356d', dateadd('d', 90000, {ts})) IN '[$today, $today + 2d]'",
+                        "timestamp_floor('96356d', dateadd('d', 90000, {ts}), null) IN '[$today, $today + 2d]'",
+                        "timestamp_floor('96356d', dateadd('d', 90000, {ts}), null, '00:00', '+01:00') IN '[$today, $today + 2d]'",
+                        "timestamp_floor('96356d', dateadd('d', 90000, {ts}), null, '00:00', 'Europe/London') IN '[$today, $today + 2d]'",
+                        // 138752641m = 96356d + 1m (not divisible by 15) selects AllConstDstGapAwareFunc
+                        // and underflows to 2026-12-04T23:32:33.709551616Z.
+                        "timestamp_floor('138752641m', dateadd('d', 90000, {ts}), null, '00:00', 'Europe/London') IN '[$today, $today + 2d]'"
+                }) {
+                    assertHeldNoIrFactoryAcrossClocks("t", cachedPred, clock20261201, "v\n", clock20261204, "v\n1\n");
                 }
                 setCurrentMicros(clock20261204);
+                // Non-underflowing bare column, negative-offset bare column, and small-stride wrapped
+                // outputs outside wall-clock range stay filter-free.
+                assertNoRowFilter("timestamp_floor('96356d', {ts}) IN '[$today, $today + 2d]'");
+                assertNoRowFilter("timestamp_floor('96356d', {ts}, null, '00:00', '-02:00') IN '[$today, $today + 2d]'");
+                assertNoRowFilter("timestamp_floor('1h', {ts}, null, '00:00', '+02:00') IN '[$today, $today + 2d]'");
                 execute("DROP TABLE t");
 
                 // 2. Easiest trigger: TIMESTAMP (micros) holding 2262-04-11T23:00:00Z widened to
@@ -4182,7 +4213,9 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 }) {
                     assertRowFilterKept(predicate);
                     Assert.assertEquals(predicate, 1L, rowCount(predicate));
+                    assertHeldNoIrFactoryAcrossClocks("t", predicate, clock20261201, "v\n", clock20261204, "v\n1\n");
                 }
+                setCurrentMicros(clock20261204);
                 // Outer non-zero-origin floor widens lo to LONG_NULL into America/New_York (maxTailOffset <= 0),
                 // where invertFloorNamedTzIntervals declines open-lower underflow directly.
                 final String nyOpenLowerTick = "timestamp_floor('1d', timestamp_floor('106741595d', dateadd('d', -106750000, {ts}), null, '00:00', 'America/New_York'), '1969-12-31') IN '[1969-12-31, $today]'";

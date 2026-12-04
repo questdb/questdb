@@ -122,5 +122,13 @@ public class AddLongToTimestampFunctionFactory implements FunctionFactory {
         public boolean isOperator() {
             return true;
         }
+
+        @Override
+        public long minOutputTimestamp() {
+            if (!right.isConstant()) {
+                return Long.MIN_VALUE + 1;
+            }
+            return MonotonicTimestampFunction.shiftedFloor(shiftInputFloor(), right.getLong(null), shiftInputCeiling(getType()));
+        }
     }
 }
