@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -38,6 +39,7 @@ import io.questdb.cairo.lv.LiveViewSeedResumePlan;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.std.Files;
 import io.questdb.std.Numbers;
 import io.questdb.std.Os;
@@ -522,6 +524,76 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
                 execute("DROP LIVE VIEW lv");
                 driveRefreshToQuiescence(job);
             }
+        });
+    }
+
+    @Test
+    public void testCrashAfterTheFallbackCommitsResumesOverItsOutput() throws Exception {
+        // A back-dated row below the rows the sweep read sends the resume to the rebuild, which commits and
+        // applies the view's new output. Every write of the view's state after that fails, as a crash right
+        // after the commit leaves it: the view is seeding on disk again after a restart, its timeline retired,
+        // over the rebuilt output. The resume re-reads that output from the base without writing it again,
+        // finds nothing to rebuild, and completes the seed with every row once.
+        oneRowTurns();
+        assertMemoryLeak(fault, () -> {
+            createViewOverThreeDays("");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToOffset(job, 7);
+                executeOnBaseAndShadow("INSERT INTO %s VALUES ('2026-01-02T00:00:25.000000Z', 'a', 100)");
+                drainWalQueue();
+                restart();
+                final TableToken lvToken = viewInstance().getLiveViewToken();
+                fault.failOpens(lvToken.getDirName(), null, LiveViewState.LIVE_VIEW_STATE_FILE_NAME, EMFILE, Integer.MAX_VALUE);
+                runTurn(job);
+                Assert.assertTrue("the state writes after the rebuild's commit must fail", fault.getHits() > 0);
+                fault.disarm();
+                Assert.assertEquals(1, job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
+                // The rebuilt output, the back-dated row included, is on disk.
+                assertViewEquals("base", "");
+                restart();
+                final LiveViewInstance instance = viewInstance();
+                Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
+                finish(job);
+                Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
+                Assert.assertEquals("the resume over the rebuilt output rebuilds nothing", 1, job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
+                Assert.assertEquals(13, instance.getLvRowsTotal());
+                assertNoRefreshFaults("lv");
+            }
+            assertViewEquals("base", "");
+        });
+    }
+
+    @Test
+    public void testCrashBeforeTheFallbackCommitsRebuildsAgain() throws Exception {
+        // The rebuild the resume falls back on fails reading the base, before it commits anything, and the
+        // server stops: the view is seeding on disk, with the seven rows its sweep wrote and its timeline
+        // retired. The next resume has no root, meets the back-dated row again and rebuilds the view.
+        oneRowTurns();
+        assertMemoryLeak(fault, () -> {
+            createViewOverThreeDays("");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToOffset(job, 7);
+                final String rowsBefore = viewRows();
+                executeOnBaseAndShadow("INSERT INTO %s VALUES ('2026-01-02T00:00:25.000000Z', 'a', 100)");
+                drainWalQueue();
+                restart();
+                engine.releaseInactive();
+                fault.failOpens(engine.verifyTableName("base").getDirName(), "2026-01-01", "x.d", EMFILE, 1);
+                runTurn(job);
+                Assert.assertEquals(1, fault.getHits());
+                LiveViewInstance instance = viewInstance();
+                Assert.assertEquals(1, instance.getRefreshFaultCount());
+                Assert.assertEquals(1, job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
+                Assert.assertEquals(rowsBefore, viewRows());
+                restart();
+                instance = viewInstance();
+                Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
+                finish(job);
+                Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
+                Assert.assertEquals(2, job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
+                assertNoRefreshFaults("lv");
+            }
+            assertViewEquals("base", "");
         });
     }
 
@@ -1162,9 +1234,58 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
         assertTwoRestartsWithoutRootBetween(true);
     }
 
+    @Test
+    public void testWalkAcrossTwoWalsAndRolledSegmentsFindsABackdatedRow() throws Exception {
+        assertWalkAcrossTwoWalsAndRolledSegments(true);
+    }
+
+    @Test
+    public void testWalkAcrossTwoWalsAndRolledSegmentsFindsNoChange() throws Exception {
+        assertWalkAcrossTwoWalsAndRolledSegments(false);
+    }
+
     @After
     public void unpinClock() {
         setCurrentMicros(-1);
+    }
+
+    // Seven rows on disk past a root at the fifth. Two WAL writers of the base commit one row each time, and
+    // every WAL segment rolls after two rows, the view's own included, so the commits the resume walks come
+    // from two WALs and from more than one segment of each. All but the last land above the view's newest
+    // row. The last, from the second writer's rolled segment, lands below it when isBackdated: the walk must
+    // read it there and rebuild the view, which the drain after the seed would never correct. Otherwise it
+    // lands above too, and the resume rebuilds nothing.
+    private void assertWalkAcrossTwoWalsAndRolledSegments(boolean isBackdated) throws Exception {
+        oneRowTurns();
+        setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 2);
+        assertMemoryLeak(() -> {
+            createViewOverThreeDays("");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToOffset(job, 7);
+                final TableToken baseToken = engine.verifyTableName("base");
+                final long seedSeqTxn = engine.getTableSequencerAPI().lastTxn(baseToken);
+                try (
+                        WalWriter first = engine.getWalWriter(baseToken);
+                        WalWriter second = engine.getWalWriter(baseToken)
+                ) {
+                    commitRow(first, "2026-01-04T00:00:10.000000Z", "a", 13);
+                    commitRow(second, "2026-01-04T00:00:20.000000Z", "b", 14);
+                    commitRow(second, "2026-01-04T00:00:30.000000Z", "a", 15);
+                    commitRow(second, "2026-01-04T00:00:40.000000Z", "b", 16);
+                    commitRow(first, "2026-01-04T00:00:50.000000Z", "a", 17);
+                    commitRow(second, isBackdated ? "2026-01-02T00:00:25.000000Z" : "2026-01-04T00:01:00.000000Z", "b", 18);
+                }
+                drainWalQueue();
+                // The setup's INSERT filled the first WAL's segment 0, so its commits here roll to segment 1.
+                Assert.assertEquals("1/1 2/0 2/0 2/1 1/1 2/1", baseCommitSegments(baseToken, seedSeqTxn));
+                restart();
+                finish(job);
+                Assert.assertEquals(isBackdated ? 1 : 0, job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
+                Assert.assertEquals(18, viewInstance().getLvRowsTotal());
+                assertNoRefreshFaults("lv");
+            }
+            assertViewEquals("base", "");
+        });
     }
 
     // Three rows on disk past a root at the first. A row lands on 2026-01-01 above them, in the rows the
@@ -1244,6 +1365,28 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             }
             assertViewEquals("base", "");
         });
+    }
+
+    // The WAL and segment of each base commit above fromSeqTxn, as "walId/segmentId" in commit order.
+    private static String baseCommitSegments(TableToken baseToken, long fromSeqTxn) {
+        final StringSink sink = new StringSink();
+        try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(baseToken, fromSeqTxn)) {
+            while (cursor.hasNext()) {
+                if (sink.length() > 0) {
+                    sink.put(' ');
+                }
+                sink.put(cursor.getWalId()).put('/').put(cursor.getSegmentId());
+            }
+        }
+        return sink.toString();
+    }
+
+    private static void commitRow(WalWriter walWriter, String timestamp, String sym, long x) {
+        final TableWriter.Row row = walWriter.newRow(ts(timestamp));
+        row.putSym(1, sym);
+        row.putLong(2, x);
+        row.append();
+        walWriter.commit();
     }
 
     // Two in-order rows on 2026-01-04, above every row of the base, in two commits.
