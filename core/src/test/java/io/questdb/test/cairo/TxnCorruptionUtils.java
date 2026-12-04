@@ -34,6 +34,8 @@ import io.questdb.std.str.Path;
 import org.junit.Assert;
 
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
+import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_A_32;
+import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_B_32;
 import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_A_32;
 import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_B_32;
 import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_GEOMETRY_VERSION_A_32;
@@ -46,6 +48,7 @@ import static io.questdb.cairo.TableUtils.TX_OFFSET_BODY_CHECKSUM_STAMP_32;
 import static io.questdb.cairo.TableUtils.TX_GEOMETRY_VERSION_STAMP_XOR;
 import static io.questdb.cairo.TableUtils.TX_OFFSET_GEOMETRY_VERSION_32;
 import static io.questdb.cairo.TableUtils.TX_OFFSET_TXN_64;
+import static io.questdb.cairo.TableUtils.getActivePartitionLastCommitValidMarker;
 
 /**
  * Test-only corruption helpers for a table's {@code _txn} file, the counterpart of
@@ -315,6 +318,24 @@ public final class TxnCorruptionUtils {
                     txnPath,
                     (version & 1L) == 0L ? TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32 : TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32,
                     (int) (liveTxn - 2) ^ TX_GEOMETRY_VERSION_STAMP_XOR
+            );
+        }
+    }
+
+    /**
+     * Makes the live area's active-partition stamp marker name the txn two commits back, as a release that predates
+     * the stamp leaves it when it publishes a record in the area: such a release never writes the marker.
+     */
+    public static void unmarkLiveAreaActivePartitionStamp(CairoEngine engine, String tableName) {
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        try (Path path = new Path()) {
+            LPSZ txnPath = txnPath(engine, path, tableName);
+            long liveTxn = RawFileAccess.peekLong(ff, txnPath, liveAreaOffset(ff, txnPath) + TX_OFFSET_TXN_64);
+            RawFileAccess.pokeInt(
+                    ff,
+                    txnPath,
+                    (liveTxn & 1L) == 0L ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_A_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_B_32,
+                    getActivePartitionLastCommitValidMarker(liveTxn - 2)
             );
         }
     }
