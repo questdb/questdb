@@ -1760,6 +1760,15 @@ public final class TableUtils {
         }
     }
 
+    public static boolean hasDedupKeys(RecordMetadata metadata) {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (metadata.isDedupKey(i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Returns true when the meta file's minor version is at least
      * {@link #META_FORMAT_MINOR_VERSION_PARQUET_ENCODING_CONFIG}, i.e. the per-column parquet

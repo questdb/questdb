@@ -335,7 +335,7 @@ public class VacuumColumnVersions implements Closeable {
                         }
                     }
 
-                    if (tableReader.getTxFile().isPartitionDeltaActiveByPartitionTimestamp(partitionTimestamp)
+                    if (tableReader.getTxFile().getPartitionHasDeltaByPartitionTimestamp(partitionTimestamp)
                             && ColumnPurgeOperator.isHistoricalKeyFile(
                             tableReader, partitionTimestamp,
                             tableReader.getTxFile().getPartitionNameTxnByPartitionTimestamp(partitionTimestamp),

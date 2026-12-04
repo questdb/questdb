@@ -495,6 +495,14 @@ public class TxReader implements Closeable, Mutable {
         return getPartitionHasDeltaByRawIndex(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION);
     }
 
+    public boolean getPartitionHasDeltaByPartitionTimestamp(long ts) {
+        int indexRaw = findAttachedPartitionRawIndexByLoTimestamp(ts);
+        if (indexRaw > -1) {
+            return getPartitionHasDeltaByRawIndex(indexRaw);
+        }
+        return false;
+    }
+
     public boolean getPartitionHasDeltaByRawIndex(int indexRaw) {
         final long raw = attachedPartitions.getQuick(indexRaw + PARTITION_VERSION_OFFSET);
         return raw != -1L && (raw & PARTITION_HAS_DELTA_BIT) != 0;

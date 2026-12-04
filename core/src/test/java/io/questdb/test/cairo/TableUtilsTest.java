@@ -243,6 +243,22 @@ public class TableUtilsTest extends AbstractTest {
     }
 
     @Test
+    public void testHasDedupKeys() {
+        final GenericRecordMetadata empty = new GenericRecordMetadata();
+        Assert.assertFalse(TableUtils.hasDedupKeys(empty));
+
+        final GenericRecordMetadata noDedup = new GenericRecordMetadata();
+        noDedup.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP, IndexType.NONE, 0, false, null, 0, false))
+                .add(new TableColumnMetadata("k", ColumnType.VARCHAR, IndexType.NONE, 0, false, null, 1, false));
+        Assert.assertFalse(TableUtils.hasDedupKeys(noDedup));
+
+        final GenericRecordMetadata withDedup = new GenericRecordMetadata();
+        withDedup.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP, IndexType.NONE, 0, false, null, 0, true))
+                .add(new TableColumnMetadata("k", ColumnType.VARCHAR, IndexType.NONE, 0, false, null, 1, true));
+        Assert.assertTrue(TableUtils.hasDedupKeys(withDedup));
+    }
+
+    @Test
     public void testIsSupersededIndexFile() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             // Writer indexes differ from the positions, as in a reader's metadata after DROP COLUMN: the _cv records at

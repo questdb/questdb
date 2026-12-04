@@ -20049,8 +20049,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (PartitionBy.isPartitioned(partitionBy)) {
             for (int i = txWriter.getPartitionCount() - 1; i > -1L; i--) {
                 long partitionTimestamp = txWriter.getPartitionTimestampByIndex(i);
-                // Current dedup flags cannot identify keys used by older Runs.
-                if (txWriter.isPartitionDeltaActive(i)) {
+                // Only partitions with a Delta catalog can hold Runs referencing historical keys.
+                if (txWriter.getPartitionHasDelta(i)) {
                     final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
                     if (deltaWriter == null || !deltaWriter.isColumnPurgeSafe(
                             this, i, metadata.getColumnMetadata(columnIndex).getOriginalWriterIndex()

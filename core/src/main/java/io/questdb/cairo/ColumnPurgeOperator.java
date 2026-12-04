@@ -173,8 +173,8 @@ public class ColumnPurgeOperator implements Closeable {
         return purge0(task);
     }
 
-    // Only a catalog-bound snapshot can rule out historical keys. Names alone are not identities:
-    // a dropped column can be re-added with the same name and a different file version.
+    // Only a catalog-bound snapshot can rule out historical keys once the table has dedup history.
+    // Names alone are not identities: a dropped column can be re-added with the same name and a different file version.
     static boolean isHistoricalKeyFile(TableReader reader, long partitionTimestamp, long partitionNameTxn, CharSequence columnName, long columnVersion) {
         final int partitionIndex = reader.getPartitionIndexByTimestamp(partitionTimestamp);
         if (partitionIndex < 0
@@ -182,11 +182,14 @@ public class ColumnPurgeOperator implements Closeable {
                 || reader.getTxFile().getPartitionNameTxn(partitionIndex) != partitionNameTxn) {
             return true;
         }
+        final TableReaderMetadata metadata = reader.getMetadata();
+        if (metadata.getDedupVersion() == 0 && !TableUtils.hasDedupKeys(metadata)) {
+            return false;
+        }
         final long state = reader.getOrOpenPartitionFrameState(partitionIndex);
         if (state == 0) {
             return true;
         }
-        final TableReaderMetadata metadata = reader.getMetadata();
         for (int key = 0, n = PartitionFrameState.getDedupKeyCount(state); key < n; key++) {
             final int writerIndex = metadata.getHistoricalWriterIndex(
                     PartitionFrameState.getDedupKeyColumnId(state, key),
@@ -635,9 +638,9 @@ public class ColumnPurgeOperator implements Closeable {
                         continue;
                     }
 
-                    // A queued note can predate the Delta switch. Prove key reachability from a
-                    // coherent reader at this exact transaction, never from current dedup flags.
-                    if (txReader.isPartitionDeltaActiveByPartitionTimestamp(partitionTimestamp)) {
+                    // Only a partition with a Delta catalog can hold Runs referencing historical keys.
+                    // Prove key reachability from a coherent reader at this exact transaction.
+                    if (txReader.getPartitionHasDeltaByPartitionTimestamp(partitionTimestamp)) {
                         if (deltaReader == null) {
                             deltaReader = engine.getReader(task.getTableToken());
                         }
