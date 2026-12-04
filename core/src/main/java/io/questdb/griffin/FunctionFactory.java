@@ -136,26 +136,19 @@ public interface FunctionFactory {
     }
 
     /**
-     * Creates a new instance of the function.
-     * <p>
-     * If this method throws, it does not close its arguments. The caller is in charge of
-     * closing all of them.
-     * <p>
-     * If this method returns normally, it closes every argument that the function it
-     * returned will not close later in its {@link Function#close()}.
-     * <p>
-     * In finer detail, the exact meaning of "arguments" is the contents of the {@code args}
-     * list. This method may modify it:
-     * <ul>
-     *   <li>If it removes an argument, it has taken ownership of it and is now fully
-     *     responsible for it getting closed exactly once and at the right time. It may
-     *     pass it to the function it will return, and then the function must close it.
-     *     Otherwise, it must close it before completing (whether normally or by throwing).
-     *   <li>If it adds an argument, the rules stated above now apply to it.
-     *   <li>As a special case, it may remove an argument, wrap it in a new function, and
-     *     then add that function back to the args list. The original function is now
-     *     effectively still in the args list and the rules above still apply.
-     * </ul>
+     * Creates a new instance of the function. In the process of doing so, it must
+     * carefully manage the lifecycle of the functions supplied in the {@code args}
+     * list. These are the rules:
+     * <ol>
+     *   <li>Every function is closed exactly once.
+     *   <li>When a function's {@link Function#close()} runs, it transitively closes
+     *     all the functions it has retained.
+     *   <li>If this method returns {@code null} or throws an exception, the caller closes
+     *     all the functions in the {@code args} list.
+     *   <li>If this method returns a function, the caller eventually closes that function
+     *     and nothing else.
+     *   <li>This method may modify the {@code args} list.
+     * </ol>
      *
      * @param position            the position in the SQL statement
      * @param args                the list of function arguments
