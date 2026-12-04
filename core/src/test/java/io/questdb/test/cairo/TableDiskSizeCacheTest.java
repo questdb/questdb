@@ -186,7 +186,13 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                         : "SELECT diskSize FROM table_storage() WHERE tableName = 'churn" + t + "'";
                 final Thread poller = new Thread(() -> {
                     try (
-                            SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine);
+                            // non-stop polls would fill the log queue, and a failed DDL waits for a slot in errorW()
+                            SqlExecutionContext executionContext = new SqlExecutionContextImpl(engine, 1) {
+                                @Override
+                                public boolean shouldLogSql() {
+                                    return false;
+                                }
+                            }.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null);
                             RecordCursorFactory factory = engine.select(sql, executionContext)
                     ) {
                         while (!isStopped.get()) {
