@@ -989,10 +989,11 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         // time. A flush with a row without a timestamp is refused for good, ILP/HTTP 400 or a terminal QWP
         // SCHEMA_MISMATCH. Otherwise a flush with a managed-zone row is refused until the boundary moves past the row,
         // ILP/HTTP 503 or a retriable QWP WRITE_ERROR, which a sender that does not retry, or takes one strike, gives up
-        // on. A refused flush commits nothing. On the first such refusal of each protocol, and now and then after, the
-        // test lifts the refusal instead: a base row two hours past the base max moves the boundary past the flush's
-        // managed rows, and the sender's retry of the same rows lands the flush. A flush that lands commits every row
-        // once. The tables' row counts must match that model.
+        // on. The senders' auto-flush is off, so each flush goes out as one ILP/HTTP request or one QWP frame, and a
+        // refused flush commits nothing. On the first such refusal of each protocol, and now and then after, the test
+        // lifts the refusal instead: a base row two hours past the base max moves the boundary past the flush's managed
+        // rows, and the sender's retry of the same rows lands the flush. A flush that lands commits every row once. The
+        // tables' row counts must match that model.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final String commitMode = switch (rnd.nextInt(3)) {
             case 0 -> "nosync";
@@ -1032,7 +1033,14 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                 long baseTxn = 1;
                 final long plainTs = parseFloorPartialTimestamp("2024-09-10T00:00");
                 final String httpAddress = "localhost:" + serverMain.getHttpServerPort();
-                try (Sender httpSender = Sender.builder(Sender.Transport.HTTP).address(httpAddress).retryTimeoutMillis(0).build()) {
+                // flush() alone sends: the client's auto-flush sends the rows buffered so far once its 1 s interval
+                // has passed, which a slow host lets happen in the middle of a batch
+                try (Sender httpSender = Sender.builder(Sender.Transport.HTTP)
+                        .address(httpAddress)
+                        .retryTimeoutMillis(0)
+                        .disableAutoFlush()
+                        .build()
+                ) {
                     for (int flush = 0; flush < flushCount; flush++) {
                         // shapes in every run: a managed-zone row over ILP/HTTP, then over QWP, both lifted as the
                         // first managed-zone refusal of their protocol; a row without a timestamp over each protocol;
@@ -1097,7 +1105,10 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                             );
                             if (hasServerStampedRow) {
                                 Assert.assertFalse(refusal.isRetryable());
-                                TestUtils.assertContains(refusal.getMessage(), ": table: v; backfill row without a designated timestamp takes the server's time, "
+                                // the server numbers a request's rows from 1 and refuses the request at its first row
+                                // without a timestamp: the line shows that the flush went out as one request
+                                TestUtils.assertContains(refusal.getMessage(), "error in line " + firstServerStampedLine(order, viewRowKinds)
+                                        + ": table: v; backfill row without a designated timestamp takes the server's time, "
                                         + "which falls in or past the managed zone of the materialized view [http-status=400, ");
                                 serverStampedHttpFlushes++;
                                 httpSender.reset();
@@ -1119,8 +1130,15 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                             final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
                             final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
                             final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+                            // flushAndGetSequence() alone sends: the client's auto-flush sends the rows buffered so far
+                            // once the first of them is 100 ms old, which a stall in writeFuzzRows() can reach. The
+                            // WebSocket transport refuses disableAutoFlush(), so the test turns off each trigger: rows
+                            // and bytes with 0, the interval with Integer.MAX_VALUE.
                             final Sender.LineSenderBuilder qwpBuilder = Sender.builder(Sender.Transport.WEBSOCKET)
                                     .address(httpAddress)
+                                    .autoFlushRows(0)
+                                    .autoFlushBytes(0)
+                                    .autoFlushIntervalMillis(Integer.MAX_VALUE)
                                     .errorHandler(err -> {
                                         errors.add(err);
                                         firstErrorFut.complete(err);
@@ -1145,12 +1163,18 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                                 if (hasServerStampedRow) {
                                     final SenderError terminal = terminalFut.get(30, TimeUnit.SECONDS);
                                     Assert.assertEquals("errors: " + errors, 1, errors.size());
+                                    // the flush went out as the fresh sender's only frame
+                                    Assert.assertEquals("errors: " + errors, 0, terminal.getFromFsn());
+                                    Assert.assertEquals("errors: " + errors, 0, terminal.getToFsn());
                                     Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
                                     Assert.assertEquals("backfill row without a designated timestamp takes the server's time, "
                                             + "which falls in or past the managed zone of materialized view [view=v]", terminal.getServerMessage());
                                     serverStampedQwpFlushes++;
                                 } else if (hasManagedRow) {
                                     final SenderError refusal = firstErrorFut.get(30, TimeUnit.SECONDS);
+                                    // the flush went out as the fresh sender's only frame
+                                    Assert.assertEquals("errors: " + errors, 0, refusal.getFromFsn());
+                                    Assert.assertEquals("errors: " + errors, 0, refusal.getToFsn());
                                     Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
                                     Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
                                     TestUtils.assertContains(refusal.getServerMessage(), "backfill row falls in or past the managed zone of materialized view [view=v, ");
@@ -1716,6 +1740,17 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
             Assert.assertNotNull(e.getServerErrorMessage());
             TestUtils.assertEquals("cannot modify materialized view [view=price_1h]", e.getServerErrorMessage().getMessage());
         }
+    }
+
+    // The line of a fuzz flush's first view row without a timestamp, counting the flush's rows from 1 in the order that
+    // writeFuzzRows() writes them.
+    private static int firstServerStampedLine(int[] order, int[] viewRowKinds) {
+        for (int i = 0, n = order.length; i < n; i++) {
+            if (order[i] < 0 && viewRowKinds[-1 - order[i]] == VIEW_ROW_SERVER_STAMPED) {
+                return i + 1;
+            }
+        }
+        throw new AssertionError("the flush has no view row without a timestamp");
     }
 
     // Moves the boundary of view v, IMMEDIATE with REFRESH LIMIT 1 HOUR, past the bucket an hour below the base row's:
