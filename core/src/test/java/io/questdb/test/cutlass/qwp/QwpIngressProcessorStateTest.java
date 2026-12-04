@@ -107,6 +107,8 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
     private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
             + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
             + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    private static final String SERVER_TIMESTAMP_MESSAGE = "backfill row without a designated timestamp takes the server's time, "
+            + "which falls in or past the managed zone of materialized view [view=v]";
 
     @Test
     public void testArrayColumnFramesJoinCommitBatch() throws Exception {
@@ -208,9 +210,10 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
 
     @Test
     public void testCommitBatchRefusesManagedZoneBlockAtJoin() throws Exception {
-        // A view block in the managed zone is refused as it joins the batch, with what the view's commit would
-        // refuse it with at every replay. The frame's other blocks leave with it, the frames before it commit, and
-        // the refusal is a terminal SCHEMA_MISMATCH, so no replay commits them twice.
+        // A view block in the managed zone is refused as it joins the batch, with what the view's commit would refuse
+        // it with. The frame's other blocks leave with it and the frames before it commit, so a replay, which starts
+        // after them, commits nothing twice. Refreshes, base rows and the clock move the boundary on, so the refusal
+        // is a write error the client retries.
         assertMemoryLeak(() -> {
             createBackfillableView();
             final long viewSeqTxn = seqTxn("v");
@@ -222,7 +225,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 state.clearMessageState();
                 prepareViewFrame(state, "t", parseFloorPartialTimestamp("2024-09-10T12:45"));
                 Assert.assertFalse(state.joinCommitBatch(1));
-                Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
                 TestUtils.assertEquals(MANAGED_ZONE_MESSAGE, state.getErrorText());
                 Assert.assertTrue(state.isCommitBatchIntact());
                 Assert.assertEquals("the view did not join", 1, state.getCommitBatchTableCount());
@@ -259,7 +262,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                         parseFloorPartialTimestamp("2024-09-10T12:45")
                 );
                 Assert.assertFalse(state.joinCommitBatch(0));
-                Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                Assert.assertEquals(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, state.getStatus());
                 TestUtils.assertEquals(MANAGED_ZONE_MESSAGE, state.getErrorText());
                 Assert.assertTrue(state.isCommitBatchIntact());
                 Assert.assertEquals("t left the batch with the frame", 0, state.getCommitBatchTableCount());
@@ -312,6 +315,50 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 TestUtils.assertEquals("insert refused [table=v]", state.getErrorText());
                 state.clear();
             }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM t").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertViewRowsUnchanged();
+        });
+    }
+
+    @Test
+    public void testViewBlockWithoutTimestampAuthorizesFirst() throws Exception {
+        // A view block without the designated timestamp column takes the server's time for every row, which lies past
+        // every floor of the frozen zone by at least the REFRESH LIMIT, at every replay. The block is refused as it
+        // appends, as a SCHEMA_MISMATCH that names the cause, which the client does not retry, and the frame's plain
+        // block leaves with it. The insert is authorized first, as the commit does: an identity without INSERT on the
+        // view gets its authorization refusal instead.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            final long tSeqTxn = seqTxn("t");
+            final long viewSeqTxn = seqTxn("v");
+            final SecurityContext refusingContext = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeInsert(TableToken tableToken) {
+                    if (tableToken.getTableName().equals("v")) {
+                        throw CairoException.authorization().put("insert refused [table=v]");
+                    }
+                }
+            };
+            LineHttpProcessorConfiguration config = new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, config)) {
+                state.of(1, refusingContext);
+                prepareViewFrameWithoutTimestamp(state);
+                state.processPreparedMessage();
+                Assert.assertEquals(QwpIngressProcessorState.Status.SECURITY_ERROR, state.getStatus());
+                TestUtils.assertEquals("insert refused [table=v]", state.getErrorText());
+                state.clear();
+            }
+            try (QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, config)) {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                prepareViewFrameWithoutTimestamp(state);
+                state.processPreparedMessage();
+                Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+                TestUtils.assertEquals(SERVER_TIMESTAMP_MESSAGE, state.getErrorText());
+                state.clear();
+            }
+            Assert.assertEquals(tSeqTxn, seqTxn("t"));
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
             drainWalAndMatViewQueues();
             assertQuery("SELECT count() FROM t").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
             assertViewRowsUnchanged();
@@ -8109,6 +8156,30 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     timestamp.addLong(viewTimestamp);
                     view.nextRow();
                 }
+                encoder.addTable(view);
+            }
+            final int length = encoder.finishMessage();
+            final long address = encoder.getBuffer().getBufferPtr();
+            state.addData(address, address + length);
+        }
+        state.prepareMessage();
+        Assert.assertTrue(state.getErrorText(), state.isOk());
+    }
+
+    // Prepares a frame with a one-row block of plain table t, then a one-row block of view v without the designated
+    // timestamp column, whose row takes the server's time.
+    private static void prepareViewFrameWithoutTimestamp(QwpIngressProcessorState state) {
+        try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder()) {
+            encoder.beginMessage(2, new GlobalSymbolDictionary(), -1, -1);
+            try (QwpTableBuffer table = new QwpTableBuffer("t")) {
+                table.getOrCreateColumn("val", QwpConstants.TYPE_LONG, false).addLong(1);
+                table.getOrCreateDesignatedTimestampColumn(QwpConstants.TYPE_TIMESTAMP).addLong(1_000_000L);
+                table.nextRow();
+                encoder.addTable(table);
+            }
+            try (QwpTableBuffer view = new QwpTableBuffer("v")) {
+                view.getOrCreateColumn("price", QwpConstants.TYPE_DOUBLE, false).addDouble(5.0);
+                view.nextRow();
                 encoder.addTable(view);
             }
             final int length = encoder.finishMessage();

@@ -132,7 +132,9 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
                         Assert.fail("expected the pre-check to refuse the row past the running floor");
                     } catch (CairoException e) {
                         TestUtils.assertEquals(runningFloorRefusal, e.getFlyweightMessage());
-                        Assert.assertTrue(e.isSchemaMismatch());
+                        // the running floor goes with the refresh's unlock: a later write of the row can pass
+                        Assert.assertTrue(e.isManagedZoneRefusal());
+                        Assert.assertFalse(e.isSchemaMismatch());
                     }
                     Assert.assertFalse(walWriter.isDistressed());
                     Assert.assertEquals(1, walWriter.getUncommittedRowCount());
@@ -165,37 +167,35 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRefusalsCarrySchemaMismatchMarker() throws Exception {
-        // Both refusals repeat under byte-identical replay: the row's bucket does not leave the managed zone, and a
-        // view without REFRESH LIMIT gains no frozen zone, in the seconds a client retries. The protocols tell such a
-        // refusal from a transient one by the schema-mismatch marker, so both carry it, and neither is critical.
+    public void testManagedZoneRefusalIsTransientAndNoFrozenZoneRefusalIsPermanent() throws Exception {
+        // A row past the frozen zone is refused only until the boundary moves past its bucket. Base rows, the clock and
+        // refreshes move it without any user action, so the same rows can pass a later write: the refusal carries the
+        // managed-zone marker, which the protocols answer as one the client retries. A view without REFRESH LIMIT, or
+        // with the wall-clock escape hatch on, gains no frozen zone without a DDL or a config change: that refusal
+        // repeats at every write and carries the schema-mismatch marker. Neither is critical.
         assertMemoryLeak(() -> {
             createRefreshedView();
             setRefreshLimit("1 HOUR");
             final MatViewBackfillValidator validator = newValidator();
+            // the anchor min(12:00, 12:30) less 1 hour puts the boundary floor at 11:00
+            assertRejectedInManagedZone(validator, "2024-09-10T11:30:00", "2024-09-10T11:00:00", "2024-09-10T12:00:00", "2024-09-10T11:00:00");
+
+            // a base row at 13:10 and the clock at 13:30 move the anchor to 13:10 and the boundary floor to 12:00, the
+            // end of the row's bucket, and the refresh commits that floor
+            execute("INSERT INTO base_price VALUES ('a', 10.0, '2024-09-10T13:10')");
+            drainWalQueue();
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T13:30");
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
             final long managedTs = parseFloorPartialTimestamp("2024-09-10T11:30");
-            try {
-                validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, managedTs, managedTs);
-                Assert.fail("expected the bucket-whole rejection");
-            } catch (CairoException e) {
-                TestUtils.assertEquals(
-                        managedZoneMessage("2024-09-10T11:30:00", "2024-09-10T11:00:00", "2024-09-10T12:00:00", "2024-09-10T11:00:00"),
-                        e.getFlyweightMessage()
-                );
-                Assert.assertTrue(e.isSchemaMismatch());
-                Assert.assertFalse(e.isCritical());
-            }
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, managedTs, managedTs);
 
             setRefreshLimit("0 HOUR");
-            final long frozenTs = parseFloorPartialTimestamp("2024-09-10T09:00");
-            try {
-                validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, frozenTs, frozenTs);
-                Assert.fail("expected the commit to be refused without a frozen zone");
-            } catch (CairoException e) {
-                TestUtils.assertEquals(GATE_MESSAGE, e.getFlyweightMessage());
-                Assert.assertTrue(e.isSchemaMismatch());
-                Assert.assertFalse(e.isCritical());
-            }
+            assertRejectedByGate(validator, managedTs, managedTs);
+            setRefreshLimit("1 HOUR");
+            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, managedTs, managedTs);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+            assertRejectedByGate(validator, managedTs, managedTs);
         });
     }
 
@@ -718,7 +718,8 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
                     Assert.fail("expected the managed-zone row to be refused");
                 } catch (CairoException e) {
                     TestUtils.assertEquals(managedZoneMessage, e.getFlyweightMessage());
-                    Assert.assertTrue(e.isSchemaMismatch());
+                    Assert.assertTrue(e.isManagedZoneRefusal());
+                    Assert.assertFalse(e.isSchemaMismatch());
                 }
                 // the bounds of one block, not of the transaction
                 final long frozenTs = parseFloorPartialTimestamp("2024-09-10T09:00");
@@ -1229,6 +1230,7 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         }
     }
 
+    // The refusal of a view without a frozen zone repeats at every write: it carries the schema-mismatch marker.
     private static void assertRejectedByGate(MatViewBackfillValidator validator, long txnMinTs, long txnMaxTs) {
         try {
             validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, txnMinTs, txnMaxTs);
@@ -1236,10 +1238,13 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         } catch (CairoException e) {
             TestUtils.assertEquals(GATE_MESSAGE, e.getFlyweightMessage());
             Assert.assertFalse(e.isCritical());
+            Assert.assertTrue(e.isSchemaMismatch());
+            Assert.assertFalse(e.isManagedZoneRefusal());
         }
     }
 
-    // Timestamps without the fraction and zone suffix, which the message prints as .000000Z.
+    // Timestamps without the fraction and zone suffix, which the message prints as .000000Z. The boundary can move past
+    // the row without user action: the refusal carries the managed-zone marker.
     private static void assertRejectedInManagedZone(
             MatViewBackfillValidator validator,
             String maxRowTs,
@@ -1254,6 +1259,8 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         } catch (CairoException e) {
             TestUtils.assertEquals(managedZoneMessage(maxRowTs, rowBucketLo, rowBucketHi, boundaryBucketFloor), e.getFlyweightMessage());
             Assert.assertFalse(e.isCritical());
+            Assert.assertTrue(e.isManagedZoneRefusal());
+            Assert.assertFalse(e.isSchemaMismatch());
         }
     }
 

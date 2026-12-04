@@ -409,6 +409,15 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
         }
     }
 
+    // A refusal of rows past the boundary, which refreshes, base rows and the clock move on, so a later write of the
+    // same rows can pass: it carries the managed-zone marker, not the schema-mismatch marker of a refusal that repeats
+    // at every write.
+    private static void assertManagedZoneRefusalMarker(CairoException e) {
+        Assert.assertTrue(e.isManagedZoneRefusal());
+        Assert.assertFalse(e.isSchemaMismatch());
+        Assert.assertFalse(e.isCritical());
+    }
+
     // The statement fails on the rule that a view with a period timer needs a REFRESH LIMIT that covers its LENGTH plus
     // DELAY.
     private static void assertPeriodLimitRefused(CairoEngine engine, SqlExecutionContext context, String sql) {
@@ -648,6 +657,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             }
         } catch (CairoException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), MANAGED_ZONE_REFUSAL);
+            assertManagedZoneRefusalMarker(e);
             r.refused.add(sym);
             if (isDuringRun) {
                 counts.refusedDuringRun++;
@@ -863,6 +873,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             }
         } catch (CairoException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), MANAGED_ZONE_REFUSAL);
+            assertManagedZoneRefusalMarker(e);
             Assert.assertFalse("backfill refused at or below backfill_max_ts " + ts(backfillMaxTs) + ": " + sym + " at " + ts(ts), isAcceptable);
             r.refused.add(sym);
             if (bucketEnd(ts) <= uncappedFloor) {
@@ -1571,6 +1582,7 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             }
         } catch (CairoException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), MANAGED_ZONE_REFUSAL);
+            assertManagedZoneRefusalMarker(e);
             r.refused.add(sym);
             if (isDuringUnlimitedRun) {
                 counts.refusedDuringUnlimitedRun++;

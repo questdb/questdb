@@ -35,6 +35,7 @@ import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpTudCache;
 import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
+import io.questdb.cutlass.line.tcp.LineProtocolException;
 import io.questdb.cutlass.line.tcp.LineTcpParser;
 import io.questdb.cutlass.line.tcp.LineWalAppender;
 import io.questdb.cutlass.line.tcp.SymbolCache;
@@ -57,6 +58,90 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
     private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
             + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
             + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    private static final String SERVER_TIMESTAMP_MESSAGE = "table: v; backfill row without a designated timestamp takes the server's time, "
+            + "which falls in or past the managed zone of the materialized view";
+
+    @Test
+    public void testAppendAuthorizesViewLineWithoutTimestampFirst() throws Exception {
+        // The appender refuses a view line without a timestamp after the insert authorization that the view's commit
+        // runs first: an identity without INSERT on the view gets its authorization refusal, as it does for a view
+        // line with a timestamp.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            final InsertRefusingContext refusingContext = new InsertRefusingContext("v");
+            refusingContext.isRefusing = true;
+            final long viewSeqTxn = seqTxn("v");
+            try (IlpRequest request = new IlpRequest()) {
+                final Throwable failure = request.appendFailure(refusingContext, "v,sym=a price=95.0");
+                Assert.assertTrue(failure instanceof CairoException);
+                final CairoException e = (CairoException) failure;
+                Assert.assertTrue(e.isAuthorizationError());
+                TestUtils.assertEquals("insert refused [table=v]", e.getFlyweightMessage());
+                Assert.assertTrue("the line reached the view's writer", request.failedLineTud.isFirstRow());
+                request.discard();
+            }
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            assertViewRowsUnchanged();
+        });
+    }
+
+    @Test
+    public void testAppendRefusesViewLineWithoutTimestamp() throws Exception {
+        // A view line without a timestamp takes the server's time, which lies past every floor of the frozen zone by at
+        // least the REFRESH LIMIT, at every replay: the appender refuses it as a line error before the row reaches the
+        // view's writer, and the request commits nothing. The connection's next request lands a frozen-zone view row.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "t x=1i " + micros("2024-09-10T00:00"));
+                final long tSeqTxn = seqTxn("t");
+                final long viewSeqTxn = seqTxn("v");
+                final Throwable failure = request.appendFailure(AllowAllSecurityContext.INSTANCE, "v,sym=a price=95.0");
+                Assert.assertTrue(failure instanceof LineProtocolException);
+                TestUtils.assertEquals(SERVER_TIMESTAMP_MESSAGE, ((LineProtocolException) failure).getFlyweightMessage());
+                Assert.assertTrue("the line reached the view's writer", request.failedLineTud.isFirstRow());
+                // a line error commits nothing: the request ends with the rollback of every table
+                request.clear();
+                Assert.assertEquals(tSeqTxn, seqTxn("t"));
+                Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+
+                request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=7.0 " + micros("2024-09-10T08:00"));
+                request.commitAll();
+                Assert.assertEquals(tSeqTxn, seqTxn("t"));
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            }
+            drainWalAndMatViewQueues();
+            assertRowCount("t", 0);
+            assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    sym\tprice\tts
+                    a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testAppendTakesServerTimeForTableLineWithoutTimestamp() throws Exception {
+        // Only a materialized view refuses a line without a timestamp: a plain table's line without one takes the
+        // server's time and commits.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T05:00");
+            try (IlpRequest request = new IlpRequest()) {
+                final long tSeqTxn = seqTxn("t");
+                request.append(AllowAllSecurityContext.INSTANCE, "t x=1i");
+                request.commitAll();
+                Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT x, ts FROM t").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    x\tts
+                    1\t2024-09-10T05:00:00.000000Z
+                    """);
+        });
+    }
 
     @Test
     public void testCommitAllAuthorizesViewBeforeValidating() throws Exception {
@@ -89,7 +174,8 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
     public void testCommitAllRefusesManagedZoneViewRowBeforeFirstCommit() throws Exception {
         // A view row in the managed zone refuses its request before any table of the request commits: the tables
         // the request names before the view commit nothing either, so a client that sends the request again cannot
-        // commit them twice. The refusal carries the marker of a refusal that repeats at every replay.
+        // commit them twice. The refusal carries the marker of a refusal that a later replay can pass, once refreshes,
+        // base rows and the clock move the boundary past the row: the client sends the request again.
         assertMemoryLeak(() -> {
             createBackfillableView();
             try (IlpRequest request = new IlpRequest()) {
@@ -103,7 +189,8 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
                 Assert.assertTrue(failure instanceof CairoException);
                 final CairoException e = (CairoException) failure;
                 TestUtils.assertEquals(MANAGED_ZONE_MESSAGE, e.getFlyweightMessage());
-                Assert.assertTrue(e.isSchemaMismatch());
+                Assert.assertTrue(e.isManagedZoneRefusal());
+                Assert.assertFalse(e.isSchemaMismatch());
                 Assert.assertEquals(tSeqTxn, seqTxn("t"));
                 Assert.assertEquals(t2SeqTxn, seqTxn("t2"));
                 Assert.assertEquals(viewSeqTxn, seqTxn("v"));
@@ -223,11 +310,11 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
 
     @Test
     public void testCommitAllViewRefusedAtCommitAfterEarlyCheck() throws Exception {
-        // The frozen zone can shrink between the check ahead of the commits and the view's own commit, as when ALTER
-        // ... SET REFRESH LIMIT lands in between. The commit's own check then refuses the view after the tables
-        // ahead of it committed, once: the refusal carries the marker of a refusal that repeats at every replay, so
-        // no client sends the request again. A validator that accepts its first call and refuses the second forces
-        // that order.
+        // The frozen zone can shrink between the check ahead of the commits and the view's own commit, as when a refresh
+        // starts in between and publishes its running floor. The commit's own check then refuses the view after the
+        // tables ahead of it committed: the refusal carries the marker of a refusal that a later replay can pass, so the
+        // client sends the request again, and the replay commits those tables again, the at-least-once cost of a retry.
+        // A validator that accepts its first call and refuses the second forces that order.
         assertMemoryLeak(() -> {
             createBackfillableView();
             final TableToken viewToken = engine.verifyTableName("v");
@@ -238,7 +325,7 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
                 final WalWriter viewWriter = (WalWriter) viewTud.getWriter();
                 viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
                     if (validationCount.incrementAndGet() > 1) {
-                        throw CairoException.schemaMismatch().put("frozen zone moved [view=v]");
+                        throw CairoException.managedZoneRefusal().put("frozen zone moved [view=v]");
                     }
                 });
                 try {
@@ -248,7 +335,7 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
                     Assert.assertTrue(failure instanceof CairoException);
                     final CairoException e = (CairoException) failure;
                     TestUtils.assertEquals("frozen zone moved [view=v]", e.getFlyweightMessage());
-                    Assert.assertTrue(e.isSchemaMismatch());
+                    Assert.assertTrue(e.isManagedZoneRefusal());
                     Assert.assertEquals(2, validationCount.get());
                     Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
                     Assert.assertEquals(viewSeqTxn, seqTxn("v"));
@@ -387,6 +474,14 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
         assertQuery("SELECT count() FROM " + tableName).noLeakCheck().noRandomAccess().expectSize().returns("count\n" + expectedCount + "\n");
     }
 
+    private void assertViewRowsUnchanged() throws Exception {
+        assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                sym\tprice\tts
+                a\t1.0\t2024-09-10T09:00:00.000000Z
+                a\t2.0\t2024-09-10T12:00:00.000000Z
+                """);
+    }
+
     // Refuses an insert into one table while isRefusing is set, as an identity without INSERT on it.
     private static class InsertRefusingContext extends AllowAllSecurityContext {
         private final String refusedTableName;
@@ -411,6 +506,8 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
         private final LineHttpTudCache cache;
         private final LineTcpParser parser = new LineTcpParser();
         private final WeakClosableObjectPool<SymbolCache> symbolCachePool;
+        // the table entry of the line that appendFailure() appended
+        private WalTableUpdateDetails failedLineTud;
 
         private IlpRequest() {
             final LineHttpProcessorConfiguration lineConfig =
@@ -449,6 +546,24 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             } finally {
                 Unsafe.free(lo, terminatedLine.length(), MemoryTag.NATIVE_DEFAULT);
             }
+        }
+
+        // Appends a line that must fail and returns what the append threw; failedLineTud keeps the line's table entry.
+        Throwable appendFailure(SecurityContext securityContext, String line) throws Exception {
+            final String terminatedLine = line + '\n';
+            final long lo = TestUtils.toMemory(terminatedLine);
+            try {
+                Assert.assertEquals(LineTcpParser.ParseResult.MEASUREMENT_COMPLETE, parser.of(lo).parseMeasurement(lo + terminatedLine.length()));
+                failedLineTud = cache.getTableUpdateDetails(securityContext, parser, symbolCachePool);
+                try {
+                    appender.appendToWal(securityContext, parser, failedLineTud);
+                } catch (Throwable th) {
+                    return th;
+                }
+            } finally {
+                Unsafe.free(lo, terminatedLine.length(), MemoryTag.NATIVE_DEFAULT);
+            }
+            throw new AssertionError("expected the append to fail: " + line);
         }
 
         // what LineHttpProcessorState.clear() does before the next request

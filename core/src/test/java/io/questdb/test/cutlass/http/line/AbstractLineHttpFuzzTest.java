@@ -59,6 +59,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -94,11 +95,14 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
     };
     private final String[] tagValueBases = new String[]{"us-midwest", "London"};
     private final AtomicLong timestampMicros = new AtomicLong(1465839830102300L);
-    // The frozen-zone view rows of the batches the server committed, the batches that committed some, and the
-    // refused batches with lines of other tables.
+    // The frozen-zone view rows of the batches the server committed, the batches that committed some, the refused
+    // batches with lines of other tables, and the batches refused for a view row without a timestamp.
     private final AtomicLong acceptedViewRows = new AtomicLong();
     private final AtomicInteger acceptedViewBatches = new AtomicInteger();
+    // set once a thread wrote the run's first view row, which has no timestamp, see addViewRow()
+    private final AtomicBoolean isFirstViewRowWritten = new AtomicBoolean();
     private final AtomicInteger refusedMixedBatches = new AtomicInteger();
+    private final AtomicInteger refusedServerStampedBatches = new AtomicInteger();
     // A frozen-zone view row's timestamp: from 2024-09-08, before the view's 09:00 bucket of 2024-09-10.
     private final AtomicLong viewRowTimestampMicros = new AtomicLong(1_725_753_600_000_000L);
     protected int numOfIterations;
@@ -192,10 +196,12 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
 
     /**
      * Mixes rows of a materialized view with REFRESH LIMIT 1 HOUR into the threads' batches: one line in about
-     * {@code backfillViewFactor} is a view row, a quarter of them in the view's managed zone. The server refuses a
-     * batch with a managed-zone row as a client error and commits none of its lines, those of other tables included;
-     * any other batch commits whole. The tables' expected rows follow that model, and the run asserts both kinds of
-     * batches occurred.
+     * {@code backfillViewFactor} is a view row. The run's first view row and one in 8 after it have no timestamp and
+     * take the server's time, which lies past the frozen zone at every retry; of the others, a quarter lie in the
+     * view's managed zone. The server refuses a batch with a view row without a timestamp as a client error, and
+     * otherwise a batch with a managed-zone row with a status the sender retries, since the boundary can move on.
+     * Either refusal commits none of the batch's lines, those of other tables included; any other batch commits
+     * whole. The tables' expected rows follow that model, and the run asserts each kind of batch occurred.
      */
     public void initBackfillViewParameters(int backfillViewFactor) {
         this.backfillViewFactor = backfillViewFactor;
@@ -390,8 +396,14 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
         return addColumnValue(SYMBOL, tagValueBases[index], colName, httpSender);
     }
 
-    // Writes a view row, a quarter of them in the managed zone: the 12:00 bucket, past the 11:00 frozen-zone floor.
+    // Writes a view row: the run's first and one in 8 after it without a timestamp, of the others a quarter in the
+    // managed zone, the 12:00 bucket, past the 11:00 frozen-zone floor.
     private void addViewRow(AbstractLineHttpSender httpSender, BackfillBatch batch) {
+        if (isFirstViewRowWritten.compareAndSet(false, true) || random.nextInt(8) == 0) {
+            httpSender.table(BACKFILL_VIEW).symbol("sym", "a").doubleColumn("price", 1.0).atNow();
+            batch.serverStampedViewRows++;
+            return;
+        }
         final boolean isManaged = random.nextInt(4) == 0;
         final long ts = isManaged
                 ? 1_725_969_600_000_000L + random.nextInt(1_000_000)
@@ -414,9 +426,11 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
                 "count\n" + acceptedViewRows.get() + "\n"
         );
         getLog().info().$("backfill view batches [accepted=").$(acceptedViewBatches.get())
-                .$(", refusedMixed=").$(refusedMixedBatches.get()).I$();
-        Assert.assertTrue("a batch with a managed-zone view row and lines of other tables is refused", refusedMixedBatches.get() > 0);
+                .$(", refusedMixed=").$(refusedMixedBatches.get())
+                .$(", refusedServerStamped=").$(refusedServerStampedBatches.get()).I$();
+        Assert.assertTrue("a batch with a refused view row and lines of other tables is refused", refusedMixedBatches.get() > 0);
         Assert.assertTrue("a batch with frozen-zone view rows commits", acceptedViewBatches.get() > 0);
+        Assert.assertTrue("a batch with a view row without a timestamp is refused", refusedServerStampedBatches.get() > 0);
     }
 
     private void assertTable(TestServerMain serverMain, TableData table, @NotNull String tableName) {
@@ -475,20 +489,31 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
         awaitWalApplied(engine, viewToken);
     }
 
-    // Flushes the batch. With the view on, the server refuses a batch with a managed-zone view row as a client error
-    // and commits none of its lines: they leave their tables' expected rows. Any other batch commits whole.
+    // Flushes the batch. With the view on, the server refuses a batch with a view row without a timestamp as a client
+    // error, and otherwise a batch with a managed-zone view row with a status the sender retries, which a sender that
+    // does not retry gives up on. A refused batch commits none of its lines: they leave their tables' expected rows.
+    // Any other batch commits whole.
     private void flushBatch(AbstractLineHttpSender httpSender, BackfillBatch batch) {
-        if (batch.managedViewRows > 0) {
+        if (batch.serverStampedViewRows > 0 || batch.managedViewRows > 0) {
             try {
                 httpSender.flush();
-                throw new IllegalStateException("a batch with a managed-zone view row must be refused");
+                throw new IllegalStateException("a batch with a view row without a timestamp or a managed-zone view row must be refused");
             } catch (LineSenderException e) {
-                if (e.isRetryable() || !e.getMessage().contains("[http-status=400, ")
-                        || !e.getMessage().contains("backfill row falls in or past the managed zone of materialized view [view=" + BACKFILL_VIEW + ", ")) {
-                    throw new IllegalStateException("expected the batch's refusal as a client error [isRetryable=" + e.isRetryable() + ", message=" + e.getMessage() + ']');
+                final boolean isExpectedRefusal = batch.serverStampedViewRows > 0
+                        ? !e.isRetryable() && e.getMessage().contains("[http-status=400, ")
+                        && e.getMessage().contains(": table: " + BACKFILL_VIEW + "; backfill row without a designated timestamp takes the server's time, "
+                        + "which falls in or past the managed zone of the materialized view")
+                        : e.isRetryable() && e.getMessage().contains("[http-status=503, ")
+                        && e.getMessage().contains("backfill row falls in or past the managed zone of materialized view [view=" + BACKFILL_VIEW + ", ");
+                if (!isExpectedRefusal) {
+                    throw new IllegalStateException("expected the batch's refusal [serverStampedViewRows=" + batch.serverStampedViewRows
+                            + ", isRetryable=" + e.isRetryable() + ", message=" + e.getMessage() + ']');
                 }
             }
             httpSender.reset();
+            if (batch.serverStampedViewRows > 0) {
+                refusedServerStampedBatches.incrementAndGet();
+            }
             for (int i = 0, n = batch.lines.size(); i < n; i++) {
                 batch.tables.getQuick(i).removeLine(batch.lines.getQuick(i));
             }
@@ -716,12 +741,14 @@ abstract class AbstractLineHttpFuzzTest extends AbstractBootstrapTest {
         private final ObjList<TableData> tables = new ObjList<>();
         private int frozenViewRows;
         private int managedViewRows;
+        private int serverStampedViewRows;
 
         private void clear() {
             lines.clear();
             tables.clear();
             frozenViewRows = 0;
             managedViewRows = 0;
+            serverStampedViewRows = 0;
         }
     }
 }

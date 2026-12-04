@@ -76,6 +76,14 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     private static final String BACKFILL_FUZZ_ROUNDS_PROPERTY = "questdb.fuzz.matview.backfill.rounds";
     private static final long HOUR_MICROS = 3_600_000_000L;
     private static final Log LOG = LogFactory.getLog(ServerMainMatViewBackfillTest.class);
+    // base max 12:00 and REFRESH LIMIT 1 HOUR put the view's boundary bucket floor at 11:00
+    private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
+            + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
+            + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    // the kinds of a fuzz flush's view row, see testMixedTableBackfillFlushFuzz()
+    private static final int VIEW_ROW_FROZEN = 0;
+    private static final int VIEW_ROW_MANAGED = 1;
+    private static final int VIEW_ROW_SERVER_STAMPED = 2;
 
     @Override
     @Before
@@ -174,6 +182,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                             accepted.put(sym, ts);
                         } catch (CairoException e) {
                             TestUtils.assertContains(e.getFlyweightMessage(), "backfill row falls in or past the managed zone of materialized view [view=" + viewName);
+                            assertManagedZoneRefusalMarker(e);
                             refused.add(sym);
                         }
                     }
@@ -456,6 +465,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                         }
                     } catch (CairoException e) {
                         TestUtils.assertContains(e.getFlyweightMessage(), "backfill row falls in or past the managed zone of materialized view [view=price_1h");
+                        assertManagedZoneRefusalMarker(e);
                         refusedCount++;
                         if (bucketOffset <= 0) {
                             // the floor moved down between the read and the check: a drop applied, or a refresh
@@ -659,7 +669,11 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     sender.flush();
                     // the connection's commit fails: the line protocol gate fails a line without committing
                     capture.waitForRegex("commit[^\\n]*\\[table=v_tcp[^\\n]*cannot modify materialized view \\[view=v_tcp\\]");
+                    // the connection stays open, so the commit interval commits the row: its refusal is bad data, not a
+                    // server fault, so the interval commit logs it as an error, not as critical
+                    capture.waitForRegex("Z E \\S+ commit failed \\[table=v_tcp~\\d+,ex=[^\\n]*cannot modify materialized view \\[view=v_tcp\\]");
                 }
+                Assert.assertEquals(0, capture.countLoggedRE("Z C \\S+ commit failed \\[table=v_tcp~"));
 
                 for (String viewName : viewNames) {
                     awaitRefreshed(engine, viewName, 1, false);
@@ -848,18 +862,80 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testIlpTcpViewLineWithoutTimestampRefusedAlone() throws Exception {
+        // An ILP/TCP view line without a timestamp takes the server's time, which lies past every floor of the frozen
+        // zone at every retry: the line is refused as it appends, as a bad line, logged as an error, not as critical.
+        // The connection drops, as on any refused line, and the frozen-zone row it sent before the line commits as the
+        // connection closes, rather than going with a refused commit of the view. The view stays valid, and a new
+        // connection's frozen-zone row lands.
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, engine);
+                capture.start();
+                try (Sender sender = Sender.builder(Sender.Transport.TCP).address("localhost").port(ILP_PORT).build()) {
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 6.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T07:00"), ChronoUnit.MICROS);
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 95.0).atNow();
+                    sender.flush();
+                    // the line is refused, or, without the check, the view's commit is
+                    capture.waitForRegex("could not process line data 1 \\[table=v, |pre-commit check refused the transaction, discarding its rows \\[table=v~");
+                }
+                capture.assertNotLogged("pre-commit check refused the transaction");
+                Assert.assertEquals(1, capture.countLoggedRE("Z E \\S+ \\[\\d+] could not process line data 1 \\[table=v, msg=could not write ILP message \\[tableName=v, "
+                        + "error=table: v; backfill row without a designated timestamp takes the server's time, which falls in or past the managed zone "
+                        + "of the materialized view], errno=-1]"));
+                awaitCount(serverMain, "select count() from v where ts = '2024-09-10T07:00:00.000000Z'", 1);
+
+                try (Sender sender = Sender.builder(Sender.Transport.TCP).address("localhost").port(ILP_PORT).build()) {
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 7.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                    sender.flush();
+                }
+                awaitCount(serverMain, "select count() from v where ts = '2024-09-10T08:00:00.000000Z'", 1);
+                awaitRefreshed(engine, "v", 1, true);
+                capture.drain();
+                Assert.assertEquals(0, capture.countLoggedRE("Z C i\\.q\\.c\\.l\\.t\\."));
+                serverMain.assertSql("select * from v", """
+                        sym\tprice\tts
+                        a\t6.0\t2024-09-10T07:00:00.000000Z
+                        a\t7.0\t2024-09-10T08:00:00.000000Z
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+                serverMain.assertSql(
+                        "select view_status, invalidation_reason from materialized_views() where view_name = 'v'",
+                        "view_status\tinvalidation_reason\n" +
+                                "valid\t\n"
+                );
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testMixedTableBackfillFlushFuzz() throws Exception {
-        // ILP/HTTP and QWP flushes write rows of 1-17 plain tables and 0-3 rows of a REFRESH LIMIT view, each view row
-        // in the frozen or the managed zone, in random order. A flush with a managed-zone view row is refused as a
-        // client error, ILP/HTTP 400 or a terminal QWP SCHEMA_MISMATCH, and commits nothing; any other flush commits
-        // every row once. The tables' row counts must match that model.
+        // ILP/HTTP and QWP flushes write rows of 1-17 plain tables and 0-3 rows of a REFRESH LIMIT view, in random
+        // order. A view row lies in the frozen zone, in the managed zone, or has no timestamp and takes the server's
+        // time. A flush with a row without a timestamp is refused for good, ILP/HTTP 400 or a terminal QWP
+        // SCHEMA_MISMATCH. Otherwise a flush with a managed-zone row is refused until the boundary moves past the row,
+        // ILP/HTTP 503 or a retriable QWP WRITE_ERROR, which a sender that does not retry, or takes one strike, gives up
+        // on. A refused flush commits nothing. On the first such refusal of each protocol, and now and then after, the
+        // test lifts the refusal instead: a base row two hours past the base max moves the boundary past the flush's
+        // managed rows, and the sender's retry of the same rows lands the flush. A flush that lands commits every row
+        // once. The tables' row counts must match that model.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final String commitMode = switch (rnd.nextInt(3)) {
             case 0 -> "nosync";
             case 1 -> "adaptive";
             default -> "sync";
         };
-        final int flushCount = Integer.getInteger("questdb.fuzz.backfill.flushes", 40);
+        // the first five flushes have shapes of their own, see below
+        final int flushCount = Math.max(5, Integer.getInteger("questdb.fuzz.backfill.flushes", 40));
         LOG.info().$("mixed backfill flush fuzz [commitMode=").$(commitMode).$(", flushes=").$(flushCount).I$();
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startWithEnvVariables(
@@ -880,20 +956,35 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                 long expectedViewRows = 0;
                 int refusedFlushes = 0;
                 int acceptedFlushes = 0;
-                // frozen-zone view rows fall before the view's 09:00 bucket, managed-zone ones after 11:00
+                int liftedHttpFlushes = 0;
+                int liftedQwpFlushes = 0;
+                int serverStampedHttpFlushes = 0;
+                int serverStampedQwpFlushes = 0;
+                // frozen-zone view rows fall before the view's 09:00 bucket; base max 12:00 puts the boundary bucket
+                // floor at 11:00, and managed-zone rows in the base max's bucket, which a lift freezes
                 final long frozenLo = parseFloorPartialTimestamp("2024-09-08T00:00");
-                final long managedLo = parseFloorPartialTimestamp("2024-09-10T11:00");
+                long baseMaxTs = parseFloorPartialTimestamp("2024-09-10T12:00");
+                long baseTxn = 1;
                 final long plainTs = parseFloorPartialTimestamp("2024-09-10T00:00");
                 final String httpAddress = "localhost:" + serverMain.getHttpServerPort();
-                try (Sender httpSender = Sender.builder(Sender.Transport.HTTP).address(httpAddress).build()) {
+                try (Sender httpSender = Sender.builder(Sender.Transport.HTTP).address(httpAddress).retryTimeoutMillis(0).build()) {
                     for (int flush = 0; flush < flushCount; flush++) {
-                        // both outcomes in every run: the first flush has a managed-zone view row, the second none
-                        final int viewRowCount = flush < 2 ? 1 : rnd.nextInt(4);
-                        final boolean[] isManaged = new boolean[viewRowCount];
+                        // shapes in every run: a managed-zone row over ILP/HTTP, then over QWP, both lifted as the
+                        // first managed-zone refusal of their protocol; a row without a timestamp over each protocol;
+                        // a frozen-zone row
+                        final int viewRowCount = flush < 5 ? 1 : rnd.nextInt(4);
+                        final int[] viewRowKinds = new int[viewRowCount];
                         boolean hasManagedRow = false;
+                        boolean hasServerStampedRow = false;
                         for (int i = 0; i < viewRowCount; i++) {
-                            isManaged[i] = flush == 0 || (flush > 1 && rnd.nextInt(3) == 0);
-                            hasManagedRow |= isManaged[i];
+                            viewRowKinds[i] = switch (flush) {
+                                case 0, 1 -> VIEW_ROW_MANAGED;
+                                case 2, 3 -> VIEW_ROW_SERVER_STAMPED;
+                                case 4 -> VIEW_ROW_FROZEN;
+                                default -> drawViewRowKind(rnd);
+                            };
+                            hasManagedRow |= viewRowKinds[i] == VIEW_ROW_MANAGED;
+                            hasServerStampedRow |= viewRowKinds[i] == VIEW_ROW_SERVER_STAMPED;
                         }
                         // the plain tables the flush writes, and the rows of each
                         final int[] plainRows = new int[plainTableCount];
@@ -921,41 +1012,101 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                             order[i] = order[j];
                             order[j] = swap;
                         }
-                        final boolean isHttp = rnd.nextBoolean();
+                        final boolean isHttp = flush < 4 ? flush % 2 == 0 : rnd.nextBoolean();
+                        // a refusal that the boundary's move lifts: the first of each protocol, and one in 8 after
+                        final boolean isLifted = !hasServerStampedRow && hasManagedRow
+                                && ((isHttp ? liftedHttpFlushes : liftedQwpFlushes) == 0 || rnd.nextInt(8) == 0);
                         if (isHttp) {
-                            writeFuzzRows(httpSender, order, isManaged, flush, frozenLo, managedLo, plainTs);
+                            writeFuzzRows(httpSender, order, viewRowKinds, flush, frozenLo, baseMaxTs, plainTs);
+                            LineSenderException refusal = null;
                             try {
                                 httpSender.flush();
-                                Assert.assertFalse("a flush with a managed-zone row must be refused [flush=" + flush + ']', hasManagedRow);
                             } catch (LineSenderException e) {
-                                Assert.assertTrue("only a managed-zone row refuses a flush [flush=" + flush + ", e=" + e.getMessage() + ']', hasManagedRow);
-                                Assert.assertFalse(e.isRetryable());
-                                TestUtils.assertContains(e.getMessage(), "backfill row falls in or past the managed zone of materialized view [view=v, ");
-                                TestUtils.assertContains(e.getMessage(), "[http-status=400, ");
+                                refusal = e;
+                            }
+                            Assert.assertEquals(
+                                    "a flush with a managed-zone row or a row without a timestamp, and only such a flush, is refused [flush="
+                                            + flush + ", e=" + (refusal != null ? refusal.getMessage() : null) + ']',
+                                    hasManagedRow || hasServerStampedRow,
+                                    refusal != null
+                            );
+                            if (hasServerStampedRow) {
+                                Assert.assertFalse(refusal.isRetryable());
+                                TestUtils.assertContains(refusal.getMessage(), ": table: v; backfill row without a designated timestamp takes the server's time, "
+                                        + "which falls in or past the managed zone of the materialized view [http-status=400, ");
+                                serverStampedHttpFlushes++;
                                 httpSender.reset();
+                            } else if (hasManagedRow) {
+                                Assert.assertTrue(refusal.isRetryable());
+                                TestUtils.assertContains(refusal.getMessage(), "backfill row falls in or past the managed zone of materialized view [view=v, ");
+                                TestUtils.assertContains(refusal.getMessage(), "[http-status=503, ");
+                                if (isLifted) {
+                                    baseMaxTs += 2 * HOUR_MICROS;
+                                    liftBoundary(serverMain, engine, baseMaxTs, ++baseTxn);
+                                    // the sender keeps the rows of the failed flush
+                                    httpSender.flush();
+                                    liftedHttpFlushes++;
+                                } else {
+                                    httpSender.reset();
+                                }
                             }
                         } else {
-                            final CompletableFuture<SenderError> errorFut = new CompletableFuture<>();
-                            final QwpWebSocketSender qwpSender = (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
+                            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+                            final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+                            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+                            final Sender.LineSenderBuilder qwpBuilder = Sender.builder(Sender.Transport.WEBSOCKET)
                                     .address(httpAddress)
-                                    .errorHandler(errorFut::complete)
-                                    .build();
+                                    .errorHandler(err -> {
+                                        errors.add(err);
+                                        firstErrorFut.complete(err);
+                                        if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                                            terminalFut.complete(err);
+                                        }
+                                    });
+                            if (isLifted) {
+                                qwpBuilder.maxFrameRejections(1_000);
+                            } else {
+                                qwpBuilder.maxFrameRejections(1).poisonMinEscalationWindowMillis(0);
+                            }
+                            final QwpWebSocketSender qwpSender = (QwpWebSocketSender) qwpBuilder.build();
                             try {
-                                writeFuzzRows(qwpSender, order, isManaged, flush, frozenLo, managedLo, plainTs);
+                                writeFuzzRows(qwpSender, order, viewRowKinds, flush, frozenLo, baseMaxTs, plainTs);
                                 long fsn = -1;
                                 try {
                                     fsn = qwpSender.flushAndGetSequence();
                                 } catch (LineSenderServerException e) {
                                     // the I/O thread latched the terminal before the flush's own error poll ran
                                 }
-                                if (hasManagedRow) {
-                                    final SenderError error = errorFut.get(30, TimeUnit.SECONDS);
-                                    Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, error.getCategory());
-                                    Assert.assertSame(SenderError.Policy.TERMINAL, error.getAppliedPolicy());
-                                    TestUtils.assertContains(error.getServerMessage(), "backfill row falls in or past the managed zone of materialized view [view=v, ");
+                                if (hasServerStampedRow) {
+                                    final SenderError terminal = terminalFut.get(30, TimeUnit.SECONDS);
+                                    Assert.assertEquals("errors: " + errors, 1, errors.size());
+                                    Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+                                    Assert.assertEquals("backfill row without a designated timestamp takes the server's time, "
+                                            + "which falls in or past the managed zone of materialized view [view=v]", terminal.getServerMessage());
+                                    serverStampedQwpFlushes++;
+                                } else if (hasManagedRow) {
+                                    final SenderError refusal = firstErrorFut.get(30, TimeUnit.SECONDS);
+                                    Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                                    Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                                    TestUtils.assertContains(refusal.getServerMessage(), "backfill row falls in or past the managed zone of materialized view [view=v, ");
+                                    if (isLifted) {
+                                        Assert.assertTrue("test setup: the flush must publish [flush=" + flush + ']', fsn > -1);
+                                        baseMaxTs += 2 * HOUR_MICROS;
+                                        liftBoundary(serverMain, engine, baseMaxTs, ++baseTxn);
+                                        Assert.assertTrue("the replay must land [flush=" + flush + ']', qwpSender.awaitAckedFsn(fsn, 60_000));
+                                        for (int i = 0, m = errors.size(); i < m; i++) {
+                                            Assert.assertSame("errors: " + errors, SenderError.Policy.RETRIABLE, errors.get(i).getAppliedPolicy());
+                                        }
+                                        liftedQwpFlushes++;
+                                    } else {
+                                        // one strike: the sender gives up on the frame at once
+                                        final SenderError terminal = terminalFut.get(30, TimeUnit.SECONDS);
+                                        Assert.assertEquals("errors: " + errors, 2, errors.size());
+                                        Assert.assertSame(SenderError.Category.PROTOCOL_VIOLATION, terminal.getCategory());
+                                    }
                                 } else {
                                     Assert.assertTrue("the flush must be acknowledged [flush=" + flush + ']', qwpSender.awaitAckedFsn(fsn, 30_000));
-                                    Assert.assertFalse(errorFut.isDone());
+                                    Assert.assertTrue("errors: " + errors, errors.isEmpty());
                                 }
                             } finally {
                                 try {
@@ -965,24 +1116,36 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                                 }
                             }
                         }
-                        if (hasManagedRow) {
-                            refusedFlushes++;
-                        } else {
+                        if (!hasServerStampedRow && (!hasManagedRow || isLifted)) {
                             acceptedFlushes++;
                             expectedViewRows += viewRowCount;
                             for (int t = 0; t < plainTableCount; t++) {
                                 expectedPlainRows[t] += plainRows[t];
                             }
+                        } else {
+                            refusedFlushes++;
                         }
                     }
                 }
-                LOG.info().$("mixed backfill flush fuzz [accepted=").$(acceptedFlushes).$(", refused=").$(refusedFlushes).I$();
+                LOG.info().$("mixed backfill flush fuzz [accepted=").$(acceptedFlushes)
+                        .$(", refused=").$(refusedFlushes)
+                        .$(", liftedHttp=").$(liftedHttpFlushes)
+                        .$(", liftedQwp=").$(liftedQwpFlushes)
+                        .$(", serverStampedHttp=").$(serverStampedHttpFlushes)
+                        .$(", serverStampedQwp=").$(serverStampedQwpFlushes)
+                        .I$();
+                Assert.assertTrue(liftedHttpFlushes > 0);
+                Assert.assertTrue(liftedQwpFlushes > 0);
+                Assert.assertTrue(serverStampedHttpFlushes > 0);
+                Assert.assertTrue(serverStampedQwpFlushes > 0);
                 for (int t = 0; t < plainTableCount; t++) {
                     awaitCount(serverMain, "select count() from p" + t, expectedPlainRows[t]);
                 }
-                awaitCount(serverMain, "select count() from v where ts < '2024-09-10T09:00:00.000000Z'", expectedViewRows);
-                awaitRefreshed(engine, "v", 1, true);
-                serverMain.assertSql("select count() from v where ts >= '2024-09-10T09:00:00.000000Z'", "count\n2\n");
+                awaitCount(serverMain, "select count() from v where sym = 'b'", expectedViewRows);
+                awaitRefreshed(engine, "v", baseTxn, true);
+                // the refreshes' rows: the 09:00 and 12:00 buckets, and the bucket of each lift's base row
+                serverMain.assertSql("select count() from v where sym = 'a'", "count\n" + (2 + liftedHttpFlushes + liftedQwpFlushes) + "\n");
+                serverMain.assertSql("select count() from v where sym = 'c'", "count\n0\n");
                 serverMain.assertSql(
                         "select view_status, invalidation_reason from materialized_views() where view_name = 'v'",
                         "view_status\tinvalidation_reason\n" +
@@ -993,11 +1156,91 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     }
 
     @Test
-    public void testQwpManagedZoneRowAfterBlockAtUncommittedRowsCapIsTerminal() throws Exception {
+    public void testQwpDurableAckRetryReplaysUndurableFrames() throws Exception {
+        // A sender that asks for a durable ack trims a frame only once the server reports its commit durable, so a
+        // retry replays from the oldest frame that is not durable yet: frames before the refused one, which the server
+        // committed and acknowledged, go again and commit again. Frame 0, a row of t, commits but stays undurable for
+        // the server's 5 second group window; frame 1, a managed-zone view row, is refused until a refresh moves the
+        // boundary past it. t gets frame 0's row once per attempt that sent it, the at-least-once cost of a retry, and
+        // the view its row once. The sender holds each replay for 2 seconds, so that the refresh most likely lands
+        // first, well within the group window.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true",
+                    PropertyKey.CAIRO_COMMIT_MODE.getEnvVarName(), "adaptive",
+                    // a table's first apply would publish a durable epoch at once; the group window alone moves the
+                    // durable frontier here
+                    PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL.getEnvVarName(), "-1",
+                    PropertyKey.CAIRO_ADAPTIVE_COMMIT_GROUP_WINDOW.getEnvVarName(), "5000000"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, engine);
+                final long tSeqTxn = seqTxn(engine, "t");
+                final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+                final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+                final QwpWebSocketSender sender = (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address("localhost:" + serverMain.getHttpServerPort())
+                        .requestDurableAck("local")
+                        .errorHandler(err -> {
+                            errors.add(err);
+                            firstErrorFut.complete(err);
+                        })
+                        .reconnectInitialBackoffMillis(2_000)
+                        .maxFrameRejections(1_000)
+                        .build();
+                final long framesReplayed;
+                try {
+                    sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                    Assert.assertEquals(0, sender.flushAndGetSequence());
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 95.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T12:45"), ChronoUnit.MICROS);
+                    Assert.assertEquals(1, sender.flushAndGetSequence());
+                    final SenderError refusal = firstErrorFut.get(60, TimeUnit.SECONDS);
+                    Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                    Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                    Assert.assertEquals(MANAGED_ZONE_MESSAGE, refusal.getServerMessage());
+                    Assert.assertEquals(1, refusal.getFromFsn());
+                    liftBoundary(serverMain, engine, parseFloorPartialTimestamp("2024-09-10T14:00"), 2);
+                    Assert.assertTrue("the replay must land and turn durable", sender.awaitAckedFsn(1, 60_000));
+                    framesReplayed = sender.cursorSendLoopForTest().getTotalFramesReplayed();
+                } finally {
+                    sender.close();
+                }
+                final int retries = errors.size();
+                for (int i = 0; i < retries; i++) {
+                    final SenderError error = errors.get(i);
+                    Assert.assertSame("errors: " + errors, SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+                    Assert.assertEquals(MANAGED_ZONE_MESSAGE, error.getServerMessage());
+                }
+                // each retry replays frame 1, and frame 0 too while its commit is not durable
+                final long frameZeroReplays = framesReplayed - retries;
+                LOG.info().$("durable-ack backfill retries [retries=").$(retries).$(", framesReplayed=").$(framesReplayed).I$();
+                Assert.assertTrue("frame 0 must be replayed before its commit turns durable [framesReplayed=" + framesReplayed
+                        + ", retries=" + retries + ']', frameZeroReplays >= 1);
+                Assert.assertEquals(tSeqTxn + 1 + frameZeroReplays, seqTxn(engine, "t"));
+                awaitCount(serverMain, "select count() from t", 1 + frameZeroReplays);
+                serverMain.assertSql("select x, count() from t", "x\tcount\n1\t" + (1 + frameZeroReplays) + "\n");
+                awaitCount(serverMain, "select count() from v where ts = '2024-09-10T12:45:00.000000Z'", 1);
+                awaitRefreshed(engine, "v", 2, true);
+                serverMain.assertSql("select * from v", """
+                        sym\tprice\tts
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        a\t95.0\t2024-09-10T12:45:00.000000Z
+                        a\t3.0\t2024-09-10T14:00:00.000000Z
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testQwpManagedZoneRowAfterBlockAtUncommittedRowsCapIsRetried() throws Exception {
         // A block that reaches the connection's max-uncommitted-rows cap cannot join a commit batch, so its frame
         // takes the normal path, where the appender commits the block's table at the cap before the frame's next
-        // block appends. A managed-zone view block after it is refused as it appends, as a terminal SCHEMA_MISMATCH:
-        // the table that committed at the cap keeps its rows once, and no replay adds them again.
+        // block appends. A managed-zone view block after it is refused as it appends, as a write error the sender
+        // retries: each attempt commits the capped table's rows again, the at-least-once cost of a retry, and the
+        // attempt after a refresh moved the boundary past the view row lands the frame. The sender holds each replay
+        // for 2 seconds, so that the refresh most likely lands first, and retries for as long as it takes.
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startWithEnvVariables(
                     PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true",
@@ -1006,17 +1249,16 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                 final CairoEngine engine = serverMain.getEngine();
                 createBackfillableView(serverMain, engine);
                 final long tSeqTxn = seqTxn(engine, "t");
-                final long viewSeqTxn = seqTxn(engine, "v");
                 final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
-                final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+                final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
                 final QwpWebSocketSender sender = (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
                         .address("localhost:" + serverMain.getHttpServerPort())
                         .errorHandler(err -> {
                             errors.add(err);
-                            if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
-                                terminalFut.complete(err);
-                            }
+                            firstErrorFut.complete(err);
                         })
+                        .reconnectInitialBackoffMillis(2_000)
+                        .maxFrameRejections(1_000)
                         .build();
                 try {
                     final long rowTs = parseFloorPartialTimestamp("2024-09-10T00:00");
@@ -1024,40 +1266,36 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     sender.table("t").longColumn("x", 2).at(rowTs + 1, ChronoUnit.MICROS);
                     sender.table("v").symbol("sym", "a").doubleColumn("price", 95.0)
                             .at(parseFloorPartialTimestamp("2024-09-10T12:45"), ChronoUnit.MICROS);
-                    try {
-                        sender.flush();
-                    } catch (LineSenderServerException e) {
-                        // the I/O thread latched the terminal before the flush's own error poll ran
-                    }
-                    final SenderError terminal;
-                    try {
-                        terminal = terminalFut.get(60, TimeUnit.SECONDS);
-                    } catch (Exception e) {
-                        throw new AssertionError("the managed-zone row must be refused", e);
-                    }
-                    Assert.assertEquals("the first error is the terminal one: " + errors, 1, errors.size());
-                    Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
-                    Assert.assertSame(SenderError.Policy.TERMINAL, terminal.getAppliedPolicy());
-                    TestUtils.assertContains(terminal.getServerMessage(), "backfill row falls in or past the managed zone of materialized view [view=v, maxRowTs=2024-09-10T12:45:00.000000Z");
+                    final long fsn = sender.flushAndGetSequence();
+                    final SenderError refusal = firstErrorFut.get(60, TimeUnit.SECONDS);
+                    Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                    Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                    Assert.assertEquals(MANAGED_ZONE_MESSAGE, refusal.getServerMessage());
+                    liftBoundary(serverMain, engine, parseFloorPartialTimestamp("2024-09-10T14:00"), 2);
+                    Assert.assertTrue("the replay must land", sender.awaitAckedFsn(fsn, 60_000));
                 } finally {
-                    try {
-                        sender.close();
-                    } catch (LineSenderServerException e) {
-                        // the latched terminal, asserted above
-                    }
+                    sender.close();
                 }
-                Assert.assertEquals(tSeqTxn + 1, seqTxn(engine, "t"));
-                Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
-                awaitCount(serverMain, "select count() from t", 2);
-                serverMain.assertSql("select x, ts from t", """
-                        x\tts
-                        1\t2024-09-10T00:00:00.000000Z
-                        2\t2024-09-10T00:00:00.000001Z
-                        """);
+                final int retries = errors.size();
+                for (int i = 0; i < retries; i++) {
+                    final SenderError error = errors.get(i);
+                    Assert.assertSame("errors: " + errors, SenderError.Category.WRITE_ERROR, error.getCategory());
+                    Assert.assertSame(SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+                    Assert.assertEquals(MANAGED_ZONE_MESSAGE, error.getServerMessage());
+                }
+                // every attempt commits t's two rows at the cap, the refused ones and the one that lands
+                final int attempts = retries + 1;
+                Assert.assertEquals(tSeqTxn + attempts, seqTxn(engine, "t"));
+                awaitCount(serverMain, "select count() from t", 2L * attempts);
+                serverMain.assertSql("select x, count() from t order by x", "x\tcount\n1\t" + attempts + "\n2\t" + attempts + "\n");
+                awaitCount(serverMain, "select count() from v where ts = '2024-09-10T12:45:00.000000Z'", 1);
+                awaitRefreshed(engine, "v", 2, true);
                 serverMain.assertSql("select * from v", """
                         sym\tprice\tts
                         a\t1.0\t2024-09-10T09:00:00.000000Z
                         a\t2.0\t2024-09-10T12:00:00.000000Z
+                        a\t95.0\t2024-09-10T12:45:00.000000Z
+                        a\t3.0\t2024-09-10T14:00:00.000000Z
                         """);
             }
         });
@@ -1182,6 +1420,15 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         return exactlyOnceCount;
     }
 
+    // A refusal of rows past the boundary, which refreshes, base rows and the clock move on, so a later write of the
+    // same rows can pass: it carries the managed-zone marker, not the schema-mismatch marker of a refusal that repeats
+    // at every write.
+    private static void assertManagedZoneRefusalMarker(CairoException e) {
+        Assert.assertTrue(e.isManagedZoneRefusal());
+        Assert.assertFalse(e.isSchemaMismatch());
+        Assert.assertFalse(e.isCritical());
+    }
+
     // Waits until the count query returns the expected count, as the WAL apply catches up.
     private static void awaitCount(TestServerMain serverMain, String countSql, long expectedCount) {
         final String expected = "count\n" + expectedCount + '\n';
@@ -1247,6 +1494,15 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         serverMain.awaitTable("t2");
     }
 
+    // A fuzz flush's view row: now and then without a timestamp, else in the frozen or, a third of the time, the
+    // managed zone.
+    private static int drawViewRowKind(Rnd rnd) {
+        if (rnd.nextInt(8) == 0) {
+            return VIEW_ROW_SERVER_STAMPED;
+        }
+        return rnd.nextInt(3) == 0 ? VIEW_ROW_MANAGED : VIEW_ROW_FROZEN;
+    }
+
     private static void executeBackfill(PreparedStatement insert, long ts, boolean isAccepted) throws Exception {
         insert.setDouble(1, 1.0);
         insert.setString(2, Micros.toUSecString(ts));
@@ -1261,6 +1517,14 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
             Assert.assertNotNull(e.getServerErrorMessage());
             TestUtils.assertEquals("cannot modify materialized view [view=price_1h]", e.getServerErrorMessage().getMessage());
         }
+    }
+
+    // Moves the boundary of view v, IMMEDIATE with REFRESH LIMIT 1 HOUR, past the bucket an hour below the base row's:
+    // inserts the base row, which is base_price's txn baseTxn, and waits for the view's refresh of it.
+    private static void liftBoundary(TestServerMain serverMain, CairoEngine engine, long baseRowTs, long baseTxn) {
+        serverMain.execute("insert into base_price values ('a', 3.0, " + baseRowTs + "::timestamp)");
+        serverMain.awaitTxn("base_price", baseTxn);
+        awaitRefreshed(engine, "v", baseTxn, true);
     }
 
     // materialized_views() leaves a view out while the view's first refresh creates its state file, so the read waits
@@ -1301,15 +1565,22 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         }
     }
 
-    // Writes a fuzz flush's rows in the given order: -1 - i is view row i, in the frozen or the managed zone, any other
-    // value the index of the plain table that takes the next row. Timestamps differ per flush and row.
-    private static void writeFuzzRows(Sender sender, int[] order, boolean[] isManaged, int flush, long frozenLo, long managedLo, long plainTs) {
+    // Writes a fuzz flush's rows in the given order: -1 - i is view row i, of the kind viewRowKinds[i], any other value
+    // the index of the plain table that takes the next row. A client-timestamped view row has symbol b, in the frozen
+    // zone from frozenLo or in the managed zone from managedLo, a view row without a timestamp symbol c. Timestamps
+    // differ per flush and row.
+    private static void writeFuzzRows(Sender sender, int[] order, int[] viewRowKinds, int flush, long frozenLo, long managedLo, long plainTs) {
         for (int i = 0, n = order.length; i < n; i++) {
             final int target = order[i];
             if (target < 0) {
                 final int viewRow = -1 - target;
-                final long ts = (isManaged[viewRow] ? managedLo + HOUR_MICROS : frozenLo) + flush * 1_000L + viewRow;
-                sender.table("v").symbol("sym", "a").doubleColumn("price", flush).at(ts, ChronoUnit.MICROS);
+                switch (viewRowKinds[viewRow]) {
+                    case VIEW_ROW_SERVER_STAMPED -> sender.table("v").symbol("sym", "c").doubleColumn("price", flush).atNow();
+                    case VIEW_ROW_MANAGED -> sender.table("v").symbol("sym", "b").doubleColumn("price", flush)
+                            .at(managedLo + flush * 1_000L + viewRow, ChronoUnit.MICROS);
+                    default -> sender.table("v").symbol("sym", "b").doubleColumn("price", flush)
+                            .at(frozenLo + flush * 1_000L + viewRow, ChronoUnit.MICROS);
+                }
             } else {
                 sender.table("p" + target).longColumn("x", flush).at(plainTs + flush * 1_000L + i, ChronoUnit.MICROS);
             }

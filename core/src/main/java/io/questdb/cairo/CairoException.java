@@ -123,6 +123,7 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     private static final int FLAG_READ_ONLY_ACCESS_REFUSAL = 1 << 8;
     private static final int FLAG_SCHEMA_MISMATCH = 1 << 9;
     private static final int FLAG_DATA_SYNC_FAILURE = 1 << 10;
+    private static final int FLAG_MANAGED_ZONE_REFUSAL = 1 << 11;
     protected final StringSink message = new StringSink();
     protected final StringSink nativeBacktrace = new StringSink();
     protected int errno;
@@ -267,6 +268,20 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
         return malformedUtf8().put("invalid UTF8 in value for ").put(value);
     }
 
+    /**
+     * The refusal of materialized view backfill rows whose bucket ends past the view's frozen-zone boundary.
+     * Refreshes, base rows, the clock and the unlock of a running refresh move the boundary without user action, so
+     * a later write of rows with the same timestamps can pass. Protocol layers answer it as a write the client
+     * retries: QWP as an unmarked non-critical refusal (STATUS_WRITE_ERROR), ILP/HTTP with 503, and ILP/TCP logs it
+     * as a refused write, not as a server fault. A view row without a designated timestamp takes the server's time,
+     * past the boundary at every write: the appenders refuse it before this check, with the
+     * {@link #schemaMismatch()} marker. Every such site uses this factory, so {@link #isManagedZoneRefusal()} is
+     * correct by construction.
+     */
+    public static CairoException managedZoneRefusal() {
+        return nonCritical().setManagedZoneRefusal();
+    }
+
     public static CairoException matViewDoesNotExist(CharSequence matViewName) {
         return critical(MAT_VIEW_DOES_NOT_EXIST).put("materialized view does not exist [view=").put(matViewName).put(']');
     }
@@ -384,7 +399,8 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
      * writable table at all (a view, materialized view or live view, or a
      * non-WAL table on a WAL-only ingestion path), or the target refuses the
      * value (a designated timestamp out of bounds, a materialized view
-     * backfill row outside the view's frozen zone). The
+     * backfill row without a designated timestamp, which takes the server's
+     * time past the view's frozen zone). The
      * refusal is DETERMINISTIC under byte-identical replay -- the same bytes
      * produce the same rejection every time -- so protocol layers that must
      * tell a permanent data error apart from a transient write refusal (the
@@ -529,6 +545,15 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
      */
     public boolean isMalformedUtf8() {
         return (flags & FLAG_MALFORMED_UTF8) != 0;
+    }
+
+    /**
+     * Whether this refusal is of materialized view backfill rows past the view's frozen-zone boundary (set only by
+     * {@link #managedZoneRefusal()}). Implies the error is non-critical, and that a later write of the same rows can
+     * pass once the boundary moves on.
+     */
+    public boolean isManagedZoneRefusal() {
+        return (flags & FLAG_MANAGED_ZONE_REFUSAL) != 0;
     }
 
     public boolean isMetadataValidation() {
@@ -757,6 +782,11 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     private CairoException setMalformedUtf8() {
         this.flags |= FLAG_MALFORMED_UTF8;
+        return this;
+    }
+
+    private CairoException setManagedZoneRefusal() {
+        this.flags |= FLAG_MANAGED_ZONE_REFUSAL;
         return this;
     }
 

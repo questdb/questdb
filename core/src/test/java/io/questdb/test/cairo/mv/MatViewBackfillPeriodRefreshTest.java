@@ -1179,12 +1179,15 @@ public class MatViewBackfillPeriodRefreshTest extends AbstractCairoTest {
         });
     }
 
+    // The managed-zone refusal, which a later write of the same rows can pass once the boundary moves on: it carries the
+    // managed-zone marker, not the schema-mismatch marker of a refusal that repeats at every write.
     private static void assertRefused(String expectedMessage, TestUtils.CheckedRunnable commit) {
         try {
             commit.run();
         } catch (CairoException e) {
             TestUtils.assertEquals(expectedMessage, e.getFlyweightMessage());
-            Assert.assertTrue(e.isSchemaMismatch());
+            Assert.assertTrue(e.isManagedZoneRefusal());
+            Assert.assertFalse(e.isSchemaMismatch());
             Assert.assertFalse(e.isCritical());
             return;
         } catch (Throwable th) {

@@ -96,9 +96,16 @@ import org.jetbrains.annotations.TestOnly;
  * {@code ALTER ... SET REFRESH LIMIT 0}, and only this check sees the view
  * definition its commit lands under.
  * <p>
- * Both refusals repeat when the client sends the same rows again, so they carry
- * the {@link CairoException#schemaMismatch()} marker, which tells the ingestion
- * protocols to answer them as client errors that the client must not retry.
+ * The refusal of a view without a frozen zone repeats until a DDL or a config
+ * change gives the view one, so it carries the {@link CairoException#schemaMismatch()}
+ * marker, which tells the ingestion protocols to answer it as a client error that
+ * the client must not retry. The refusal of rows past the boundary can pass a later
+ * write of the same rows, since refreshes, base rows, the clock and the unlock of a
+ * running refresh move the boundary without user action, so it carries the
+ * {@link CairoException#managedZoneRefusal()} marker, which the protocols answer as
+ * an error the client retries. Rows without a designated timestamp take the server's
+ * time, past the boundary at every write; they never reach this check over QWP or
+ * ILP, whose appenders refuse them first.
  */
 public final class MatViewBackfillValidator implements WalPreCommitValidator {
     private static final Log LOG = LogFactory.getLog(MatViewBackfillValidator.class);
@@ -735,7 +742,7 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
             long maxRowBucketEnd,
             long boundaryBucketFloor
     ) {
-        return CairoException.schemaMismatch()
+        return CairoException.managedZoneRefusal()
                 .put("backfill row falls in or past the managed zone of materialized view [view=")
                 .put(matViewToken.getTableName())
                 .put(", maxRowTs=").ts(driver, maxRowTs)

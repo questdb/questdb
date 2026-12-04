@@ -438,9 +438,11 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     /**
      * The ack-contract fuzz with a REFRESH LIMIT materialized view as a fourth table: some plain frames write the
      * view instead, in its frozen zone, which commits like any table, or in its managed zone, which the view refuses
-     * at every replay, as a frame of the view alone or as a view block after a block of another table, see
-     * addViewFrames(). A managed-zone view frame is a data error: I3 holds for it as for any frame that fails on its
-     * own data, with SCHEMA_MISMATCH.
+     * until the boundary moves past the row, as a frame of the view alone or as a view block after a block of another
+     * table, or without a timestamp, which takes the server's time past the frozen zone at every replay, see
+     * addViewFrames(). A refused view frame is a data error: I3 holds for it as for any frame that fails on its own
+     * data, with WRITE_ERROR, which the client retries, for a managed-zone row, and SCHEMA_MISMATCH for a row without
+     * a timestamp.
      */
     @Test
     public void testCommitBatchAckContractFuzzViewAdaptive() throws Exception {
@@ -454,8 +456,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
 
     /**
      * Under ADAPTIVE, the view frames of fixed seeds put a managed-zone view row in a frame after a batch formed and
-     * after another table's block of the same frame appended, and each is NACKed with SCHEMA_MISMATCH: a change that
-     * leaves the fuzz without those refusals fails this test.
+     * after another table's block of the same frame appended, each NACKed with WRITE_ERROR, and a view row without a
+     * timestamp in a frame, NACKed with SCHEMA_MISMATCH: a change that leaves the fuzz without those refusals fails
+     * this test.
      */
     @Test
     public void testCommitBatchFuzzViewRefusalsFireAdaptive() throws Exception {
@@ -5618,13 +5621,14 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
 
     // Teaches the iteration a REFRESH LIMIT materialized view, its fourth table fv: replaces some of its plain one-row
     // frames with frames of the view. A frozen-zone row commits like any table's; a managed-zone row, which the view
-    // refuses at every replay, makes the frame fail on its own data with SCHEMA_MISMATCH, as the view's block alone or,
-    // at the cap of 1,000,000, as the frame's second block after the plain block appended (the shape of
-    // FUZZ_BAD_SECOND_BLOCK). Only frames before the iteration's first bad frame change, up to the first managed-zone
-    // one: the connection answers no frame after a frame that fails on its own data. The view's base holds rows at
-    // 09:10 and 12:00 on 2024-09-10, so the frozen zone ends at the 11:00 bucket; frozen rows keep the frame's 1970
-    // timestamp, managed rows move to 12:00. Draws from viewRnd alone, so the iteration's own frames stay those of its
-    // seed.
+    // refuses until refreshes, base rows or the clock move the boundary past it, makes the frame fail on its own data
+    // with WRITE_ERROR, as the view's block alone or, at the cap of 1,000,000, as the frame's second block after the
+    // plain block appended (the shape of FUZZ_BAD_SECOND_BLOCK); a row in a view block without the designated
+    // timestamp column takes the server's time, past the frozen zone at every replay, and makes the frame fail with
+    // SCHEMA_MISMATCH. Only frames before the iteration's first bad frame change, up to the first refused one: the
+    // connection answers no frame after a frame that fails on its own data. The view's base holds rows at 09:10 and
+    // 12:00 on 2024-09-10, so the frozen zone ends at the 11:00 bucket; frozen rows keep the frame's 1970 timestamp,
+    // managed rows move to 12:00. Draws from viewRnd alone, so the iteration's own frames stay those of its seed.
     private static void addViewFrames(Rnd viewRnd, FuzzIteration it) {
         it.tables = Arrays.copyOf(it.tables, FUZZ_VIEW_TABLE + 1);
         it.tables[FUZZ_VIEW_TABLE] = "fv" + it.iteration;
@@ -5641,7 +5645,7 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             final long ts = 1_000_000L + s * 1_000L;
             final IntList blocks = new IntList();
             final byte[] message;
-            final int shape = viewRnd.nextInt(3);
+            final int shape = viewRnd.nextInt(4);
             if (shape == 0) {
                 message = qwpMessage(tableBlock(view, v, ts));
                 blocks.add(FUZZ_VIEW_TABLE);
@@ -5655,9 +5659,19 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 it.frameValues.getQuick(s).clear();
                 it.frameValueTables.getQuick(s).clear();
                 it.frameKinds.setQuick(s, FUZZ_BAD_SECOND_BLOCK);
-                it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_SCHEMA_MISMATCH);
+                it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_WRITE_ERROR);
                 it.managedViewSecondBlockFrames.add(s);
                 it.kinds.append(s).append('B').append(' ');
+            } else if (shape == 3) {
+                message = qwpMessage(tableBlockWithoutTimestamp(view, v));
+                blocks.add(FUZZ_VIEW_TABLE);
+                blocks.add(FUZZ_BLOCK_V_LONG);
+                it.frameValues.getQuick(s).clear();
+                it.frameValueTables.getQuick(s).clear();
+                it.frameKinds.setQuick(s, FUZZ_SCHEMA_MISMATCH);
+                it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_SCHEMA_MISMATCH);
+                it.serverStampedViewFrames.add(s);
+                it.kinds.append(s).append('N').append(' ');
             } else {
                 message = qwpMessage(tableBlock(view, v, managedLo + s));
                 blocks.add(FUZZ_VIEW_TABLE);
@@ -5665,7 +5679,7 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 it.frameValues.getQuick(s).clear();
                 it.frameValueTables.getQuick(s).clear();
                 it.frameKinds.setQuick(s, FUZZ_SCHEMA_MISMATCH);
-                it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_SCHEMA_MISMATCH);
+                it.frameErrorStatus.setQuick(s, QwpConstants.STATUS_WRITE_ERROR);
                 it.managedViewFrames.add(s);
                 it.kinds.append(s).append('M').append(' ');
             }
@@ -5768,14 +5782,17 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             runCommitBatchFuzz(iterations, commitMode, groupWindowUs);
             int afterBatch = 0;
             int afterBlock = 0;
+            int serverStamped = 0;
             for (int i = 0, n = iterations.size(); i < n; i++) {
                 afterBatch += iterations.getQuick(i).viewRefusalsAfterBatch;
                 afterBlock += iterations.getQuick(i).viewRefusalsAfterBlock;
+                serverStamped += iterations.getQuick(i).viewServerStampRefusals;
             }
             LOG.info().$("commit batch fuzz view refusals [commitMode=").$(commitMode)
                     .$(", iterations=").$(iterations.size())
                     .$(", afterBatch=").$(afterBatch)
                     .$(", afterBlock=").$(afterBlock)
+                    .$(", serverStamped=").$(serverStamped)
                     .I$();
         });
     }
@@ -5794,16 +5811,20 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             runCommitBatchFuzz(iterations, commitMode, 0);
             int afterBatch = 0;
             int afterBlock = 0;
+            int serverStamped = 0;
             for (int i = 0, n = iterations.size(); i < n; i++) {
                 afterBatch += iterations.getQuick(i).viewRefusalsAfterBatch;
                 afterBlock += iterations.getQuick(i).viewRefusalsAfterBlock;
+                serverStamped += iterations.getQuick(i).viewServerStampRefusals;
             }
             LOG.info().$("commit batch fuzz view refusals [commitMode=").$(commitMode)
                     .$(", afterBatch=").$(afterBatch)
                     .$(", afterBlock=").$(afterBlock)
+                    .$(", serverStamped=").$(serverStamped)
                     .I$();
-            Assert.assertTrue("a managed-zone view frame after a batch formed is NACKed with SCHEMA_MISMATCH", afterBatch > 0);
-            Assert.assertTrue("a managed-zone view block after another table's block is NACKed with SCHEMA_MISMATCH", afterBlock > 0);
+            Assert.assertTrue("a managed-zone view frame after a batch formed is NACKed with WRITE_ERROR", afterBatch > 0);
+            Assert.assertTrue("a managed-zone view block after another table's block is NACKed with WRITE_ERROR", afterBlock > 0);
+            Assert.assertTrue("a view row without a timestamp is NACKed with SCHEMA_MISMATCH", serverStamped > 0);
         });
     }
 
@@ -5921,13 +5942,18 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         drainWalQueue(hookEngine);
         for (int i = 0, n = it.managedViewFrames.size(); i < n; i++) {
             final int seq = it.managedViewFrames.getQuick(i);
-            if (errorStatusForSeq(sent, seq) == QwpConstants.STATUS_SCHEMA_MISMATCH && it.isBatchPendingAt(seq)) {
+            if (errorStatusForSeq(sent, seq) == QwpConstants.STATUS_WRITE_ERROR && it.isBatchPendingAt(seq)) {
                 it.viewRefusalsAfterBatch++;
             }
         }
         for (int i = 0, n = it.managedViewSecondBlockFrames.size(); i < n; i++) {
-            if (errorStatusForSeq(sent, it.managedViewSecondBlockFrames.getQuick(i)) == QwpConstants.STATUS_SCHEMA_MISMATCH) {
+            if (errorStatusForSeq(sent, it.managedViewSecondBlockFrames.getQuick(i)) == QwpConstants.STATUS_WRITE_ERROR) {
                 it.viewRefusalsAfterBlock++;
+            }
+        }
+        for (int i = 0, n = it.serverStampedViewFrames.size(); i < n; i++) {
+            if (errorStatusForSeq(sent, it.serverStampedViewFrames.getQuick(i)) == QwpConstants.STATUS_SCHEMA_MISMATCH) {
+                it.viewServerStampRefusals++;
             }
         }
         // Read after the ingest: a drawn prepare fault makes the iteration commit-faulty only once it fired.
@@ -6333,6 +6359,8 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         // another table, see addViewFrames().
         final IntList managedViewFrames = new IntList();
         final IntList managedViewSecondBlockFrames = new IntList();
+        // The frames with a view block without the designated timestamp column, see addViewFrames().
+        final IntList serverStampedViewFrames = new IntList();
         final ObjList<byte[]> wireFrames = new ObjList<>();
         long cap;
         boolean isDataErrorsOnly;
@@ -6355,10 +6383,12 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         long readOnlyFromCall;
         int refusedInsertCall;
         String[] tables;
-        // The managed-zone view frames NACKed with SCHEMA_MISMATCH: of the view's block alone with a batch pending
-        // before it, and of a view block after a block of another table.
+        // The managed-zone view frames NACKed with WRITE_ERROR: of the view's block alone with a batch pending before
+        // it, and of a view block after a block of another table.
         int viewRefusalsAfterBatch;
         int viewRefusalsAfterBlock;
+        // The frames with a view block without the designated timestamp column NACKed with SCHEMA_MISMATCH.
+        int viewServerStampRefusals;
         long writerCalls;
         long writerFaultFromCall;
         // The index of the table whose writer acquisitions fail, or -1.
