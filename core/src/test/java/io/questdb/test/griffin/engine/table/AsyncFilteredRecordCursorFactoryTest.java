@@ -573,6 +573,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testJitLeanFilterWithWorkers() throws Exception {
+        Assume.assumeTrue(JitUtil.isJitSupported());
         // The cursor fills the last bind variable slot before it publishes the frames, and the
         // workers run the lean filter, with one range check, or the full one, with three, by it.
         // London repeats 01:00 to 02:00 on 2024-10-27, which splits the slot at 01:30 in two, so the
@@ -588,12 +589,16 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             sqlExecutionContext
                     );
                     final String filter = " FROM x WHERE tm IN '$todayT01:30@Europe/London'";
+                    final String groupByQuery = "SELECT count(), sum(k)" + filter;
+                    final String countQuery = "SELECT count()" + filter;
+                    final String limitQuery = "SELECT k" + filter + " LIMIT 2";
                     // 00:30Z on 2024-10-26, 00:30Z and 01:30Z on 2024-10-27, and 01:30Z on 2024-10-28
                     final long[] nows = {
                             Micros.toMicros(2024, 10, 26, 12, 0),
                             Micros.toMicros(2024, 10, 27, 12, 0),
                             Micros.toMicros(2024, 10, 28, 12, 0)
                     };
+                    final boolean[] isLeanExpected = {true, false, true};
                     final long[] counts = {60, 120, 60};
                     final long[] sums = {109_830, 10_803_660, 10_693_830};
                     final String[] firstRows = {
@@ -603,22 +608,62 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     };
                     for (int i = 0; i < nows.length; i++) {
                         setCurrentMicros(nows[i]);
-                        assertQuery("SELECT count(), sum(k)" + filter)
+                        assertQuery(groupByQuery)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
                                 .noRandomAccess()
                                 .expectSize()
+                                .withPlanContaining("Async JIT Group By workers: 4")
                                 .returns("count\tsum\n" + counts[i] + "\t" + sums[i] + "\n");
-                        assertQuery("SELECT count()" + filter)
+                        assertQuery(countQuery)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
                                 .noRandomAccess()
                                 .expectSize()
+                                .withPlanContaining("Count", "Async JIT Filter workers: 4")
                                 .returns("count\n" + counts[i] + "\n");
-                        assertQuery("SELECT k" + filter + " LIMIT 2")
+                        assertQuery(limitQuery)
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
+                                .withPlanContaining("Async JIT Filter workers: 4")
                                 .returns(firstRows[i]);
+                    }
+
+                    // Reuse each compiled factory across lean -> full -> lean clocks with workers
+                    // so the test checks that the cursor flips the lean selector slot before
+                    // publishing frames.
+                    setCurrentMicros(nows[0]);
+                    try (
+                            RecordCursorFactory groupByFactory = CairoEngine.select(compiler, groupByQuery, sqlExecutionContext);
+                            RecordCursorFactory countFactory = CairoEngine.select(compiler, countQuery, sqlExecutionContext);
+                            RecordCursorFactory limitFactory = CairoEngine.select(compiler, limitQuery, sqlExecutionContext)
+                    ) {
+                        Assert.assertTrue(groupByFactory.usesCompiledFilter());
+                        final RecordCursorFactory countJitFactory = findCompiledFilterFactory(countFactory);
+                        final RecordCursorFactory limitJitFactory = findCompiledFilterFactory(limitFactory);
+                        Assert.assertTrue(containsFactory(countFactory, AsyncJitFilteredRecordCursorFactory.class));
+                        Assert.assertTrue(containsFactory(limitFactory, AsyncJitFilteredRecordCursorFactory.class));
+
+                        for (int i = 0; i < nows.length; i++) {
+                            setCurrentMicros(nows[i]);
+                            assertFactory(groupByFactory)
+                                    .withContext(sqlExecutionContext)
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("count\tsum\n" + counts[i] + "\t" + sums[i] + "\n");
+
+                            assertFactory(countFactory)
+                                    .withContext(sqlExecutionContext)
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("count\n" + counts[i] + "\n");
+                            assertLeanSelected(countJitFactory, nows[i], isLeanExpected[i]);
+
+                            assertFactory(limitFactory)
+                                    .withContext(sqlExecutionContext)
+                                    .returns(firstRows[i]);
+                            assertLeanSelected(limitJitFactory, nows[i], isLeanExpected[i]);
+                        }
                     }
                 }
         );
@@ -1135,6 +1180,17 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertLeanSelected(RecordCursorFactory jitFactory, long micros, boolean isLeanExpected) {
+        Assert.assertEquals(
+                "lean at " + Micros.toString(micros),
+                isLeanExpected,
+                jitFactory.getCompiledFilter().isLeanSelected(
+                        jitFactory.getBindVarMemory().getAddress(),
+                        jitFactory.getBindVarFunctions().size()
+                )
+        );
+    }
+
     private static boolean containsFactory(RecordCursorFactory factory, Class<?> factoryClass) {
         while (factory != null) {
             if (factoryClass.isInstance(factory)) {
@@ -1143,6 +1199,17 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             factory = factory.getBaseFactory();
         }
         return false;
+    }
+
+    private static RecordCursorFactory findCompiledFilterFactory(RecordCursorFactory factory) {
+        while (factory != null) {
+            if (factory.getCompiledFilter() != null) {
+                return factory;
+            }
+            factory = factory.getBaseFactory();
+        }
+        Assert.fail("expected a factory with a compiled JIT filter");
+        return null;
     }
 
     private static Class<?> getClass(SqlExecutionCircuitBreaker circuitBreaker) {
