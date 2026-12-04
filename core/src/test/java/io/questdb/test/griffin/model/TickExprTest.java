@@ -7902,8 +7902,7 @@ public class TickExprTest {
                 expected.add(lo, lo + timestampDriver.fromSeconds(1) - 1);
             }
         }
-        // intervalToString() reuses one sink, so take a copy of the expected text first
-        final String expectedText = intervalToString(timestampDriver, expected).toString();
+        final String expectedText = intervalToString(timestampDriver, expected);
         TestUtils.assertEquals(expectedText, intervalToString(timestampDriver, out));
     }
 
@@ -12331,8 +12330,7 @@ public class TickExprTest {
             }
         }
         Assert.assertEquals(571, expected.size() / 2);
-        // intervalToString() reuses one sink, so take a copy of the expected text first
-        final String expectedText = intervalToString(timestampDriver, expected).toString();
+        final String expectedText = intervalToString(timestampDriver, expected);
         TestUtils.assertEquals(expectedText, intervalToString(timestampDriver, out));
     }
 
@@ -18901,8 +18899,7 @@ public class TickExprTest {
                     sink.put(expression).put(" at now=");
                     timestampDriver.append(sink, now);
                     final String message = sink.toString();
-                    // intervalToString() reuses one sink, so take a copy of the parsed text first
-                    final String parsedText = intervalToString(timestampDriver, parsed).toString();
+                    final String parsedText = intervalToString(timestampDriver, parsed);
                     TestUtils.assertEquals(message, parsedText, intervalToString(timestampDriver, compiled));
                 }
             }

@@ -2171,7 +2171,7 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         };
         final LongList fullRange = new LongList();
         fullRange.add(Long.MIN_VALUE, Long.MAX_VALUE);
-        final String unconstrained = GriffinParserTestUtils.intervalToString(driver, fullRange).toString();
+        final String unconstrained = GriffinParserTestUtils.intervalToString(driver, fullRange);
         try {
             for (String[] c : cases) {
                 final String expr = c[0];
@@ -2233,14 +2233,14 @@ public class WhereClauseParserTest extends AbstractCairoTest {
             final long now = sqlExecutionContext.getNow(timestampType.getTimestampType());
             final LongList intervals = new LongList();
             // an intersection with no instant
-            final String nothing = GriffinParserTestUtils.intervalToString(driver, intervals).toString();
+            final String nothing = GriffinParserTestUtils.intervalToString(driver, intervals);
             // a subtraction of no instant
             intervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
-            final String everything = GriffinParserTestUtils.intervalToString(driver, intervals).toString();
+            final String everything = GriffinParserTestUtils.intervalToString(driver, intervals);
             // 2024-01-01, the day before "now"
             intervals.clear();
             intervals.add(driver.startOfDay(now, -1), driver.startOfDay(now, 0) - 1);
-            final String yesterday = GriffinParserTestUtils.intervalToString(driver, intervals).toString();
+            final String yesterday = GriffinParserTestUtils.intervalToString(driver, intervals);
             // the condition, its intervals as a policy, and where the reader's condition fails
             final String[][] cases = {
                     // analyzeInInterval(), a literal
@@ -4932,16 +4932,14 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         // An INT expression is a valid timestamp bound: the predicate reads the wrapped INT value
         // exactly as if it had been written as an INT literal, so abs(1) prunes to the same
         // interval as the literal 1. See griffin/CLAUDE.md on INT widening.
-        // intervalToString() hands back a shared sink that the next call clears, so materialize
-        // the literal's interval before extracting the function's one.
-        String expected = intervalToString(modelOf("timestamp > 1")).toString();
+        String expected = intervalToString(modelOf("timestamp > 1"));
         Assert.assertNotEquals("", expected);
         TestUtils.assertEquals(expected, intervalToString(modelOf("timestamp > abs(1)")));
     }
 
     @Test
     public void testIntConstFunctionDateLess() throws SqlException {
-        String expected = intervalToString(modelOf("timestamp <= 1")).toString();
+        String expected = intervalToString(modelOf("timestamp <= 1"));
         TestUtils.assertEquals(replaceTimestampSuffix("[{lo=, hi=1970-01-01T00:00:00.000001Z}]"), expected);
         TestUtils.assertEquals(expected, intervalToString(modelOf("timestamp <= abs(1)")));
     }
@@ -4996,7 +4994,7 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         TestUtils.assertEquals(replaceTimestampSuffix(expected.toString()), intervalToString(m));
     }
 
-    private CharSequence intervalToString(IntrinsicModel model) throws SqlException {
+    private String intervalToString(IntrinsicModel model) throws SqlException {
         if (!model.hasIntervalFilters()) {
             return "";
         }

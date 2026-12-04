@@ -1052,12 +1052,11 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                         Assert.assertTrue(context, compiled.isParsedOnEvaluation());
                         engineJob.setNowAndFixClock(driver.parseFloorLiteral("2025-01-27T12:00:00.000000Z"), driver.getTimestampType());
                         compiled.init(null, engineJob);
-                        // intervalToString() prints to a sink that it reuses
                         final String expected = intervalToString(driver, expectedIntervals(
                                 driver,
                                 "2025-01-24T14:30:00.000000Z", "2025-01-24T21:01:00.000000Z",
                                 "2025-01-27T14:30:00.000000Z", "2025-01-27T21:01:00.000000Z"
-                        )).toString();
+                        ));
                         for (int i = 0; i < 2; i++) {
                             intervals.clear();
                             final long before = IntervalUtils.getStaticOwnExtentMergeIntervalCountForTesting();
@@ -1093,12 +1092,11 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                         compiled.init(null, engineJob);
                         final LongList out = new LongList();
                         compiled.evaluate(out);
-                        // intervalToString() prints to a sink that it reuses
                         final String expected = intervalToString(driver, expectedIntervals(
                                 driver,
                                 "2025-01-24T14:30:00.000000Z", "2025-01-24T21:01:00.000000Z",
                                 "2025-01-27T14:30:00.000000Z", "2025-01-27T21:01:00.000000Z"
-                        )).toString();
+                        ));
                         TestUtils.assertEquals(expression, expected, intervalToString(driver, out));
                         Assert.assertTrue(expression + ": capacity " + out.capacity(), out.capacity() <= 2 * (2 * 17 + 128));
                     }
@@ -1116,7 +1114,7 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                                 driver,
                                 "2025-01-24T14:30:00.000000Z", "2025-01-25T18:31:00.000000Z",
                                 "2025-01-27T14:30:00.000000Z", "2025-01-28T21:00:00.000000Z"
-                        )).toString();
+                        ));
                         TestUtils.assertEquals(multiSegment + " (fit)", expectedFit, intervalToString(driver, out));
 
                         // On 2025-01-23, $today absorbs neither static segment so parseFirst exceeds max 16
@@ -1130,7 +1128,7 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                                 driver,
                                 "2025-01-23T14:30:00.000000Z", "2025-01-25T21:00:00.000000Z",
                                 "2025-01-27T14:30:00.000000Z", "2025-01-29T18:30:00.000000Z"
-                        )).toString();
+                        ));
                         TestUtils.assertEquals(multiSegment + " (fallback)", expectedFallback, intervalToString(driver, out));
                     }
                 }
@@ -1884,8 +1882,7 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
         for (int i = 0, n = intervals.size(); i < n; i += 2) {
             extended.add(intervals.getQuick(i), intervals.getQuick(i + 1) + duration);
         }
-        // intervalToString() prints to a sink that it reuses
-        return intervalToString(driver, TickCalendarTest.union(extended)).toString();
+        return intervalToString(driver, TickCalendarTest.union(extended));
     }
 
     private static boolean isError(String result) {
@@ -2018,7 +2015,7 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
                     }
                 }
             } else if (!isMalformed) {
-                Assert.assertEquals(context, unchecked, intervalToString(driver, intervals).toString());
+                Assert.assertEquals(context, unchecked, intervalToString(driver, intervals));
             }
             // a cursor that the compiler holds to inspect a query never fails on a tick expression
             // either, and gets the intervals of the engine job
@@ -2085,8 +2082,7 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
             compiled.init(null, context);
             intervals.clear();
             compiled.evaluate(intervals);
-            // intervalToString() prints to a sink that it reuses
-            final String expected = intervalToString(driver, expectedIntervals(driver, startsAndEnds)).toString();
+            final String expected = intervalToString(driver, expectedIntervals(driver, startsAndEnds));
             TestUtils.assertEquals(message, expected, intervalToString(driver, intervals));
         }
     }
@@ -2227,7 +2223,7 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
         final LongList out = new LongList();
         try {
             IntervalUtils.parseTickExpr(driver, configuration, expression, 0, expression.length(), 0, out, sink, now, checks);
-            return intervalToString(driver, out).toString();
+            return intervalToString(driver, out);
         } catch (SqlException e) {
             return "error: " + e.getFlyweightMessage();
         }
