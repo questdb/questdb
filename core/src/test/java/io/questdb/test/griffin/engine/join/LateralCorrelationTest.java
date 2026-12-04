@@ -5873,6 +5873,83 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSameNamedOuterColumnsOfTwoOuterTablesInSetOperationBranches() throws Exception {
+        // #8710
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o1 (id INT, x INT)");
+            execute("INSERT INTO o1 VALUES (1, 1), (2, 2)");
+            execute("CREATE TABLE o2 (id INT, x INT)");
+            execute("INSERT INTO o2 VALUES (1, 5), (2, 6)");
+            execute("CREATE TABLE b (id INT, x INT)");
+            execute("INSERT INTO b VALUES (20, 1), (21, 2), (22, 5), (23, 6)");
+            final String query = """
+                    SELECT p.id, t.bid FROM o1 p JOIN o2 q ON q.id = p.id CROSS JOIN LATERAL (
+                        SELECT id bid FROM b WHERE x = p.x
+                        %s
+                        %s
+                    ) t ORDER BY 1, 2
+                    """;
+            final String bothRows = """
+                    id\tbid
+                    1\t20
+                    1\t22
+                    2\t21
+                    2\t23
+                    """;
+            assertQuery(query.formatted("UNION ALL", "SELECT id bid FROM b WHERE x = q.x"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(bothRows);
+            assertQuery(query.formatted("UNION", "SELECT id bid FROM b WHERE x = q.x"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(bothRows);
+            assertQuery(query.formatted("UNION ALL", "SELECT b1.id bid FROM b b1 JOIN (SELECT id FROM b WHERE x = q.x) r ON r.id = b1.id"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(bothRows);
+            assertQuery(query.formatted("EXCEPT", "SELECT id bid FROM b WHERE x = q.x"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tbid
+                            1\t20
+                            2\t21
+                            """);
+            assertQuery("""
+                    SELECT p.id, t.bid FROM o1 p JOIN o2 q ON q.id = p.id CROSS JOIN LATERAL (
+                        SELECT id bid FROM b WHERE x = p.x OR x = q.x
+                        INTERSECT
+                        SELECT id bid FROM b WHERE x = q.x
+                    ) t ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tbid
+                            1\t22
+                            2\t23
+                            """);
+            assertQuery("""
+                    SELECT p.id, t.bid, t.px, t.qx FROM o1 p JOIN o2 q ON q.id = p.id CROSS JOIN LATERAL (
+                        SELECT id bid, p.x px, q.x qx FROM b WHERE x = p.x
+                        UNION ALL
+                        SELECT id bid, p.x px, q.x qx FROM b WHERE x = q.x
+                    ) t ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tbid\tpx\tqx
+                            1\t20\t1\t5
+                            1\t22\t1\t5
+                            2\t21\t2\t6
+                            2\t23\t2\t6
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByAboveOrBelowCorrelation() throws Exception {
         assertMemoryLeak(() -> {
             createCorrelationPointTables();
