@@ -67,6 +67,25 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
     long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi);
 
     /**
+     * Decode leading rows starting at {@code rowLo} up to {@code rowHi}, stopping once
+     * {@code maxRows} surviving rows have been produced or {@code rowHi} is reached.
+     * Install the output views into {@code buffers} and return the owning, non-zero
+     * decode-resource handle.
+     */
+    default long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+        return decodeSubframe(buffers, rowLo, rowHi);
+    }
+
+    /**
+     * Returns the exact number of logical input rows from {@code rowLo} consumed by the
+     * decode owning {@code resource}, or {@code -1} when the decoder decoded the whole
+     * requested {@code [rowLo, rowHi)} range.
+     */
+    default long decodedInputRowCount(long resource) {
+        return -1;
+    }
+
+    /**
      * Returns the exact number of output rows the decode owning {@code resource} produced,
      * including zero, or {@code -1} when the decoder does not report it. A frame whose
      * declared row count is not exact ({@link PageFrame#isExactRowCount()}) may only be
