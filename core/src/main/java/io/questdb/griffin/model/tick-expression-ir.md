@@ -54,13 +54,17 @@ numeric offset suffix like `T15:00:00Z` or `T15:00:00+01:00`). `evaluate()`
 parses such an expression against the "now" of the query, as it parses a bind
 variable.
 
-A list with a tick calendar whose only `;` starts its duration keeps the own
-extent of each fixed date in its STATIC entries: the tick calendar cuts the
-fixed date itself, and the duration extends what the sessions keep, once.
-Where those own extents exceed the interval cap, the compiler keeps the IR
-whose fixed dates are windows as long as the duration and sets `parseFirst`:
-`evaluate()` parses the list as its bind variable, and evaluates the IR only
-where the evaluation is lenient and the parse fails.
+A list with a tick calendar whose only `;` starts its duration compiles each
+fixed date directly with its own extent in its STATIC entries (validating
+unknown duration units without adding the duration to static dates): the tick
+calendar cuts the fixed date itself, and the duration extends what the sessions
+keep, once. Only when those own extents exceed the interval cap does the
+compiler fall back to building an IR whose fixed dates are windows as long as
+the duration and set `parseFirst`: `evaluate()` parses the list as its bind
+variable, and evaluates the window IR only where the evaluation is lenient and
+the parse fails. If building that window IR overflows timestamp bounds on a
+fixed date, `compileTickExpr()` returns a parse-on-evaluation expression without
+IR (`ir == null`).
 
 The compiler sets `probeOnly` for a parse-on-evaluation expression whose
 elements are all dynamic date variables without per-element filters, timezones,

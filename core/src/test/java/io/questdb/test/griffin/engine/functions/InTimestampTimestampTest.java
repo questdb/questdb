@@ -6236,6 +6236,84 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testCalendarLiteralAcceptsOverflowingNonTradingFixedDate() throws Exception {
+        // Bracketed tick-calendar literals mixing a date variable with a non-trading fixed date
+        // whose date + duration overflows timestamp bounds must match bind variables across
+        // designated interval scans, non-designated row filters (JIT on/off), monotonic inversions,
+        // and subqueries on both TIMESTAMP and TIMESTAMP_NS tables.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            final long fridayNoon = MicrosFormatUtils.parseTimestamp("2025-01-24T12:00:00.000000Z");
+            final long saturdayNoon = MicrosFormatUtils.parseTimestamp("2025-01-25T12:00:00.000000Z");
+            execute("CREATE TABLE tn (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tn VALUES
+                        ('2025-01-24T15:00:00.000000000Z', '2025-01-24T15:00:00.000000000Z'),
+                        ('2025-01-24T21:30:00.000000000Z', '2025-01-24T21:30:00.000000000Z'),
+                        ('2025-01-25T15:00:00.000000000Z', '2025-01-25T15:00:00.000000000Z')
+                    """);
+            execute("CREATE TABLE tm (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tm VALUES
+                        ('2025-01-24T15:00:00.000000Z', '2025-01-24T15:00:00.000000Z'),
+                        ('2025-01-24T21:30:00.000000Z', '2025-01-24T21:30:00.000000Z'),
+                        ('2025-01-25T15:00:00.000000Z', '2025-01-25T15:00:00.000000Z')
+                    """);
+            try {
+                final String[][] cases = {
+                        // {table, clock, expr, expectedCount}
+                        {"tn", "fri", "[$today, 2262-04-01]#XNYS;30d", "3"},
+                        {"tn", "sat", "[$today, 2262-04-01]#XNYS;30d", "0"},
+                        {"tn", "fri", "[$today, 2262-04-11]#XNYS;1d", "3"},
+                        {"tn", "fri", "[$today, 2262-04-01T15:00]#XNYS;30d", "3"},
+                        {"tn", "fri", "[$today, 1677-09-22]#XNYS;-10d", "0"},
+                        {"tn", "sat", "[$today, 2025-01-25]#XNYS;2147483647y", "0"},
+                        {"tn", "fri", "[$today, 2025-01-24T[00..23]:[00..59]:00, 2262-04-01]#XNYS;30d", "3"},
+                        {"tm", "fri", "[$today, 9999-12-31]#XNYS;290000y", "3"},
+                        {"tm", "sat", "[$today, 9999-12-31]#XNYS;290000y", "0"},
+                        {"tm", "sat", "[$today, 2025-01-25]#XNYS;2147483647y", "0"}
+                };
+                for (String[] c : cases) {
+                    final String table = c[0];
+                    setCurrentMicros("fri".equals(c[1]) ? fridayNoon : saturdayNoon);
+                    final String expr = c[2];
+                    final String expected = "count\n" + c[3] + "\n";
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        for (String col : new String[]{"ts", "ts2"}) {
+                            assertQuery("SELECT count() FROM " + table + " WHERE " + col + " IN '" + expr + "'")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns(expected);
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, expr);
+                            assertQuery("SELECT count() FROM " + table + " WHERE " + col + " IN $1")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns(expected);
+                        }
+                    }
+                }
+
+                // Monotonic inversion and CTE subquery with overflowing non-trading fixed date.
+                setCurrentMicros(fridayNoon);
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                assertQuery("SELECT count() FROM tn WHERE dateadd('h', 1, ts) IN '[$today, 2262-04-01]#XNYS;30d'")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+                assertQuery("SELECT count() FROM tn WHERE dateadd('h', 1, ts) IN '[$today, 2025-01-24T[00..23]:[00..59]:00, 2262-04-01]#XNYS;30d'")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+                assertQuery("WITH q AS (SELECT ts FROM tn WHERE ts IN '[$today, 2262-04-01]#XNYS;30d') SELECT count() FROM q")
+                        .noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+
+                // Invalid duration unit on an overflowing non-trading fixed date still fails at compile time.
+                final String badUnitSql = "SELECT count() FROM tn WHERE ts IN '[$today, 2262-04-01]#XNYS;1x'";
+                assertExceptionNoLeakCheck(badUnitSql, badUnitSql.indexOf('\''), "Invalid duration unit: x");
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     private static void addTickExprBindCase(ObjList<BindVarTuple> cases, String tickExpr, String expectedRow) {
         cases.add(BindVarTuple.ok(
                 tickExpr,

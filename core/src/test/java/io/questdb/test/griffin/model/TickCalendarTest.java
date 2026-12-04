@@ -1184,7 +1184,7 @@ public class TickCalendarTest {
     }
 
     @Test
-    public void testCompiledStaticDateKeepsCompileErrors() {
+    public void testCompiledStaticDateKeepsCompileErrors() throws SqlException {
         // A compiled list with a fixed date, a tick calendar and a duration fails to compile with the
         // error it has always failed with, at the position of the literal: the error of the same list
         // with the day filter #Fri for the tick calendar, which compiles each fixed date with the
@@ -1244,12 +1244,346 @@ public class TickCalendarTest {
         // nine digits of a second are more than microseconds hold
         final TimestampDriver micros = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO);
         assertCompileError(configuration, micros, "[$today, 2025-01-24T15:00:00.123456789Z]#XNYS;1h", "Invalid date: 2025-01-24T15:00:00.123456789Z");
-        // the windows of the days of these fixed dates stay apart, so their list fails the limit as it
-        // compiles, which the own extents, whole days that join, would not: at a limit of 16, the 14 trading
-        // days of 2025-01-01 to 2025-01-20 an hour longer, and at the default limit, the trading days
-        // of four years
-        assertCompileError(calendarConfiguration(8, 16), micros, "[$today, 2025-01-[01..20]]#XNYS;1h", "Bracket expansion produces too many intervals (max 16)");
-        assertCompileError(configuration, micros, "[$today, [2022..2025]-[01..12]-[01..28]]#XNYS;1h", "Bracket expansion produces too many intervals (max 1024)");
+        // Adjacent whole-day static dates merge in own-extent mode, matching bind variables
+        // (at cap 16, 2025-01-[01..20] yields 14 XNYS sessions; at cap 1024, 48 monthly blocks
+        // yield 2025's XNYS sessions). A calendar whose post-calendar sessions still exceed the
+        // cap (X24H has 20 sessions in 2025-01-01..20) fails at validate()/evaluate() as bind does.
+        final CairoConfiguration cap16 = calendarConfiguration(8, 16);
+        final long monday = micros.parseFloorLiteral(MONDAY_NOON);
+        for (Object[] c : new Object[][]{
+                {cap16, "[$today, 2025-01-[01..20]]#XNYS;1h"},
+                {configuration, "[$today, [2022..2025]-[01..12]-[01..28]]#XNYS;1h"}
+        }) {
+            final CairoConfiguration cfg = (CairoConfiguration) c[0];
+            final String expr = (String) c[1];
+            final String expected = parseTickExpr(cfg, micros, expr, monday, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertFalse(expr, expected.startsWith("error: "));
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micros, cfg, expr, 0, expr.length(), 0)) {
+                Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                final LongList out = new LongList();
+                compiled.validate(monday, out);
+                Assert.assertEquals(expr, expected, intervalToString(micros, out));
+            } catch (SqlException e) {
+                Assert.fail(expr + ": " + e.getFlyweightMessage());
+            }
+        }
+        // XNYS has 17 trading days in 2025-01-01..28 (Jan 2-3, 6-8, 10, 13-17, 21-24, 27-28);
+        // each session + 1h (14:30..21:59:59Z) stays disjoint, so 17 > 16 still fails at
+        // validate()/evaluate() just as the bind variable does.
+        assertCompiledStaticDateFails(
+                cap16,
+                micros,
+                "[$today, 2025-01-[01..28]]#XNYS;1h",
+                monday,
+                false,
+                "error: Bracket expansion produces too many intervals (max 16)"
+        );
+        Assert.assertEquals(
+                "error: Bracket expansion produces too many intervals (max 16)",
+                parseTickExpr(cap16, micros, "[$today, 2025-01-[01..28]]#XNYS;1h", monday, IntervalUtils.TICK_CHECK_ALL)
+        );
+    }
+
+    @Test
+    public void testCompiledStaticDateOwnExtentFirstAcceptsOverflowingNonTradingDates() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver micros = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO);
+        final TimestampDriver nanos = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO);
+        final long fridayNs = nanos.parseFloorLiteral(FRIDAY_NOON);
+        final long saturdayNs = nanos.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final long mondayNs = nanos.parseFloorLiteral(MONDAY_NOON);
+        final long fridayUs = micros.parseFloorLiteral(FRIDAY_NOON);
+        final long saturdayUs = micros.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+        final long mondayUs = micros.parseFloorLiteral(MONDAY_NOON);
+
+        // 1. TIMESTAMP_NS non-trading fixed dates whose date + duration overflows or underflows
+        //    timestamp limits must compile via own-extent IR and match parseTickExpr() (bind variable).
+        final String[][] nanoCases = {
+                {FRIDAY_NOON, "[$today, 2262-04-01]#XNYS;30d", "[{lo=2025-01-24T14:30:00.000000000Z, hi=2025-02-23T20:59:59.999999999Z}]"},
+                {"2025-01-25T12:00:00.000000Z", "[$today, 2262-04-01]#XNYS;30d", "[]"},
+                {FRIDAY_NOON, "[$today, 2262-04-10]#XNYS;2d", "[{lo=2025-01-24T14:30:00.000000000Z, hi=2025-01-26T20:59:59.999999999Z}]"},
+                {FRIDAY_NOON, "[$today, 2262-04-11]#XNYS;1d", "[{lo=2025-01-24T14:30:00.000000000Z, hi=2025-01-25T20:59:59.999999999Z}]"},
+                {FRIDAY_NOON, "[$today, 2262-04-11T00:00:00]#XNYS;1d", "[{lo=2025-01-24T14:30:00.000000000Z, hi=2025-01-25T20:59:59.999999999Z}]"},
+                {FRIDAY_NOON, "[$today, 2262-04-01T15:00]#XNYS;30d", "[{lo=2025-01-24T14:30:00.000000000Z, hi=2025-02-23T20:59:59.999999999Z}]"},
+                {FRIDAY_NOON, "[$today, 2262-04-[01..02]]#XNYS;30d", "[{lo=2025-01-24T14:30:00.000000000Z, hi=2025-02-23T20:59:59.999999999Z}]"},
+                {FRIDAY_NOON, "[$today, 2262-04-01]T15:00#XNYS;30d", "[{lo=2025-01-24T15:00:00.000000000Z, hi=2025-02-23T15:00:59.999999999Z}]"},
+                {FRIDAY_NOON, "[$today, 2262-04-01]@+08:00#XNYS;30d", "[{lo=2025-01-23T16:00:00.000000000Z, hi=2025-02-23T15:59:59.999999999Z}]"},
+                {FRIDAY_NOON, "[$today, 2262-04-01]@America/New_York#XNYS;30d", "[{lo=2025-01-24T14:30:00.000000000Z, hi=2025-02-23T20:59:59.999999999Z}]"},
+                {"2025-01-25T12:00:00.000000Z", "[$today, 2025-01-24T22:00]#XNYS;238y", "[]"},
+                {"2025-01-25T12:00:00.000000Z", "[$today, 2025-01-25]#XNYS;2147483647y", "[]"},
+                {FRIDAY_NOON, "[$today, 1677-09-22]#XNYS;-10d", "[{lo=2025-01-24T14:30:00.000000000Z, hi=2025-01-14T20:59:59.999999999Z}]"}
+        };
+        for (String[] c : nanoCases) {
+            final long now = nanos.parseFloorLiteral(c[0]);
+            final long callsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, configuration, c[1], 0, c[1].length(), 0)) {
+                Assert.assertFalse(c[1], compiled.isParsedOnEvaluation());
+                Assert.assertEquals(c[1], 0L, IntervalUtils.getDurationValidateCallCountForTesting() - callsBefore);
+                final LongList out = new LongList();
+                compiled.validate(now, out);
+                Assert.assertEquals(c[1], c[2], intervalToString(nanos, out));
+                Assert.assertEquals(c[1], c[2], parseTickExpr(nanos, c[1], now));
+            }
+        }
+
+        // 2. Microsecond TIMESTAMP non-trading fixed dates with positive overflow and negative underflow.
+        final String[][] microCases = {
+                {FRIDAY_NOON, "[$today, 9999-12-31]#XNYS;290000y", "[{lo=2025-01-24T14:30:00.000000Z, hi=292025-01-24T20:59:59.999999Z}]"},
+                {"2025-01-25T12:00:00.000000Z", "[$today, 9999-12-31]#XNYS;290000y", "[]"},
+                {FRIDAY_NOON, "[$today, 1900-01-01]#XNYS;-292300y", "[{lo=2025-01-24T14:30:00.000000Z, hi=-290275-01-24T20:59:59.999999Z}]"},
+                {"2025-01-25T12:00:00.000000Z", "[$today, 2025-01-25]#XNYS;2147483647y", "[]"}
+        };
+        for (String[] c : microCases) {
+            final long now = micros.parseFloorLiteral(c[0]);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micros, configuration, c[1], 0, c[1].length(), 0)) {
+                Assert.assertFalse(c[1], compiled.isParsedOnEvaluation());
+                final LongList out = new LongList();
+                compiled.validate(now, out);
+                Assert.assertEquals(c[1], c[2], intervalToString(micros, out));
+                Assert.assertEquals(c[1], c[2], parseTickExpr(micros, c[1], now));
+            }
+        }
+
+        // On a trading day, $today itself overflows +2147483647y in both literal validate() and bind.
+        final String hugeDur = "[$today, 2025-01-25]#XNYS;2147483647y";
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+            final String expectedErr = parseTickExpr(driver, hugeDur, friday);
+            Assert.assertTrue(expectedErr, expectedErr.startsWith("error: Date expression timestamp is outside valid "));
+            assertCompiledStaticDateFails(configuration, driver, hugeDur, friday, false, expectedErr);
+        }
+
+        // 3. Unknown duration unit, empty elements, unknown date-var offset unit, and date-var cap overflow.
+        assertCompileError(configuration, nanos, "[$today, 2262-04-01]#XNYS;1x", "Invalid duration unit: x");
+        assertCompileError(configuration, nanos, "[$today, 2025-01-24T[25:00,15:00]]#XNYS;1x", "Invalid date: 2025-01-24T25:00");
+        assertCompileError(configuration, nanos, "[$today, ]#XNYS;1h", "Empty element in date list");
+        assertCompileError(configuration, nanos, "[]#XNYS;1h", "Empty element in date list");
+
+        // Unknown duration unit with no static element falls back to parse-on-evaluation.
+        final String noStaticBadUnit = "[$today, $yesterday]#XNYS;1x";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, configuration, noStaticBadUnit, 0, noStaticBadUnit.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(fridayNs);
+                Assert.fail(noStaticBadUnit);
+            } catch (SqlException e) {
+                Assert.assertEquals("Invalid duration unit: x", e.getFlyweightMessage().toString());
+            }
+        }
+
+        // Unknown date-variable offset unit with an overflowing non-trading fixed date falls back to parse-on-eval.
+        final String badOffsetWithOverflow = "[$today + 1q, 2262-04-01]#XNYS;30d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, configuration, badOffsetWithOverflow, 0, badOffsetWithOverflow.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(fridayNs);
+                Assert.fail(badOffsetWithOverflow);
+            } catch (SqlException e) {
+                Assert.assertEquals("Invalid time unit: q", e.getFlyweightMessage().toString());
+            }
+        }
+
+        // Date-variable cap overflow (>16 distinct variables) with an overflowing fixed date must throw
+        // directly at compile time instead of entering the static own-extent fallback path.
+        final CairoConfiguration cap16 = calendarConfiguration(8, 16);
+        final StringBuilder tooManyVars = new StringBuilder("[2262-04-01");
+        for (int i = 0; i < 17; i++) {
+            tooManyVars.append(", $today+").append(i).append('d');
+        }
+        tooManyVars.append("]#XNYS;30d");
+        assertCompileError(cap16, nanos, tooManyVars.toString(), "Bracket expansion produces too many intervals (max 16)");
+
+        // 4. Separate static elements tripping mid-list checkStaticIntervalCount (> cap + mergeThreshold)
+        //    and end-of-list flushStaticIntervals (cap < count <= cap + mergeThreshold) both set HDR_PARSE_FIRST_BIT.
+        final StringBuilder midListOverflow = new StringBuilder("[$today");
+        for (int i = 0; i < 25; i++) {
+            midListOverflow.append(", 2025-01-24T").append(i < 10 ? "0" : "").append(i < 24 ? i : 23)
+                    .append(':').append(i < 24 ? "00:00" : "01:00");
+        }
+        midListOverflow.append("]#XNYS;1h");
+        assertCompiledStaticDateParsesFirst(
+                cap16,
+                micros,
+                midListOverflow.toString(),
+                fridayUs,
+                "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]"
+        );
+
+        final StringBuilder endListOverflow = new StringBuilder("[$today");
+        for (int i = 0; i < 17; i++) {
+            endListOverflow.append(", 2025-01-24T").append(i < 10 ? "0" : "").append(i).append(":00:00");
+        }
+        endListOverflow.append("]#XNYS;1h");
+        assertCompiledStaticDateParsesFirst(
+                cap16,
+                micros,
+                endListOverflow.toString(),
+                fridayUs,
+                "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]"
+        );
+
+        // 5. Multi-segment own-extent overflow after flushing > 42 static entries (irList.capacity() > 128)
+        //    compacts irList and sets HDR_PARSE_FIRST_BIT.
+        final CairoConfiguration cap64 = calendarConfiguration(16, 64);
+        final String multiSegLargeIr = "[2025-01-24T[00..23]:[00,30]:00, $today..$today, 2025-01-27T[00..23]:[00,30]:00]#XNYS;30m";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micros, cap64, multiSegLargeIr, 0, multiSegLargeIr.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            final LongList out = new LongList();
+            compiled.validate(fridayUs, out);
+            Assert.assertEquals(
+                    "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:29:59.999999Z},"
+                            + "{lo=2025-01-27T14:30:00.000000Z, hi=2025-01-27T21:00:00.999999Z}]",
+                    intervalToString(micros, out)
+            );
+        }
+
+        // 6. Fallback Pass 2 edge cases after Pass 1 returns COMPILE_OWN_EXTENT_OVERFLOW:
+        //    (a) Overflowing non-trading fixed date in Pass 2 falls back to parse-on-eval (ir == null),
+        //        matching bind variables and failing closed in computeProbeBounds().
+        final String overflowAndRange = "[$today, 2025-01-24T[00..23]:[00..59]:00, 2262-04-01]#XNYS;30d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, configuration, overflowAndRange, 0, overflowAndRange.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            Assert.assertFalse(compiled.computeProbeBounds(fridayNs, new Interval()));
+            final LongList out = new LongList();
+            compiled.validate(fridayNs, out);
+            final String expected = "[{lo=2025-01-24T14:30:00.000000000Z, hi=2025-02-23T20:59:59.999999999Z}]";
+            Assert.assertEquals(expected, intervalToString(nanos, out));
+            Assert.assertEquals(expected, parseTickExpr(nanos, overflowAndRange, fridayNs));
+            try {
+                compiled.validate(mondayNs, new LongList());
+                Assert.fail("expected cap overflow on non-matching day");
+            } catch (SqlException e) {
+                Assert.assertEquals(OVER_CAP_ERROR, e.getFlyweightMessage().toString());
+            }
+            Assert.assertEquals("error: " + OVER_CAP_ERROR, parseTickExpr(nanos, overflowAndRange, mondayNs));
+        }
+
+        //    (b) Syntax error after an overflowing static element still throws at compile time.
+        assertCompileError(configuration, nanos, "[2025-01-24T[00..23]:[00..59]:00, 2025-01-32, $today]#XNYS;1m", "Invalid date: 2025-01-32");
+        assertCompileError(configuration, nanos, "[2025-01-24T[00..23]:[00..59]:00, $tody]#XNYS;1m", "Unknown date variable: $tody");
+
+        //    (c) Non-merging duration (;1s) overflowing Pass 2 still throws at compile time.
+        assertCompileError(configuration, nanos, "[$today, 2025-01-24T[00..23]:[00..59]:00]#XNYS;1s", OVER_CAP_ERROR);
+
+        //    (d) Unknown date-var offset unit + own-extent overflow falls back to parse-on-eval via Pass 2.
+        final String badOffsetAndOverflow = "[$today + 1q, 2025-01-24T[00..23]:[00..59]:00]#XNYS;1m";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, configuration, badOffsetAndOverflow, 0, badOffsetAndOverflow.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            try {
+                compiled.validate(saturdayNs);
+                Assert.fail(badOffsetAndOverflow);
+            } catch (SqlException e) {
+                Assert.assertEquals("Invalid time unit: q", e.getFlyweightMessage().toString());
+            }
+        }
+
+        //    (e) Non-own-extent list exceeding cap throws at compile time via both mid-list
+        //        checkStaticIntervalCount (> cap + mergeThreshold) and end-of-list flushStaticIntervals
+        //        (cap < count <= cap + mergeThreshold).
+        final StringBuilder nonOwnExtentOverflow = new StringBuilder("[$today");
+        for (int i = 0; i < 25; i++) {
+            nonOwnExtentOverflow.append(", 2025-01-24T").append(i < 10 ? "0" : "").append(i < 24 ? i : 23)
+                    .append(':').append(i < 24 ? "00:00" : "01:00");
+        }
+        nonOwnExtentOverflow.append("]#XNYS");
+        assertCompileError(cap16, micros, nonOwnExtentOverflow.toString(), "Bracket expansion produces too many intervals (max 16)");
+
+        final StringBuilder nonOwnExtentEndFlush = new StringBuilder("[$today");
+        for (int i = 0; i < 17; i++) {
+            nonOwnExtentEndFlush.append(", 2025-01-24T").append(i < 10 ? "0" : "").append(i).append(":00:00");
+        }
+        nonOwnExtentEndFlush.append("]#XNYS");
+        assertCompileError(cap16, micros, nonOwnExtentEndFlush.toString(), "Bracket expansion produces too many intervals (max 16)");
+
+        //    (f) Own-extent static segment overflowing flushStaticIntervals right before a day range
+        //        ($today..$today) triggers Pass 2 where 17 disjoint 1h windows exceed cap with
+        //        isStaticCapChecked=false, still setting HDR_PARSE_FIRST_BIT and matching bind variables.
+        final StringBuilder beforeRangeOverflow = new StringBuilder("[");
+        for (int i = 0; i < 12; i++) {
+            if (i > 0) {
+                beforeRangeOverflow.append(", ");
+            }
+            beforeRangeOverflow.append("2025-01-24T").append(i * 2 < 10 ? "0" : "").append(i * 2).append(":00:00");
+        }
+        for (int i = 0; i < 5; i++) {
+            beforeRangeOverflow.append(", 2025-01-25T").append(i * 2 < 10 ? "0" : "").append(i * 2).append(":00:00");
+        }
+        beforeRangeOverflow.append(", $today..$today]#XNYS;1h");
+        assertCompiledStaticDateParsesFirst(
+                cap16,
+                micros,
+                beforeRangeOverflow.toString(),
+                fridayUs,
+                "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]"
+        );
+        assertCompiledStaticDateFails(
+                cap16,
+                micros,
+                beforeRangeOverflow.toString(),
+                mondayUs,
+                true,
+                "error: Date range expansion produces too many intervals (max 16)"
+        );
+
+        //    (g) Non-own-extent multi-segment overflow across two distinct day ranges falls back to
+        //        parse-on-evaluation (COMPILE_FALLBACK_PARSE) so duplicate static dates across
+        //        ranges still merge within cap at evaluation time, matching bind variables.
+        final String nonOwnExtentMultiSeg = "[2025-01-24T[15..16]:[00,10,20,30,40]:00, $today..$today,"
+                + " 2025-01-24T[15..16]:[00,10,20,30,40]:00, $yesterday..$today, 2025-01-24T17:00:00]#XNYS";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micros, cap16, nonOwnExtentMultiSeg, 0, nonOwnExtentMultiSeg.length(), 0)) {
+            Assert.assertTrue(compiled.isParsedOnEvaluation());
+            final LongList out = new LongList();
+            compiled.validate(fridayUs, out);
+            final String expected = "[{lo=2025-01-23T14:30:00.000000Z, hi=2025-01-23T20:59:59.999999Z},"
+                    + "{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T20:59:59.999999Z}]";
+            Assert.assertEquals(expected, intervalToString(micros, out));
+            Assert.assertEquals(expected, parseTickExpr(cap16, micros, nonOwnExtentMultiSeg, fridayUs, IntervalUtils.TICK_CHECK_ALL));
+        }
+
+        //    (h) Duplicate own-extent static elements exceeding cap + mergeThreshold union down
+        //        within cap in checkStaticIntervalCount() and stay on own-extent IR.
+        final StringBuilder duplicateWithinCap = new StringBuilder("[$today");
+        for (int i = 0; i < 25; i++) {
+            duplicateWithinCap.append(", 2025-01-24T15:00:00");
+        }
+        duplicateWithinCap.append("]#XNYS;1h");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micros, cap16, duplicateWithinCap, 0, duplicateWithinCap.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            final LongList out = new LongList();
+            compiled.validate(fridayUs, out);
+            final String expected = "[{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:59:59.999999Z}]";
+            Assert.assertEquals(expected, intervalToString(micros, out));
+            Assert.assertEquals(expected, parseTickExpr(cap16, micros, duplicateWithinCap.toString(), fridayUs, IntervalUtils.TICK_CHECK_ALL));
+        }
+
+        //    (i) Imprecise date with time override, day filter, and negative duration drops
+        //        non-matching days in compileImpreciseDateWithTime() before checking the static cap,
+        //        and fails when distinct imprecise-date intervals exceed the cap.
+        final String impreciseNegDur = "[$today, 2025-01]T00:30#Fri;-2h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micros, configuration, impreciseNegDur, 0, impreciseNegDur.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            final LongList out = new LongList();
+            compiled.validate(mondayUs, out);
+            final String expected = "[{lo=2025-01-03T22:30:00.000000Z, hi=2025-01-04T00:29:59.999999Z},"
+                    + "{lo=2025-01-10T22:30:00.000000Z, hi=2025-01-11T00:29:59.999999Z},"
+                    + "{lo=2025-01-17T22:30:00.000000Z, hi=2025-01-18T00:29:59.999999Z},"
+                    + "{lo=2025-01-24T22:30:00.000000Z, hi=2025-01-25T00:29:59.999999Z}]";
+            Assert.assertEquals(expected, intervalToString(micros, out));
+            Assert.assertEquals(expected, parseTickExpr(micros, impreciseNegDur, mondayUs));
+        }
+        assertCompileError(cap16, micros, "[$today, 2025-01]T00:30#XNYS", "Bracket expansion produces too many intervals (max 16)");
+
+        //    (j) Year-level bracketed date with duration suffix falls through
+        //        expandImpreciseDateInBracket() and parses directly.
+        Assert.assertEquals(
+                "[{lo=2025-01-01T00:00:00.000000Z, hi=2025-01-01T00:59:59.999999Z}]",
+                parseTickExpr(micros, "20[25..25];1h", mondayUs)
+        );
+
+        Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+        Assert.assertTrue(IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
     @Test
@@ -5384,21 +5718,38 @@ public class TickCalendarTest {
             final String rangeError = timestampType == ColumnType.TIMESTAMP_MICRO ? microRangeError : nanoRangeError;
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
             final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+            final long saturday = driver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
             final long monday = driver.parseFloorLiteral(MONDAY_NOON);
 
-            // 1. Duration shorter than leaf extent triggers 1-leaf bailout and preserves Phase-4 cap errors.
-            assertCompileError(smallCounting, driver, "[$today, 2025-01-[01..20]]#XNYS;1h", "Bracket expansion produces too many intervals (max 16)");
-            assertCompileError(defaultCounting, driver, "[$today, [2022..2025]-[01..12]-[01..28]]#XNYS;1h", "Bracket expansion produces too many intervals (max 1024)");
+            // 1. Duration shorter than leaf extent compiles static own-extents in one pass and matches
+            // bind-variable parsing instead of failing on Phase-4 duration-window cap artifacts.
+            for (Object[] c : new Object[][]{
+                    {smallCounting, "[$today, 2025-01-[01..20]]#XNYS;1h"},
+                    {defaultCounting, "[$today, [2022..2025]-[01..12]-[01..28]]#XNYS;1h"}
+            }) {
+                final CairoConfiguration cfg = (CairoConfiguration) c[0];
+                final String expr = (String) c[1];
+                final long staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expr, 0, expr.length(), 0)) {
+                    Assert.assertEquals(expr + " staticCompileCalls", 1L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore);
+                    Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                    out.clear();
+                    compiled.evaluate(out, monday);
+                    Assert.assertEquals(expr, parseTickExpr(cfg, driver, expr, monday, IntervalUtils.TICK_CHECK_ALL), intervalToString(driver, out));
+                }
+            }
             assertCompileError(smallCounting, driver, "[2025-01-[01..20,32], $today]#XNYS;1h", "Invalid date: 2025-01-32");
-            assertCompileError(smallCounting, driver, "[2025-01-[01..25,32], $today]#XNYS;1h", "Bracket expansion produces too many intervals (max 16)");
+            assertCompileError(smallCounting, driver, "[2025-01-[01..25,32], $today]#XNYS;1h", "Invalid date: 2025-01-32");
 
-            // 2. Bracketed static elements with zero/empty/negative or calendar-unit durations fall back
-            // to Phase 4 -> Phase 6 cleanly and match parseTickExpr().
+            // 2. Bracketed static elements with zero/empty/negative or calendar-unit durations compile
+            // static elements in one pass, reuse parsed timezone rules, and match parseTickExpr().
             for (String dur : new String[]{";0h", ";", ";-1h", ";1M", ";1y"}) {
                 final String expr = "[$today, 2025-01-[23..24]]@America/New_York#XNYS" + dur;
                 matchZoneCount[0] = 0;
+                final long staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
                 try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, defaultCounting, expr, 0, expr.length(), 0)) {
                     Assert.assertEquals(expr + " matchZone", 1L, matchZoneCount[0]);
+                    Assert.assertEquals(expr + " staticCompileCalls", 1L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore);
                     Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
                     out.clear();
                     compiled.evaluate(out, monday);
@@ -5406,25 +5757,33 @@ public class TickCalendarTest {
                 }
             }
 
-            // 3. DST spring-forward gap cap parity, cross-DST transitions, and DST fall-back.
+            // 3. DST spring-forward gap, cross-DST transitions, and DST fall-back compile in one pass,
+            // reuse parsed timezone rules, and match parseTickExpr().
+            final String dstGapExpr = "[$today, 2025-03-09T02:[00..59]:00]@America/New_York#XNYS;10s";
             matchZoneCount[0] = 0;
-            assertCompileError(
-                    smallCounting,
-                    driver,
-                    "[$today, 2025-03-09T02:[00..59]:00]@America/New_York#XNYS;10s",
-                    "Bracket expansion produces too many intervals (max 16)"
-            );
-            Assert.assertEquals("DST gap matchZone", 1L, matchZoneCount[0]);
+            final long dstGapCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCounting, dstGapExpr, 0, dstGapExpr.length(), 0)) {
+                Assert.assertEquals("DST gap matchZone", 1L, matchZoneCount[0]);
+                Assert.assertEquals("DST gap staticCompileCalls", 1L, IntervalUtils.getStaticElementCompileCallCountForTesting() - dstGapCallsBefore);
+                Assert.assertFalse(dstGapExpr, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, friday);
+                Assert.assertEquals(dstGapExpr, parseTickExpr(smallCounting, driver, dstGapExpr, friday, IntervalUtils.TICK_CHECK_ALL), intervalToString(driver, out));
+            }
 
-            for (String dstExpr : new String[]{
-                    "[$today, 2025-03-09T[01,03]:00:00]@America/New_York#XNYS;1m",
-                    "[2025-03-09T01:00:00, 2025-03-09T03:00:00, $today]@America/New_York#XNYS;1m",
-                    "[$today, 2025-11-02T[00..03]:[00..59]:00]@America/New_York#XNYS;1m",
-                    "[$today, 2025-03-09T02:30:00]@America/New_York#XNYS;1M"
+            for (String[] dstCase : new String[][]{
+                    {"[$today, 2025-03-09T[01,03]:00:00]@America/New_York#XNYS;1m", "1"},
+                    {"[2025-03-09T01:00:00, 2025-03-09T03:00:00, $today]@America/New_York#XNYS;1m", "2"},
+                    {"[$today, 2025-11-02T[00..03]:[00..59]:00]@America/New_York#XNYS;1m", "1"},
+                    {"[$today, 2025-03-09T02:30:00]@America/New_York#XNYS;1M", "1"}
             }) {
+                final String dstExpr = dstCase[0];
+                final long expectedCalls = Long.parseLong(dstCase[1]);
                 matchZoneCount[0] = 0;
+                final long dstCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
                 try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, defaultCounting, dstExpr, 0, dstExpr.length(), 0)) {
                     Assert.assertEquals(dstExpr + " matchZone", 1L, matchZoneCount[0]);
+                    Assert.assertEquals(dstExpr + " staticCompileCalls", expectedCalls, IntervalUtils.getStaticElementCompileCallCountForTesting() - dstCallsBefore);
                     Assert.assertFalse(dstExpr, compiled.isParsedOnEvaluation());
                     out.clear();
                     compiled.evaluate(out, friday);
@@ -5463,8 +5822,23 @@ public class TickCalendarTest {
             assertCompileError(defaultCounting, driver, "[$today, 2025-01-24T[25:00,15:00]]#XNYS;1x", "Invalid date: 2025-01-24T25:00");
             assertCompileError(defaultCounting, driver, "[2025-01-24T[00..23]:[00..59]:00, 2025-99-99]#XNYS;1m", "Invalid date: 2025-99-99");
             assertCompileError(defaultCounting, driver, "[2025-01-24T[00..16]:[00..59]:00, 2025-99-99]@America/New_York#XNYS;1m", "Invalid date: 2025-99-99");
-            assertCompileError(smallCounting, driver, "[$today+1z, 2025-01-[01..20]]#XNYS;1h", "Bracket expansion produces too many intervals (max 16)");
-            assertCompileError(defaultCounting, driver, "[$today, 2025-01-24]#XNYS;2147483647d", rangeError);
+            final String badOffsetWithDays = "[$today+1z, 2025-01-[01..20]]#XNYS;1h";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCounting, badOffsetWithDays, 0, badOffsetWithDays.length(), 100)) {
+                Assert.assertTrue(badOffsetWithDays, compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(friday);
+                    Assert.fail(badOffsetWithDays + " should fail to validate");
+                } catch (SqlException e) {
+                    Assert.assertEquals("Invalid time unit: z", e.getFlyweightMessage().toString());
+                    Assert.assertEquals(108, e.getPosition());
+                }
+                Assert.assertEquals(
+                        "error: Invalid time unit: z",
+                        parseTickExpr(smallCounting, driver, badOffsetWithDays, friday, IntervalUtils.TICK_CHECK_ALL)
+                );
+            }
+            assertCompiledStaticDateFails(defaultCounting, driver, "[$today, 2025-01-24]#XNYS;2147483647d", friday, false, "error: " + rangeError);
+            assertCompiledStaticDateFails(defaultCounting, driver, "[$today, 2025-01-24]#XNYS;2147483647d", saturday, false, "error: " + rangeError);
 
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
                     driver, defaultCounting, "[$today+1z, 2025-01-24]#XNYS;1m", 0, "[$today+1z, 2025-01-24]#XNYS;1m".length(), 0
@@ -5472,15 +5846,15 @@ public class TickCalendarTest {
                 Assert.assertTrue(compiled.isParsedOnEvaluation());
             }
 
-            // 5. Multi-segment static lists (bracketed and non-bracketed) split by a day range fall
-            // back to parse-on-evaluation identically when Phase 4 windows exceed the cap.
+            // 5. Multi-segment static lists (bracketed and non-bracketed) split by a day range merge
+            // adjacent days into own-extent IR within cap and match parseTickExpr().
             for (String multiSeg : new String[]{
                     "[2025-01-[01..10], $today..$today, 2025-02-[01..10]]#XNYS;1h",
                     nonBracketMultiSeg,
                     threeSegNonBracket
             }) {
                 try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCounting, multiSeg, 0, multiSeg.length(), 0)) {
-                    Assert.assertTrue(multiSeg, compiled.isParsedOnEvaluation());
+                    Assert.assertFalse(multiSeg, compiled.isParsedOnEvaluation());
                     out.clear();
                     compiled.evaluate(out, friday);
                     Assert.assertEquals(multiSeg, parseTickExpr(smallCounting, driver, multiSeg, friday, IntervalUtils.TICK_CHECK_ALL), intervalToString(driver, out));
@@ -5518,18 +5892,26 @@ public class TickCalendarTest {
             );
         }
 
-        // 7. Timestamp-range overflow precedence and extreme-boundary fixed-TZ clamping.
+        // 7. Timestamp-range overflow parity (non-trading fixed dates accepted; trading dates fail at
+        // evaluation matching bind variables) and extreme-boundary fixed-TZ clamping.
         final TimestampDriver micros = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO);
         final TimestampDriver nanos = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO);
-        assertCompileError(defaultCounting, micros, "[$today, 2025-01-25]#XNYS;99999999y", microRangeError);
-        assertCompileError(defaultCounting, nanos, "[$today, 2025-01-25]#XNYS;500y", nanoRangeError);
-        assertCompileError(defaultCounting, nanos, "[2262-04-[10,32]T23:47:16, $today]#XNYS;48h", nanoRangeError);
-        assertCompileError(defaultCounting, nanos, "[2262-04-[09,10,32]T23:47:16, $today]#XNYS;48h", nanoRangeError);
-        assertCompileError(defaultCounting, nanos, "[2262-04-[08,11,32]T23:00:00, $today]@-05:00#XNYS;1m", "Invalid date: 2262-04-32T23:00:00");
-        assertCompileError(defaultCounting, nanos, "[2262-04-10T23:47:16, $today]#XNYS;48h1x", nanoRangeError);
-        assertCompileError(defaultCounting, nanos, "[$today, 2025-01-24]#XNYS;200000d-200000d", nanoRangeError);
-
+        final long fridayMicros = micros.parseFloorLiteral(FRIDAY_NOON);
+        final long saturdayMicros = micros.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
         final long fridayNanos = nanos.parseFloorLiteral(FRIDAY_NOON);
+        final long saturdayNanos = nanos.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+
+        assertCompiledStaticDate(defaultCounting, micros, "[$today, 2025-01-25]#XNYS;99999999y", saturdayMicros, "[]", true);
+        assertCompiledStaticDateFails(defaultCounting, micros, "[$today, 2025-01-25]#XNYS;99999999y", fridayMicros, false, "error: " + microRangeError);
+        assertCompiledStaticDate(defaultCounting, nanos, "[$today, 2025-01-25]#XNYS;500y", saturdayNanos, "[]", true);
+        assertCompiledStaticDateFails(defaultCounting, nanos, "[$today, 2025-01-25]#XNYS;500y", fridayNanos, false, "error: " + nanoRangeError);
+        assertCompileError(defaultCounting, nanos, "[2262-04-[10,32]T23:47:16, $today]#XNYS;48h", "Invalid date: 2262-04-32T23:47:16");
+        assertCompileError(defaultCounting, nanos, "[2262-04-[09,10,32]T23:47:16, $today]#XNYS;48h", "Invalid date: 2262-04-32T23:47:16");
+        assertCompileError(defaultCounting, nanos, "[2262-04-[08,11,32]T23:00:00, $today]@-05:00#XNYS;1m", "Invalid date: 2262-04-32T23:00:00");
+        assertCompileError(defaultCounting, nanos, "[2262-04-10T23:47:16, $today]#XNYS;48h1x", "Invalid duration unit: x");
+        assertCompiledStaticDateFails(defaultCounting, nanos, "[$today, 2025-01-24]#XNYS;200000d-200000d", fridayNanos, false, "error: " + nanoRangeError);
+        assertCompiledStaticDateFails(defaultCounting, nanos, "[$today, 2025-01-24]#XNYS;200000d-200000d", saturdayNanos, false, "error: " + nanoRangeError);
+
         for (String boundaryExpr : new String[]{
                 "[$today, 2262-04-11T23:00:00]@-05:00#XNYS;1m",
                 "[$today, 1677-09-21T01:00:00]@+05:00#XNYS;1m"
