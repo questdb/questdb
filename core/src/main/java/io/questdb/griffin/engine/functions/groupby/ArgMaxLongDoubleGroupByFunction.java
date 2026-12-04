@@ -145,4 +145,9 @@ public class ArgMaxLongDoubleGroupByFunction extends LongFunction implements Gro
     public boolean supportsParallelism() {
         return BinaryFunction.super.supportsParallelism();
     }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
+    }
 }

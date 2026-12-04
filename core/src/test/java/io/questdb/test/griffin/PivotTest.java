@@ -3048,6 +3048,7 @@ public class PivotTest extends AbstractSqlParserTest {
             // The ten-value sensor_name filters are over the JIT IN-list threshold: a native library
             // that compiles the symbol IN set keeps them JIT-compiled.
             final String groupBy = JitUtil.isSymbolInSetSupported() ? "Async JIT Group By" : "Async Group By";
+            final String streamGroupBy = JitUtil.isSymbolInSetSupported() ? "Async JIT Stream Group By" : "Async Stream Group By";
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("timestamp")
@@ -3063,6 +3064,7 @@ public class PivotTest extends AbstractSqlParserTest {
                                               keys: [timestamp,vehicle_id]
                                               values: [first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i000',avg(int_value),NaN)])),first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i001',avg(int_value),NaN)])),first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i002',avg(int_value),NaN)])),first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i003',avg(int_value),NaN)])),first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i004',avg(int_value),NaN)])),first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i005',avg(int_value),NaN)])),first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i006',avg(int_value),NaN)])),first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i007',avg(int_value),NaN)])),first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i008',avg(int_value),NaN)])),first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i009',avg(int_value),NaN)]))]
                                                 %s workers: 1
+                                                  segmentKey: timestamp
                                                   keys: [timestamp,vehicle_id,sensor_name]
                                                   values: [avg(int_value)]
                                                   filter: sensor_name in [i000,i001,i002,i003,i004,i005,i006,i007,i008,i009]
@@ -3081,7 +3083,7 @@ public class PivotTest extends AbstractSqlParserTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: sensors
-                            """.formatted(groupBy, groupBy))
+                            """.formatted(streamGroupBy, groupBy))
                     .returns("""
                             timestamp	vehicle_id	i000	i001	i002	i003	i004	i005	i006	i007	i008	i009	timestamp1	vehicle_id1	s000	s001	s002	s003	s004	s005	s006	s007	s008	s009
                             2025-01-01T00:00:00.000000Z	AAA000	null	856.0	366.0	25.0	-475.0	29.0	373.0	-998.0	-881.0	-6.0	2025-01-01T00:00:00.000000Z	AAA000	val_-48	val_-516	val_-972	val_-714	val_-703	val_481	val_512	val_116	val_97	val_-405
@@ -4170,16 +4172,15 @@ public class PivotTest extends AbstractSqlParserTest {
                                     GroupBy vectorized: false
                                       keys: [timestamp,symbol,side]
                                       values: [sum(price)]
-                                        Encode sort light
-                                          keys: [timestamp]
-                                            Async JIT Group By workers: 1
-                                              keys: [timestamp,symbol,side]
-                                              keyFunctions: [timestamp_floor_utc('100T',timestamp)]
-                                              values: [avg(price)]
-                                              filter: (symbol in [ADA-USD,ADA-USDT,BTC-USD] and side in [buy,sell])
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: trades
+                                        Async JIT Stream Group By workers: 1
+                                          segmentKey: timestamp_floor_utc('100T',timestamp)
+                                          keys: [timestamp,symbol,side]
+                                          keyFunctions: [timestamp_floor_utc('100T',timestamp)]
+                                          values: [avg(price)]
+                                          filter: (symbol in [ADA-USD,ADA-USDT,BTC-USD] and side in [buy,sell])
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: trades
                             """)
                     .returns("""
                             timestamp	ADA-USD_buy	ADA-USD_sell	ADA-USDT_buy	ADA-USDT_sell	BTC-USD_buy	BTC-USD_sell
@@ -4326,16 +4327,15 @@ public class PivotTest extends AbstractSqlParserTest {
                                 GroupBy vectorized: false
                                   keys: [symbol,side]
                                   values: [sum(last)]
-                                    Encode sort light
-                                      keys: [timestamp]
-                                        Async JIT Group By workers: 1
-                                          keys: [symbol,side,timestamp]
-                                          keyFunctions: [timestamp_floor_utc('1d',timestamp)]
-                                          values: [last(price)]
-                                          filter: side in [buy,sell]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: trades
+                                    Async JIT Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1d',timestamp)
+                                      keys: [symbol,side,timestamp]
+                                      keyFunctions: [timestamp_floor_utc('1d',timestamp)]
+                                      values: [last(price)]
+                                      filter: side in [buy,sell]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
                         """)
                 .returns("symbol\tbuy_price\tsell_price\n", """
                         symbol	buy_price	sell_price
@@ -4495,7 +4495,8 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [timestamp]
                               values: [first_not_null(case([(symbol='ETH-USDT' and side='buy'),sum(price),null])),first_not_null(case([(symbol='ETH-USDT' and side='sell'),sum(price),null]))]
-                                Async Group By workers: 1
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp
                                   keys: [timestamp,symbol,side]
                                   values: [sum(price)]
                                   filter: (symbol in [ETH-USDT] and symbol in [ETH-USDT] and side in [buy,sell])
@@ -4534,7 +4535,8 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [timestamp]
                               values: [first_not_null(case([(symbol='ETH-USDT' and side='buy'),sum(price),null])),first_not_null(case([(symbol='ETH-USDT' and side='sell'),sum(price),null]))]
-                                Async JIT Group By workers: 1
+                                Async JIT Stream Group By workers: 1
+                                  segmentKey: timestamp
                                   keys: [timestamp,symbol,side]
                                   values: [sum(price)]
                                   filter: (symbol in [ETH-USDT] and side in [buy,sell])
@@ -4570,7 +4572,8 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [timestamp]
                               values: [first_not_null(case([(symbol='ETH-USDT' and side='buy'),sum(price),null])),first_not_null(case([(symbol='ETH-USDT' and side='sell'),sum(price),null]))]
-                                Async JIT Group By workers: 1
+                                Async JIT Stream Group By workers: 1
+                                  segmentKey: timestamp
                                   keys: [timestamp,symbol,side]
                                   values: [sum(price)]
                                   filter: (symbol in [ETH-USDT] and side in [buy,sell])
@@ -4609,7 +4612,8 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [timestamp]
                               values: [first_not_null(case([(symbol='ETH-USDT' and side='buy'),sum(price),null])),first_not_null(case([(symbol='ETH-USDT' and side='sell'),sum(price),null]))]
-                                Async JIT Group By workers: 1
+                                Async JIT Stream Group By workers: 1
+                                  segmentKey: timestamp
                                   keys: [timestamp,symbol,side]
                                   values: [sum(price)]
                                   filter: (symbol in [ETH-USDT] and side in [buy,sell])
@@ -4688,7 +4692,8 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [timestamp,symbol,side]
                               values: [sum(price)]
-                                Async Group By workers: 1
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp
                                   keys: [timestamp,symbol,side]
                                   values: [avg(price)]
                                   filter: (symbol in [BTC-USD] and symbol in [BTC-USD] and side in [buy,sell])
@@ -4743,16 +4748,15 @@ public class PivotTest extends AbstractSqlParserTest {
                                 GroupBy vectorized: false
                                   keys: [timestamp,symbol,side]
                                   values: [sum(price)]
-                                    Encode sort light
-                                      keys: [timestamp]
-                                        Async Group By workers: 1
-                                          keys: [timestamp,symbol,side]
-                                          keyFunctions: [timestamp_floor_utc('1m',timestamp)]
-                                          values: [avg(price)]
-                                          filter: (symbol in [BTC-USD] and symbol in [BTC-USD] and side in [buy,sell])
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: trades
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1m',timestamp)
+                                      keys: [timestamp,symbol,side]
+                                      keyFunctions: [timestamp_floor_utc('1m',timestamp)]
+                                      values: [avg(price)]
+                                      filter: (symbol in [BTC-USD] and symbol in [BTC-USD] and side in [buy,sell])
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
                         """)
                 .returns("timestamp\tBTC-USD_buy\tBTC-USD_sell\n", """
                         timestamp\tBTC-USD_buy\tBTC-USD_sell
@@ -4788,16 +4792,15 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [timestamp,symbol,side]
                               values: [sum(price)]
-                                Encode sort light
-                                  keys: [timestamp]
-                                    Async Group By workers: 1
-                                      keys: [timestamp,symbol,side]
-                                      keyFunctions: [timestamp_floor_utc('1m',timestamp)]
-                                      values: [avg(price)]
-                                      filter: (symbol in [BTC-USD] and symbol in [BTC-USD] and side in [buy,sell])
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: trades
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1m',timestamp)
+                                  keys: [timestamp,symbol,side]
+                                  keyFunctions: [timestamp_floor_utc('1m',timestamp)]
+                                  values: [avg(price)]
+                                  filter: (symbol in [BTC-USD] and symbol in [BTC-USD] and side in [buy,sell])
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
                         """)
                 .returns("timestamp\tBTC-USD_buy\tBTC-USD_sell\n", """
                         timestamp\tBTC-USD_buy\tBTC-USD_sell
@@ -4879,7 +4882,8 @@ public class PivotTest extends AbstractSqlParserTest {
                                         GroupBy vectorized: false
                                           keys: [timestamp,vehicle_id]
                                           values: [first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i000',avg(int_value),NaN)]))]
-                                            Async JIT Group By workers: 1
+                                            Async JIT Stream Group By workers: 1
+                                              segmentKey: timestamp
                                               keys: [timestamp,vehicle_id,sensor_name]
                                               values: [avg(int_value)]
                                               filter: sensor_name in [i000]
@@ -4891,7 +4895,8 @@ public class PivotTest extends AbstractSqlParserTest {
                                         GroupBy vectorized: false
                                           keys: [timestamp,vehicle_id]
                                           values: [first_not_null(case([avg(int_value),NaN,sensor_name,switch(sensor_name,'i000',avg(int_value),NaN)]))]
-                                            Async JIT Group By workers: 1
+                                            Async JIT Stream Group By workers: 1
+                                              segmentKey: timestamp
                                               keys: [timestamp,vehicle_id,sensor_name]
                                               values: [avg(int_value)]
                                               filter: sensor_name in [i000]

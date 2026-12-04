@@ -134,6 +134,9 @@ public class GroupByBatchKernelsTest extends AbstractCairoTest {
         // small frames and batches, so groups, batches and kernel chunks cross frame boundaries
         sqlExecutionContext.changePageFrameSizes(1, 97);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_BATCH_SIZE, 61);
+        // a GROUP BY of the timestamp would run as a stream GROUP BY, which has no batch kernels
+        setProperty(PropertyKey.CAIRO_SQL_STREAM_GROUPBY_ENABLED, "false");
+        sqlExecutionContext.setStreamGroupByEnabled(false);
     }
 
     @Test

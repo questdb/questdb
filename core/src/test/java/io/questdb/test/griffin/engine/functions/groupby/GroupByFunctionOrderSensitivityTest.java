@@ -443,6 +443,7 @@ public class GroupByFunctionOrderSensitivityTest {
             "io.questdb.griffin.engine.functions.groupby.CountDecimalGroupByFunctionFactory$Decimal32Func",
             "io.questdb.griffin.engine.functions.groupby.CountDecimalGroupByFunctionFactory$Decimal64Func",
             "io.questdb.griffin.engine.functions.groupby.CountDecimalGroupByFunctionFactory$Decimal8Func",
+            "io.questdb.griffin.engine.functions.groupby.CountDistinctByteGroupByFunction",
             "io.questdb.griffin.engine.functions.groupby.CountDistinctIntGroupByFunction",
             "io.questdb.griffin.engine.functions.groupby.CountDistinctIPv4GroupByFunction",
             "io.questdb.griffin.engine.functions.groupby.CountDistinctLong256GroupByFunction",

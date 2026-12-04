@@ -180,4 +180,9 @@ public class BitOrLongGroupByFunction extends LongFunction implements GroupByFun
     public boolean supportsParallelism() {
         return UnaryFunction.super.supportsParallelism();
     }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
+    }
 }

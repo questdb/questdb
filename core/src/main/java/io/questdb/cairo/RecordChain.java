@@ -55,6 +55,7 @@ import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -96,8 +97,12 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
             int maxPages,
             String maxPagesConfigKey
     ) {
+        this(columnTypes, recordSink, Vm.getCARWInstance(pageSize, maxPages, MemoryTag.NATIVE_RECORD_CHAIN, maxPagesConfigKey));
+    }
+
+    protected RecordChain(@Transient @NotNull ColumnTypes columnTypes, @Nullable RecordSink recordSink, MemoryCARW mem) {
+        this.mem = mem;
         try {
-            this.mem = Vm.getCARWInstance(pageSize, maxPages, MemoryTag.NATIVE_RECORD_CHAIN, maxPagesConfigKey);
             this.recordSink = recordSink;
             this.columnCount = columnTypes.getColumnCount();
             this.recordA = this.newChainRecord();
@@ -239,12 +244,8 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
         return addressOf(getOffsetOfColumn(recordOffset, columnIndex));
     }
 
-    /**
-     * The offset of the record after the one at {@code recordOffset}, or -1 for the last one. The
-     * first record of a filled chain is at offset 0.
-     */
-    public long getNextRecordOffset(long recordOffset) {
-        return mem.getLong(recordOffset);
+    public long getAppendOffset() {
+        return mem.getAppendOffset();
     }
 
     /**
@@ -253,6 +254,19 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
      */
     public long getFixedRecordStride() {
         return rowToDataOffset(0) + fixOffset;
+    }
+
+    /**
+     * The offset of the record after the one at {@code recordOffset}, or -1 for the last one. The
+     * first record of a filled chain is at offset 0.
+     */
+    public long getNextRecordOffset(long recordOffset) {
+        return mem.getLong(recordOffset);
+    }
+
+    @TestOnly
+    public long getReservedBytes() {
+        return mem.size();
     }
 
     public long getOffsetOfColumn(long recordOffset, int columnIndex) {

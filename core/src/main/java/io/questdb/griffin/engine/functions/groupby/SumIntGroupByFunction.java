@@ -274,4 +274,9 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
     public boolean supportsParallelism() {
         return UnaryFunction.super.supportsParallelism();
     }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
+    }
 }

@@ -200,7 +200,7 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
             // the silent drop used to take away - and it accounts for all 240 rows, ten whole days.
             assertQuery("select ts, count() from dest sample by 1d")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             ts\tcount
                             2024-02-01T00:00:00.000000Z\t24
@@ -247,8 +247,9 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
             // its rows in hash-table order, and drops the designated timestamp on the way, so
             // timestamp(ts) re-attaches one. No union and no index is involved. The non-partitioned
             // target inherits that timestamp - the compiler does not second-guess the direction any
-            // more - and the writer rejects the first row that goes backwards.
-            assertQuery("create table dest as (select * from (select ts, count() c from pa group by ts) timestamp(ts));")
+            // more - and the writer rejects the first row that goes backwards. The key is v, with ts
+            // an aggregate: a GROUP BY of ts itself runs as a stream GROUP BY, in timestamp order.
+            assertQuery("create table dest as (select * from (select v, max(ts) ts from pa group by v) timestamp(ts));")
                     .fails(13, OUT_OF_ORDER_ERROR);
 
             Assert.assertNull("dest must not exist after the writer refuses", engine.getTableTokenIfExists("dest"));
@@ -457,7 +458,7 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
                             """);
             assertQuery("select ts, count() from dest sample by 1d")
                     .timestamp("ts")
-                    .expectSize()
+                    .noRandomAccess()
                     .returns("""
                             ts\tcount
                             2024-01-01T00:00:00.000000Z\t24
@@ -502,7 +503,7 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
         // every row is there, in ascending timestamp order, with each day whole
         assertQuery("select ts, count() from dest sample by 1d")
                 .timestamp("ts")
-                .expectSize()
+                .noRandomAccess()
                 .returns("""
                         ts\tcount
                         2024-01-01T00:00:00.000000Z\t24

@@ -81,7 +81,7 @@ public class EncodedSortLsdTest extends AbstractCairoTest {
                 Vect.memcpy(b, a, 16L * n);
                 final boolean applied = Vect.sortEncodedEntriesLsd(a, n, scratch);
                 Assert.assertEquals("mask " + Long.toHexString(mask), mask != 0xFFFFFFFFFFL, applied);
-                Vect.sortEncodedEntries(b, n, 1, 1_000);
+                Vect.sortEncodedEntries(b, n, 1, 1_000, 0, 0);
                 if (applied) {
                     for (int i = 0; i < n; i++) {
                         Assert.assertEquals("key at " + i, Unsafe.getLong(b + 16L * i), Unsafe.getLong(a + 16L * i));

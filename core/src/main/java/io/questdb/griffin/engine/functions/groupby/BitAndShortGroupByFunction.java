@@ -160,4 +160,9 @@ public class BitAndShortGroupByFunction extends ShortFunction implements GroupBy
     public boolean supportsParallelism() {
         return UnaryFunction.super.supportsParallelism();
     }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
+    }
 }

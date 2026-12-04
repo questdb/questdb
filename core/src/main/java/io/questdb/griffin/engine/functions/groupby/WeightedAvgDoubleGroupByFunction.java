@@ -245,4 +245,9 @@ public class WeightedAvgDoubleGroupByFunction extends DoubleFunction implements 
     public boolean supportsParallelism() {
         return BinaryFunction.super.supportsParallelism();
     }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
+    }
 }

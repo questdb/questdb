@@ -145,4 +145,9 @@ public class ArgMaxLongTimestampGroupByFunction extends LongFunction implements 
     public boolean supportsParallelism() {
         return BinaryFunction.super.supportsParallelism();
     }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
+    }
 }

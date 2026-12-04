@@ -194,26 +194,26 @@ public class ScanDirectionContractTest extends AbstractCairoTest {
 
     /**
      * Positive control for {@link #testParallelKeyedGroupByRefusedAsAsofJoinMaster} and
-     * {@link #testParallelKeyedGroupByOrderByTimestampIsSorted}: grouping by the designated
-     * timestamp itself selects AsyncGroupByRecordCursorFactory, and that query must keep
-     * compiling and returning every row. Note the emitted order - ts 00, 02, 01, 04, 03 - which is
-     * the group-by map's order, not ascending timestamp order, even though every input row was
-     * scanned forward and the group key IS the designated timestamp.
+     * {@link #testParallelKeyedGroupByOrderByTimestampIsSorted}: grouping by x, with the designated
+     * timestamp as an aggregate, selects AsyncGroupByRecordCursorFactory (a GROUP BY of the designated
+     * timestamp itself runs as a stream GROUP BY), and that query must keep compiling and returning
+     * every row. The emitted order is the group-by map's order, not ascending timestamp order, even
+     * though every input row was scanned forward.
      */
     @Test
     public void testParallelKeyedGroupByAloneStillReturnsAllRows() throws Exception {
-        assertQuery("select ts, count() c from t group by ts")
+        assertQuery("select x, max(ts) ts from t group by x")
                 .ddl(FIVE_ROW_DDL, FIVE_ROW_ROWS)
                 .noLeakCheck()
                 .expectSize()
                 .withPlanContaining("Async Group By")
                 .returns("""
-                        ts\tc
-                        2024-01-01T00:00:00.000000Z\t1
-                        2024-01-01T00:00:02.000000Z\t1
-                        2024-01-01T00:00:01.000000Z\t1
-                        2024-01-01T00:00:04.000000Z\t1
-                        2024-01-01T00:00:03.000000Z\t1
+                        x\tts
+                        5\t2024-01-01T00:00:04.000000Z
+                        4\t2024-01-01T00:00:03.000000Z
+                        2\t2024-01-01T00:00:01.000000Z
+                        3\t2024-01-01T00:00:02.000000Z
+                        1\t2024-01-01T00:00:00.000000Z
                         """);
     }
 
@@ -227,19 +227,19 @@ public class ScanDirectionContractTest extends AbstractCairoTest {
      */
     @Test
     public void testParallelKeyedGroupByOrderByTimestampIsSorted() throws Exception {
-        assertQuery("select * from (select ts, count() c from t group by ts) timestamp(ts) order by ts")
+        assertQuery("select * from (select x, max(ts) ts from t group by x) timestamp(ts) order by ts")
                 .ddl(FIVE_ROW_DDL, FIVE_ROW_ROWS)
                 .noLeakCheck()
                 .timestamp("ts")
                 .expectSize()
                 .withPlanContaining("sort", "Async Group By")
                 .returns("""
-                        ts\tc
-                        2024-01-01T00:00:00.000000Z\t1
-                        2024-01-01T00:00:01.000000Z\t1
-                        2024-01-01T00:00:02.000000Z\t1
-                        2024-01-01T00:00:03.000000Z\t1
-                        2024-01-01T00:00:04.000000Z\t1
+                        x\tts
+                        1\t2024-01-01T00:00:00.000000Z
+                        2\t2024-01-01T00:00:01.000000Z
+                        3\t2024-01-01T00:00:02.000000Z
+                        4\t2024-01-01T00:00:03.000000Z
+                        5\t2024-01-01T00:00:04.000000Z
                         """);
     }
 
@@ -258,7 +258,7 @@ public class ScanDirectionContractTest extends AbstractCairoTest {
     public void testParallelKeyedGroupByRefusedAsAsofJoinMaster() throws Exception {
         assertQuery("""
                 select a.ts ats, b.ts bts
-                from ((select ts, count() c from t group by ts) timestamp(ts)) a
+                from ((select x, max(ts) ts from t group by x) timestamp(ts)) a
                 asof join t b
                 """)
                 .ddl(FIVE_ROW_DDL, FIVE_ROW_ROWS)

@@ -1415,6 +1415,40 @@ public class IndexGatherGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimeBucketGroupByWithSymbolInOnPostingColumn() throws Exception {
+        // A GROUP BY of the designated timestamp and a symbol, over a symbol IN list that a POSTING
+        // index serves. Over a plain scan it is a stream GROUP BY: no_index takes it. use_index takes
+        // the index-driven GROUP BY. Without a hint, the index-or-scan choice compiles both an index
+        // plan and a scan plan, and its scan plan stays a hash GROUP BY like the index plan, since
+        // the choice reports the index plan's properties for both. The list selects about 30% of the
+        // rows, above the choice's 5% bound, so the choice opens the scan plan. All three plans
+        // return the same rows.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL INDEX TYPE POSTING, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            // 200,000 rows over 10 days, 10 rows per timestamp, 10 symbols
+            execute("""
+                    INSERT INTO t SELECT
+                        rnd_symbol('A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'),
+                        x,
+                        ((x - 1) / 10 * 43_200_000)::TIMESTAMP
+                    FROM long_sequence(200_000)
+                    """);
+            final String query = "SELECT %s ts, sym, count() n, sum(x) sx FROM t WHERE sym IN ('A', 'B', 'C') GROUP BY ts, sym ORDER BY ts, sym";
+            final String useIndex = query.formatted("/*+ use_index */");
+            final String noIndex = query.formatted("/*+ no_index */");
+            final String noHint = query.formatted("");
+
+            assertQuery(useIndex).noLeakCheck().assertsPlanContaining("Async Index Group By");
+            assertQuery(noIndex).noLeakCheck().assertsPlanContaining("Stream Group By", "segmentKey: ts");
+            assertQuery(noHint).noLeakCheck().assertsPlanContaining("Index Or Scan", "opened: scan", "Async Index Group By", "Async JIT Group By");
+            assertQuery(noHint).noLeakCheck().assertsPlanNotContaining("Stream Group By");
+
+            assertSqlCursors(noIndex, useIndex);
+            assertSqlCursors(noIndex, noHint);
+        });
+    }
+
+    @Test
     public void testWorkerPool() throws Exception {
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));

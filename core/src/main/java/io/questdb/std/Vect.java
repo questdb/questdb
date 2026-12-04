@@ -571,7 +571,7 @@ public final class Vect {
             long tgtAuxAdd
     );
 
-    public static native void sortEncodedEntries(long addr, long count, int keyLongs, long parallelThreshold);
+    public static native void sortEncodedEntries(long addr, long count, int keyLongs, long parallelThreshold, long scratchAddr, long scratchSize);
 
     /**
      * Sorts {@code count} encoded entries of one key word and a row id (16 bytes each) by key, keeping
@@ -589,7 +589,7 @@ public final class Vect {
      */
     public static native void sortEncodedEntriesStable(long addr, long count, long scratchAddr);
 
-    public static native void sortEncodedVarEntries(long addr, long count, long heapAddr, long parallelThreshold);
+    public static native void sortEncodedVarEntries(long addr, long count, long heapAddr, long parallelThreshold, long scratchAddr, long scratchSize);
 
     /**
      * The threads an encoded sort uses at most (0: the hardware's); the server sets it to the shared
@@ -627,7 +627,7 @@ public final class Vect {
 
     public static native double sumDoubleKahan(long pDouble, long count);
 
-    public static native double sumDoubleNeumaier(long pDouble, long count);
+    public static native double sumDoubleNeumaier(long pDouble, long count, long pC);
 
     public static native long sumInt(long pInt, long count);
 

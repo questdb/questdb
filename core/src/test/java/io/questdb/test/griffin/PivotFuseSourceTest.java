@@ -192,11 +192,11 @@ public class PivotFuseSourceTest extends AbstractCairoTest {
                                 GroupBy vectorized: false
                                   keys: [minute]
                                   values: [first_not_null(case([avg(liq),NaN,sym,switch(sym,'A',avg(liq),NaN)])),first_not_null(case([avg(liq),NaN,sym,switch(sym,'B',avg(liq),NaN)]))]
-                                    Async JIT Group By workers: 1
+                                    Async JIT Stream Group By workers: 1
+                                      segmentKey: timestamp_floor('minute',ts)
                                       keys: [minute,sym]
                                       keyFunctions: [timestamp_floor('minute',ts)]
                                       values: [avg(bsize*bid+asize*ask/bsize+asize)]
-                                      batchKernels: true
                                       filter: (sym in [A,B] and sym in [A,B])
                                         PageFrame
                                             Row forward scan
@@ -336,8 +336,9 @@ public class PivotFuseSourceTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PIVOT_FUSE_SOURCE_ENABLED, "true");
         final String fusedPlan = plan(engine, ctx, query);
         if (fused) {
-            // the pivot's inner GROUP BY reads the table: no projection between them
-            Assert.assertTrue(query + '\n' + fusedPlan, fusedPlan.matches("(?s).*Async (JIT )?Group By workers: \\d+\\n\\s+keys: .*"));
+            // the pivot's inner GROUP BY reads the table: no projection between them; a GROUP BY of a time
+            // bucket runs as a stream GROUP BY, which prints its segment key first
+            Assert.assertTrue(query + '\n' + fusedPlan, fusedPlan.matches("(?s).*Async (JIT )?(Stream )?Group By workers: \\d+\\n(\\s+segmentKey: [^\\n]*\\n)?\\s+keys: .*"));
         } else {
             Assert.assertEquals(query, unfusedPlan, fusedPlan);
         }

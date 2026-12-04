@@ -179,4 +179,9 @@ public class BitXorIntGroupByFunction extends IntFunction implements GroupByFunc
     public boolean supportsParallelism() {
         return UnaryFunction.super.supportsParallelism();
     }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
+    }
 }

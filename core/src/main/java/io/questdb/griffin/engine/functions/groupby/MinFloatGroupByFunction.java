@@ -58,7 +58,7 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
             float min = Float.NaN;
             for (; dataAddr < hi; dataAddr += Float.BYTES) {
                 float value = Unsafe.getFloat(dataAddr);
-                if (value < min || Numbers.isNull(min)) {
+                if ((value < min || Numbers.isNull(min)) && Float.isFinite(value)) {
                     min = value;
                 }
             }
@@ -76,7 +76,7 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
         float min = mapValue.getFloat(valueIndex);
         for (int i = 0; i < rowCount; i++) {
             final float next = Unsafe.getFloat(valuesAddr + ((long) i << 2));
-            if (next < min || Numbers.isNull(min)) {
+            if ((next < min || Numbers.isNull(min)) && Float.isFinite(next)) {
                 min = next;
             }
         }
@@ -85,7 +85,8 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putFloat(valueIndex, arg.getFloat(record));
+        final float value = arg.getFloat(record);
+        mapValue.putFloat(valueIndex, Float.isFinite(value) ? value : Float.NaN);
     }
 
     @Override
@@ -97,8 +98,7 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
             long rowCount,
             long baseRowId
     ) {
-        // Mirrors computeNext: replace the accumulator only when the new value is
-        // strictly less, or when the accumulator is still the null sentinel (NaN/inf).
+        // Mirrors computeNext: a finite value replaces an accumulator that it beats or that is still NULL.
         final long valueColumnOffset = mapValue.getOffset(valueIndex);
         // Fast path: arg is a direct float column with data on the current frame.
         // Zero page address means a column top; fall through to the record-based path.
@@ -110,7 +110,7 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
                 final float value = Unsafe.getFloat(argAddr + (rowIndex << 2));
                 final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
                 final float current = Unsafe.getFloat(addr);
-                if (value < current || Numbers.isNull(current)) {
+                if ((value < current || Numbers.isNull(current)) && Float.isFinite(value)) {
                     Unsafe.putFloat(addr, value);
                 }
             }
@@ -121,7 +121,7 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
                 final float value = arg.getFloat(record);
                 final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
                 final float current = Unsafe.getFloat(addr);
-                if (value < current || Numbers.isNull(current)) {
+                if ((value < current || Numbers.isNull(current)) && Float.isFinite(value)) {
                     Unsafe.putFloat(addr, value);
                 }
             }
@@ -143,10 +143,11 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
             final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
             final float value = Unsafe.getFloat(valuesAddr + ((long) i << 2));
             if (Map.isNewBatchEntry(encoded)) {
-                Unsafe.putFloat(addr, value);
+                // as computeFirst(): a non-finite first value leaves the empty value, NaN
+                Unsafe.putFloat(addr, Float.isFinite(value) ? value : Float.NaN);
             } else {
                 final float min = Unsafe.getFloat(addr);
-                if (value < min || Numbers.isNull(min)) {
+                if ((value < min || Numbers.isNull(min)) && Float.isFinite(value)) {
                     Unsafe.putFloat(addr, value);
                 }
             }
@@ -157,7 +158,7 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
     public void computeNext(MapValue mapValue, Record record, long rowId) {
         float min = mapValue.getFloat(valueIndex);
         float next = arg.getFloat(record);
-        if (next < min || Numbers.isNull(min)) {
+        if ((next < min || Numbers.isNull(min)) && Float.isFinite(next)) {
             mapValue.putFloat(valueIndex, next);
         }
     }
@@ -261,5 +262,10 @@ public class MinFloatGroupByFunction extends FloatFunction implements GroupByFun
     @Override
     public boolean supportsParallelism() {
         return UnaryFunction.super.supportsParallelism();
+    }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
     }
 }
