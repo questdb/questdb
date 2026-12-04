@@ -1569,9 +1569,22 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                         "Cookie: " + sessionCookie + "\r\n");
                 Assert.assertTrue(invalid, invalid.startsWith("HTTP/1.1 401"));
                 Assert.assertFalse(invalid, invalid.contains("Set-Cookie:"));
-                String forbidden = browserCredentialUpgrade(port, "/write/v4", "http://localhost:" + port, goodOffer,
-                        "Cookie: " + sessionCookie + "\r\n");
-                Assert.assertTrue(forbidden, forbidden.startsWith("HTTP/1.1 401"));
+                // The server's own origin, such as the web console's, authenticates with the
+                // credential too. The credential alone decides: the session cookie the browser
+                // attaches neither stands in for a rejected credential nor gets rotated.
+                String wrongOffer = browserCredentialOffer(
+                        "Basic " + Base64.getEncoder().encodeToString("admin:wrong".getBytes(StandardCharsets.US_ASCII)));
+                for (String path : new String[]{"/write/v4", "/read/v1"}) {
+                    assertCredentialUpgradeSwitched(browserCredentialUpgrade(port, path, "http://localhost:" + port,
+                            goodOffer, "Cookie: " + sessionCookie + "\r\n"));
+                    String sameOriginWrong = browserCredentialUpgrade(port, path, "http://localhost:" + port,
+                            wrongOffer, "Cookie: " + sessionCookie + "\r\n");
+                    Assert.assertTrue(sameOriginWrong, sameOriginWrong.startsWith("HTTP/1.1 401"));
+                    Assert.assertFalse(sameOriginWrong, sameOriginWrong.contains("Set-Cookie:"));
+                    // The server's own host under the other scheme is another origin.
+                    String crossScheme = browserCredentialUpgrade(port, path, "https://localhost:" + port, goodOffer, "");
+                    Assert.assertTrue(crossScheme, crossScheme.startsWith("HTTP/1.1 401"));
+                }
                 String missingDialect = browserCredentialUpgrade(port, "/write/v4", "https://app.example.com", credential, "");
                 Assert.assertTrue(missingDialect, missingDialect.startsWith("HTTP/1.1 401"));
                 String outsideQwp = browserCredentialUpgrade(port, "/exec?query=select%201", "https://app.example.com", goodOffer, "");
@@ -1654,6 +1667,7 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                     Assert.assertTrue(headerAuth, headerAuth.startsWith("HTTP/1.1 101"));
 
                     assertCredentialUpgradeSwitched(browserCredentialUpgrade(port, path, "https://app.example.com", goodOffer, ""));
+                    assertCredentialUpgradeSwitched(browserCredentialUpgrade(port, path, "http://localhost:" + port, goodOffer, ""));
 
                     String bad = browserCredentialUpgrade(port, path, "https://other.example.com", goodOffer, "");
                     Assert.assertTrue(bad, bad.startsWith("HTTP/1.1 401"));
@@ -1818,7 +1832,7 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                         "Origin is not same-origin with Host on QWP WebSocket; a cross-origin browser upgrade cannot authenticate with cookies");
                 String unlisted = browserCredentialUpgrade(port, "/write/v4", "https://www.app.example.com", offer, "");
                 assertQwpUpgradeRefused(capture, unlisted,
-                        "QWP browser credential rejected: it is accepted only on a QWP WebSocket upgrade from an origin listed in qwp.browser.allowed.origins");
+                        "QWP browser credential rejected: it is accepted only on a QWP WebSocket upgrade from the server's own origin or an origin listed in qwp.browser.allowed.origins");
                 String withHeader = browserCredentialUpgrade(port, "/read/v1", "https://app.example.com", offer,
                         "Authorization: " + basic + "\r\n");
                 assertQwpUpgradeRefused(capture, withHeader, "QWP browser credential rejected: the upgrade also carries an Authorization header");

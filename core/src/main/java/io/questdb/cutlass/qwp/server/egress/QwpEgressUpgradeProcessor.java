@@ -132,9 +132,21 @@ import org.jetbrains.annotations.TestOnly;
  * A request can ask for what /exec reports besides the rows, through the
  * query-details bits of {@code query_flags} (advertised by
  * {@code CAP_QUERY_DETAILS}): the error position, execution statistics, the
- * size of the whole result set, and a row window to page through it. The
- * answers ride as trailers on {@code QUERY_ERROR}, {@code RESULT_END} and
- * {@code EXEC_DONE}; a request without those bits gets the baseline frames.
+ * size of the whole result set, a row window to page through it, and the
+ * result's designated timestamp column. The answers ride as trailers on
+ * {@code QUERY_ERROR}, {@code RESULT_END} and {@code EXEC_DONE}; a request
+ * without those bits gets the baseline frames. Another bit of that family,
+ * {@code QUERY_FLAG_OMIT_BINARY_VALUES}, leaves the bytes of BINARY values out
+ * of the {@code RESULT_BATCH} frames, as /exec does.
+ * <p>
+ * The QWP version negotiated at the upgrade decides the column types a result
+ * can carry: version 3 adds INTERVAL and NULL columns, while a version 1
+ * connection gets a {@code QUERY_ERROR} for a result with a column of either
+ * type. Version 3 also sends a STRING column as STRING rather than VARCHAR,
+ * and its schema names the precision of DECIMAL columns and the dimensions of
+ * array columns. No connection runs at version 2, see
+ * {@link QwpConstants#VERSION_2_RETIRED}. Every frame the server sends carries
+ * the negotiated version.
  * <p>
  * Wire-level flags on every {@code RESULT_BATCH}: {@code FLAG_DELTA_SYMBOL_DICT}
  * (SYMBOL values ship once per connection, per-row payload is a varint id) and
@@ -436,6 +448,20 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     /**
+     * Returns the QWP version a query connection runs at, given the highest
+     * version the client speaks, as {@link #parseClientMaxVersion} reads it:
+     * the highest version the endpoint speaks up to that, so at most
+     * {@link QwpConstants#EGRESS_MAX_VERSION}. The endpoint does not speak
+     * {@link QwpConstants#VERSION_2_RETIRED}, so a client whose highest version
+     * is 2, as clients of QuestDB 9.4.0 to 9.4.2 are, gets version 1. Exposed
+     * for unit tests.
+     */
+    public static int negotiateVersion(int clientMaxVersion) {
+        final int version = Math.min(clientMaxVersion, QwpConstants.EGRESS_MAX_VERSION);
+        return version == QwpConstants.VERSION_2_RETIRED ? QwpConstants.VERSION : version;
+    }
+
+    /**
      * Returns the order to ask {@code factory} for page frames in, or
      * {@link #NO_PAGE_FRAMES} when the query streams through its RecordCursor:
      * a factory without page frames does, and so does one whose page frames do
@@ -457,17 +483,38 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     /**
+     * Returns the highest QWP version the client speaks. Native clients name it
+     * in the {@code X-QWP-Max-Version} upgrade header; browsers, which cannot
+     * set headers, in the {@code qwp_max_version} URL parameter. When both are
+     * present the URL parameter wins, as in {@link #negotiateAcceptEncoding}: it
+     * can only have come from the client's own connect URL, so a reverse proxy
+     * cannot raise the browser client's version by injecting a header. A client
+     * that names no version from 1 up speaks version 1. {@link #negotiateVersion}
+     * then picks the version the connection runs at. Exposed for unit tests.
+     */
+    public static int parseClientMaxVersion(Utf8Sequence headerValue, Utf8Sequence urlParamValue) {
+        final int parsed = Numbers.parseNonNegativeIntQuiet(urlParamValue != null ? urlParamValue : headerValue);
+        return parsed >= QwpConstants.VERSION ? parsed : QwpConstants.VERSION;
+    }
+
+    /**
      * Returns the worst-case number of bytes a {@code RESULT_END} frame takes in
      * the send buffer: the WebSocket header reservation, the QWP message header,
      * msg_kind, request_id, the final_seq and total_rows varints, and the
-     * row_count varint and the statistics block the request asked for, every
-     * varint at its longest. Exposed for unit tests.
+     * row_count varint, the statistics block and the designated_timestamp
+     * the request asked for, every varint at its longest. Exposed for unit
+     * tests.
      */
-    public static int resultEndWorstCase(boolean isRowCountRequested, boolean isStatsRequested) {
+    public static int resultEndWorstCase(
+            boolean isRowCountRequested,
+            boolean isStatsRequested,
+            boolean isDesignatedTimestampRequested
+    ) {
         return QwpEgressFrameWriter.WS_HEADER_RESERVATION + QwpConstants.HEADER_SIZE + 1 + 8
                 + 2 * QwpVarint.MAX_VARINT_BYTES
                 + (isRowCountRequested ? QwpVarint.MAX_VARINT_BYTES : 0)
-                + (isStatsRequested ? QwpEgressFrameWriter.QUERY_STATS_MAX_BYTES : 0);
+                + (isStatsRequested ? QwpEgressFrameWriter.QUERY_STATS_MAX_BYTES : 0)
+                + (isDesignatedTimestampRequested ? Integer.BYTES : 0);
     }
 
     /**
@@ -487,8 +534,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     /**
      * Writes a RESULT_END body followed by the trailers the request asked for:
      * {@code row_count} under {@link QwpEgressMsgKind#QUERY_FLAG_COUNT_ROWS},
-     * then the statistics block under {@link QwpEgressMsgKind#QUERY_FLAG_STATS}.
-     * The frame, its WebSocket header reservation included, takes at most
+     * then the statistics block under {@link QwpEgressMsgKind#QUERY_FLAG_STATS},
+     * then {@code designated_timestamp} under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP}. The frame, its
+     * WebSocket header reservation included, takes at most
      * {@link #resultEndWorstCase} bytes. Exposed for unit tests.
      *
      * @return address just past the body
@@ -506,7 +555,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             assert state.getQueryRowCount() > -1 : "RESULT_END before the row count";
             p = QwpVarint.encode(p, state.getQueryRowCount());
         }
-        return writeQueryStatsIfRequested(p, state);
+        p = writeQueryStatsIfRequested(p, state);
+        if (state.isDesignatedTimestampRequested()) {
+            Unsafe.putInt(p, state.getQueryDesignatedTimestamp());
+            p += Integer.BYTES;
+        }
+        return p;
     }
 
     /**
@@ -599,8 +653,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     @Override
     public boolean isBrowserCredentialAccepted(HttpConnectionContext context) {
         final HttpRequestHeader requestHeader = context.getRequestHeader();
-        return httpConfiguration.getQwpBrowserAllowedOrigins().isAllowed(requestHeader.getHeader(HttpConstants.HEADER_ORIGIN))
-                && selectBrowserWebSocketProtocol(requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL)) != null;
+        return QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                requestHeader.getHeader(HttpConstants.HEADER_ORIGIN),
+                requestHeader.getHeader(HttpConstants.HEADER_HOST),
+                isSecureConnection(context),
+                httpConfiguration.getQwpBrowserAllowedOrigins()
+        ) && selectBrowserWebSocketProtocol(requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL)) != null;
     }
 
     @Override
@@ -1011,12 +1069,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     private static int parseClientMaxVersion(HttpRequestHeader requestHeader) {
-        Utf8Sequence maxVersionHeader = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MAX_VERSION);
-        if (maxVersionHeader == null) {
-            return QwpConstants.VERSION;
-        }
-        int parsed = Numbers.parseNonNegativeIntQuiet(maxVersionHeader);
-        return parsed >= QwpConstants.VERSION ? parsed : QwpConstants.VERSION;
+        return parseClientMaxVersion(
+                requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MAX_VERSION),
+                requestHeader.getUrlParam(QwpIngressHttpProcessor.URL_PARAM_QWP_MAX_VERSION)
+        );
     }
 
     private static int parseMaxBatchRows(Utf8Sequence value) {
@@ -1693,9 +1749,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             RecordMetadata metadata = factory.getMetadata();
             int columnCount = metadata.getColumnCount();
             ObjList<QwpEgressColumnDef> columnDefs = state.borrowColumnDefs(columnCount);
+            final byte version = state.getNegotiatedVersion();
             for (int i = 0; i < columnCount; i++) {
-                columnDefs.getQuick(i).of(metadata.getColumnName(i), metadata.getColumnType(i));
+                columnDefs.getQuick(i).of(metadata.getColumnName(i), metadata.getColumnType(i), version);
             }
+            // RESULT_END reports it under QUERY_FLAG_DESIGNATED_TIMESTAMP, after
+            // the stream has released the factory.
+            state.setQueryDesignatedTimestamp(metadata.getTimestampIndex());
             // Hand the composite cache key to beginStreaming so cache-back
             // on successful completion writes under the same [types]sql key
             // used to poll. State stringifies the CharSequence into its own
@@ -1827,7 +1887,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
     private int negotiateQwpVersion(HttpRequestHeader requestHeader, long fd) {
         int clientMaxVersion = parseClientMaxVersion(requestHeader);
-        int negotiated = Math.min(clientMaxVersion, QwpConstants.VERSION);
+        int negotiated = negotiateVersion(clientMaxVersion);
         Utf8Sequence clientId = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_CLIENT_ID);
         if (clientId != null) {
             LOG.info().$("Egress QWP version negotiated [fd=").$(fd)
@@ -2161,7 +2221,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * <p>
      * Falls back to two sends when the batch is too large to fit both frames
      * in the send buffer. The worst-case RESULT_END footprint is small
-     * (51 bytes, 102 with the trailers a request can ask for, see
+     * (51 bytes, 106 with the trailers a request can ask for, see
      * {@link #resultEndWorstCase}) so the fallback only triggers for batches
      * that already fill the buffer to within that many bytes of capacity.
      * <p>
@@ -2235,10 +2295,15 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
         // Worst-case RESULT_END footprint: WS reservation (10) + QWP header (12)
         // + msg_kind (1) + requestId (8) + finalSeq varint (<= 10) + totalRows
-        // varint (<= 10) = 51 bytes, plus the row_count varint and the
-        // statistics block when the request asked for them. Checking upfront
-        // avoids a half-built second frame that we'd have to rewind.
-        final int resultEndMaxBytes = resultEndWorstCase(state.isRowCountRequested(), state.isStatsRequested());
+        // varint (<= 10) = 51 bytes, plus the row_count varint, the statistics
+        // block and the designated_timestamp when the request asked for them.
+        // Checking upfront avoids a half-built second frame that we'd have to
+        // rewind.
+        final int resultEndMaxBytes = resultEndWorstCase(
+                state.isRowCountRequested(),
+                state.isStatsRequested(),
+                state.isDesignatedTimestampRequested()
+        );
         if (frame1Size + resultEndMaxBytes > bufSize) {
             // Batch fills the buffer: cannot coalesce. Fall back to two sends,
             // matching the pre-coalesce shape.
@@ -2435,7 +2500,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // partially filled and re-running beginBatch would clear them.
             final boolean hasCarriedRows = batchBuffer.getRowCount() > 0;
             if (!hasCarriedRows) {
-                batchBuffer.beginBatch(columnDefs, state.getStreamingSymbolTableSource(), state.getConnSymbolDict());
+                batchBuffer.beginBatch(
+                        columnDefs,
+                        state.getStreamingSymbolTableSource(),
+                        state.getConnSymbolDict(),
+                        state.isBinaryValueOmissionRequested()
+                );
             }
             // Effective cap = server MAX clamped against any client preference
             // set during the handshake. Read once per batch so a later config

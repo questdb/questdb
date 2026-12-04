@@ -43,12 +43,14 @@ import java.util.regex.Pattern;
 /**
  * Shared fixture of the tests of the query-details flags of
  * {@code QUERY_REQUEST}: the {@code qd_window} table they page through, and
- * the /exec oracle they check error positions, row counts and JIT use against.
+ * the /exec oracle they check error positions, row counts, JIT use and
+ * designated timestamps against.
  */
 public abstract class AbstractQwpQueryDetailsTest extends AbstractQwpBootstrapTest {
     private static final Pattern EXEC_COUNT = Pattern.compile("\"count\":(\\d+)");
     private static final Pattern EXEC_JIT = Pattern.compile("\"jitCompiled\":(true|false)");
     private static final Pattern EXEC_POSITION = Pattern.compile("\"(?:position|errorPos)\":(\\d+)");
+    private static final Pattern EXEC_TIMESTAMP = Pattern.compile("\"timestamp\":(-?\\d+)");
     private static final HttpClient httpClient = HttpClient.newHttpClient();
 
     @Before
@@ -87,6 +89,14 @@ public abstract class AbstractQwpQueryDetailsTest extends AbstractQwpBootstrapTe
      */
     protected static long execCount(String sql) throws Exception {
         return Long.parseLong(find(EXEC_COUNT, exec(sql, "&limit=0,1&count=true")));
+    }
+
+    /**
+     * The index of the designated timestamp column /exec reports for
+     * {@code sql}'s result, -1 for none.
+     */
+    protected static int execDesignatedTimestamp(String sql) throws Exception {
+        return Integer.parseInt(find(EXEC_TIMESTAMP, exec(sql, "&limit=0,1")));
     }
 
     /**

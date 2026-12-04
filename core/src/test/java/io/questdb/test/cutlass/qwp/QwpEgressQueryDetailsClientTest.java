@@ -37,6 +37,7 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.client.QwpQueryDetails;
 import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
+import io.questdb.client.std.bytes.DirectByteSequence;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
@@ -52,13 +53,16 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
+
 /**
  * The query-details flags of {@code QUERY_REQUEST} through the pinned
  * {@code java-questdb-client}: its {@link QwpQueryOptions} put them on the wire
  * and its handler callbacks and {@link QueryException} receive what the server
  * answers. Checked against independent oracles: SQL {@code LIMIT} and the full
- * result for row windows and counts, and /exec on the same server for error
- * positions and JIT use. {@link QwpEgressQueryDetailsWireTest} pins the frames
+ * result for row windows and counts, /exec on the same server for error
+ * positions and JIT use, and length() for the BINARY values a query gets
+ * without their bytes. {@link QwpEgressQueryDetailsWireTest} pins the frames
  * byte by byte.
  */
 public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest {
@@ -81,10 +85,98 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS);
         Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS);
+        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP,
+                io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP);
+        Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP,
+                io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP);
+        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES,
+                io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES);
         Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION,
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.NO_ERROR_POSITION);
         Assert.assertEquals(QwpEgressMsgKind.STATS_FLAG_JIT_COMPILED,
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.STATS_FLAG_JIT_COMPILED);
+    }
+
+    @Test
+    public void testDesignatedTimestampMatchesExec() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                createWindowTable(serverMain, 10);
+                // the designated timestamp between other columns, at nanosecond precision
+                serverMain.execute("CREATE TABLE qd_ns (s SYMBOL, ts TIMESTAMP_NS, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("INSERT INTO qd_ns SELECT (x % 3)::SYMBOL, (x * 1_000)::TIMESTAMP_NS, x * 1.5 FROM long_sequence(10)");
+                serverMain.awaitTable("qd_ns");
+                final String[] queries = {
+                        "SELECT * FROM qd_window",
+                        "SELECT ts, x FROM qd_window",
+                        "SELECT x FROM qd_window",
+                        "SELECT x FROM long_sequence(3)",
+                        "SELECT * FROM qd_ns",
+                        "SELECT * FROM qd_ns WHERE s = '1' ORDER BY ts DESC",
+                        "SELECT ts, count() FROM qd_window SAMPLE BY 1s",
+                        "SELECT * FROM qd_window a ASOF JOIN qd_window b",
+                        // an empty result
+                        "SELECT * FROM qd_window WHERE x < 0",
+                };
+                final QwpQueryOptions[] optionSets = {
+                        new QwpQueryOptions().designatedTimestamp(true),
+                        new QwpQueryOptions().designatedTimestamp(true).countRows(true).stats(true).skipRows(1).maxRows(2),
+                };
+                for (String sql : queries) {
+                    final int expected = execDesignatedTimestamp(sql);
+                    for (QwpQueryOptions options : optionSets) {
+                        final SchemaCollector c = new SchemaCollector();
+                        client.execute(sql, c, options);
+                        final String msg = sql + ", " + options;
+                        Assert.assertEquals(msg, 1, c.endCount);
+                        Assert.assertTrue(msg, c.hasDesignatedTimestampIndex);
+                        Assert.assertEquals(msg, expected, c.designatedTimestampIndex);
+                        Assert.assertEquals(msg, options.isRowCountRequested(), c.hasRowCount);
+                        if (expected != QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP && c.wireTypes != null) {
+                            // the index names a timestamp column of the schema the client decoded
+                            final byte wireType = c.wireTypes[expected];
+                            Assert.assertTrue(msg + ", column " + c.names[expected],
+                                    wireType == QwpConstants.TYPE_TIMESTAMP || wireType == QwpConstants.TYPE_TIMESTAMP_NANOS);
+                        }
+                    }
+                }
+                // a query that does not ask, a statement and an error report none
+                final SchemaCollector plain = new SchemaCollector();
+                client.execute("SELECT * FROM qd_window", plain, new QwpQueryOptions().stats(true));
+                Assert.assertEquals(1, plain.endCount);
+                Assert.assertTrue(plain.hasStats);
+                Assert.assertFalse(plain.hasDesignatedTimestampIndex);
+                Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, plain.designatedTimestampIndex);
+
+                final SchemaCollector insert = new SchemaCollector();
+                client.execute("INSERT INTO qd_window VALUES (10, 10::TIMESTAMP)", insert,
+                        new QwpQueryOptions().designatedTimestamp(true));
+                Assert.assertEquals(1, insert.execDoneCount);
+                Assert.assertFalse(insert.hasDesignatedTimestampIndex);
+
+                final SchemaCollector failed = new SchemaCollector();
+                client.execute("SELECT x FROM qd_missing", failed, new QwpQueryOptions().designatedTimestamp(true));
+                Assert.assertEquals(1, failed.errorCount);
+                Assert.assertFalse(failed.hasDesignatedTimestampIndex);
+
+                // through the pooled facade, which copies the options
+                try (QuestDB db = QuestDB.connect("ws::addr=127.0.0.1:" + HTTP_PORT
+                        + ";sender_pool_min=0;query_pool_min=1;query_pool_max=1;");
+                     Query q = db.borrowQuery()) {
+                    final SchemaCollector viaFacade = new SchemaCollector();
+                    q.sql("SELECT * FROM qd_ns")
+                            .options(new QwpQueryOptions().designatedTimestamp(true))
+                            .handler(viaFacade)
+                            .submit()
+                            .await();
+                    Assert.assertTrue(viaFacade.hasDesignatedTimestampIndex);
+                    Assert.assertEquals(execDesignatedTimestamp("SELECT * FROM qd_ns"), viaFacade.designatedTimestampIndex);
+                    Assert.assertEquals("ts", viaFacade.names[viaFacade.designatedTimestampIndex]);
+                }
+            }
+        });
     }
 
     @Test
@@ -171,6 +263,192 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
                         Assert.assertEquals(7, e.getPosition());
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testOmitBinaryValuesAcrossQueryShapes() throws Exception {
+        // Each non-NULL BINARY value arrives empty and each NULL as NULL, as
+        // length() tells them apart: through the page frames of parquet and
+        // native partitions and of a column top, forwards and backwards, through
+        // RecordCursors, and through a row window. The rows are those of the same
+        // query without the option, which gets the values in full.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";max_batch_rows=64;")) {
+                client.connect();
+                // 1_000 rows, 400 a day; b mixes NULLs, empty values and values of up
+                // to 100 bytes, and b2, added after the first 500 rows, is NULL up to
+                // them; the first day becomes a parquet partition
+                final String values = "CASE WHEN x % 7 = 0 THEN from_base64('') ELSE rnd_bin(1, 100, 3) END";
+                serverMain.execute("CREATE TABLE qd_bin (id LONG, b BINARY, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("INSERT INTO qd_bin SELECT x, " + values + ", ((x - 1) * 216_000_000)::TIMESTAMP "
+                        + "FROM long_sequence(500)");
+                serverMain.awaitTable("qd_bin");
+                serverMain.execute("ALTER TABLE qd_bin ADD COLUMN b2 BINARY");
+                serverMain.execute("INSERT INTO qd_bin SELECT x + 500, " + values + ", ((x + 499) * 216_000_000)::TIMESTAMP, "
+                        + "rnd_bin(1, 50, 2) FROM long_sequence(500)");
+                serverMain.awaitTable("qd_bin");
+                serverMain.execute("ALTER TABLE qd_bin CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
+                serverMain.awaitTable("qd_bin");
+                serverMain.assertSql("SELECT count() FROM table_partitions('qd_bin') WHERE isParquet", "count\n1\n");
+
+                // what length() reads of b and b2 by id, -1 for NULL
+                final LongList lengthsOfB = new LongList();
+                final LongList lengthsOfB2 = new LongList();
+                client.execute("SELECT length(b), length(b2) FROM qd_bin ORDER BY id", new QwpColumnBatchHandler() {
+                    @Override
+                    public void onBatch(QwpColumnBatch batch) {
+                        for (int row = 0; row < batch.getRowCount(); row++) {
+                            lengthsOfB.add(batch.getLongValue(0, row));
+                            lengthsOfB2.add(batch.getLongValue(1, row));
+                        }
+                    }
+
+                    @Override
+                    public void onEnd(long totalRows) {
+                    }
+
+                    @Override
+                    public void onError(byte status, String message) {
+                        Assert.fail("oracle query failed: " + message);
+                    }
+                });
+                Assert.assertEquals(1_000, lengthsOfB.size());
+                // b holds NULLs, empty values and values with bytes; b2 is NULL up to
+                // id 500, its column top, then holds NULLs and values with bytes
+                final int[] kinds = new int[5];
+                for (int i = 0; i < 1_000; i++) {
+                    final long lengthOfB = lengthsOfB.getQuick(i);
+                    final long lengthOfB2 = lengthsOfB2.getQuick(i);
+                    kinds[lengthOfB == -1 ? 0 : lengthOfB == 0 ? 1 : 2]++;
+                    if (i < 500) {
+                        Assert.assertEquals(-1, lengthOfB2);
+                    } else {
+                        kinds[lengthOfB2 == -1 ? 3 : 4]++;
+                    }
+                }
+                for (int kind : kinds) {
+                    Assert.assertTrue(Arrays.toString(kinds), kind > 0);
+                }
+
+                // {sql, the source column of each BINARY column after the id}
+                final String[][] shapes = {
+                        // page frames: parquet and native partitions, a column top, backwards
+                        {"SELECT id, b FROM qd_bin", "b"},
+                        {"SELECT id, b2 FROM qd_bin", "b2"},
+                        {"SELECT id, b, b2 FROM qd_bin ORDER BY ts DESC", "b", "b2"},
+                        // RecordCursors: a filter, a sort, a LIMIT, a function, a join,
+                        // UNION ALL, a CTE, and an empty result
+                        {"SELECT id, b FROM qd_bin WHERE id % 3 = 0", "b"},
+                        {"SELECT id, b2 FROM qd_bin ORDER BY id DESC", "b2"},
+                        {"SELECT id, b2 FROM qd_bin LIMIT -100", "b2"},
+                        {"SELECT id, CASE WHEN id > 0 THEN b END FROM qd_bin", "b"},
+                        {"SELECT a.id, a.b, z.b2 FROM qd_bin a JOIN qd_bin z ON a.id = z.id", "b", "b2"},
+                        {"SELECT id, b FROM qd_bin WHERE id <= 10 UNION ALL SELECT id, b FROM qd_bin WHERE id > 990", "b"},
+                        {"WITH t AS (SELECT id, b2 FROM qd_bin WHERE id > 450) SELECT * FROM t", "b2"},
+                        {"SELECT id, b FROM qd_bin WHERE id < 0", "b"},
+                };
+                for (String[] shape : shapes) {
+                    final String sql = shape[0];
+                    final BinaryCollector full = new BinaryCollector();
+                    client.execute(sql, full, new QwpQueryOptions());
+                    assertBinarySizes(full, shape, lengthsOfB, lengthsOfB2, false);
+
+                    final BinaryCollector omitted = new BinaryCollector();
+                    client.execute(sql, omitted, new QwpQueryOptions().omitBinaryValues(true));
+                    assertBinarySizes(omitted, shape, lengthsOfB, lengthsOfB2, true);
+                    assertLongs(sql, full.ids, omitted.ids);
+
+                    // a row window reads the RecordCursor of a table scan too
+                    final BinaryCollector windowed = new BinaryCollector();
+                    client.execute(sql, windowed, new QwpQueryOptions().omitBinaryValues(true).skipRows(3).maxRows(20).countRows(true));
+                    assertBinarySizes(windowed, shape, lengthsOfB, lengthsOfB2, true);
+                    final LongList windowIds = new LongList();
+                    final int rows = full.ids.size();
+                    windowIds.add(full.ids, Math.min(3, rows), Math.min(23, rows));
+                    assertLongs(sql, windowIds, windowed.ids);
+                    Assert.assertEquals(sql, rows, windowed.rowCount);
+                }
+
+                // through the pooled facade, which copies the options
+                try (QuestDB db = QuestDB.connect("ws::addr=127.0.0.1:" + HTTP_PORT
+                        + ";sender_pool_min=0;query_pool_min=1;query_pool_max=1;");
+                     Query q = db.borrowQuery()) {
+                    final BinaryCollector viaFacade = new BinaryCollector();
+                    q.sql(shapes[0][0])
+                            .options(new QwpQueryOptions().omitBinaryValues(true))
+                            .handler(viaFacade)
+                            .submit()
+                            .await();
+                    assertBinarySizes(viaFacade, shapes[0], lengthsOfB, lengthsOfB2, true);
+                    Assert.assertEquals(1_000, viaFacade.ids.size());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOmitBinaryValuesKeepsNullsOfFunctions() throws Exception {
+        // rnd_bin() decides which of its values are NULL as it produces them,
+        // while length() reads every one of them as 16 bytes long: each NULL
+        // arrives as NULL, and each other value empty, or with its 16 bytes
+        // without the option. Half of the 1_000 values are NULL.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startFragmented();
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                for (boolean isOmitted : new boolean[]{true, false}) {
+                    final BinaryCollector c = new BinaryCollector();
+                    client.execute("SELECT x, rnd_bin(16, 16, 1) FROM long_sequence(1_000)", c,
+                            new QwpQueryOptions().omitBinaryValues(isOmitted));
+                    final String msg = "omitted=" + isOmitted;
+                    Assert.assertEquals(msg, 1, c.endCount);
+                    assertSequence(c.ids, 1, 1, 1_000);
+                    int nulls = 0;
+                    for (int i = 0; i < 1_000; i++) {
+                        final long size = c.sizes.getQuick(i);
+                        if (size == -1) {
+                            nulls++;
+                        } else {
+                            Assert.assertEquals(msg, isOmitted ? 0 : 16, size);
+                        }
+                    }
+                    Assert.assertTrue(msg + ", NULLs: " + nulls, nulls > 0 && nulls < 1_000);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOmitBinaryValuesStreamsRowsLargerThanSendBuffer() throws Exception {
+        // A row whose BINARY value does not fit the send buffer fails the query,
+        // unless the query leaves the BINARY values out: then the rows go out.
+        TestUtils.assertMemoryLeak(() -> {
+            // the egress handshake needs about 131 KB of send buffer, see
+            // QwpEgressWideSchemaBatchCapTest; a 256 KiB value overflows 160 KiB
+            try (TestServerMain serverMain = startFragmented(PropertyKey.HTTP_SEND_BUFFER_SIZE.getEnvVarName(), "163840");
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                serverMain.execute("CREATE TABLE qd_big (id LONG, b BINARY, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("INSERT INTO qd_big SELECT x, rnd_bin(262_144, 262_144, 0), x::TIMESTAMP FROM long_sequence(3)");
+                serverMain.awaitTable("qd_big");
+                serverMain.assertSql("SELECT sum(length(b)) FROM qd_big", "sum\n786432\n");
+
+                final BinaryCollector full = new BinaryCollector();
+                client.execute("SELECT id, b FROM qd_big", full, new QwpQueryOptions());
+                Assert.assertEquals(1, full.errorCount);
+                Assert.assertEquals(QwpConstants.STATUS_LIMIT_EXCEEDED, full.errorStatus);
+                TestUtils.assertContains(full.errorMessage, "single row exceeds send buffer");
+                Assert.assertEquals(0, full.ids.size());
+
+                final BinaryCollector omitted = new BinaryCollector();
+                client.execute("SELECT id, b FROM qd_big", omitted, new QwpQueryOptions().omitBinaryValues(true));
+                Assert.assertEquals(omitted.errorMessage, 0, omitted.errorCount);
+                Assert.assertEquals(1, omitted.endCount);
+                assertSequence(omitted.ids, 1, 1, 3);
+                assertSequence(omitted.sizes, 0, 0, 3);
             }
         });
     }
@@ -335,6 +613,36 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
         });
     }
 
+    /**
+     * Asserts the BINARY values {@code c} collected for {@code shape}, whose
+     * first element is the SQL and whose others name the source column of each
+     * BINARY column: each value NULL where length() of its source column reads
+     * -1 for its id, and otherwise empty when {@code isOmitted}, or as long as
+     * length() reads.
+     */
+    private static void assertBinarySizes(
+            BinaryCollector c,
+            String[] shape,
+            LongList lengthsOfB,
+            LongList lengthsOfB2,
+            boolean isOmitted
+    ) {
+        final String sql = shape[0];
+        Assert.assertEquals(sql + ": " + c.errorMessage, 0, c.errorCount);
+        Assert.assertEquals(sql, 1, c.endCount);
+        final int columns = shape.length - 1;
+        Assert.assertEquals(sql, c.ids.size() * columns, c.sizes.size());
+        for (int row = 0, n = c.ids.size(); row < n; row++) {
+            final int id = (int) c.ids.getQuick(row);
+            for (int k = 0; k < columns; k++) {
+                final long length = ("b".equals(shape[k + 1]) ? lengthsOfB : lengthsOfB2).getQuick(id - 1);
+                final long expected = length == -1 ? -1 : isOmitted ? 0 : length;
+                Assert.assertEquals(sql + " [id=" + id + ", column=" + shape[k + 1] + ", omitted=" + isOmitted + ']',
+                        expected, c.sizes.getQuick(row * columns + k));
+            }
+        }
+    }
+
     private static void assertFrozenStats(String msg, Collector c, boolean isJitCompiled) {
         Assert.assertTrue(msg, c.hasStats);
         Assert.assertEquals(msg, 0, c.compileNanos);
@@ -428,6 +736,56 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
     }
 
     /**
+     * Collects a result of a LONG column followed by BINARY columns: the LONG
+     * values, and per row and BINARY column the size of the value the client
+     * decoded, -1 for NULL.
+     */
+    private static final class BinaryCollector implements QwpColumnBatchHandler {
+        final LongList ids = new LongList();
+        final LongList sizes = new LongList();
+        int endCount;
+        int errorCount;
+        String errorMessage;
+        byte errorStatus;
+        long rowCount = -1;
+
+        @Override
+        public void onBatch(QwpColumnBatch batch) {
+            for (int row = 0; row < batch.getRowCount(); row++) {
+                ids.add(batch.getLongValue(0, row));
+                for (int c = 1; c < batch.getColumnCount(); c++) {
+                    final DirectByteSequence value = batch.getBinaryA(c, row);
+                    Assert.assertEquals(value == null, batch.isNull(c, row));
+                    sizes.add(value == null ? -1 : value.size());
+                }
+            }
+        }
+
+        @Override
+        public void onEnd(long totalRows) {
+            Assert.fail("the client must call onEnd(requestId, totalRows, details)");
+        }
+
+        @Override
+        public void onEnd(long requestId, long totalRows, QwpQueryDetails details) {
+            endCount++;
+            rowCount = details.getRowCount();
+        }
+
+        @Override
+        public void onError(byte status, String message) {
+            Assert.fail("the client must call onError(requestId, status, message, position)");
+        }
+
+        @Override
+        public void onError(long requestId, byte status, String message, int position) {
+            errorCount++;
+            errorStatus = status;
+            errorMessage = message;
+        }
+    }
+
+    /**
      * Collects the LONG values of a single-column result, or NULL markers for
      * other column types, and what the detailed terminal callbacks receive.
      */
@@ -496,6 +854,70 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
             countNanos = details.getCountNanos();
             clientWaitNanos = details.getClientWaitNanos();
             isJitCompiled = details.isJitCompiled();
+        }
+    }
+
+    /**
+     * Collects the column names and wire types of the first batch, which any
+     * result shape carries, and what the detailed terminal callbacks receive,
+     * without reading the rows.
+     */
+    private static final class SchemaCollector implements QwpColumnBatchHandler {
+        int designatedTimestampIndex = QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
+        int endCount;
+        int errorCount;
+        int execDoneCount;
+        boolean hasDesignatedTimestampIndex;
+        boolean hasRowCount;
+        boolean hasStats;
+        String[] names;
+        byte[] wireTypes;
+
+        @Override
+        public void onBatch(QwpColumnBatch batch) {
+            if (names == null) {
+                final int columnCount = batch.getColumnCount();
+                names = new String[columnCount];
+                wireTypes = new byte[columnCount];
+                for (int c = 0; c < columnCount; c++) {
+                    names[c] = batch.getColumnName(c);
+                    wireTypes[c] = batch.getColumnWireType(c);
+                }
+            }
+        }
+
+        @Override
+        public void onEnd(long totalRows) {
+            Assert.fail("the client must call onEnd(requestId, totalRows, details)");
+        }
+
+        @Override
+        public void onEnd(long requestId, long totalRows, QwpQueryDetails details) {
+            endCount++;
+            copy(details);
+        }
+
+        @Override
+        public void onError(byte status, String message) {
+            Assert.fail("the client must call onError(requestId, status, message, position)");
+        }
+
+        @Override
+        public void onError(long requestId, byte status, String message, int position) {
+            errorCount++;
+        }
+
+        @Override
+        public void onExecDone(long requestId, short opType, long rowsAffected, QwpQueryDetails details) {
+            execDoneCount++;
+            copy(details);
+        }
+
+        private void copy(QwpQueryDetails details) {
+            designatedTimestampIndex = details.getDesignatedTimestampIndex();
+            hasDesignatedTimestampIndex = details.hasDesignatedTimestampIndex();
+            hasRowCount = details.hasRowCount();
+            hasStats = details.hasStats();
         }
     }
 }

@@ -53,9 +53,11 @@ public final class QwpEgressMsgKind {
      * {@code SERVER_INFO.capabilities} bit: the server honours the query-details
      * flags of {@code QUERY_REQUEST.query_flags} -- {@link #QUERY_FLAG_ERROR_POSITION},
      * {@link #QUERY_FLAG_STATS}, {@link #QUERY_FLAG_COUNT_ROWS},
-     * {@link #QUERY_FLAG_SKIP_ROWS} and {@link #QUERY_FLAG_MAX_ROWS}. Clients
-     * set those bits only when this bit is set: a server without it ignores
-     * them and answers with the baseline frames.
+     * {@link #QUERY_FLAG_SKIP_ROWS}, {@link #QUERY_FLAG_MAX_ROWS},
+     * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP} and
+     * {@link #QUERY_FLAG_OMIT_BINARY_VALUES}. Clients set those bits only when
+     * this bit is set: a server without it ignores them and answers with the
+     * baseline frames.
      */
     public static final int CAP_QUERY_DETAILS = 0x00000010;
     /**
@@ -100,6 +102,12 @@ public final class QwpEgressMsgKind {
      */
     public static final byte EXEC_DONE = 0x16;
     /**
+     * {@code designated_timestamp} value of a {@code RESULT_END} designated
+     * timestamp trailer when no column of the result is its designated
+     * timestamp, as the {@code timestamp} of /exec reports it.
+     */
+    public static final int NO_DESIGNATED_TIMESTAMP = -1;
+    /**
      * {@code position} value of a {@code QUERY_ERROR} position trailer when the
      * error does not point into the SQL text: a protocol error, a {@code CANCEL}
      * the client sent, a result row that does not fit the send buffer. An error
@@ -120,6 +128,16 @@ public final class QwpEgressMsgKind {
      */
     public static final int QUERY_FLAG_COUNT_ROWS = 0x10;
     /**
+     * {@code QUERY_REQUEST.query_flags} bit: report which column of the result is
+     * its designated timestamp. {@code RESULT_END} then ends with
+     * {@code designated_timestamp:i32}, following the statistics block when
+     * {@link #QUERY_FLAG_STATS} is set too: the zero-based index of that column
+     * in the schema of the first {@code RESULT_BATCH}, or
+     * {@link #NO_DESIGNATED_TIMESTAMP}, as the {@code timestamp} of /exec
+     * reports it. Ignored by statements that do not produce rows.
+     */
+    public static final int QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
+    /**
      * {@code QUERY_REQUEST.query_flags} bit: report the error position. A
      * {@code QUERY_ERROR} for this request then carries the bare message,
      * without the {@code [n]} prefix of the baseline frame, and ends with
@@ -137,6 +155,16 @@ public final class QwpEgressMsgKind {
      * schema. Ignored by statements that do not produce rows.
      */
     public static final int QUERY_FLAG_MAX_ROWS = 0x40;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: leave the bytes of BINARY values out
+     * of the result, as /exec does, which sends every BINARY value as
+     * {@code []}. Every {@code RESULT_BATCH} of the query then carries each
+     * non-NULL BINARY value as an empty one, and a NULL as NULL: the column keeps
+     * its null bitmap and its {@code (N + 1)} offsets, all of them zero, and has
+     * no value bytes. The server neither copies nor sends the bytes. Ignored by
+     * statements that do not produce rows.
+     */
+    public static final int QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
     /**
      * {@code QUERY_REQUEST.query_flags} bit: reset the SYMBOL dict before this
      * query, scoping it to the query rather than the connection. Reuses the

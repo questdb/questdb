@@ -97,7 +97,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     private static final Log LOG = LogFactory.getLog(HttpConnectionContext.class);
     private static final int NO_RESUME_PROCESSOR = Integer.MIN_VALUE;
     private static final String QWP_CREDENTIAL_MALFORMED = "QWP browser credential rejected: the questdb.qwp.authorization subprotocol must carry exactly one unpadded base64url Authorization value";
-    private static final String QWP_CREDENTIAL_NOT_ACCEPTED = "QWP browser credential rejected: it is accepted only on a QWP WebSocket upgrade from an origin listed in qwp.browser.allowed.origins that also offers questdb.qwp.v1 (or questdb.qwp.durable-ack.v1 on ingress)";
+    private static final String QWP_CREDENTIAL_NOT_ACCEPTED = "QWP browser credential rejected: it is accepted only on a QWP WebSocket upgrade from the server's own origin or an origin listed in qwp.browser.allowed.origins that also offers questdb.qwp.v1 (or questdb.qwp.durable-ack.v1 on ingress)";
     private static final String QWP_CREDENTIAL_NOT_AUTHENTICATED = "QWP browser credential rejected: authentication failed";
     private static final String QWP_CREDENTIAL_WITH_AUTHORIZATION_HEADER = "QWP browser credential rejected: the upgrade also carries an Authorization header";
     private static final String QWP_CROSS_ORIGIN_WITHOUT_CREDENTIAL = QwpIngressHttpProcessor.ERROR_CROSS_ORIGIN_NOT_ALLOWED
@@ -684,13 +684,13 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     private boolean authenticateQwpBrowser(HttpRequestProcessor processor) {
         // Authentication precedes the QWP upgrade processor's Origin check.
-        // Never let a cookie, a same-origin check, or an ordinary Authorization
-        // header make the subprotocol credential usable on an unlisted origin.
-        // The routed processor, not the URL, decides where the credential is
-        // accepted, so the gate follows whatever paths the QWP handlers bind to.
-        // The processor accepts the credential only from a listed Origin (being
-        // same-origin is not enough, unlike in the handshake), and only for an
-        // offer it answers with a subprotocol in its 101 response.
+        // Never let a cookie or an ordinary Authorization header make the
+        // subprotocol credential usable from an origin the processor does not
+        // admit. The routed processor, not the URL, decides where the credential
+        // is accepted, so the gate follows whatever paths the QWP handlers bind
+        // to. The processor accepts the credential only from the server's own
+        // origin or a listed one, and only for an offer it answers with a
+        // subprotocol in its 101 response.
         if (headerParser.getHeader(HEADER_AUTHORIZATION) != null) {
             return failQwpBrowserAuthentication(QWP_CREDENTIAL_WITH_AUTHORIZATION_HEADER);
         }

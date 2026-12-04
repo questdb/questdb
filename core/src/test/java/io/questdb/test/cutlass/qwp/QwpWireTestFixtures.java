@@ -110,10 +110,18 @@ public final class QwpWireTestFixtures {
      * payload length matches the bytes actually present.
      */
     public static void assertQwpMessageKind(byte[] message, byte expectedKind) {
+        assertQwpMessageKind(message, expectedKind, QwpConstants.VERSION);
+    }
+
+    /**
+     * As {@link #assertQwpMessageKind(byte[], byte)}, for a message of a
+     * connection that negotiated {@code expectedVersion}.
+     */
+    public static void assertQwpMessageKind(byte[] message, byte expectedKind, byte expectedVersion) {
         Assert.assertTrue("QWP message is too short", message.length > QwpConstants.HEADER_SIZE);
         ByteBuffer header = ByteBuffer.wrap(message).order(ByteOrder.LITTLE_ENDIAN);
         Assert.assertEquals(QwpConstants.MAGIC_MESSAGE, header.getInt(QwpConstants.HEADER_OFFSET_MAGIC));
-        Assert.assertEquals(QwpConstants.VERSION, message[QwpConstants.HEADER_OFFSET_VERSION]);
+        Assert.assertEquals(expectedVersion, message[QwpConstants.HEADER_OFFSET_VERSION]);
         Assert.assertEquals(
                 message.length - QwpConstants.HEADER_SIZE,
                 header.getInt(QwpConstants.HEADER_OFFSET_PAYLOAD_LENGTH)
@@ -413,9 +421,11 @@ public final class QwpWireTestFixtures {
      * @param query        leading {@code ?} included, or empty for none
      * @param extraHeaders already-formatted {@code Name: value\r\n} lines, or
      *                     empty for none
+     * @return the response up to and including the {@code \r\n\r\n} header
+     * boundary; pushed WebSocket frames stay unconsumed in the stream
      */
-    public static void performReadHandshake(Socket socket, String query, String extraHeaders) throws Exception {
-        performHandshake(socket, "/read/v1", query, extraHeaders);
+    public static String performReadHandshake(Socket socket, String query, String extraHeaders) throws Exception {
+        return performHandshake(socket, "/read/v1", query, extraHeaders);
     }
 
     /**

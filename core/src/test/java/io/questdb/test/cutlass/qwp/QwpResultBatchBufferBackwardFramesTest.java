@@ -277,8 +277,8 @@ public class QwpResultBatchBufferBackwardFramesTest extends AbstractCairoTest {
             QwpResultBatchBuffer oracle,
             QwpEgressConnSymbolDict oracleDict
     ) {
-        backward.beginBatch(defs, symbolTables, backwardDict);
-        oracle.beginBatch(defs, symbolTables, oracleDict);
+        backward.beginBatch(defs, symbolTables, backwardDict, false);
+        oracle.beginBatch(defs, symbolTables, oracleDict, false);
         backward.appendPageFrameBackward(frame, record, 0, rows);
         for (long r = rows - 1; r >= 0; r--) {
             oracle.appendPageFrame(frame, record, r, r + 1);
