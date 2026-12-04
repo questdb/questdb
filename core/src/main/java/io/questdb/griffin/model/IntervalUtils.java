@@ -165,6 +165,10 @@ public final class IntervalUtils {
     // getStaticOwnExtentMergeIntervalCountForTesting(). Tests read it on the thread that compiled or
     // evaluated and assert on deltas, so a plain static suffices.
     private static long staticOwnExtentMergeIntervalCount;
+    // Test-only observability: the intervals that unionRange() sorted, merged, moved or compared
+    // via unionAppendedIntervals(), see getUnionRangeMergeIntervalCountForTesting(). Tests read it
+    // on the thread that parsed or evaluated and assert on deltas, so a plain static suffices.
+    private static long unionRangeMergeIntervalCount;
 
     /**
      * Formats a timestamp as "YYYY-MM-DD" into the given sink.
@@ -482,6 +486,16 @@ public final class IntervalUtils {
     @TestOnly
     public static int getTimeSuffixIntervalsCapacityForTesting() {
         return tlTimeSuffixIntervals.get().capacity();
+    }
+
+    /**
+     * Returns the number of intervals that {@link #unionRange} sorted, merged, moved or compared
+     * since the class loaded. Capture it before a parse or an evaluation on the same thread and
+     * assert on the delta afterwards.
+     */
+    @TestOnly
+    public static long getUnionRangeMergeIntervalCountForTesting() {
+        return unionRangeMergeIntervalCount;
     }
 
     /**
@@ -4203,7 +4217,7 @@ public final class IntervalUtils {
                 // see MergeRange, after the steps that the enclosing elements owe them. Counting the
                 // growth, not the size of the range, keeps the merges at one per threshold leaves
                 // also when a union leaves the threshold or more separate intervals in the range.
-                if ((out.size() - mergeRange.mergedLim) / 2 >= incrementalMergeThreshold(configuration)) {
+                if ((out.size() - mergeRange.mergedLim) / 2 >= mergeRange.growthThreshold(incrementalMergeThreshold(configuration))) {
                     mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
                 }
             }
@@ -4232,12 +4246,19 @@ public final class IntervalUtils {
         // The outermost bracket of an expansion merges its range once more after its last leaf
         // when the range holds the threshold or more intervals, so the range ends merged and
         // counted against the cap before a later time zone, expanding day filter, tick calendar or
-        // covering element shrinks it. The leaves under a date-precise day filter are left to the
-        // element, which filters them after the expansion.
+        // covering element shrinks it. The leaves under a date-precise day filter wait for the
+        // element, which filters them after the expansion. On a zoneless day of a date variable
+        // range, skip this merge inside time-list slots (so all slots of the day merge together in
+        // expandDateVariableRange()) and otherwise trigger it only once total intervals exceed the
+        // cached cap, letting expandDateVariableRange() batch cross-day merges without re-merging
+        // after every day.
         if (depth == 0
                 && !isDatePreciseDayFilterPending(pendingSteps)
+                && !mergeRange.isInRangeTimeListSlot
                 && out.size() > mergeRange.mergedLim
-                && (out.size() - mergeRange.mergeBase) / 2 >= incrementalMergeThreshold(configuration)) {
+                && (out.size() - mergeRange.mergeBase) / 2 >= incrementalMergeThreshold(configuration)
+                && (mergeRange.rangeMaxIntervals < 0
+                        || (out.size() - mergeRange.mergeBase) / 2 > mergeRange.rangeMaxIntervals)) {
             mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
         }
 
@@ -5455,6 +5476,9 @@ public final class IntervalUtils {
                     final int listMergedLim = mergeRange.mergedLim;
                     if (hasOwnMergeRange) {
                         mergeRange.openMergeRange(outSizeBeforeElement);
+                    } else {
+                        assert mergeRange.rangeMaxIntervals == -1 && !mergeRange.isInRangeTimeListSlot;
+                        mergeRange.rangeMaxIntervals = isLimitChecked ? Math.max(0, maxIntervalsAfterMerge) : Integer.MAX_VALUE;
                     }
                     final ObjectStackPool<StringSink> sinks = tlExpansionSinks.get();
                     final StringSink expansionSink = sinks.next();
@@ -5481,6 +5505,8 @@ public final class IntervalUtils {
                         sinks.release(expansionSink);
                         if (hasOwnMergeRange) {
                             mergeRange.restoreMergeRange(outSizeBeforeExpansion, listMergedLim);
+                        } else {
+                            mergeRange.rangeMaxIntervals = -1;
                         }
                     }
                 } else {
@@ -5940,8 +5966,12 @@ public final class IntervalUtils {
                         // value without one adds its intervals to the enclosing merge range.
                         final int enclosingMergeBase = mergeRange.mergeBase;
                         final int enclosingMergedLim = mergeRange.mergedLim;
+                        final int enclosingRangeMaxIntervals = mergeRange.rangeMaxIntervals;
+                        final boolean enclosingInRangeTimeListSlot = mergeRange.isInRangeTimeListSlot;
                         if (slotTzLo >= 0) {
                             mergeRange.openMergeRange(outSizeBeforeElement);
+                        } else if (enclosingRangeMaxIntervals >= 0) {
+                            mergeRange.isInRangeTimeListSlot = true;
                         }
                         try {
                             expandBracketsRecursive(
@@ -5965,7 +5995,14 @@ public final class IntervalUtils {
                             );
                         } finally {
                             if (slotTzLo >= 0) {
-                                mergeRange.restoreMergeRange(enclosingMergeBase, enclosingMergedLim);
+                                mergeRange.restoreMergeRange(
+                                        enclosingMergeBase,
+                                        enclosingMergedLim,
+                                        enclosingRangeMaxIntervals,
+                                        enclosingInRangeTimeListSlot
+                                );
+                            } else if (enclosingRangeMaxIntervals >= 0) {
+                                mergeRange.isInRangeTimeListSlot = enclosingInRangeTimeListSlot;
                             }
                         }
                     } else {
@@ -5990,7 +6027,7 @@ public final class IntervalUtils {
                 // of this time list. A value without bracketed suffixes adds the one interval it
                 // spells out.
                 if (hasSuffixBrackets
-                        && (out.size() - mergeRange.mergedLim) / 2 >= incrementalMergeThreshold(configuration)) {
+                        && (out.size() - mergeRange.mergedLim) / 2 >= mergeRange.growthThreshold(incrementalMergeThreshold(configuration))) {
                     mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
                 }
 
@@ -7377,9 +7414,9 @@ public final class IntervalUtils {
     }
 
     // Unions the current merge range, out[mergeBase, size), records the union as the merge watermark of
-    // the range, and checks the interval count of the range against the cap. With isAppendedUnion, the
-    // intervals before the watermark are the output of the last union of the range, which nothing
-    // changed since, so the union only sorts the intervals added since and merges them into those.
+    // the range, and checks the interval count of the range against the cap. The intervals before the
+    // watermark are the output of the last union of the range, which nothing changed since, so
+    // unionAppendedIntervals() sorts only the intervals added since and merges them into those.
     private static void unionRange(
             CairoConfiguration configuration,
             int checks,
@@ -7392,10 +7429,10 @@ public final class IntervalUtils {
         final int mergeBase = mergeRange.mergeBase;
         // the steps may drop every new interval, and the union needs at least two intervals
         if (out.size() > mergeBase + 2) {
+            final int merged = unionAppendedIntervals(out, mergeBase, mergeRange.mergedLim);
+            unionRangeMergeIntervalCount += merged;
             if (isAppendedUnion) {
-                staticOwnExtentMergeIntervalCount += unionAppendedIntervals(out, mergeBase, mergeRange.mergedLim);
-            } else {
-                unionBracketExpandedIntervals(out, mergeBase);
+                staticOwnExtentMergeIntervalCount += merged;
             }
         }
         mergeRange.merged(out);
@@ -8296,17 +8333,34 @@ public final class IntervalUtils {
         // or extra allocations.
         private long emptyRangeFallbackDay = Numbers.LONG_NULL;
         private boolean isDurationValidated;
+        // True while expandTimeListBracket() expands a zoneless slot's suffix brackets inside a
+        // zoneless date-variable range day, deferring depth-0 end merges until the day completes.
+        private boolean isInRangeTimeListSlot;
         // The incremental merge joins out[mergeBase, size), the intervals of the current merge range
         private int mergeBase;
         // out.size() after the last union of the current merge range, or the start of the range
         private int mergedLim;
+        // Cached interval cap while expanding a zoneless day of expandDateVariableRange() (or
+        // Integer.MAX_VALUE when TICK_CHECK_INTERVAL_LIMIT is off); -1 outside a zoneless range day.
+        private int rangeMaxIntervals = -1;
 
         @Override
         public void clear() {
             emptyRangeFallbackDay = Numbers.LONG_NULL;
             isDurationValidated = false;
+            isInRangeTimeListSlot = false;
             mergeBase = 0;
             mergedLim = 0;
+            rangeMaxIntervals = -1;
+        }
+
+        // Growth (in intervals since mergedLim) that triggers a mid-expansion incremental merge.
+        // Inside a zoneless date-variable range day, matches nextRangeMergeSize()'s exponential
+        // batch growth max(mergeThreshold, mergedCount) without clamping below mergeThreshold.
+        int growthThreshold(int mergeThreshold) {
+            return rangeMaxIntervals >= 0
+                    ? Math.max(mergeThreshold, (mergedLim - mergeBase) / 2)
+                    : mergeThreshold;
         }
 
         // Every union of the current merge range calls this.
@@ -8318,21 +8372,32 @@ public final class IntervalUtils {
         MergeRange of(int base) {
             this.emptyRangeFallbackDay = Numbers.LONG_NULL;
             this.isDurationValidated = false;
+            this.isInRangeTimeListSlot = false;
             this.mergeBase = base;
             this.mergedLim = base;
+            this.rangeMaxIntervals = -1;
             return this;
         }
 
         // Opens a merge range at base, nested in the current one, which the caller saves first.
         void openMergeRange(int base) {
+            this.isInRangeTimeListSlot = false;
             this.mergeBase = base;
             this.mergedLim = base;
+            this.rangeMaxIntervals = -1;
         }
 
         // Closes a nested merge range and restores the enclosing one.
         void restoreMergeRange(int mergeBase, int mergedLim) {
+            restoreMergeRange(mergeBase, mergedLim, -1, false);
+        }
+
+        // Closes a nested merge range and restores the enclosing range-day state.
+        void restoreMergeRange(int mergeBase, int mergedLim, int rangeMaxIntervals, boolean isInRangeTimeListSlot) {
             this.mergeBase = mergeBase;
             this.mergedLim = mergedLim;
+            this.rangeMaxIntervals = rangeMaxIntervals;
+            this.isInRangeTimeListSlot = isInRangeTimeListSlot;
         }
     }
 
