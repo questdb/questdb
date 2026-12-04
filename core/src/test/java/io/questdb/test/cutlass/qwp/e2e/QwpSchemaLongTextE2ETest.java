@@ -139,12 +139,12 @@ public class QwpSchemaLongTextE2ETest extends AbstractQwpWebSocketTest {
                 Assert.assertEquals(1, wire.getRowCount());
                 Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(0).getTypeCode());
                 Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(1).getTypeCode());
-                Assert.assertEquals(QwpConstants.TYPE_SYMBOL, wire.getColumnDef(2).getTypeCode());
+                Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(2).getTypeCode());
                 Assert.assertTrue(wire.hasNextRow());
                 wire.nextRow();
                 assertUtf8("42", wire.getStringColumn(0).getUtf8Value());
                 Assert.assertTrue(wire.isColumnNull(1));
-                assertUtf8("42", wire.getSymbolColumn(2).getSymbolUtf8());
+                assertUtf8("42", wire.getStringColumn(2).getUtf8Value());
                 Assert.assertFalse(wire.hasNextRow());
                 try (CursorSendEngine engine = new CursorSendEngine(slot, 1 << 20)) {
                     Assert.assertEquals(0, engine.appendBlocking(encoder.getBuffer().getBufferPtr(), length));
@@ -202,7 +202,7 @@ public class QwpSchemaLongTextE2ETest extends AbstractQwpWebSocketTest {
     private enum Target {
         STRING("STRING", "VARCHAR"),
         VARCHAR("VARCHAR", "VARCHAR"),
-        SYMBOL("SYMBOL", "SYMBOL");
+        SYMBOL("SYMBOL", "VARCHAR");
 
         private final String sqlType;
         private final String tableName;

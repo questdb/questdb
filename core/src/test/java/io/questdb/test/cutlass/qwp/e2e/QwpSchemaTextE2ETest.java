@@ -10,6 +10,7 @@ import io.questdb.client.Sender;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
 import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
+import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaBinding;
@@ -22,6 +23,7 @@ import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpStringColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpSymbolColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpTableBlockCursor;
+import io.questdb.std.str.StringSink;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -30,6 +32,7 @@ import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -82,7 +85,7 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
                 Assert.assertEquals("failed-row-only columns must be removed", 3, wire.getColumnCount());
                 Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(0).getTypeCode());
                 Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(1).getTypeCode());
-                Assert.assertEquals(QwpConstants.TYPE_SYMBOL, wire.getColumnDef(2).getTypeCode());
+                Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(2).getTypeCode());
                 Assert.assertTrue(wire.hasNextRow());
                 wire.nextRow();
                 Assert.assertFalse(wire.isColumnNull(0));
@@ -180,7 +183,7 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
                             table.nextRow();
                         }
                         int length = encoder.encode(table);
-                        assertWire(encoder, length, target, selected);
+                        assertWire(encoder, length, input, target, selected);
                         client.sendBinary(encoder.getBuffer().getBufferPtr(), length);
                         assertOk(client);
                     }
@@ -228,6 +231,127 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
         });
     }
 
+    @Test
+    public void testMixedStringAndSymbolSettersOnSymbolColumn() throws Exception {
+        execute("CREATE TABLE mixed_string_first (id LONG, y SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE mixed_symbol_first (id LONG, y SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            try (WebSocketClient client = connectSchemaClient(port);
+                 QwpWebSocketEncoder encoder = new QwpWebSocketEncoder()) {
+                try (QwpTableBuffer table = new QwpTableBuffer("mixed_string_first")) {
+                    QwpSchemaBinding binding = new QwpSchemaBinding(table, describe(client, 301, "mixed_string_first"));
+                    appendMixedSymbolRows(binding, table, false);
+                    int length = encoder.encode(table);
+                    QwpTableBlockCursor wire = parseSingleTable(encoder, length);
+                    Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(1).getTypeCode());
+                    client.sendBinary(encoder.getBuffer().getBufferPtr(), length);
+                    assertOk(client, 0);
+                }
+                encoder.getBuffer().reset();
+                try (QwpTableBuffer table = new QwpTableBuffer("mixed_symbol_first")) {
+                    QwpSchemaBinding binding = new QwpSchemaBinding(table, describe(client, 302, "mixed_symbol_first"));
+                    appendMixedSymbolRows(binding, table, true);
+                    int length = encoder.encode(table);
+                    QwpTableBlockCursor wire = parseSingleTable(encoder, length);
+                    Assert.assertEquals(QwpConstants.TYPE_SYMBOL, wire.getColumnDef(1).getTypeCode());
+                    client.sendBinary(encoder.getBuffer().getBufferPtr(), length);
+                    assertOk(client, 1);
+                }
+            }
+            drainWalQueue();
+            String expected = """
+                    id\ty\tn
+                    0\talpha\tfalse
+                    1\tbeta\tfalse
+                    2\t\ttrue
+                    3\t\ttrue
+                    4\t\ttrue
+                    5\tdup-1\tfalse
+                    6\tdup-2\tfalse
+                    7\t7\tfalse
+                    8\t8\tfalse
+                    9\t9\tfalse
+                    10\t10\tfalse
+                    11\t1.5\tfalse
+                    12\t2.5\tfalse
+                    """;
+            assertQuery("SELECT id, y, y IS NULL n FROM mixed_string_first ORDER BY id")
+                    .noLeakCheck().expectSize().returns(expected);
+            assertQuery("SELECT id, y, y IS NULL n FROM mixed_symbol_first ORDER BY id")
+                    .noLeakCheck().expectSize().returns(expected);
+        });
+    }
+
+    @Test
+    public void testHighCardinalityStringColumnIntoSymbolDoesNotPolluteGlobalDict() throws Exception {
+        sendChunk = Integer.MAX_VALUE;
+        recvChunk = Integer.MAX_VALUE;
+        final int rowCount = 20_000;
+        execute("CREATE TABLE high_card_symbol (sym SYMBOL CAPACITY 32768, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        runInContext(port -> {
+            StringSink valueSink = new StringSink();
+            try (Sender sender = Sender.fromConfig("ws::addr=localhost:" + port
+                    + ";schema_mode=strict;symbol_dict_reset=on;symbol_dict_reset_threshold=100;")) {
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                for (int i = 0; i < rowCount; i++) {
+                    valueSink.clear();
+                    valueSink.put('s').put(i);
+                    sender.table("high_card_symbol")
+                            .stringColumn("sym", valueSink)
+                            .at(1_000_000L + i, ChronoUnit.MICROS);
+                }
+                Assert.assertTrue(sender.drain(30_000));
+                Assert.assertNotNull(ws.getTableBuffer("high_card_symbol").getSchemaBinding());
+                Assert.assertEquals(0, ws.getGlobalSymbolDictionaryForTest().size());
+                Assert.assertEquals(0, ws.getSymbolDictEpoch());
+            }
+            drainWalQueue();
+            assertQuery("SELECT count(), count_distinct(sym), first(sym), last(sym) FROM high_card_symbol")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .returns("count\tcount_distinct\tfirst\tlast\n20000\t20000\ts0\ts19999\n");
+        });
+    }
+
+    private static void appendMixedSymbolRows(QwpSchemaBinding binding, QwpTableBuffer table, boolean symbolFirst) {
+        if (symbolFirst) {
+            binding.longColumn("id", 0).symbol("y", "alpha");
+            table.nextRow();
+            binding.longColumn("id", 1).stringColumn("y", "beta");
+            table.nextRow();
+            binding.longColumn("id", 2).symbol("y", null);
+            table.nextRow();
+            binding.longColumn("id", 3).stringColumn("y", null);
+            table.nextRow();
+        } else {
+            binding.longColumn("id", 0).stringColumn("y", "alpha");
+            table.nextRow();
+            binding.longColumn("id", 1).symbol("y", "beta");
+            table.nextRow();
+            binding.longColumn("id", 2).stringColumn("y", null);
+            table.nextRow();
+            binding.longColumn("id", 3).symbol("y", null);
+            table.nextRow();
+        }
+        binding.longColumn("id", 4);
+        table.nextRow();
+        binding.longColumn("id", 5).stringColumn("y", "dup-1").symbol("y", "ignored");
+        table.nextRow();
+        binding.longColumn("id", 6).symbol("y", "dup-2").stringColumn("y", "ignored");
+        table.nextRow();
+        binding.longColumn("id", 7).byteColumn("y", (byte) 7);
+        table.nextRow();
+        binding.longColumn("id", 8).shortColumn("y", (short) 8);
+        table.nextRow();
+        binding.longColumn("id", 9).intColumn("y", 9);
+        table.nextRow();
+        binding.longColumn("id", 10).longColumn("y", 10L);
+        table.nextRow();
+        binding.longColumn("id", 11).floatColumn("y", 1.5f);
+        table.nextRow();
+        binding.longColumn("id", 12).doubleColumn("y", 2.5);
+        table.nextRow();
+    }
+
     private void assertStored(String tableName, Target target, List<Vector> vectors) throws Exception {
         try (RecordCursorFactory factory = select("select case_id, value from " + tableName + " order by case_id");
              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -256,17 +380,19 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
     private static void assertWire(
             QwpWebSocketEncoder encoder,
             int length,
+            Input input,
             Target target,
             List<Vector> vectors
     ) throws Exception {
+        byte expectedWireType = expectedWireType(input, target);
         QwpTableBlockCursor table = parseSingleTable(encoder, length);
-        Assert.assertEquals(target.wireType, table.getColumnDef(1).getTypeCode());
+        Assert.assertEquals(expectedWireType, table.getColumnDef(1).getTypeCode());
         Map<String, Integer> firstSymbolIndexByWireBytes = new HashMap<>();
         for (Vector vector : vectors) {
             Assert.assertTrue(vector.caseId, table.hasNextRow());
             table.nextRow();
             Assert.assertEquals(vector.caseId, vector.expectedValue == null, table.isColumnNull(1));
-            if (target == Target.SYMBOL) {
+            if (expectedWireType == QwpConstants.TYPE_SYMBOL) {
                 QwpSymbolColumnCursor symbol = table.getSymbolColumn(1);
                 assertUtf8(vector.caseId, vector.expectedUtf8, symbol.getSymbolUtf8());
                 if (vector.expectedUtf8 != null) {
@@ -291,6 +417,16 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
         Assert.assertFalse(table.hasNextRow());
     }
 
+    private static byte expectedWireType(Input input, Target target) {
+        return input == Input.SYMBOL && target == Target.SYMBOL
+                ? QwpConstants.TYPE_SYMBOL
+                : QwpConstants.TYPE_VARCHAR;
+    }
+
+    private static String expectedWireTypeName(Input input, Target target) {
+        return input == Input.SYMBOL && target == Target.SYMBOL ? "SYMBOL" : "VARCHAR";
+    }
+
     private static List<Vector> readVectors() throws Exception {
         InputStream stream = QwpSchemaTextE2ETest.class.getResourceAsStream(VECTORS);
         Assert.assertNotNull(VECTORS, stream);
@@ -305,7 +441,7 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
                 Assert.assertEquals(line, 7, fields.length);
                 Input input = Input.valueOf(fields[1]);
                 Target target = Target.valueOf(fields[2]);
-                Assert.assertEquals(line, target.wireTypeName, fields[4]);
+                Assert.assertEquals(line, expectedWireTypeName(input, target), fields[4]);
                 String inputValue = "<NULL>".equals(fields[3]) ? null : utf16(fields[3]);
                 byte[] expectedUtf8 = "<NULL>".equals(fields[5]) ? null : bytes(fields[5]);
                 String expectedValue = "<NULL>".equals(fields[6]) ? null : utf16(fields[6]);
@@ -352,6 +488,10 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private static void assertOk(WebSocketClient client) {
+        assertOk(client, 0);
+    }
+
+    private static void assertOk(WebSocketClient client, long expectedSequence) {
         AtomicReference<WebSocketResponse> response = new AtomicReference<>();
         Assert.assertTrue(client.receiveFrame(new WebSocketFrameHandler() {
             @Override
@@ -368,7 +508,7 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
         }, 5_000));
         Assert.assertNotNull(response.get());
         Assert.assertTrue(response.get().getErrorMessage(), response.get().isSuccess());
-        Assert.assertEquals(0, response.get().getSequence());
+        Assert.assertEquals(expectedSequence, response.get().getSequence());
     }
 
     private enum Input {
@@ -383,20 +523,16 @@ public class QwpSchemaTextE2ETest extends AbstractQwpWebSocketTest {
     }
 
     private enum Target {
-        STRING("string", ColumnType.STRING, QwpConstants.TYPE_VARCHAR, "VARCHAR"),
-        VARCHAR("varchar", ColumnType.VARCHAR, QwpConstants.TYPE_VARCHAR, "VARCHAR"),
-        SYMBOL("symbol", ColumnType.SYMBOL, QwpConstants.TYPE_SYMBOL, "SYMBOL");
+        STRING("string", ColumnType.STRING),
+        VARCHAR("varchar", ColumnType.VARCHAR),
+        SYMBOL("symbol", ColumnType.SYMBOL);
 
         private final String sqlType;
         private final String suffix;
-        private final byte wireType;
-        private final String wireTypeName;
 
-        Target(String suffix, int sqlType, byte wireType, String wireTypeName) {
+        Target(String suffix, int sqlType) {
             this.suffix = suffix;
             this.sqlType = ColumnType.nameOf(sqlType);
-            this.wireType = wireType;
-            this.wireTypeName = wireTypeName;
         }
     }
 

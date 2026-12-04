@@ -186,13 +186,13 @@ public class QwpSchemaFloatingTextConversionE2ETest extends AbstractQwpWebSocket
                 Assert.assertEquals(1, wire.getRowCount());
                 Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(0).getTypeCode());
                 Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(1).getTypeCode());
-                Assert.assertEquals(QwpConstants.TYPE_SYMBOL, wire.getColumnDef(2).getTypeCode());
+                Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(2).getTypeCode());
                 Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wire.getColumnDef(3).getTypeCode());
                 Assert.assertTrue(wire.hasNextRow());
                 wire.nextRow();
                 assertUtf8("0.10000000149011612", wire.getStringColumn(0).getUtf8Value());
                 assertUtf8("1.0E23", wire.getStringColumn(1).getUtf8Value());
-                assertUtf8("-0.0", wire.getSymbolColumn(2).getSymbolUtf8());
+                assertUtf8("-0.0", wire.getStringColumn(2).getUtf8Value());
                 Assert.assertTrue(wire.isColumnNull(3));
                 Assert.assertFalse(wire.hasNextRow());
                 try (CursorSendEngine engine = new CursorSendEngine(slot, 1 << 20)) {
@@ -259,7 +259,7 @@ public class QwpSchemaFloatingTextConversionE2ETest extends AbstractQwpWebSocket
     private enum Input {FLOAT, DOUBLE}
 
     private enum Target {
-        STRING("STRING", "VARCHAR"), VARCHAR("VARCHAR", "VARCHAR"), SYMBOL("SYMBOL", "SYMBOL");
+        STRING("STRING", "VARCHAR"), VARCHAR("VARCHAR", "VARCHAR"), SYMBOL("SYMBOL", "VARCHAR");
         private final String sqlType;
         private final String wireType;
 
