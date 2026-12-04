@@ -134,6 +134,50 @@ public class CompactionJobDurabilityCrashTest extends AbstractAdaptiveCrashTest 
     }
 
     @Test
+    public void testSyncJobConversionOfLicensedNewestDaySurvivesCrashAtEveryDurabilityOp() throws Exception {
+        // The swap of the licensed newest day takes the last _txn entry: it moves the day's rows into the transient
+        // count and closes the day's append columns. Power fails at each durability operation of the conversion in
+        // turn. Recovery must find the native day or the parquet one, with every row and the index, and the day must
+        // keep taking rows.
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        runWithCrashFacade(() -> {
+            int crashCount = 0;
+            for (int op = 1; ; op++) {
+                final String table = "x_" + op;
+                createTable(table, true);
+                final TableToken token = engine.verifyTableName(table);
+                licenseNewestDay(token);
+                markDurableBaseline();
+
+                crashFf.armCrashAt(crashFf.durabilityOpCount() + op);
+                try {
+                    convertNewestDayInJob(token);
+                } catch (Throwable th) {
+                    if (crashFf.isCrashArmed()) {
+                        throw th;
+                    }
+                }
+                final boolean isCrashed = !crashFf.isCrashArmed();
+                crashFf.armCrashAt(-1);
+                if (isCrashed) {
+                    crashCount++;
+                    recoverAfterCrash(new TableToken[]{token});
+                } else {
+                    assertNewestDayParquet(table, true);
+                }
+                Assert.assertFalse("crash at durability op " + op + ": the table must not be suspended", anyTableSuspended(token));
+                assertRowsAndIndex(table);
+                assertNewestDayTakesRows(token);
+                releaseEngineHandles();
+                if (!isCrashed) {
+                    break;
+                }
+            }
+            Assert.assertTrue("the sweep must crash the conversion at least once", crashCount > 0);
+        });
+    }
+
+    @Test
     public void testSyncJobParquetConversionFailedTxnMsyncIsFailStop() throws Exception {
         assertFailStop(true, false, new SyncFailureFacade("swapMergedLogicalPartition", true));
     }
@@ -231,7 +275,11 @@ public class CompactionJobDurabilityCrashTest extends AbstractAdaptiveCrashTest 
     }
 
     private static void assertNewestDayParquet(boolean expected) {
-        try (TableReader reader = engine.getReader("x")) {
+        assertNewestDayParquet("x", expected);
+    }
+
+    private static void assertNewestDayParquet(String table, boolean expected) {
+        try (TableReader reader = engine.getReader(table)) {
             final TxReader tx = reader.getTxFile();
             final int index = tx.getPartitionIndex(NEWEST_DAY);
             Assert.assertEquals("the newest day must be the last partition", tx.getPartitionCount() - 1, index);
@@ -371,15 +419,20 @@ public class CompactionJobDurabilityCrashTest extends AbstractAdaptiveCrashTest 
 
     // The recovered newest day, parquet or native, keeps taking rows.
     private void assertNewestDayTakesRows(TableToken token) throws Exception {
-        execute("INSERT INTO x VALUES ('2024-01-03T01:00:00.000000Z', 'b', 4.0)");
+        final String table = token.getTableName();
+        execute("INSERT INTO " + table + " VALUES ('2024-01-03T01:00:00.000000Z', 'b', 4.0)");
         drainWalQueue();
         Assert.assertFalse("a row for the newest day must not suspend the table", anyTableSuspended(token));
-        assertQuery("SELECT ts, s, v FROM x").timestamp("ts").expectSize().returns(ROWS + "2024-01-03T01:00:00.000000Z\tb\t4.0\n");
+        assertQuery("SELECT ts, s, v FROM " + table).timestamp("ts").expectSize().returns(ROWS + "2024-01-03T01:00:00.000000Z\tb\t4.0\n");
     }
 
     private void assertRowsAndIndex() throws Exception {
-        assertQuery("SELECT ts, s, v FROM x").timestamp("ts").expectSize().returns(ROWS);
-        assertQuery("SELECT count() c FROM x WHERE s = 'a'").expectSize().noRandomAccess().returns("c\n2\n");
+        assertRowsAndIndex("x");
+    }
+
+    private void assertRowsAndIndex(String table) throws Exception {
+        assertQuery("SELECT ts, s, v FROM " + table).timestamp("ts").expectSize().returns(ROWS);
+        assertQuery("SELECT count() c FROM " + table + " WHERE s = 'a'").expectSize().noRandomAccess().returns("c\n2\n");
     }
 
     /**
@@ -461,14 +514,18 @@ public class CompactionJobDurabilityCrashTest extends AbstractAdaptiveCrashTest 
     }
 
     private void createTable(boolean wal) throws Exception {
-        execute("CREATE TABLE x (ts TIMESTAMP, s SYMBOL INDEX, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY "
+        createTable("x", wal);
+    }
+
+    private void createTable(String table, boolean wal) throws Exception {
+        execute("CREATE TABLE " + table + " (ts TIMESTAMP, s SYMBOL INDEX, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY "
                 + (wal ? "WAL" : "BYPASS WAL"));
         execute("""
-                INSERT INTO x VALUES
+                INSERT INTO %s VALUES
                     ('2024-01-01T00:00:00.000000Z', 'a', 1.0),
                     ('2024-01-02T00:00:00.000000Z', 'b', 2.0),
                     ('2024-01-03T00:00:00.000000Z', 'a', 3.0)
-                """);
+                """.formatted(table));
         drainWalQueue();
     }
 

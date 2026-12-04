@@ -2490,12 +2490,6 @@ public class WriterPoolTest extends AbstractCairoTest {
         void run(WriterPool pool) throws Exception;
     }
 
-    /**
-     * Fails the open of a table's .lock file, as when another process holds the table: once while armed, and at random
-     * with a seeded generator when it has one, on any thread or only on the failing thread when one is set. Runs a
-     * listener once on the thread of the next open it fails, before the open returns, and another once when the _todo_
-     * file of the table opens, which a writer open does.
-     */
     // An async command whose apply distresses the writer, as a storage-policy cold switch of the active partition does
     // when it fails after closing the partition's append columns. With latches it parks inside serialize().
     private static class DistressingCommand implements AsyncWriterCommand {
@@ -2585,6 +2579,12 @@ public class WriterPoolTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * Fails the open of a table's .lock file, as when another process holds the table: once while armed, and at random
+     * with a seeded generator when it has one, on any thread or only on the failing thread when one is set. Runs a
+     * listener once on the thread of the next open it fails, before the open returns, and another once when the _todo_
+     * file of the table opens, which a writer open does.
+     */
     private static class WriterOpenFailingFacade extends TestFilesFacadeImpl {
         private final String lockFileSuffix;
         private final String todoFileSuffix;
