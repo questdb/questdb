@@ -1482,6 +1482,8 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
         // off, the seal rebuilds the sidecars and rotates the chain to s.pv.1.
         final boolean[] isCoveredAppendDisabledArms = {false, true};
         final String[] orphanValueFiles = {"s.pv.0", "s.pv.1"};
+        // the covered append adds no rotated s.pv.1; the rebuild path keeps s.pv.0 next to its s.pv.1
+        final String[] forbiddenValueFiles = {"s.pv.1", null};
         assertMemoryLeak(newOrphanPurgeFilesFacade(directoryRemovals, failingFile, failedRemoveCount), () -> {
             try {
                 for (int arm = 0; arm < isCoveredAppendDisabledArms.length; arm++) {
@@ -1496,6 +1498,9 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                     // too, which removes the same .pc files again; only the old instance owns its .pv files
                     final String orphanValueFile = orphanValueFiles[arm];
                     Assert.assertTrue((" " + listFiles("pt", orphans.partitionDirs[1]) + " ").contains(" " + orphanValueFile + " "));
+                    if (forbiddenValueFiles[arm] != null) {
+                        Assert.assertFalse((" " + listFiles("pt", orphans.partitionDirs[1]) + " ").contains(" " + forbiddenValueFiles[arm] + " "));
+                    }
                     failingFile.set(orphans.partitionDirs[1] + Files.SEPARATOR + orphanValueFile);
 
                     vacuumTablePt();
