@@ -3549,7 +3549,7 @@ public final class IntervalUtils {
     private static boolean isRepeatPeriodType(char periodType) {
         return switch (periodType) {
             case PeriodType.YEAR, PeriodType.MONTH, PeriodType.DAY,
-                    PeriodType.HOUR, PeriodType.MINUTE, PeriodType.SECOND -> true;
+                 PeriodType.HOUR, PeriodType.MINUTE, PeriodType.SECOND -> true;
             default -> false;
         };
     }

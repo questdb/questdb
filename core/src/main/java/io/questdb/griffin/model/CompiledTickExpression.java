@@ -402,11 +402,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 }
                 final int preIntersectStatus = hasCalendar
                         ? IntervalUtils.tryPreIntersectTickCalendar(
-                                timestampDriver,
-                                exchangeSchedule,
-                                scratch,
-                                configuration.getSqlIntervalMaxIntervalsAfterMerge()
-                        )
+                        timestampDriver,
+                        exchangeSchedule,
+                        scratch,
+                        configuration.getSqlIntervalMaxIntervalsAfterMerge()
+                )
                         : IntervalUtils.PRE_INTERSECT_SKIPPED;
                 if (preIntersectStatus == IntervalUtils.PRE_INTERSECT_OK) {
                     this.hasPreIntersectedStatic = true;
