@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.DelegatingRecordCursor;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordBlock;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -42,6 +43,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rows;
@@ -73,12 +76,24 @@ import org.jetbrains.annotations.TestOnly;
  * buffer re-stores the surviving rows in entry order and renumbers the entries,
  * which keeps the copies at O(limit) rows as well. Emit reads the copies back and
  * never re-reads the base.
+ * <p>
+ * When every column of the copies is of a fixed size (see
+ * {@link EncodedSortRecordCursor#blockColumnSizes}), the copies lie at a constant
+ * stride from the start of the record array, and the cursor offers the next rows of
+ * the emit window as a record block: each column at the array's first row, at that
+ * stride, gathered by the rows' indexes in sort order, as
+ * {@link EncodedSortRecordCursor} offers its chain. Without copies the kept rows stay
+ * in the base, at no common stride, and the cursor offers no block.
  */
 class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, RecordCursor.RowIdSource {
+    // the most rows of a block, see peekRecordBlock()
+    private static final int BLOCK_MAX_ROWS = 64 * 1024;
     private static final long MIN_TAIL_ROWS = 4096;
     private final IntHashSet buildReadColumns;
     private final SortKeyEncoder encoder;
     private final EncodedTopKBuffer entries;
+    // whether the copies can be offered as record blocks, see peekRecordBlock()
+    private final boolean hasRecordBlocks;
     private final boolean isScanAgainstOrder;
     // Copies of the kept rows when the base lacks random access, null otherwise.
     private final RecordArray records;
@@ -88,6 +103,10 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
     private final int timestampIndex;
     private RecordCursor baseCursor;
     private Record baseRecord;
+    // the next rows of the emit window, see peekRecordBlock(); null until the first block
+    private SortedBlock block;
+    // the copies' row indexes of a block's rows, in sort order; null until the first block
+    private DirectLongList blockRows;
     private SqlExecutionCircuitBreaker circuitBreaker;
     private long currentAddr;
     private long emitEndAddr;
@@ -100,6 +119,7 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
     private MemoryCARW keyHeap;
     private int keyLongs;
     private long limit;
+    private MemoryTracker memoryTracker;
     private int rowIdOffset;
     private long skipFirst;
     private long skipLast;
@@ -144,6 +164,7 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
         this.entries = entriesInit;
         this.records = recordsInit;
         this.spareRecords = spareRecordsInit;
+        this.hasRecordBlocks = recordsInit != null && EncodedSortRecordCursor.blockColumnSizes(metadata) != null;
         this.timestampIndex = timestampIndex;
         this.isScanAgainstOrder = isScanAgainstOrder;
         this.buildReadColumns = SortKeyEncoder.extractSortKeyColumnIndexes(sortColumnFilter);
@@ -158,6 +179,8 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
             Misc.free(encoder);
             Misc.free(records);
             Misc.free(spareRecords);
+            // keeps the list for the next open, which binds that query's tracker before it allocates
+            Misc.free(blockRows);
             baseCursor = Misc.free(baseCursor);
             baseRecord = null;
         }
@@ -243,6 +266,8 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
         // Bind the tracker before any entry-buffer allocation: the first open grows the buffer
         // lazily in beginAppend (reopen is skipped as isOpen starts true), a reuse re-allocates via reopen.
         entries.setMemoryTracker(executionContext.getMemoryTracker());
+        // the block row list binds it on its first allocation of this open, see peekRecordBlock()
+        memoryTracker = executionContext.getMemoryTracker();
         if (!isOpen) {
             isOpen = true;
             entries.reopen();
@@ -277,6 +302,52 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
         currentAddr = 0;
         emitStartAddr = 0;
         emitEndAddr = 0;
+    }
+
+    /**
+     * The next rows of the emit window, when the cursor copies the kept rows and every
+     * column is of a fixed size: the copies then lie at a constant stride in the record
+     * array, so a block offers each column at the array's first row, at that stride, and
+     * gathered by the rows' indexes in the array, in sort order. The window's bounds are
+     * the ones {@link #hasNext()} walks, so a block never holds a row outside the LIMIT.
+     */
+    @Override
+    public RecordBlock peekRecordBlock(int maxRows) {
+        if (!hasRecordBlocks) {
+            return null;
+        }
+        if (!isBuilt) {
+            buildAndSort();
+            isBuilt = true;
+        }
+        final long remaining = (emitEndAddr - currentAddr) / entrySize;
+        // a block holds at least one row
+        if (remaining < 1 || maxRows < 1) {
+            return null;
+        }
+        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+        final int n = (int) Math.min(Math.min(remaining, maxRows), BLOCK_MAX_ROWS);
+        if (blockRows == null) {
+            blockRows = new DirectLongList(n, MemoryTag.NATIVE_DEFAULT, true);
+        }
+        if (blockRows.getAddress() == 0) {
+            // charged to the query, as the entries and the copies are; close() gives it back
+            blockRows.setMemoryTracker(memoryTracker);
+            blockRows.reopen();
+        }
+        blockRows.clear();
+        blockRows.ensureCapacity(n);
+        final long rowsAddr = blockRows.getAddress();
+        for (int r = 0; r < n; r++) {
+            // the entries hold the copies' row indexes, see encodeCurrentRow() and compactRecords()
+            Unsafe.putLong(rowsAddr + ((long) r << 3), Unsafe.getLong(currentAddr + (long) r * entrySize));
+        }
+        blockRows.setPos(n);
+        if (block == null) {
+            block = new SortedBlock();
+        }
+        block.of(n);
+        return block;
     }
 
     @Override
@@ -314,6 +385,17 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
     @Override
     public long size() {
         return isBuilt ? (emitEndAddr - emitStartAddr) / entrySize : -1;
+    }
+
+    @Override
+    public void skipRecordBlock(int rowCount) {
+        assert currentAddr + (long) rowCount * entrySize <= emitEndAddr;
+        currentAddr += (long) rowCount * entrySize;
+    }
+
+    @Override
+    public boolean supportsRecordBlocks() {
+        return hasRecordBlocks;
     }
 
     @Override
@@ -628,5 +710,42 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
             Unsafe.putByte(dst + i, Unsafe.getByte(src + i));
         }
         tailKeyLen = len;
+    }
+
+    // the next rows of the emit window, see peekRecordBlock()
+    private class SortedBlock implements RecordBlock {
+        private int rowCount;
+
+        @Override
+        public long getColumnAddress(int columnIndex) {
+            // a record array of fixed-size columns only lays row i out at i times the stride
+            return records.getAddressAtRowIndex(0, columnIndex);
+        }
+
+        @Override
+        public long getColumnStride(int columnIndex) {
+            return records.getFixedRecordStride();
+        }
+
+        @Override
+        public Record getRecordAt(int row) {
+            final Record record = records.getRecord();
+            records.recordAtRowIndex(record, blockRows.get(row));
+            return record;
+        }
+
+        @Override
+        public int getRowCount() {
+            return rowCount;
+        }
+
+        @Override
+        public long getRowIndexesAddress() {
+            return blockRows.getAddress();
+        }
+
+        void of(int rowCount) {
+            this.rowCount = rowCount;
+        }
     }
 }

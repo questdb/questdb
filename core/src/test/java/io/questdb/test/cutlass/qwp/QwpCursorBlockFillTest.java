@@ -127,6 +127,143 @@ public class QwpCursorBlockFillTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopyingTopKBlocksAfterToTop() throws Exception {
+        // the copying top-K offers the same blocks again after toTop(), and row reads, skipRows()
+        // and calculateSize() carry on from the row a block left the cursor at
+        assertMemoryLeak(() -> {
+            final Rnd driver = TestUtils.generateRandom(LOG);
+            sqlExecutionContext.changePageFrameSizes(1, 64);
+            createTable(driver);
+            // l is x and d is x * 1.25: rows 3 to 3_999 by d descending hold l = 19_997 down to 16_001
+            final String query = "select s, l, d from (select s, l, d from t union all select s, l, d from t where 1 = 0) order by d desc limit 3, 4000";
+            assertPlanContains(query, "Encode sort lo: 3");
+            try (RecordCursorFactory factory = select(query)) {
+                final RecordMetadata metadata = factory.getMetadata();
+                for (int it = 0; it < 3; it++) {
+                    final long s0 = driver.nextLong();
+                    final long s1 = driver.nextLong();
+                    final long blockSeed = driver.nextLong();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.supportsRecordBlocks());
+                        final List<byte[]> rowFill = stream(metadata, cursor, s0, s1, false, blockSeed, null, QwpResultBatchBuffer.DEFAULT_SYMBOL_DENSE_MAX_KEYS);
+                        for (int pass = 0; pass < 2; pass++) {
+                            cursor.toTop();
+                            final long[] blockRows = new long[1];
+                            assertBatchesEqual(
+                                    query + ", read " + pass + " after toTop()",
+                                    rowFill,
+                                    stream(metadata, cursor, s0, s1, true, blockSeed, blockRows, QwpResultBatchBuffer.DEFAULT_SYMBOL_DENSE_MAX_KEYS)
+                            );
+                            Assert.assertTrue(blockRows[0] > 0);
+                        }
+                        Assert.assertEquals(3_997, cursor.size());
+                        // part of a block, then toTop(): the next read starts at the first row
+                        cursor.toTop();
+                        RecordBlock block = cursor.peekRecordBlock(100);
+                        Assert.assertNotNull(block);
+                        Assert.assertEquals(100, block.getRowCount());
+                        Assert.assertEquals(19_997, block.getRecordAt(0).getLong(1));
+                        cursor.skipRecordBlock(40);
+                        cursor.toTop();
+                        assertBatchesEqual(
+                                query + ", after part of a block",
+                                rowFill,
+                                stream(metadata, cursor, s0, s1, true, blockSeed, null, QwpResultBatchBuffer.DEFAULT_SYMBOL_DENSE_MAX_KEYS)
+                        );
+                        // 40 rows from a block, 10 more by skipRows(): the next row is row 50
+                        cursor.toTop();
+                        block = cursor.peekRecordBlock(100);
+                        Assert.assertNotNull(block);
+                        cursor.skipRecordBlock(40);
+                        final RecordCursor.Counter counter = new RecordCursor.Counter();
+                        counter.set(10);
+                        cursor.skipRows(counter, Long.MAX_VALUE);
+                        Assert.assertEquals(0, counter.get());
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(19_947, cursor.getRecord().getLong(1));
+                        // the next block starts at row 51, and calculateSize() counts from its end
+                        block = cursor.peekRecordBlock(9);
+                        Assert.assertNotNull(block);
+                        Assert.assertEquals(9, block.getRowCount());
+                        Assert.assertEquals(19_946, block.getRecordAt(0).getLong(1));
+                        cursor.skipRecordBlock(9);
+                        counter.clear();
+                        cursor.calculateSize(null, counter);
+                        Assert.assertEquals(3_997 - 60, counter.get());
+                        Assert.assertNull(cursor.peekRecordBlock(1));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCopyingTopKOffersSortedRows() throws Exception {
+        // ORDER BY ... LIMIT over a base without random access copies the rows that can enter the
+        // LIMIT window and offers the window as blocks gathered from the copies: the wire must be
+        // the row fill's, byte for byte, for every kind of LIMIT and every build of the top-K
+        assertMemoryLeak(() -> {
+            final Rnd driver = TestUtils.generateRandom(LOG);
+            sqlExecutionContext.changePageFrameSizes(1, 64);
+            createTable(driver);
+            final String union = "(select s, l, d, ts from t union all select s, l, d, ts from t where 1 = 0)";
+            final String join = "(select a.ts, a.s, a.l, b.d from t a asof join t b)";
+            final String[] queries = {
+                    // FIRST N, the key against and along the scan order
+                    "select l, d from " + union + " order by l limit 700",
+                    "select s, l, d from " + union + " order by l desc limit 700",
+                    // a range
+                    "select s, d, l from " + union + " order by d desc limit 3, 4000",
+                    // LAST N, and a range from the end
+                    "select l, d from " + union + " order by l desc limit -900",
+                    "select d, s from " + union + " order by d, l limit -5000, -40",
+                    // more rows than the input holds
+                    "select s, l, d, ts from " + union + " order by d limit 100_000",
+                    // led by the designated timestamp: the scan stops early, or keeps the newest groups
+                    "select * from " + join + " order by ts, d desc limit 1_500",
+                    "select * from " + join + " order by ts desc limit 1_500",
+            };
+            for (int q = 0; q < queries.length; q++) {
+                final String query = queries[q];
+                assertPlanContains(query, "Encode sort lo:");
+                if (q >= 6) {
+                    assertPlanContains(query, "partiallySorted: true");
+                }
+                assertSupportsBlocks(query, true);
+                assertBytesMatch(driver, query, 4, true);
+            }
+            // lo >= 0 with hi < 0 reaches the top-K through bind variables only: the build keeps
+            // every row, and the window skips rows at both ends
+            bindVariableService.setLong(0, 7);
+            bindVariableService.setLong(1, -30);
+            final String bothEnds = "select l, d from " + union + " order by d desc limit $1, $2";
+            assertPlanContains(bothEnds, "Encode sort lo:");
+            assertBytesMatch(driver, bothEnds, 4, true);
+            bindVariableService.clear();
+            // a variable-size column: the copies lie at no fixed stride, so the cursor offers no block
+            final String varSize = "select l, v, d from (select l, d, 'v' || l v from t union all select l, d, 'v' || l v from t where 1 = 0) order by l desc limit 300";
+            assertPlanContains(varSize, "Encode sort lo:");
+            assertSupportsBlocks(varSize, false);
+            assertBytesMatch(driver, varSize, 2, false);
+            // no row to offer: an empty input, and LIMIT 0
+            final String[] empty = {
+                    "select l, d from (select l, d from t where l < 0 union all select l, d from t where 1 = 0) order by d limit 50",
+                    "select l, d from " + union + " order by d limit 0",
+            };
+            for (String query : empty) {
+                assertPlanContains(query, "Encode sort lo:");
+                assertBytesMatch(driver, query, 2, false);
+                try (RecordCursorFactory factory = select(query); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(query, cursor.supportsRecordBlocks());
+                    Assert.assertNull(query, cursor.peekRecordBlock(10));
+                    Assert.assertFalse(query, cursor.hasNext());
+                    Assert.assertEquals(query, 0, cursor.size());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testIndexJoinAndLatestOnShapes() throws Exception {
         assertMemoryLeak(() -> {
             final Rnd driver = TestUtils.generateRandom(LOG);
@@ -395,6 +532,26 @@ public class QwpCursorBlockFillTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertBatchesEqual(String context, List<byte[]> expected, List<byte[]> actual) {
+        for (int i = 0, n = Math.min(expected.size(), actual.size()); i < n; i++) {
+            if (!Arrays.equals(expected.get(i), actual.get(i))) {
+                Assert.fail(context + ": batch " + i + " of " + expected.size() + " differs at byte " + Arrays.mismatch(expected.get(i), actual.get(i)));
+            }
+        }
+        Assert.assertEquals(context + ": batch count", expected.size(), actual.size());
+    }
+
+    private static void assertPlanContains(String query, String fragment) throws Exception {
+        printSql("explain " + query);
+        TestUtils.assertContains(sink, fragment);
+    }
+
+    private static void assertSupportsBlocks(String query, boolean expected) throws Exception {
+        try (RecordCursorFactory factory = select(query); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            Assert.assertEquals(query, expected, cursor.supportsRecordBlocks());
+        }
+    }
+
     private static ObjList<QwpEgressColumnDef> columnDefs(RecordMetadata metadata) {
         final ObjList<QwpEgressColumnDef> defs = new ObjList<>();
         for (int c = 0, n = metadata.getColumnCount(); c < n; c++) {
@@ -446,6 +603,25 @@ public class QwpCursorBlockFillTest extends AbstractCairoTest {
             long[] blockRowsOut,
             int symbolDenseMaxKeys
     ) throws Exception {
+        try (RecordCursorFactory factory = select(query)) {
+            sqlExecutionContext.setRandom(new Rnd(s0 ^ 0x5DEECE66DL, s1 ^ 0xB));
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                return stream(factory.getMetadata(), cursor, s0, s1, blocks, blockSeed, blockRowsOut, symbolDenseMaxKeys);
+            }
+        }
+    }
+
+    // streams an open cursor from where it stands to its end, into a new batch buffer and dictionary
+    private static List<byte[]> stream(
+            RecordMetadata metadata,
+            RecordCursor cursor,
+            long s0,
+            long s1,
+            boolean blocks,
+            long blockSeed,
+            long[] blockRowsOut,
+            int symbolDenseMaxKeys
+    ) throws Exception {
         final List<byte[]> batches = new ArrayList<>();
         // the batch caps and budgets come from the same seed in both runs
         final Rnd shape = new Rnd(s0, s1);
@@ -453,75 +629,71 @@ public class QwpCursorBlockFillTest extends AbstractCairoTest {
         final Rnd blockRnd = new Rnd(blockSeed, ~blockSeed);
         final long wire = Unsafe.malloc(WIRE_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
         try (
-                RecordCursorFactory factory = select(query);
                 QwpResultBatchBuffer buffer = new QwpResultBatchBuffer();
                 QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()
         ) {
             buffer.setSymbolDenseMaxKeys(symbolDenseMaxKeys);
-            final ObjList<QwpEgressColumnDef> defs = columnDefs(factory.getMetadata());
-            sqlExecutionContext.setRandom(new Rnd(s0 ^ 0x5DEECE66DL, s1 ^ 0xB));
-            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                final boolean supportsBlocks = cursor.supportsRecordBlocks();
-                boolean hasMore = true;
-                boolean first = true;
-                while (hasMore) {
-                    buffer.beginBatch(defs, cursor, dict);
-                    int rowsToAdd = 1 + shape.nextInt(3000);
-                    final int budget = switch (shape.nextInt(4)) {
-                        case 0 -> 2 + shape.nextInt(200);
-                        case 1 -> 500 + shape.nextInt(4000);
-                        default -> Integer.MAX_VALUE;
-                    };
-                    if (blocks && supportsBlocks) {
-                        // the egress loop: a peek before every row
-                        while (rowsToAdd > 0) {
-                            final int ask = blockRnd.nextBoolean() ? rowsToAdd : Math.min(rowsToAdd, 1 + blockRnd.nextInt(50));
-                            final RecordBlock block = cursor.peekRecordBlock(ask);
-                            if (block != null) {
-                                Assert.assertTrue(block.getRowCount() > 0 && block.getRowCount() <= ask);
-                                final int taken = buffer.appendBlock(block, budget);
-                                cursor.skipRecordBlock(taken);
-                                rowsToAdd -= taken;
-                                if (blockRowsOut != null) {
-                                    blockRowsOut[0] += taken;
-                                }
-                            } else if (hasMore = cursor.hasNext()) {
-                                buffer.appendRow(cursor.getRecord());
-                                rowsToAdd--;
-                            } else {
-                                break;
+            final ObjList<QwpEgressColumnDef> defs = columnDefs(metadata);
+            final boolean supportsBlocks = cursor.supportsRecordBlocks();
+            boolean hasMore = true;
+            boolean first = true;
+            while (hasMore) {
+                buffer.beginBatch(defs, cursor, dict);
+                int rowsToAdd = 1 + shape.nextInt(3000);
+                final int budget = switch (shape.nextInt(4)) {
+                    case 0 -> 2 + shape.nextInt(200);
+                    case 1 -> 500 + shape.nextInt(4000);
+                    default -> Integer.MAX_VALUE;
+                };
+                if (blocks && supportsBlocks) {
+                    // the egress loop: a peek before every row
+                    while (rowsToAdd > 0) {
+                        final int ask = blockRnd.nextBoolean() ? rowsToAdd : Math.min(rowsToAdd, 1 + blockRnd.nextInt(50));
+                        final RecordBlock block = cursor.peekRecordBlock(ask);
+                        if (block != null) {
+                            Assert.assertTrue(block.getRowCount() > 0 && block.getRowCount() <= ask);
+                            final int taken = buffer.appendBlock(block, budget);
+                            cursor.skipRecordBlock(taken);
+                            rowsToAdd -= taken;
+                            if (blockRowsOut != null) {
+                                blockRowsOut[0] += taken;
                             }
-                            if (buffer.currentBatchDeltaWireBytes() > budget) {
-                                break;
-                            }
-                        }
-                    } else {
-                        while (rowsToAdd > 0 && (hasMore = cursor.hasNext())) {
+                        } else if (hasMore = cursor.hasNext()) {
                             buffer.appendRow(cursor.getRecord());
                             rowsToAdd--;
-                            if (buffer.currentBatchDeltaWireBytes() > budget) {
-                                break;
-                            }
+                        } else {
+                            break;
+                        }
+                        if (buffer.currentBatchDeltaWireBytes() > budget) {
+                            break;
                         }
                     }
-                    final int rows = buffer.getRowCount();
-                    if (rows == 0 && !first) {
-                        break;
+                } else {
+                    while (rowsToAdd > 0 && (hasMore = cursor.hasNext())) {
+                        buffer.appendRow(cursor.getRecord());
+                        rowsToAdd--;
+                        if (buffer.currentBatchDeltaWireBytes() > budget) {
+                            break;
+                        }
                     }
-                    final int deltaBytes = buffer.emitDeltaSection(wire, wire + WIRE_BUFFER_SIZE);
-                    final int tableBytes = buffer.emitTableBlockPrefix(wire + deltaBytes, wire + WIRE_BUFFER_SIZE, rows, first);
-                    final byte[] bytes = new byte[deltaBytes + tableBytes + 4];
-                    for (int i = 0, n = deltaBytes + tableBytes; i < n; i++) {
-                        bytes[i] = Unsafe.getByte(wire + i);
-                    }
-                    // and the batch's row count
-                    bytes[deltaBytes + tableBytes] = (byte) rows;
-                    bytes[deltaBytes + tableBytes + 1] = (byte) (rows >>> 8);
-                    bytes[deltaBytes + tableBytes + 2] = (byte) (rows >>> 16);
-                    batches.add(bytes);
-                    buffer.advanceStartRow(rows);
-                    first = false;
                 }
+                final int rows = buffer.getRowCount();
+                if (rows == 0 && !first) {
+                    break;
+                }
+                final int deltaBytes = buffer.emitDeltaSection(wire, wire + WIRE_BUFFER_SIZE);
+                final int tableBytes = buffer.emitTableBlockPrefix(wire + deltaBytes, wire + WIRE_BUFFER_SIZE, rows, first);
+                final byte[] bytes = new byte[deltaBytes + tableBytes + 4];
+                for (int i = 0, n = deltaBytes + tableBytes; i < n; i++) {
+                    bytes[i] = Unsafe.getByte(wire + i);
+                }
+                // and the batch's row count
+                bytes[deltaBytes + tableBytes] = (byte) rows;
+                bytes[deltaBytes + tableBytes + 1] = (byte) (rows >>> 8);
+                bytes[deltaBytes + tableBytes + 2] = (byte) (rows >>> 16);
+                batches.add(bytes);
+                buffer.advanceStartRow(rows);
+                first = false;
             }
         } finally {
             Unsafe.free(wire, WIRE_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);

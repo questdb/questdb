@@ -26,12 +26,15 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.RecordBlock;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortRecordCursorFactory;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -174,6 +177,66 @@ public class EncodedSortMemoryTrackerTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("k\n0\n1\n2\n3\n4\n");
+        });
+    }
+
+    @Test
+    public void testEncodedSortLimitedCopyBlocksReleaseAllocations() throws Exception {
+        // A UNION ALL base makes the top-K copy the rows it keeps and offer them as record blocks.
+        // Each block lists its rows in a buffer of the cursor's own, charged to the query like the
+        // entries and the copies. A cursor closed inside a block gives the buffer back, and so does
+        // one read to the end through blocks: assertMemoryLeak and, with the per-query limit active,
+        // recordPerQueryMemAlloc's assert check both on every run.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT x AS k, x * 0.5 AS d FROM long_sequence(2_000))");
+            execute("CREATE TABLE b AS (SELECT x + 2_000 AS k, x * 0.25 AS d FROM long_sequence(2_000))");
+            drainWalQueue();
+            final String sql = "SELECT k, d FROM (SELECT k, d FROM a UNION ALL SELECT k, d FROM b) ORDER BY k DESC LIMIT 1_000";
+            assertUsesFactory(sql, EncodedSortLimitedLightRecordCursorFactory.class);
+            try (SqlCompiler compiler = engine.getSqlCompiler();
+                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                for (int i = 0; i < 10; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.supportsRecordBlocks());
+                        final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
+                        // the first peek builds the top-K and lists one row
+                        RecordBlock block = cursor.peekRecordBlock(1);
+                        Assert.assertNotNull(block);
+                        Assert.assertEquals(1, block.getRowCount());
+                        final long usedBefore = tracker.getUsed();
+                        block = cursor.peekRecordBlock(700);
+                        Assert.assertNotNull(block);
+                        Assert.assertEquals(700, block.getRowCount());
+                        Assert.assertTrue("the block's row list is charged to the query", tracker.getUsed() > usedBefore);
+                        // the 700 largest k, from 4_000 down; b holds d = (k - 2_000) / 4
+                        for (int r = 0; r < 700; r++) {
+                            final long rowIndex = Unsafe.getLong(block.getRowIndexesAddress() + 8L * r);
+                            Assert.assertEquals(4_000 - r, Unsafe.getLong(block.getColumnAddress(0) + rowIndex * block.getColumnStride(0)));
+                            Assert.assertEquals((2_000 - r) * 0.25, Unsafe.getDouble(block.getColumnAddress(1) + rowIndex * block.getColumnStride(1)), 0);
+                            Assert.assertEquals(4_000 - r, block.getRecordAt(r).getLong(0));
+                        }
+                        if (i % 2 == 0) {
+                            // close the cursor inside the block
+                            cursor.skipRecordBlock(300);
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(3_700, cursor.getRecord().getLong(0));
+                            continue;
+                        }
+                        cursor.skipRecordBlock(700);
+                        // the other 300 rows through blocks, to the end
+                        long k = 3_300;
+                        while ((block = cursor.peekRecordBlock(64)) != null) {
+                            for (int r = 0, n = block.getRowCount(); r < n; r++) {
+                                Assert.assertEquals(k--, block.getRecordAt(r).getLong(0));
+                            }
+                            cursor.skipRecordBlock(block.getRowCount());
+                        }
+                        Assert.assertEquals(3_000, k);
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+            }
         });
     }
 

@@ -380,7 +380,8 @@ class EncodedSortRecordCursor implements DelegatingRecordCursor {
         toTop();
     }
 
-    private static int[] blockColumnSizes(RecordMetadata metadata) {
+    // also tells EncodedSortLimitedLightRecordCursor whether its row copies can be offered as blocks
+    static int[] blockColumnSizes(RecordMetadata metadata) {
         final int n = metadata.getColumnCount();
         final int[] sizes = new int[n];
         for (int c = 0; c < n; c++) {
