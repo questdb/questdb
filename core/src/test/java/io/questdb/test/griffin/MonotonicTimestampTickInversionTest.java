@@ -47,6 +47,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.view.ViewCompilerJob;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -60,6 +61,9 @@ import io.questdb.griffin.engine.functions.date.TimestampAddFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampAddWithTimezoneFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampCeilFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetFunctionFactory;
+import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetUtcFunctionFactory;
+import io.questdb.griffin.engine.functions.date.TimestampFloorFunctionFactory;
+import io.questdb.griffin.engine.functions.date.TimestampFloorOffsetFunction;
 import io.questdb.griffin.engine.functions.date.ToTimezoneTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.date.ToUTCTimestampFunctionFactory;
 import io.questdb.griffin.model.CompiledTickExpression;
@@ -3837,6 +3841,413 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTimestampFloorInversionAgreesWithEvaluation() throws Exception {
+        // Zero-origin fixed-width timestamp_floor underflows inputs below bottomBucket to a positive
+        // wrapped value (or LONG_NULL when W divides 2^63), while calendar 'M'/'y' clamp underflow
+        // to LONG_NULL. For every unshifted and fixed-offset shape, invert every bound pair around
+        // the open ends, firstValidBucket, wrapped, zero, topBucket and Long.MAX_VALUE, and assert
+        // agreement with runtime evaluation on inputs around every bound and boundary.
+        assertMemoryLeak(() -> {
+            final TimestampRecord record = new TimestampRecord();
+            final Interval io = new Interval();
+            final LongList inputs = new LongList();
+            final int[] types = {ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO};
+
+            for (int timestampType : types) {
+                final boolean isNano = ColumnType.isTimestampNano(timestampType);
+                final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+                final long day = driver.fromDays(1);
+                final String bigStride = isNano ? "96356d" : "106741595d";
+                final String pow2Stride = isNano ? "8n" : "8U";
+                final String negRem1Stride = isNano ? "7n" : "7U";
+
+                // 1. Unshifted 2-arg TimestampFloorFunction (stride 1, fixed + calendar 'M'/'y')
+                //    and TimestampFloorWithStrideFunction (stride > 1), bare and composed negative shift.
+                final String[] unshiftedUnits = {"n", "U", "T", "s", "m", "h", "d", "M", "y", pow2Stride, negRem1Stride, "5d", bigStride};
+                for (boolean isComposed : new boolean[]{false, true}) {
+                    final long minInput = isComposed ? Long.MIN_VALUE + 1 : 0L;
+                    final long maxInput = isComposed || isNano ? Long.MAX_VALUE : Micros.YEAR_10000 - 1;
+                    for (String unitStr : unshiftedUnits) {
+                        final Function inputArg = buildFloorTestInput(timestampType, isComposed);
+                        final ObjList<Function> args = new ObjList<>();
+                        args.add(StrConstant.newInstance(unitStr));
+                        args.add(inputArg);
+                        try (Function fn = new TimestampFloorFunctionFactory().newInstance(0, args, positions(2), configuration, sqlExecutionContext)) {
+                            final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                            Assert.assertEquals(unitStr, isComposed ? Long.MIN_VALUE + 1 : 0L, floor.minOutputTimestamp());
+                            assertFloorInversionMatchesEval(fn, floor, record, io, inputs, unitStr, timestampType, isComposed, 0L, day, minInput, maxInput);
+                        }
+                    }
+                    // Non-invertible units decline inversion and report conservative minOutputTimestamp().
+                    for (String nonInvertible : isNano ? new String[]{"w", "2M"} : new String[]{"w", "2M", "5n", "1500n"}) {
+                        final Function inputArg = buildFloorTestInput(timestampType, isComposed);
+                        final ObjList<Function> args = new ObjList<>();
+                        args.add(StrConstant.newInstance(nonInvertible));
+                        args.add(inputArg);
+                        try (Function fn = new TimestampFloorFunctionFactory().newInstance(0, args, positions(2), configuration, sqlExecutionContext)) {
+                            final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                            Assert.assertEquals(nonInvertible, Long.MIN_VALUE + 1, floor.minOutputTimestamp());
+                            io.of(0L, day);
+                            Assert.assertEquals(nonInvertible, MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+                        }
+                    }
+                }
+
+                // 2. 3-arg TimestampFloorOffsetFunction (offset == 0, positive, negative, and calendar).
+                for (boolean isComposed : new boolean[]{false, true}) {
+                    final long minInput = isComposed ? Long.MIN_VALUE + 1 : 0L;
+                    final long maxInput = isComposed || isNano ? Long.MAX_VALUE : Micros.YEAR_10000 - 1;
+                    for (String unitStr : new String[]{"1U", pow2Stride, "5d", bigStride}) {
+                        final char unitChar = unitStr.charAt(unitStr.length() - 1);
+                        final int stride = Numbers.parseInt(unitStr, 0, unitStr.length() - 1);
+                        final Function inputArg = buildFloorTestInput(timestampType, isComposed);
+                        try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", inputArg, unitChar, stride, 0L, timestampType)) {
+                            final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                            Assert.assertEquals("offset0:" + unitStr, isComposed ? Long.MIN_VALUE + 1 : 0L, floor.minOutputTimestamp());
+                            assertFloorInversionMatchesEval(fn, floor, record, io, inputs, "offset0:" + unitStr, timestampType, isComposed, 0L, day, minInput, maxInput);
+                        }
+                    }
+                    try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", buildFloorTestInput(timestampType, isComposed), 'd', 5, day, timestampType)) {
+                        Assert.assertEquals(0L, ((MonotonicTimestampFunction) fn).minOutputTimestamp());
+                    }
+                    try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", buildFloorTestInput(timestampType, isComposed), 'd', 5, -day, timestampType)) {
+                        Assert.assertEquals(Long.MIN_VALUE + 1, ((MonotonicTimestampFunction) fn).minOutputTimestamp());
+                    }
+                    try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", buildFloorTestInput(timestampType, isComposed), 'M', 1, day, timestampType)) {
+                        final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                        Assert.assertEquals(Long.MIN_VALUE + 1, floor.minOutputTimestamp());
+                        io.of(0L, day);
+                        Assert.assertEquals(MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+                    }
+                }
+
+                // 3. 5-arg AllConstFunc (fixed offsets +02:00, +10:00, -08:00; returnUtc false/true;
+                //    zero and non-zero origin; width == 1 and width > 1).
+                final String[] tzOffsets = {"+02:00", "+10:00", "-08:00"};
+                final long[] tzShiftValues = {driver.fromHours(2), driver.fromHours(10), -driver.fromHours(8)};
+                final String unitOne = isNano ? "1n" : "1U";
+                for (boolean isReturnUtc : new boolean[]{false, true}) {
+                    final FunctionFactory factory = isReturnUtc
+                            ? new TimestampFloorFromOffsetUtcFunctionFactory()
+                            : new TimestampFloorFromOffsetFunctionFactory();
+                    for (boolean isComposed : new boolean[]{false, true}) {
+                        final long minInput = isComposed ? Long.MIN_VALUE + 1 : 0L;
+                        final long maxInput = isComposed || isNano ? Long.MAX_VALUE : Micros.YEAR_10000 - 1;
+                        for (int t = 0; t < tzOffsets.length; t++) {
+                            for (String unitStr : new String[]{unitOne, pow2Stride, negRem1Stride, "1h", "5d", bigStride}) {
+                                final Function inputArg = buildFloorTestInput(timestampType, isComposed);
+                                final ObjList<Function> args = new ObjList<>();
+                                args.add(StrConstant.newInstance(unitStr));
+                                args.add(inputArg);
+                                args.add(isNano ? TimestampConstant.TIMESTAMP_NANO_NULL : TimestampConstant.TIMESTAMP_MICRO_NULL);
+                                args.add(StrConstant.newInstance("00:00"));
+                                args.add(StrConstant.newInstance(tzOffsets[t]));
+                                try (Function fn = factory.newInstance(0, args, positions(5), configuration, sqlExecutionContext)) {
+                                    final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                                    assertFloorInversionMatchesEval(
+                                            fn,
+                                            floor,
+                                            record,
+                                            io,
+                                            inputs,
+                                            (isReturnUtc ? "utc:" : "local:") + unitStr + "@" + tzOffsets[t],
+                                            timestampType,
+                                            isComposed,
+                                            tzShiftValues[t],
+                                            day,
+                                            minInput,
+                                            maxInput
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Non-zero origin with fixed offset exercises offset != 0 paths in floorPreimageShifted and invertFloorSuperset.
+                    final ObjList<Function> originArgs = new ObjList<>();
+                    originArgs.add(StrConstant.newInstance("1h"));
+                    originArgs.add(buildFloorTestInput(timestampType, false));
+                    originArgs.add(TimestampConstant.newInstance(day, timestampType));
+                    originArgs.add(StrConstant.newInstance("00:00"));
+                    originArgs.add(StrConstant.newInstance("+02:00"));
+                    try (Function fn = factory.newInstance(0, originArgs, positions(5), configuration, sqlExecutionContext)) {
+                        final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                        io.of(4 * day, 5 * day);
+                        Assert.assertEquals(isReturnUtc ? MonotonicTimestampFunction.SUPERSET : MonotonicTimestampFunction.EXACT, floor.invertTimestampInterval(io));
+                    }
+                }
+
+                // 4. 5-arg named-TZ AllConstTzFunc (1n/1U, pow2, 5d, bigStride, calendar 1M) and
+                //    AllConstDstGapAwareFunc (7m, since 15 % 7 != 0), testing both single-interval
+                //    and multi-interval inversion (including open ends and extreme bounds).
+                final LongList intervalBuf = new LongList();
+                for (boolean isReturnUtc : new boolean[]{false, true}) {
+                    final FunctionFactory factory = isReturnUtc
+                            ? new TimestampFloorFromOffsetUtcFunctionFactory()
+                            : new TimestampFloorFromOffsetFunctionFactory();
+                    for (boolean isComposed : new boolean[]{false, true}) {
+                        final long minInput = isComposed ? Long.MIN_VALUE + 1 : 0L;
+                        final long maxInput = isComposed || isNano ? Long.MAX_VALUE : Micros.YEAR_10000 - 1;
+                        for (String unitStr : new String[]{unitOne, pow2Stride, "7m", "5d", bigStride, "1M"}) {
+                            for (long origin : new long[]{Numbers.LONG_NULL, day}) {
+                                if (origin != Numbers.LONG_NULL && (!unitStr.equals("5d") && !unitStr.equals("7m"))) {
+                                    continue;
+                                }
+                                final ObjList<Function> args = new ObjList<>();
+                                args.add(StrConstant.newInstance(unitStr));
+                                args.add(buildFloorTestInput(timestampType, isComposed));
+                                args.add(TimestampConstant.newInstance(origin, timestampType));
+                                args.add(StrConstant.newInstance("00:00"));
+                                args.add(StrConstant.newInstance("Europe/London"));
+                                try (Function fn = factory.newInstance(0, args, positions(5), configuration, sqlExecutionContext)) {
+                                    final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                                    final boolean expectedExactFinite = !isReturnUtc && origin == Numbers.LONG_NULL && !unitStr.equals("1M");
+                                    Assert.assertEquals(unitStr, expectedExactFinite, floor.isExactForFiniteIntervals(io));
+                                    if (!unitStr.equals("1M")) {
+                                        assertFloorInversionMatchesEval(
+                                                fn,
+                                                floor,
+                                                record,
+                                                io,
+                                                inputs,
+                                                (isReturnUtc ? "tz-utc:" : "tz-local:") + unitStr + "@" + origin,
+                                                timestampType,
+                                                isComposed,
+                                                driver.fromHours(1),
+                                                day,
+                                                minInput,
+                                                maxInput
+                                        );
+                                    } else {
+                                        io.of(day, 2 * day);
+                                        Assert.assertEquals(MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+                                    }
+                                    // Multi-interval inversion checks: double-open, open-lower, finite mid-winter
+                                    // (single DST segment -> EXACT), and extreme Long.MAX_VALUE - 1 (declines).
+                                    if (expectedExactFinite) {
+                                        intervalBuf.clear();
+                                        intervalBuf.add(Numbers.LONG_NULL, Long.MAX_VALUE);
+                                        Assert.assertEquals(MonotonicTimestampFunction.EXACT, floor.invertTimestampIntervals(intervalBuf, 0, io));
+                                        assertIntervals(intervalBuf, Numbers.LONG_NULL, Long.MAX_VALUE);
+
+                                        intervalBuf.clear();
+                                        intervalBuf.add(Numbers.LONG_NULL, day);
+                                        final int openLoGrade = floor.invertTimestampIntervals(intervalBuf, 0, io);
+                                        if (openLoGrade != MonotonicTimestampFunction.NONE) {
+                                            final long expectedLo = fn.getTimestamp(record.of(minInput));
+                                            if (expectedLo != Numbers.LONG_NULL && expectedLo <= day) {
+                                                Assert.assertTrue(intervalBuf.size() >= 2 && intervalBuf.getQuick(0) <= minInput);
+                                            }
+                                        }
+
+                                        final long midWinter = driver.fromDays(10); // 1970-01-11, well clear of DST
+                                        final long midWinterEnd = driver.fromDays(12);
+                                        intervalBuf.clear();
+                                        intervalBuf.add(midWinter, midWinterEnd);
+                                        final int midGrade = floor.invertTimestampIntervals(intervalBuf, 0, io);
+                                        if (midGrade != MonotonicTimestampFunction.NONE) {
+                                            final long sample = fn.getTimestamp(record.of(midWinter + driver.fromHours(12)));
+                                            if (sample != Numbers.LONG_NULL && sample >= midWinter && sample <= midWinterEnd) {
+                                                Assert.assertTrue(intervalBuf.size() >= 2);
+                                            }
+                                        }
+
+                                        // Exceeding add(floor(hi), stride) makes floorPreimageShifted return false.
+                                        if (!unitStr.equals(unitOne)) {
+                                            intervalBuf.clear();
+                                            intervalBuf.add(Long.MAX_VALUE - 1, Long.MAX_VALUE - 1);
+                                            Assert.assertEquals(MonotonicTimestampFunction.NONE, floor.invertTimestampIntervals(intervalBuf, 0, io));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. TimestampCeilFunction.minOutputTimestamp(): 0L for direct non-wrapping micros,
+                //    Long.MIN_VALUE + 1 for wrapping nanos and calendar units.
+                for (char ceilUnit : new char[]{'h', 'M'}) {
+                    final ObjList<Function> ceilArgs = new ObjList<>();
+                    ceilArgs.add(CharConstant.newInstance(ceilUnit));
+                    ceilArgs.add(buildFloorTestInput(timestampType, false));
+                    try (Function fn = new TimestampCeilFunctionFactory().newInstance(0, ceilArgs, positions(2), configuration, sqlExecutionContext)) {
+                        final long expectedMin = !isNano && ceilUnit == 'h' ? 0L : Long.MIN_VALUE + 1;
+                        Assert.assertEquals(expectedMin, ((MonotonicTimestampFunction) fn).minOutputTimestamp());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTimestampFloorUnderflowMultiIntervalTickAndLegacyOpenUpper() throws Exception {
+        assertMemoryLeak(() -> {
+            final long clock20261204 = parseMicros("2026-12-04T12:00:00.000000Z");
+            final long clock20261201 = parseMicros("2026-12-01T12:00:00.000000Z");
+            try {
+                setCurrentMicros(clock20261204);
+
+                // 1. Primary D5 trigger on TIMESTAMP_NS (2026-01-01 + 90000d wraps below bottomBucket
+                //    of 96356d, underflow-flooring to 2026-12-04T23:34:33.709551616Z), covering
+                //    2-arg, 3-arg zero-origin, 5-arg named TZ, DST gap re-flooring, and floor_utc.
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("INSERT INTO t VALUES ('2026-01-01T00:00:00.000000000Z', '2026-01-01T00:00:00.000000000Z', 1)");
+                for (String predicate : new String[]{
+                        "timestamp_floor('96356d', dateadd('d', 90000, {ts})) IN '[$today, $today + 2d]'",
+                        "timestamp_floor('96356d', dateadd('d', 90000, {ts}), null) IN '[$today, $today + 2d]'",
+                        "timestamp_floor('96356d', dateadd('d', 90000, {ts}), null, '00:00', 'Europe/London') IN '[$today, $today + 2d]'",
+                        "timestamp_floor_utc('96356d', dateadd('d', 90000, {ts}), null, '00:00', '+02:00') IN '[$today, $today + 2d]'",
+                        // 2315555h stride underflows to 2026-03-29T01:34:33.709551616Z, which lands inside
+                        // Europe/London's spring-forward DST gap (01:00..02:00) and re-floors to 1970-01-01.
+                        "timestamp_floor('2315555h', dateadd('d', 90000, {ts}), null, '00:00', 'Europe/London') IN '[1970-01-01, $today]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(predicate, 1L, rowCount(predicate));
+                }
+
+                // Cached factory compiled on 2026-12-01 (wrapped 2026-12-04 outside probe) must fail
+                // closed rather than silently returning 0 rows when the clock moves onto 2026-12-04.
+                setCurrentMicros(clock20261201);
+                try (RecordCursorFactory factory = select(
+                        "SELECT * FROM t WHERE timestamp_floor('96356d', dateadd('d', 90000, ts)) IN '[$today, $today + 2d]'")) {
+                    setCurrentMicros(clock20261204);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("expected out-of-range error on cached factory, got " + cursor.hasNext());
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "TICK interval is out of range of the timestamp function");
+                    }
+                }
+                setCurrentMicros(clock20261204);
+                execute("DROP TABLE t");
+
+                // 2. Easiest trigger: TIMESTAMP (micros) holding 2262-04-11T23:00:00Z widened to
+                //    TIMESTAMP_NS, where AllConstFunc.shiftInputFloor() is 0 and +02:00 / Europe/London
+                //    overflows Long.MAX_VALUE into [Long.MIN_VALUE, bottomBucket - 1].
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('2025-01-01T00:00:00.000000Z', '2025-01-01T00:00:00.000000Z', 0),
+                            ('2262-04-11T21:47:20.000000Z', '2262-04-11T21:47:20.000000Z', 1),
+                            ('2262-04-11T23:00:00.000000Z', '2262-04-11T23:00:00.000000Z', 2)""");
+                for (String predicate : new String[]{
+                        "timestamp_floor('5d', {ts}::TIMESTAMP_NS, null, '00:00', '+02:00') IN '[2262-04-08, $today]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(predicate, 2L, rowCount(predicate));
+                }
+                for (String predicate : new String[]{
+                        "timestamp_floor('5d', {ts}::TIMESTAMP_NS, null, '00:00', 'Europe/London') IN '[2262-04-08, $today]'",
+                        "timestamp_floor('m', dateadd('h', 2, {ts}::TIMESTAMP_NS)) IN '[2262-04-11T23:46, $today]'",
+                        "date_trunc('minute', dateadd('h', 2, {ts}::TIMESTAMP_NS)) IN '[2262-04-11T23:46, $today]'",
+                        "timestamp_floor('1m', {ts}::TIMESTAMP_NS, null, '00:00', '+02:00') IN '[2262-04-11T23:46, $today]'",
+                        // Outer non-zero-origin floor widens lo to LONG_NULL into a wrapping named-TZ floor.
+                        "timestamp_floor('1d', timestamp_floor('5d', {ts}::TIMESTAMP_NS, null, '00:00', 'Europe/London'), '2026-12-04') IN '[$today, $today + 2d]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(predicate, 1L, rowCount(predicate));
+                }
+                // AllConstDstGapAwareFunc ('7m', 15 % 7 != 0): 22:50 + 1h BST wraps into [Long.MIN_VALUE,
+                // Long.MIN_VALUE + 4m16.854s), underflow-flooring to 2262-04-11T23:44:33.709551616Z.
+                execute("INSERT INTO t VALUES ('2262-04-11T22:50:00.000000Z', '2262-04-11T22:50:00.000000Z', 3)");
+                final String dstGap7m = "timestamp_floor('7m', {ts}::TIMESTAMP_NS, null, '00:00', 'Europe/London') IN '[2262-04-11T23:44, $today]'";
+                assertRowFilterKept(dstGap7m);
+                Assert.assertEquals(dstGap7m, 1L, rowCount(dstGap7m));
+                // Width == 1 ('1n') and power-of-2 ('8n', wrapped == LONG_NULL) named-TZ multi-interval TICK on TIMESTAMP_NS.
+                assertNoRowFilter("timestamp_floor('1n', {ts}::TIMESTAMP_NS, null, '00:00', 'Europe/London') IN '[2025-01-01, $today]'");
+                assertSameRowsAsRowFilter("timestamp_floor('1n', {ts}::TIMESTAMP_NS, null, '00:00', 'Europe/London') IN '[2025-01-01, $today]'");
+                assertNoRowFilter("timestamp_floor('8n', {ts}::TIMESTAMP_NS, null, '00:00', 'Europe/London') IN '[2025-01-01, $today]'");
+                assertSameRowsAsRowFilter("timestamp_floor('8n', {ts}::TIMESTAMP_NS, null, '00:00', 'Europe/London') IN '[2025-01-01, $today]'");
+                execute("DROP TABLE t");
+
+                // 3. 5d stride at 2261-12-31 on TIMESTAMP_NS (storable within MAX_TIMESTAMP).
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("INSERT INTO t VALUES ('2261-12-31T00:00:00.000000000Z', '2261-12-31T00:00:00.000000000Z', 1)");
+                for (String predicate : new String[]{
+                        "timestamp_floor('5d', dateadd('d', 102, {ts})) IN '[2262-04-08, $today]'",
+                        "timestamp_floor('5d', dateadd('d', 102, {ts}), null) IN '[2262-04-08, $today]'",
+                        "timestamp_floor_utc('5d', dateadd('d', 102, {ts}), null, '00:00', '+02:00') IN '[2262-04-08, $today]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(predicate, 1L, rowCount(predicate));
+                }
+                execute("DROP TABLE t");
+
+                // 4. TIMESTAMP (micros) 1970-01-01 with negative dateadd reaching below bottomBucket.
+                execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("INSERT INTO t VALUES ('1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z', 1)");
+                for (String predicate : new String[]{
+                        "timestamp_floor('106741595d', dateadd('d', -106750000, {ts})) IN '[$today + 1d, $today + 3d]'",
+                        "timestamp_floor('106741595d', dateadd('d', -106750000, {ts}), null, '00:00', 'Europe/London') IN '[$today + 1d, $today + 3d]'"
+                }) {
+                    assertRowFilterKept(predicate);
+                    Assert.assertEquals(predicate, 1L, rowCount(predicate));
+                }
+                // Outer non-zero-origin floor widens lo to LONG_NULL into America/New_York (maxTailOffset <= 0),
+                // where invertFloorNamedTzIntervals declines open-lower underflow directly.
+                final String nyOpenLowerTick = "timestamp_floor('1d', timestamp_floor('106741595d', dateadd('d', -106750000, {ts}), null, '00:00', 'America/New_York'), '1969-12-31') IN '[1969-12-31, $today]'";
+                assertRowFilterKept(nyOpenLowerTick);
+                Assert.assertEquals(nyOpenLowerTick, 0L, rowCount(nyOpenLowerTick));
+                execute("DROP TABLE t");
+
+                // 5. Legacy TIMESTAMP_NS rows across the exact +/-1ns boundary of the adjacent wrapped
+                //    tail for direct-column fixed-offset open-upper >= predicates:
+                //    - +10:00 with 1h (shift > R = 47m16.854775808s): [Long.MAX_VALUE - 10h + 1, Long.MAX_VALUE - 10h + R]
+                //      matches (underflows to 2262-04-11T23:34:33.709551616Z), while Long.MAX_VALUE - 10h + R + 1
+                //      floors to 1677-09-21T01:00:00Z and does not match; stays filter-free.
+                //    - +02:00 with 5d (shift <= R = 1d 23h 47m 16.854775808s): every row above Long.MAX_VALUE - 2h
+                //      underflows to 2262-04-08T23:34:33.709551616Z >= 2262-04-08, so hi stays Long.MAX_VALUE
+                //      and stays filter-free.
+                execute("CREATE TABLE t (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS, v LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('2261-12-26T00:00:00.000000000Z', '2261-12-26T00:00:00.000000000Z', 1),
+                            ('2261-12-27T00:00:00.000000000Z', '2261-12-27T00:00:00.000000000Z', 2),
+                            ('2261-12-28T00:00:00.000000000Z', '2261-12-28T00:00:00.000000000Z', 3),
+                            ('2261-12-29T00:00:00.000000000Z', '2261-12-29T00:00:00.000000000Z', 4),
+                            ('2261-12-30T00:00:00.000000000Z', '2261-12-30T00:00:00.000000000Z', 5),
+                            ('2261-12-31T00:00:00.000000000Z', '2261-12-31T00:00:00.000000000Z', 6)""");
+                final long hourNs = 3_600_000_000_000L;
+                final long r1h = -(Long.MIN_VALUE % hourNs);
+                final long shift10h = 10L * hourNs;
+                final long rowBeforeWrap = Long.MAX_VALUE - shift10h;
+                final long rowHitMin = Long.MAX_VALUE - shift10h + 1;
+                final long rowLastWrapped = Long.MAX_VALUE - shift10h + r1h;
+                final long rowFirstNegative = Long.MAX_VALUE - shift10h + r1h + 1;
+                final long rowShift2hWrapped = Long.MAX_VALUE - hourNs;
+                final long[] legacyRows = {rowBeforeWrap, rowHitMin, rowLastWrapped, rowFirstNegative, rowShift2hWrapped, Long.MAX_VALUE};
+                final TableToken token = engine.verifyTableName("t");
+                engine.releaseAllWriters();
+                engine.releaseAllReaders();
+                final String tableDir = configuration.getDbRoot() + "/" + token.getDirName();
+                writeLongLE(tableDir + "/default/ts.d", legacyRows);
+                writeLongLE(tableDir + "/default/ts2.d", legacyRows);
+                try (TxWriter txWriter = new TxWriter(configuration.getFilesFacade(), configuration);
+                     Path path = new Path()) {
+                    path.of(tableDir).concat(TableUtils.TXN_FILE_NAME).$();
+                    txWriter.ofRW(path.$(), ColumnType.TIMESTAMP_NANO, PartitionBy.NONE);
+                    txWriter.finishPartitionSizeUpdate(legacyRows[0], legacyRows[legacyRows.length - 1]);
+                    txWriter.commit(new ObjList<>());
+                }
+                assertNoRowFilter("timestamp_floor('1h', {ts}, null, '00:00', '+10:00') >= '2026-12-02T00:00:00.000000000Z'");
+                assertSameRowsAsRowFilter("timestamp_floor('1h', {ts}, null, '00:00', '+10:00') >= '2026-12-02T00:00:00.000000000Z'");
+                Assert.assertEquals(3L, rowCount("timestamp_floor('1h', {ts}, null, '00:00', '+10:00') >= '2026-12-02T00:00:00.000000000Z'"));
+
+                assertNoRowFilter("timestamp_floor('5d', {ts}, null, '00:00', '+02:00') >= '2262-04-08T00:00:00.000000000Z'");
+                assertSameRowsAsRowFilter("timestamp_floor('5d', {ts}, null, '00:00', '+02:00') >= '2262-04-08T00:00:00.000000000Z'");
+                Assert.assertEquals(6L, rowCount("timestamp_floor('5d', {ts}, null, '00:00', '+02:00') >= '2262-04-08T00:00:00.000000000Z'"));
+
+                // Non-contiguous bound strictly above topBucket (2262-04-11T23:00) but <= wrapped (23:34:33)
+                // declines to residual filter and still matches the wrapped rows.
+                assertRowFilterKept("timestamp_floor('1h', {ts}, null, '00:00', '+10:00') >= '2262-04-11T23:30:00.000000000Z'");
+                Assert.assertEquals(2L, rowCount("timestamp_floor('1h', {ts}, null, '00:00', '+10:00') >= '2262-04-11T23:30:00.000000000Z'"));
+                execute("DROP TABLE t");
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     /**
      * Creates table t with a row every stepMicros from the given time, the timestamp ts, its copy ts2,
      * which is not designated, and v, which counts the rows from one.
@@ -4116,6 +4527,114 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 inputs.add(x);
             }
         }
+    }
+
+    private static void assertFloorInversionMatchesEval(
+            Function fn,
+            MonotonicTimestampFunction floor,
+            TimestampRecord record,
+            Interval io,
+            LongList inputs,
+            String label,
+            int timestampType,
+            boolean isComposed,
+            long tzShift,
+            long day,
+            long minInput,
+            long maxInput
+    ) {
+        final long sampleUnderflow = fn.getTimestamp(record.of(Long.MIN_VALUE + 1));
+        final long sampleMaxWrap = tzShift > 0 ? fn.getTimestamp(record.of(Long.MAX_VALUE - tzShift + 1)) : Numbers.LONG_NULL;
+        final long sampleStep = Math.max(1L, Math.abs(fn.getTimestamp(record.of(day)) - fn.getTimestamp(record.of(0))));
+        final long probeStep = sampleStep > 0 ? sampleStep : day;
+        final long wrapPoint = tzShift > 0 ? Long.MAX_VALUE - tzShift : (tzShift < 0 ? Long.MIN_VALUE - tzShift : 0L);
+        final long[] bounds = {
+                Numbers.LONG_NULL,
+                Long.MIN_VALUE + 1,
+                Long.MIN_VALUE + 8,
+                sampleUnderflow != Numbers.LONG_NULL ? sampleUnderflow - 1 : -day,
+                sampleUnderflow != Numbers.LONG_NULL ? sampleUnderflow : 0L,
+                sampleUnderflow != Numbers.LONG_NULL ? sampleUnderflow + 1 : day,
+                sampleMaxWrap != Numbers.LONG_NULL ? sampleMaxWrap - 1 : -1L,
+                sampleMaxWrap != Numbers.LONG_NULL ? sampleMaxWrap : 1L,
+                sampleMaxWrap != Numbers.LONG_NULL ? sampleMaxWrap + 1 : 2L,
+                -day, -1L, 0L, 1L, day,
+                Micros.YEAR_10000 - 1,
+                Long.MAX_VALUE - day,
+                Long.MAX_VALUE - 1,
+                Long.MAX_VALUE
+        };
+        // Double-open compile probe must never decline when the floor is invertible.
+        io.of(Numbers.LONG_NULL, Long.MAX_VALUE);
+        Assert.assertNotEquals(label + " declined double-open probe", MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+
+        for (long lo : bounds) {
+            for (long hi : bounds) {
+                if (hi < lo || hi == Numbers.LONG_NULL || (lo == Numbers.LONG_NULL && hi == Long.MAX_VALUE)) {
+                    continue;
+                }
+                io.of(lo, hi);
+                final int grade = floor.invertTimestampInterval(io);
+                if (grade == MonotonicTimestampFunction.NONE) {
+                    continue;
+                }
+                final long selectedLo = io.getLo();
+                final long selectedHi = io.getHi();
+                inputs.clear();
+                final long[] anchors = {
+                        minInput, Long.MIN_VALUE + 1, Long.MIN_VALUE + 8,
+                        wrapPoint, wrapPoint + 1,
+                        0L, Micros.YEAR_10000 - 1, maxInput,
+                        lo, hi, selectedLo, selectedHi
+                };
+                for (long v : anchors) {
+                    for (long d : new long[]{-2, -1, 0, 1, 2, -probeStep, probeStep}) {
+                        final long x = v + d;
+                        if (((v ^ x) & (d ^ x)) >= 0 && x >= minInput && x <= maxInput) {
+                            inputs.add(x);
+                        }
+                    }
+                }
+                // Include points near Long.MAX_VALUE - tzShift + R when tzShift > 0.
+                if (tzShift > 0 && maxInput == Long.MAX_VALUE) {
+                    final long rApprox = -(Long.MIN_VALUE % probeStep);
+                    final long tailEnd = Long.MAX_VALUE - tzShift + rApprox;
+                    for (long d = -2; d <= 2; d++) {
+                        final long x = tailEnd + d;
+                        if (((tailEnd ^ x) & (d ^ x)) >= 0 && x >= minInput && x <= maxInput) {
+                            inputs.add(x);
+                        }
+                    }
+                }
+                for (int i = 0, n = inputs.size(); i < n; i++) {
+                    final long x = inputs.getQuick(i);
+                    final long f = fn.getTimestamp(record.of(x));
+                    final boolean isMatch = f != Numbers.LONG_NULL && (lo == Numbers.LONG_NULL || f >= lo) && f <= hi;
+                    final boolean isSelected = (selectedLo == Numbers.LONG_NULL || x >= selectedLo) && x <= selectedHi;
+                    if (grade == MonotonicTimestampFunction.EXACT ? isMatch != isSelected : isMatch && !isSelected) {
+                        Assert.fail("floor(" + label + ") on " + ColumnType.nameOf(timestampType)
+                                + (isComposed ? " (composed)" : " (bare)")
+                                + " inverted [" + lo + ", " + hi + "] to [" + selectedLo + ", " + selectedHi
+                                + "] with grade " + grade + ", but input " + x + " floors to " + f
+                                + (isMatch ? ", inside [lo, hi]" : ", outside [lo, hi]"));
+                    }
+                }
+            }
+        }
+    }
+
+    private Function buildFloorTestInput(int timestampType, boolean isComposed) throws SqlException {
+        final Function col = TimestampColumn.newInstance(0, timestampType);
+        if (!isComposed) {
+            return col;
+        }
+        // dateadd('M', 0, ts) is the identity at runtime while reporting minOutputTimestamp() == Long.MIN_VALUE + 1
+        // and shiftInputCeiling() == Long.MAX_VALUE, modeling an inner shift that can reach the full signed domain.
+        final ObjList<Function> addArgs = new ObjList<>();
+        addArgs.add(CharConstant.newInstance('M'));
+        addArgs.add(IntConstant.newInstance(0));
+        addArgs.add(col);
+        return new TimestampAddFunctionFactory().newInstance(0, addArgs, positions(3), configuration, sqlExecutionContext);
     }
 
     private static void assertIntervals(LongList intervals, long... expected) {

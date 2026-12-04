@@ -3341,6 +3341,172 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampFloorUnderflowPruningAndOpenLower() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Static single-interval IN, =, and >= over underflowing zero-origin floors must
+            //    keep the residual filter and match the non-designated oracle.
+            execute("CREATE TABLE t_ns (price DOUBLE, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("INSERT INTO t_ns VALUES (1, '2026-01-01T00:00:00.000000000Z', '2026-01-01T00:00:00.000000000Z');");
+            final String nsRow = """
+                    price\tts
+                    1.0\t2026-01-01T00:00:00.000000000Z
+                    """;
+            for (String predicate : new String[]{
+                    "timestamp_floor('96356d', dateadd('d', 90000, {c})) IN '2026-12-04'",
+                    "timestamp_floor('96356d', dateadd('d', 90000, {c})) = '2026-12-04T23:34:33.709551616Z'::TIMESTAMP_NS",
+                    "timestamp_floor('96356d', dateadd('d', 90000, {c})) >= '2026-12-04'",
+                    "timestamp_floor('96356d', dateadd('d', 90000, {c}), null, '00:00', 'Europe/London') IN '2026-12-04'",
+                    "timestamp_floor('2315555h', dateadd('d', 90000, {c}), null, '00:00', 'Europe/London') IN '1970-01-01'",
+                    "timestamp_floor_utc('96356d', dateadd('d', 90000, {c}), null, '00:00', '+02:00') IN '2026-12-04'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_ns WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_ns WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_ns WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(nsRow);
+            }
+
+            // 2. Fixed-offset +02:00 and named-TZ Europe/London on ts::TIMESTAMP_NS (shiftInputFloor == 0),
+            //    plus negRem == -1 ('7n') where localTimestamp == Long.MIN_VALUE hits floor(Long.MIN_VALUE) directly.
+            execute("CREATE TABLE t_easy (price DOUBLE, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_easy VALUES
+                        (1, '2262-04-11T21:47:16.854775Z', '2262-04-11T21:47:16.854775Z'),
+                        (2, '2262-04-11T23:00:00.000000Z', '2262-04-11T23:00:00.000000Z')""");
+            final String row2 = """
+                    price\tts
+                    2.0\t2262-04-11T23:00:00.000000Z
+                    """;
+            for (String predicate : new String[]{
+                    "timestamp_floor('5d', {c}::TIMESTAMP_NS, null, '00:00', '+02:00') IN '2262-04-08'",
+                    "timestamp_floor('5d', {c}::TIMESTAMP_NS, null, '00:00', '+02:00') = '2262-04-08T23:34:33.709551616Z'::TIMESTAMP_NS",
+                    "timestamp_floor('5d', {c}::TIMESTAMP_NS, null, '00:00', 'Europe/London') IN '2262-04-08'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_easy WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_easy WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_easy WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(row2);
+            }
+            // Row 1: 2262-04-11T21:47:16.854775Z * 1000 + 808ns + 2h == Long.MIN_VALUE;
+            // floorNS(Long.MIN_VALUE, 7) wraps to Long.MAX_VALUE - 5 = 9_223_372_036_854_775_802L.
+            final String negRem1Pred = "timestamp_floor('7n', {c}::TIMESTAMP_NS + 808L, null, '00:00', '+02:00') = 9_223_372_036_854_775_802L::TIMESTAMP_NS";
+            assertSqlCursors(
+                    "SELECT price, ts FROM t_easy WHERE " + negRem1Pred.replace("{c}", "ts2"),
+                    "SELECT price, ts FROM t_easy WHERE " + negRem1Pred.replace("{c}", "ts")
+            );
+            assertQuery("SELECT price, ts FROM t_easy WHERE " + negRem1Pred.replace("{c}", "ts"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            price\tts
+                            1.0\t2262-04-11T21:47:16.854775Z
+                            """);
+
+            // 3. Open-lower <= over underflowing floors must cap lo at firstValidBucket so rows that
+            //    wrap positive (> hi) or clamp to LONG_NULL (SQL NULL) are never returned as false positives.
+            execute("CREATE TABLE t_micro (price DOUBLE, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("INSERT INTO t_micro VALUES (1, '1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z');");
+            final String empty = "price\tts\n";
+            for (String predicate : new String[]{
+                    "timestamp_floor('106741595d', dateadd('d', -106750000, {c})) <= '1969-12-31'",
+                    "timestamp_floor('106741595d', dateadd('d', -106750000, {c}), null) <= '1969-12-31'",
+                    "timestamp_floor('106741595d', dateadd('d', -106750000, {c}), null, '00:00', '-02:00') <= '1969-12-31'",
+                    "timestamp_floor('y', dateadd('d', -106751991, {c})) <= '1969-12-31'",
+                    "date_trunc('month', dateadd('d', -106751991, {c})) <= '1969-12-31'",
+                    "timestamp_floor('8U', dateadd('d', -106751991, {c}) - 14_454_775_807L) <= '1969-12-31'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanNotContaining("filter:")
+                        .returns(empty);
+            }
+            // Open-lower <= on a wrapping positive-offset or named-TZ floor over negative-shifted micros keeps the residual filter.
+            for (String predicate : new String[]{
+                    "timestamp_floor('106741595d', dateadd('d', -106750000, {c}), null, '00:00', '+02:00') <= '1969-12-31'",
+                    "timestamp_floor('106741595d', dateadd('d', -106750000, {c}), null, '00:00', 'Europe/London') <= '1969-12-31'",
+                    // America/New_York has maxTailOffset <= 0 so shiftWrapsIntoRange stays false and the
+                    // open-lower floor-underflow guard disables tryFloorNamedTzExact directly.
+                    "timestamp_floor('106741595d', dateadd('d', -106750000, {c}), null, '00:00', 'America/New_York') <= '1969-12-31'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns(empty);
+            }
+
+            // 4. Open-lower <= over an inner widening cast that underflows must keep lo open (SUPERSET
+            //    or NONE) so out-of-range micro rows still throw ImplicitCastException.
+            for (String predicate : new String[]{
+                    "timestamp_floor('d', (ts - 10_000_000_000_000_000L)::TIMESTAMP_NS) <= '2026-01-01'",
+                    "timestamp_floor('y', (ts - 10_000_000_000_000_000L)::TIMESTAMP_NS) <= '2026-01-01'",
+                    "timestamp_floor('5d', (ts - 10_000_000_000_000_000L)::TIMESTAMP_NS) <= '2026-01-01'",
+                    "timestamp_floor('5d', (ts - 10_000_000_000_000_000L)::TIMESTAMP_NS, null) <= '2026-01-01'",
+                    "timestamp_floor('5d', (ts - 10_000_000_000_000_000L)::TIMESTAMP_NS, null, '00:00', '+02:00') <= '2026-01-01'"
+            }) {
+                assertExceptionNoLeakCheck(
+                        "SELECT count() FROM t_micro WHERE " + predicate,
+                        -1,
+                        "inconvertible value"
+                );
+            }
+            // Fixed negative shift with hasOpenLowerCastUnderflow() and floor-only underflow (no shift
+            // underflow) declines floorPreimageShifted to SUPERSET and keeps the residual filter.
+            final String castNegShiftPred = "timestamp_floor('50000d', dateadd('d', -106750, timestamp_floor('1m', {c})::TIMESTAMP_NS), null, '00:00', '-02:00') <= '1969-12-31'";
+            assertSqlCursors(
+                    "SELECT price, ts FROM t_micro WHERE " + castNegShiftPred.replace("{c}", "ts2"),
+                    "SELECT price, ts FROM t_micro WHERE " + castNegShiftPred.replace("{c}", "ts")
+            );
+            assertQuery("SELECT price, ts FROM t_micro WHERE " + castNegShiftPred.replace("{c}", "ts"))
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("filter:")
+                    .returns(empty);
+            // Non-underflowing named-TZ exact inversion (single DST segment) and stacked non-negative
+            // floor/ceil chains stay filter-free.
+            final String rowMicro = """
+                    price\tts
+                    1.0\t1970-01-01T00:00:00.000000Z
+                    """;
+            for (String predicate : new String[]{
+                    "timestamp_floor('5d', {c}, null, '00:00', 'Europe/London') = '1970-01-01T00:00:00.000000Z'",
+                    // In 1970-01-01 Europe/London observed UTC+1 (British Standard Time), so local 01:00 floors to 00:56 for 7m.
+                    "timestamp_floor('7m', {c}, null, '00:00', 'Europe/London') = '1970-01-01T00:56:00.000000Z'",
+                    "timestamp_floor('1h', timestamp_floor('1m', timestamp_ceil('h', {c})), '2026-01-01') <= '2026-01-01'"
+            }) {
+                assertSqlCursors(
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts2"),
+                        "SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts")
+                );
+                assertQuery("SELECT price, ts FROM t_micro WHERE " + predicate.replace("{c}", "ts"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanNotContaining("filter:")
+                        .returns(rowMicro);
+            }
+        });
+    }
+
+    @Test
     public void testTimezoneOpenLowerWraparoundKeepsFilter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");

@@ -120,6 +120,14 @@ public class TimestampCeilFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public long minOutputTimestamp() {
+            // Without wraparound, fixed-unit ceil applies to a direct non-negative column and
+            // rounds upward, so every non-null output stays non-negative.
+            assert fixedSize <= 0 || isWrapping || shiftInputFloor() >= 0;
+            return fixedSize > 0 && !isWrapping ? 0L : Long.MIN_VALUE + 1;
+        }
+
+        @Override
         public boolean preservesTimestampOrder() {
             return arg.getType() == getType() && (ColumnType.isTimestampMicro(getType()) || symbol == 'n');
         }

@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
+import io.questdb.std.datetime.CommonUtils;
 
 /**
  * Functions used by both data_trunc() and timestamp_floor() as these functions have overlapping behaviour.
@@ -42,6 +43,44 @@ import io.questdb.std.Numbers;
 final class TimestampFloorFunctions {
 
     private TimestampFloorFunctions() {
+    }
+
+    // Returns the first representable zero-origin bucket boundary for a fixed width W > 1.
+    // When W divides 2^63, [Long.MIN_VALUE + 1, Long.MIN_VALUE + W - 1] floors to LONG_NULL
+    // (SQL NULL), so the first valid bucket starts at Long.MIN_VALUE + W. Otherwise every
+    // value below bottomBucket = Long.MIN_VALUE - (Long.MIN_VALUE % W) underflows to a
+    // positive wrapped timestamp.
+    static long floorFirstValidBucket(long bucketWidth) {
+        assert bucketWidth > 1;
+        final long negRem = Long.MIN_VALUE % bucketWidth;
+        return negRem == 0 ? Long.MIN_VALUE + bucketWidth : Long.MIN_VALUE - negRem;
+    }
+
+    // Returns the positive wrapped value produced by floor(x, W) for inputs below
+    // floorFirstValidBucket(W), or Numbers.LONG_NULL when W divides 2^63 (SQL NULL).
+    static long floorUnderflowWrapped(long bucketWidth) {
+        assert bucketWidth > 1;
+        final long negRem = Long.MIN_VALUE % bucketWidth;
+        return negRem == 0 ? Numbers.LONG_NULL : (Long.MIN_VALUE - negRem) - bucketWidth;
+    }
+
+    // Reports whether timestamp + shift (for shift in [maxNegShift, maxPosShift]) can reach
+    // strictly below firstValidBucket, including landing on Long.MIN_VALUE via wraparound.
+    static boolean isFloorUnderflowing(
+            long firstValidBucket,
+            long minTimestamp,
+            long maxTimestamp,
+            long maxPosShift,
+            long maxNegShift
+    ) {
+        if (maxPosShift > 0 && maxPosShift > Long.MAX_VALUE - maxTimestamp) {
+            return true;
+        }
+        if (maxNegShift < 0) {
+            return minTimestamp <= Long.MIN_VALUE - maxNegShift
+                    || minTimestamp + maxNegShift < firstValidBucket;
+        }
+        return minTimestamp < firstValidBucket;
     }
 
     static boolean preservesOrder(char unit, int stride, int timestampType, long shift) {
@@ -73,8 +112,11 @@ final class TimestampFloorFunctions {
     static class TimestampFloorFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
         private final Function arg;
         private final TimestampDriver.TimestampCeilMethod ceil;
+        private final long firstValidBucket;
         private final TimestampDriver.TimestampFloorMethod floor;
+        private final boolean isUnderflowing;
         private final CharSequence unit;
+        private final long wrapped;
 
         public TimestampFloorFunction(Function arg, String unit, int timestampType) {
             super(timestampType);
@@ -83,6 +125,29 @@ final class TimestampFloorFunctions {
             this.floor = timestampDriver.getTimestampFloorMethod(unit);
             final char ceilUnit = ceilUnitChar(unit);
             this.ceil = ceilUnit == 0 ? null : timestampDriver.getTimestampCeilMethod(ceilUnit);
+            if (this.ceil != null) {
+                if (CommonUtils.isFixedAlignedUnit(ceilUnit)) {
+                    final long width = this.ceil.ceil(0);
+                    if (width > 1) {
+                        this.firstValidBucket = floorFirstValidBucket(width);
+                        this.wrapped = floorUnderflowWrapped(width);
+                        this.isUnderflowing = shiftInputFloor() < this.firstValidBucket;
+                    } else {
+                        this.firstValidBucket = Long.MIN_VALUE;
+                        this.wrapped = Numbers.LONG_NULL;
+                        this.isUnderflowing = false;
+                    }
+                } else {
+                    // Calendar 'M' and 'y' clamp underflowing bucket starts to Long.MIN_VALUE (SQL NULL).
+                    this.firstValidBucket = this.ceil.ceil(Long.MIN_VALUE + 1);
+                    this.wrapped = Numbers.LONG_NULL;
+                    this.isUnderflowing = shiftInputFloor() < this.firstValidBucket;
+                }
+            } else {
+                this.firstValidBucket = Long.MIN_VALUE;
+                this.wrapped = Numbers.LONG_NULL;
+                this.isUnderflowing = false;
+            }
         }
 
         @Override
@@ -114,6 +179,22 @@ final class TimestampFloorFunctions {
             }
             long lo = io.getLo();
             long hi = io.getHi();
+            if (lo == Numbers.LONG_NULL && hi == Long.MAX_VALUE) {
+                return EXACT;
+            }
+            int soundness = EXACT;
+            if (isUnderflowing) {
+                if (wrapped != Numbers.LONG_NULL && lo <= wrapped && wrapped <= hi) {
+                    return NONE;
+                }
+                if (lo == Numbers.LONG_NULL) {
+                    if (hasOpenLowerCastUnderflow()) {
+                        soundness = SUPERSET;
+                    } else {
+                        lo = firstValidBucket;
+                    }
+                }
+            }
             if (lo != Numbers.LONG_NULL && floor.floor(lo) != lo) {
                 final long c = ceil.ceil(lo);
                 if (c < lo) {
@@ -130,7 +211,13 @@ final class TimestampFloorFunctions {
                 hi = c == hi ? hi : c - 1;
             }
             io.of(lo, hi);
-            return EXACT;
+            return soundness;
+        }
+
+        @Override
+        public long minOutputTimestamp() {
+            // Fixed-aligned units, months and years map epoch 0 to 0, so non-negative inputs stay non-negative.
+            return ceil != null && shiftInputFloor() >= 0 ? 0L : Long.MIN_VALUE + 1;
         }
 
         @Override
@@ -173,10 +260,13 @@ final class TimestampFloorFunctions {
     static class TimestampFloorWithStrideFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
         private final char addUnit;
         private final Function arg;
+        private final long bucketWidth;
+        private final long firstValidBucket;
         private final TimestampDriver.TimestampFloorWithStrideMethod floor;
-        private final boolean isExactlyInvertible;
+        private final boolean isUnderflowing;
         private final int stride;
         private final CharSequence unit;
+        private final long wrapped;
 
         public TimestampFloorWithStrideFunction(Function arg, String unit, int stride, int timestampType) {
             super(timestampType);
@@ -185,7 +275,18 @@ final class TimestampFloorFunctions {
             this.stride = stride;
             this.floor = timestampDriver.getTimestampFloorWithStrideMethod(unit);
             this.addUnit = fixedStrideUnitChar(unit);
-            this.isExactlyInvertible = isExactlyInvertible();
+            this.bucketWidth = computeBucketWidth();
+            if (this.bucketWidth > 0) {
+                // stride > 1 guarantees bucketWidth > 1 whenever add() reproduces floor boundaries.
+                assert this.bucketWidth > 1;
+                this.firstValidBucket = floorFirstValidBucket(this.bucketWidth);
+                this.wrapped = floorUnderflowWrapped(this.bucketWidth);
+                this.isUnderflowing = shiftInputFloor() < this.firstValidBucket;
+            } else {
+                this.firstValidBucket = Long.MIN_VALUE;
+                this.wrapped = Numbers.LONG_NULL;
+                this.isUnderflowing = false;
+            }
         }
 
         @Override
@@ -212,11 +313,27 @@ final class TimestampFloorFunctions {
 
         @Override
         public int invertTimestampInterval(Interval io) {
-            if (!isExactlyInvertible) {
+            if (bucketWidth == 0) {
                 return NONE;
             }
             long lo = io.getLo();
             long hi = io.getHi();
+            if (lo == Numbers.LONG_NULL && hi == Long.MAX_VALUE) {
+                return EXACT;
+            }
+            int soundness = EXACT;
+            if (isUnderflowing) {
+                if (wrapped != Numbers.LONG_NULL && lo <= wrapped && wrapped <= hi) {
+                    return NONE;
+                }
+                if (lo == Numbers.LONG_NULL) {
+                    if (hasOpenLowerCastUnderflow()) {
+                        soundness = SUPERSET;
+                    } else {
+                        lo = firstValidBucket;
+                    }
+                }
+            }
             if (lo != Numbers.LONG_NULL) {
                 final long b = floor.floor(lo, stride);
                 if (b != lo) {
@@ -235,7 +352,12 @@ final class TimestampFloorFunctions {
                 hi = c - 1;
             }
             io.of(lo, hi);
-            return EXACT;
+            return soundness;
+        }
+
+        @Override
+        public long minOutputTimestamp() {
+            return bucketWidth > 0 && shiftInputFloor() >= 0 ? 0L : Long.MIN_VALUE + 1;
         }
 
         @Override
@@ -269,15 +391,19 @@ final class TimestampFloorFunctions {
             return 0;
         }
 
-        // EXACT only when add() reproduces the floor's bucket boundaries; a sub-resolution
-        // stride (e.g. nanoseconds on a micro column) does not, and must stay a row filter.
-        private boolean isExactlyInvertible() {
+        // Returns the bucket width when add() reproduces the floor's bucket boundaries, zero
+        // otherwise; a sub-resolution stride (e.g. nanoseconds on a micro column) stays a row filter.
+        private long computeBucketWidth() {
             if (addUnit == 0) {
-                return false;
+                return 0;
             }
             final long b0 = floor.floor(0, stride);
             final long next = timestampDriver.add(b0, addUnit, stride);
-            return next > b0 && floor.floor(next, stride) == next && floor.floor(next - 1, stride) == b0;
+            if (next > b0 && floor.floor(next, stride) == next) {
+                assert floor.floor(next - 1, stride) == b0;
+                return next - b0;
+            }
+            return 0;
         }
     }
 }
