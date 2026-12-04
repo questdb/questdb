@@ -26,15 +26,12 @@ package io.questdb.cairo.wal.seq;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.wal.TableWriterPressureControl;
-import io.questdb.std.Rnd;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 
 // Implements TableWriterPressureControl interface and regulates number of transactions and partitions
 // TableWriter uses when applying wal transactions.
 // See TableWriterPressureControl interface for more information.
 public class TableWriterPressureControlImpl implements TableWriterPressureControl {
-    // To be used in multiple threads, safe and values will still be random
-    private static final Rnd MEM_PRESSURE_RND = new Rnd();
     private static final int PARTITION_COUNT_SCALE_DOWN_FACTOR = 4;
     private static final int PARTITION_COUNT_SCALE_UP_FACTOR = 4;
     private static final int TXN_COUNT_SCALE_DOWN_FACTOR = 4;
@@ -46,7 +43,7 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
     private long maxBlockRowCount = Integer.MAX_VALUE;
     private int maxRecordedInflightPartitions = 1;
     // positive int: holds max parallelism
-    // negative int: holds backoff counter
+    // negative int: parallelism is at its minimum, and each out-of-memory error backs off
     private int memoryPressureRegulationValue = Integer.MAX_VALUE;
     // Read cross-thread by the live-view refresh readiness guard (isReadyToProcess)
     // while the apply worker writes it, so it must be volatile for visibility.
@@ -79,6 +76,17 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
         return getTicks() > walBackoffUntilEpochMs;
     }
 
+    /**
+     * ApplyWal2TableJob calls it once it holds the table writer, and again before each transaction or
+     * block of transactions it applies. Each starts with nothing in flight, so an out-of-memory error in
+     * an ALTER, even one right after a block, finds nothing to reduce and backs off instead of counting
+     * that block.
+     */
+    public void onApplyStart() {
+        inflightTxnCount = 0;
+        maxRecordedInflightPartitions = 1;
+    }
+
     @Override
     public void onBlockApplyError() {
         maxBlockRowCount = Math.max(1, inflightBlockRowCount / TXN_COUNT_SCALE_DOWN_FACTOR);
@@ -100,21 +108,23 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
             memoryPressureRegulationValue = 1;
             return true;
         }
-        if (MEM_PRESSURE_RND.nextInt(4) == 0) { // 25% chance to double parallelism
-            int beforeDoubling = memoryPressureRegulationValue;
-            memoryPressureRegulationValue *= PARTITION_COUNT_SCALE_UP_FACTOR;
-            if (memoryPressureRegulationValue < beforeDoubling) {
-                // overflow
-                memoryPressureRegulationValue = Integer.MAX_VALUE;
-            }
+        if (configuration.getRandom().nextInt(4) == 0) {
+            memoryPressureRegulationValue = (int) Math.min(
+                    Integer.MAX_VALUE,
+                    (long) memoryPressureRegulationValue * PARTITION_COUNT_SCALE_UP_FACTOR
+            );
         }
         return true;
     }
 
     /**
-     * Applies anti-OOM measures if possible, either by reducing job parallelism, or applying backoff.<br>
-     * If it was possible to apply more measures, returns true → the operation can retry.<br>
-     * If all measures were exhausted, returns false → the operation should now fail.
+     * Applies an anti-OOM measure. While the failed apply ran several partitions or a block of
+     * several transactions, it reduces them and leaves the table ready, so the apply retries at once.
+     * Otherwise nothing is left to reduce: it backs off for a random delay, during which
+     * {@link #isReadyToProcess()} returns false and the apply job suspends the table. It backs off
+     * after every later out-of-memory error at that level too, so the table is suspended again each
+     * time, until a successful apply calls {@link #onEnoughMemory()}. ApplyWal2TableJob calls it before it
+     * returns the table writer, so the in-flight counts it reads are those of the failed transaction or block.
      */
     @Override
     public void onOutOfMemory() {
@@ -122,27 +132,24 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
         inflightBlockRowCount = maxBlockRowCount = Math.max(1, inflightRows / TXN_COUNT_SCALE_DOWN_FACTOR);
 
         if (maxRecordedInflightPartitions == 1 && inflightTxnCount <= 1) {
-            // There was no parallelism and no multi transaction block
-            if (memoryPressureRegulationValue <= -5) {
-                // Maximum backoff already tried => fail
-                walBackoffUntilEpochMs = Long.MIN_VALUE;
-                return;
-            }
-            if (memoryPressureRegulationValue > 0) {
-                // Switch from reducing parallelism to backoff
-                memoryPressureRegulationValue = -1;
-            } else {
-                // Increase backoff counter
-                memoryPressureRegulationValue--;
-            }
-            long delayMillis = 1 + MEM_PRESSURE_RND.nextLong(configuration.getWriteBackOffTimeoutOnMemPressureMs() - 1);
-            walBackoffUntilEpochMs = getTicks() + delayMillis;
+            // There was no parallelism and no multi transaction block. Reporting the table ready here
+            // would make the apply job retry it in a loop with no backoff and never suspend it.
+            backOff();
             return;
         }
-        // There was some parallelism, halve max parallelism
+        // Limit parallelism but keep at least one partition available for the retry.
         walBackoffUntilEpochMs = Long.MIN_VALUE;
-        memoryPressureRegulationValue = maxRecordedInflightPartitions / PARTITION_COUNT_SCALE_DOWN_FACTOR;
+        memoryPressureRegulationValue = Math.max(1, maxRecordedInflightPartitions / PARTITION_COUNT_SCALE_DOWN_FACTOR);
         maxRecordedInflightPartitions = 1;
+    }
+
+    /**
+     * ApplyWal2TableJob calls it for an out-of-memory error that the apply met without holding the table
+     * writer, such as one that stopped the writer from opening. The apply had nothing in flight, so it backs
+     * off. It leaves the in-flight counts alone: another apply of the table may hold the writer.
+     */
+    public void onOutOfMemoryWithoutWriter() {
+        backOff();
     }
 
     @Override
@@ -159,6 +166,12 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
     public void updateInflightTxnBlockLength(long txnCount, long rowCount) {
         inflightBlockRowCount = rowCount;
         inflightTxnCount = txnCount;
+    }
+
+    private void backOff() {
+        memoryPressureRegulationValue = -1;
+        long delayMillis = 1 + configuration.getRandom().nextLong(configuration.getWriteBackOffTimeoutOnMemPressureMs() - 1);
+        walBackoffUntilEpochMs = getTicks() + delayMillis;
     }
 
     private long getTicks() {

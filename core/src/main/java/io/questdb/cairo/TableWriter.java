@@ -609,11 +609,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     private long o3MoveUncommittedMaxTimestamp = Long.MIN_VALUE;
     private ObjList<Runnable> o3NullSetters1;
     private ObjList<Runnable> o3NullSetters2;
+    private volatile CairoException o3OutOfMemory;
     private PagedDirectLongList o3PartitionUpdateSink;
     private long o3RowCount;
     private MemoryMAT o3TimestampMem;
     private MemoryARW o3TimestampMemCpy;
-    private volatile boolean o3oomObserved;
     // Index versions an in-place parquet O3 superseded (versionRebuiltParquetIndexes).
     // Separate from purgingOperator: getPurgingOperator() clears that one, and an
     // UPDATE or DDL holding entries in it can commit through commit() -> housekeep().
@@ -4827,15 +4827,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     }
 
     public void o3BumpErrorCount(Throwable failure) {
-        o3BumpErrorCount(failure, CairoException.isCairoOomError(failure));
+        o3BumpErrorCount(failure, true);
     }
 
-    public void o3BumpErrorCount(Throwable failure, boolean oom) {
+    public void o3BumpErrorCount(Throwable failure, boolean isOomTracked) {
         recordO3DataSyncFailure(failure);
-        o3ErrorCount.incrementAndGet();
-        if (oom) {
-            o3oomObserved = true;
+        if (isOomTracked && failure instanceof CairoException e && e.isOutOfMemory()) {
+            o3OutOfMemory = e;
         }
+        o3ErrorCount.incrementAndGet();
     }
 
     public void openLastPartition() {
@@ -8151,12 +8151,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                             tableToken.getTableName() + ", tableDir=" + tableToken.getDirName() + "]");
                 }
             }
-            throw o3TaskFailure(lastErrno)
-                    .setOutOfMemory(o3oomObserved)
-                    .put("commit failed, see logs for details [table=")
-                    .put(tableToken.getTableName())
-                    .put(", tableDir=").put(tableToken.getDirName())
-                    .put(']');
+            throw o3TaskFailure(lastErrno, "commit failed, see logs for details [table=" + tableToken.getTableName()
+                    + ", tableDir=" + tableToken.getDirName() + ']');
         }
     }
 
@@ -10575,6 +10571,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         o3DoneLatch.reset();
         o3ErrorCount.set(0);
         o3DataSyncFailureOperation = null;
+        o3OutOfMemory = null;
         lastErrno = 0;
         int queuedCount = 0;
 
@@ -12117,8 +12114,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             long long3,
             Throwable e
     ) {
-        recordO3DataSyncFailure(e);
-        o3ErrorCount.incrementAndGet();
+        o3BumpErrorCount(e);
         LogRecord logRecord = LOG.critical().$(message + " [table=").$(tableToken)
                 .$(", column=").$safe(getColumnNameSafe(columnIndex))
                 .$(", type=").$(ColumnType.nameOf(columnType))
@@ -12127,7 +12123,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
                 .$(", long2=").$(long2)
                 .$(", long3=").$(long3);
         if (e instanceof CairoException) {
-            o3oomObserved = ((CairoException) e).isOutOfMemory();
             lastErrno = lastErrno == 0 ? ((CairoException) e).errno : lastErrno;
             logRecord
                     .$(", msg=").$safe(((CairoException) e).getFlyweightMessage())
@@ -15407,11 +15402,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
     }
 
-    private CairoException o3TaskFailure(int errno) {
+    private CairoException o3TaskFailure(int errno, String message) {
         final String operation = o3DataSyncFailureOperation;
-        return operation != null
-                ? CairoException.dataSyncFailureCarry(o3DataSyncFailureErrno, operation)
-                : CairoException.critical(errno);
+        if (operation != null) {
+            return CairoException.dataSyncFailureCarry(o3DataSyncFailureErrno, operation).put(message);
+        }
+        final CairoException oom = o3OutOfMemory;
+        return oom != null ? oom : CairoException.critical(errno).put(message);
     }
 
     private void o3TimestampSetter(long timestamp) {
@@ -15991,7 +15988,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
     ) {
         o3ErrorCount.set(0);
         o3DataSyncFailureOperation = null;
-        o3oomObserved = false;
+        o3OutOfMemory = null;
         lastErrno = 0;
         partitionRemoveCandidates.clear();
         o3ColumnCounters.clear();
@@ -16476,7 +16473,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             // the engine. Ordinary worker failures are still reported from a successful dispatch only.
             if ((success || o3DataSyncFailureOperation != null) && o3ErrorCount.get() > 0) {
                 //noinspection ThrowFromFinallyBlock
-                throw o3TaskFailure(0).put("bulk update failed and will be rolled back").setOutOfMemory(o3oomObserved);
+                throw o3TaskFailure(0, "bulk update failed and will be rolled back");
             }
         }
 
@@ -17413,6 +17410,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         o3DoneLatch.reset();
         o3ErrorCount.set(0);
         o3DataSyncFailureOperation = null;
+        o3OutOfMemory = null;
         lastErrno = 0;
         int queuedCount = 0;
 
@@ -23801,32 +23799,25 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         int serialIndexCount = 0;
 
         // we are going to index the last column in this thread while other columns are on the queue
-        OUT:
         for (int i = 0; i < nParallelIndexes; i++) {
-
+            final ColumnIndexer indexer = denseIndexers.getQuick(i);
             long cursor = indexPubSequence.next();
+            while (cursor == -2) {
+                // CAS issue, retry
+                Os.pause();
+                cursor = indexPubSequence.next();
+            }
+
             if (cursor == -1) {
-                // queue is full, process index in the current thread
-                indexAndCountDown(denseIndexers.getQuick(i), lo, hi, indexLatch);
+                // queue is full, process index in the current thread. The entry keeps indexSequences aligned
+                // with the indexers, and the steal loop skips it: an indexer's sequence starts at 0
+                indexSequences.add(-1);
+                indexAndCountDown(indexer, lo, hi, indexLatch);
                 serialIndexCount++;
                 continue;
             }
 
-            if (cursor == -2) {
-                // CAS issue, retry
-                do {
-                    Os.pause();
-                    cursor = indexPubSequence.next();
-                    if (cursor == -1) {
-                        indexAndCountDown(denseIndexers.getQuick(i), lo, hi, indexLatch);
-                        serialIndexCount++;
-                        continue OUT;
-                    }
-                } while (cursor < 0);
-            }
-
             final ColumnIndexerTask queueItem = indexerQueue.get(cursor);
-            final ColumnIndexer indexer = denseIndexers.getQuick(i);
             final long sequence = indexer.getSequence();
             queueItem.indexer = indexer;
             queueItem.lo = lo;
@@ -23847,8 +23838,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (!indexLatch.await(configuration.getWorkStealTimeoutNanos())) {
             // other columns are still in-flight, we must attempt to steal work from other threads
             for (int i = 0; i < nParallelIndexes; i++) {
-                ColumnIndexer indexer = denseIndexers.getQuick(i);
-                if (indexer.tryLock(indexSequences.getQuick(i))) {
+                final long sequence = indexSequences.getQuick(i);
+                final ColumnIndexer indexer = denseIndexers.getQuick(i);
+                if (sequence != -1 && indexer.tryLock(sequence)) {
                     indexAndCountDown(indexer, lo, hi, indexLatch);
                     serialIndexCount++;
                 }
@@ -23857,15 +23849,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             indexLatch.await();
         }
 
-        // reset lock on completed indexers
-        boolean distressed = false;
-        for (int i = 0; i < indexCount; i++) {
-            ColumnIndexer indexer = denseIndexers.getQuick(i);
-            distressed = distressed | indexer.isDistressed();
+        // The distress error carries the indexer's failure, so WAL apply reports it and sees an out-of-memory error
+        Throwable distressCause = null;
+        for (int i = 0; i < indexCount && distressCause == null; i++) {
+            distressCause = denseIndexers.getQuick(i).getDistressCause();
         }
-
-        if (distressed) {
-            throwDistressException(null);
+        if (distressCause != null) {
+            throwDistressException(distressCause);
         }
 
         LOG.info().$("parallel indexing done [serialCount=").$(serialIndexCount).I$();
@@ -23879,9 +23869,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         for (int i = 0, n = denseIndexers.size(); i < n; i++) {
             try {
                 denseIndexers.getQuick(i).refreshSourceAndIndex(lo, hi);
-            } catch (CairoException e) {
-                // this is pretty severe, we hit some sort of limit
-                throwDistressException(e);
+            } catch (Throwable th) {
+                // The index may hold part of the commit, so the writer must not go on with it
+                throwDistressException(th);
             }
         }
         LOG.debug().$("serial indexing done [table=").$(tableToken).I$();
@@ -24284,8 +24274,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         try {
             indexer.refreshSourceAndIndex(lo, hi);
         } catch (CairoException e) {
-            indexer.distress();
+            indexer.distress(e);
             LOG.critical().$("index error [fd=").$(indexer.getFd()).$("]{").$((Sinkable) e).$('}').$();
+        } catch (Throwable th) {
+            // Any failure must reach the writer, which waits for the indexers it queued before it rethrows it
+            indexer.distress(th);
+            LOG.critical().$("index error [fd=").$(indexer.getFd()).$(", error=").$(th).I$();
         } finally {
             latch.countDown();
         }
