@@ -41,6 +41,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
@@ -61,6 +62,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
+import io.questdb.log.LogLevel;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
@@ -72,7 +74,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -373,13 +374,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
     // The errno a failed open of the timeline reports: EMFILE, a fault a retry may get past.
     private static final int ERRNO_EMFILE = 24;
     private static final String RESTORED = "live view restored its runtime from the checkpoint timeline";
-    // Logged by a running recovery whose restore returned over a runtime that an out-of-order repair
-    // in its replay set aside and could not put back, ahead of the recovery's cause.
-    private static final String RUNTIME_SET_ASIDE_DECLINED = "live view cannot restore its runtime from the checkpoint timeline, "
-            + "rebuilding from the applied base [view=lv, cause=";
     private static final String RUNTIME_SET_ASIDE_REASON = ", reason=an out-of-order repair in its replay set the runtime aside]";
-    // Logged by a seal that finds the view's lifetime row counter out of step with its table.
-    private static final String ROW_COUNT_RETIRES_THE_TIMELINE = "live view emitted row count does not match its durable output, retiring the timeline";
     // Logged by a running recovery whose restore met the full reader pool of the view's table.
     private static final String RESTORE_REFUSED_BY_A_FULL_VIEW_READER_POOL = "live view could not restore its runtime from the checkpoint timeline, "
             + "retrying [view=lv, cause=mid-drain refresh failure, error=io.questdb.cairo.EntryUnavailableException: [-1] table busy [reason="
@@ -435,18 +430,18 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
     // drop case adds take it past the 0.8 auto-scale threshold.
     private static final int INDEXED_ACCOUNT_SYMBOL_CAPACITY = 16;
     private static final String VIEW_ROWS_QUERY = "SELECT created_at, account_id, cumulative_sum, cumulative_count FROM lv";
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
     @Before
     public void setUpClock() {
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -474,10 +469,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             }
 
             // The restore replayed the five rows above the first root, and nothing rebuilt.
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
-            capture.assertNotLogged("live view recomputed window state from applied base");
-            capture.assertNotLogged("could not restore its runtime");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
+            events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
+            events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORE_RETRYING, LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING);
             Assert.assertEquals(
                     "no whole-view rebuild may have run",
                     LiveViewRebuildRestatementGuard.ABSTAIN_NOT_EVALUATED,
@@ -530,8 +524,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             assertNoRefreshFaults("lv");
             final LiveViewInstance instance = instance("lv");
             Assert.assertEquals("a capacity growth must not restore the runtime", 0, instance.getCheckpointRuntimeRestores());
-            capture.drain();
-            capture.assertNotLogged("base table metadata change");
+            events.assertNotLogged(LiveViewEvent.MID_SEED_BASE_METADATA_CHANGED);
             assertViewRows(SIX_ROWS_OUTPUT + CAPACITY_GROWING_COMMIT_OUTPUT);
         });
     }
@@ -558,8 +551,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
             final LiveViewInstance instance = instance("lv");
             assertRestoredInProcess(instance, 1);
             Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
@@ -601,8 +593,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
             final LiveViewInstance instance = instance("lv");
             assertRestoredInProcess(instance, 1);
             Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
@@ -640,8 +631,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
             final LiveViewInstance instance = instance("lv");
             assertRestoredInProcess(instance, 1);
             Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
@@ -712,9 +702,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
 
                 Assert.assertFalse("the view must stay valid", instance.isInvalid());
-                capture.drain();
-                capture.assertNotLogged("Not indexed");
-                capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=base table metadata change, ");
+                events.assertNotLogged("Not indexed");
+                events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=base table metadata change, ");
                 Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
                 Assert.assertEquals("the drift must have restored the runtime", 1, instance.getCheckpointRuntimeRestores());
                 Assert.assertFalse(
@@ -766,8 +755,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=base table metadata change, .*replayedRows=5]");
             final LiveViewInstance instance = instance("lv");
             assertRestoredInProcess(instance, 1);
             Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
@@ -841,11 +829,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertFalse("the rebuild's probe must have been failed", failBaseColumnOpen.get());
             assertViewRows(SIX_ROWS_OUTPUT + "2026-01-03T10:00:00.000000Z\tacct-1\t80.0\t2\n");
 
-            capture.drain();
-            capture.assertLogged("live view could not restore its runtime from the checkpoint timeline");
-            capture.assertLogged("live view window-state recompute failed");
+            events.assertLogged("live view could not restore its runtime from the checkpoint timeline");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED);
             // The next turn's gate took the debt and restored, now that nothing fails.
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=");
             final LiveViewInstance instance = instance("lv");
             assertRestoredInProcess(instance, 1);
             Assert.assertFalse(instance.isInvalid());
@@ -910,9 +897,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                         "the gate's restore must leave the repair it handed off to parked on the view",
                         instance.getSuspendedRepair()
                 );
-                capture.drain();
-                capture.assertLoggedRE("live view O3 replay \\[view=lv, lateRowTs=");
-                capture.assertLoggedRE("live view O3 repair yielded on its turn budget \\[view=lv, turns=1,");
+                events.assertLoggedRE(LiveViewEvent.O3_REPLAY, "\\[view=lv, lateRowTs=");
+                events.assertLoggedRE(LiveViewEvent.O3_REPAIR_YIELDED, "\\[view=lv, turns=1,");
                 Assert.assertEquals(
                         "the repair must have come out of the gate's own in-process restore",
                         1,
@@ -997,9 +983,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                         "the failing turn must run past the duration budget the streak started",
                         currentMicros - streakStartUs >= engine.getConfiguration().getLiveViewFlushRetryMaxDurationMicros()
                 );
-                capture.drain();
-                capture.assertLoggedRE("live view O3 repair yielded on its turn budget \\[view=lv, turns=1,");
-                capture.assertLogged("live view re-derived from the applied base after base WAL loss [view=lv");
+                events.assertLoggedRE(LiveViewEvent.O3_REPAIR_YIELDED, "\\[view=lv, turns=1,");
+                events.assertLogged(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, "[view=lv");
                 Assert.assertEquals(
                         "the repair must have come out of the failing turn's own in-process restore",
                         1,
@@ -1086,13 +1071,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
             Assert.assertFalse(instance.isWindowStateDirty());
             assertNoRefreshFaults("lv");
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=true");
-            capture.assertLogged("could not restore live view O3 resume anchor [view=lv");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED, "[view=lv");
             // The debt the repair left had the restart's own turn recover the view before its
             // drain.
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, "
-                    + "rebuilding from the applied base [view=lv, cause=mid-drain refresh failure, reason=timeline is absent]");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=mid-drain refresh failure, reason=timeline is absent]");
 
             shutdown();
             restart();
@@ -1151,12 +1134,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
             Assert.assertFalse(instance.isWindowStateDirty());
             Assert.assertEquals("the restart's restore fault is the one fault", 1, instance.getRefreshFaultCount());
-            capture.drain();
-            capture.assertLogged("could not restore live view from checkpoint timeline, retrying [view=lv");
-            capture.assertLogged("resumeFromAnchor=true");
-            capture.assertLogged("could not restore live view O3 resume anchor [view=lv");
-            capture.assertLogged(RUNTIME_SET_ASIDE_DECLINED + "mid-drain refresh failure" + RUNTIME_SET_ASIDE_REASON);
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
+            events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, "[view=lv");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED, "[view=lv");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=" + "mid-drain refresh failure" + RUNTIME_SET_ASIDE_REASON);
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
 
             shutdown();
             restart();
@@ -1214,16 +1196,15 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals("a fault a retry gets past must not retire the timeline", resetsBefore, instance.getCheckpointTimelineResets());
             Assert.assertEquals("no whole-view rebuild may have been asked for", 0, instance.getCheckpointRebuildAttempts());
             Assert.assertEquals("the gate's retry must have restored in place", 1, instance.getCheckpointRuntimeRestores());
-            capture.drain();
-            capture.assertLogged("could not restore live view from checkpoint timeline, retrying [view=lv");
-            capture.assertLogged("resumeFromAnchor=true");
-            capture.assertLogged("could not restore live view O3 resume anchor, retrying [view=lv");
-            capture.assertLogged("live view could not restore its runtime from the checkpoint timeline, retrying [view=lv, "
+            events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, "[view=lv");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_RETRYING, "[view=lv");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_RETRYING, "[view=lv, "
                     + "cause=mid-drain refresh failure");
             // The retry's replay hands off to the repair again, which resumes from the same anchor.
-            capture.assertLogged("live view O3 resume replay completed [view=lv");
-            capture.assertNotLogged(RUNTIME_SET_ASIDE_REASON);
-            capture.assertNotLogged("live view recomputed window state from applied base");
+            events.assertLogged(LiveViewEvent.O3_RESUME_REPLAY_COMPLETED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, RUNTIME_SET_ASIDE_REASON);
+            events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
 
             shutdown();
             restart();
@@ -1310,11 +1291,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
             Assert.assertFalse(instance.isWindowStateDirty());
             Assert.assertEquals("the drain's read is the one fault", 1, instance.getRefreshFaultCount());
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=true");
-            capture.assertLogged("could not restore live view O3 resume anchor [view=lv");
-            capture.assertLogged(RUNTIME_SET_ASIDE_DECLINED + "mid-drain refresh failure" + RUNTIME_SET_ASIDE_REASON);
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED, "[view=lv");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=" + "mid-drain refresh failure" + RUNTIME_SET_ASIDE_REASON);
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
 
             shutdown();
             restart();
@@ -1378,12 +1358,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertFalse(instance.isWindowStateDirty());
             Assert.assertEquals("the drain's read is the one fault", 1, instance.getRefreshFaultCount());
             Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
-            capture.drain();
-            capture.assertLogged("resumeFromAnchor=true");
-            capture.assertNotLogged("could not restore live view O3 resume anchor");
-            capture.assertNotLogged(RUNTIME_SET_ASIDE_REASON);
-            capture.assertNotLogged("live view recomputed window state from applied base");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
+            events.assertNotLogged(LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_RETRYING, LiveViewEvent.O3_RESUME_ANCHOR_KEYED_RESTORE_FAILED, LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED);
+            events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, RUNTIME_SET_ASIDE_REASON);
+            events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
 
             shutdown();
             restart();
@@ -1483,10 +1462,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
             Assert.assertFalse(instance.isWindowStateDirty());
             Assert.assertEquals("the restart's restore fault and the refusal are the two faults", 2, instance.getRefreshFaultCount());
-            capture.drain();
-            capture.assertLogged("could not restore live view from checkpoint timeline, retrying [view=lv");
-            capture.assertLogged(RESTORE_REFUSED_BY_A_FULL_VIEW_READER_POOL);
-            capture.assertNotLogged(ROW_COUNT_RETIRES_THE_TIMELINE);
+            events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, "[view=lv");
+            events.assertLogged(RESTORE_REFUSED_BY_A_FULL_VIEW_READER_POOL);
+            events.assertNotLogged(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED);
 
             shutdown();
             restart();
@@ -1532,9 +1510,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                         "the restart restore must leave the repair it handed off to parked on the view",
                         instance.getSuspendedRepair()
                 );
-                capture.drain();
-                capture.assertLoggedRE("live view O3 replay \\[view=lv, lateRowTs=");
-                capture.assertLoggedRE("live view O3 repair yielded on its turn budget \\[view=lv, turns=1,");
+                events.assertLoggedRE(LiveViewEvent.O3_REPLAY, "\\[view=lv, lateRowTs=");
+                events.assertLoggedRE(LiveViewEvent.O3_REPAIR_YIELDED, "\\[view=lv, turns=1,");
                 // Nothing below the check ran: the watermark still names the commit the restart
                 // read off disk, and the commit waiting above it is not in the view.
                 Assert.assertEquals(
@@ -1607,8 +1584,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLoggedRE("live view O3 head miss declined the checkpoint splice, truncating instead \\[view=lv,");
+            events.assertLoggedRE(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "\\[view=lv,");
             Assert.assertTrue(
                     "the repair's head seal must have been failed",
                     instance.getCheckpointSealFailures() > sealFailuresBefore
@@ -1658,8 +1634,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLoggedRE("live view O3 head miss declined the checkpoint splice, truncating instead \\[view=lv,");
+            events.assertLoggedRE(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "\\[view=lv,");
             Assert.assertEquals(
                     "a repair that re-anchored its prefix keeps the timeline",
                     resetsBefore,
@@ -1731,9 +1706,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 guard = job.rebuildRestatementGuardForTest();
             }
 
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, .*replayedRows=[1-9]");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, .*replayedRows=[1-9]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NOT_EVALUATED, guard.getAbstention());
             final LiveViewInstance instance = instance("lv");
             Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
@@ -1773,9 +1747,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, .*replayedRows=3]");
-            capture.assertNotLogged("live view recomputed window state from applied base");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, .*replayedRows=3]");
+            events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
             final LiveViewInstance instance = instance("lv");
             assertRestoredInProcess(instance, 1);
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
@@ -1825,9 +1798,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
-            capture.assertNotLogged("live view recomputed window state from applied base");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+            events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED);
             assertRestoredInProcess(instance("lv"), 1);
             // The lead the drain derived again over the restored runtime carries the ids it
             // interned the three accounts at, and the flush committed them on the view's table
@@ -1857,8 +1829,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             // No reader pinned the tier, so the restore's own tier rebuild took the two ids
             // back, and the flush that followed found its ids in step and re-stamped the slot:
             // the rows above came from it, not from a disk-only fallback.
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             assertSlotStampedAtTheViewTable(instance("lv"));
 
             // One more account after the flush: the next id past the committed ones must go to
@@ -1960,8 +1932,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertAccountCountsMatchTheBase(sixAccounts);
                     assertAccountRowsMatchTheBase("acct-3", "2026-01-02T09:20:00.000000Z\tacct-3\n");
 
-                    capture.drain();
-                    capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                    events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
                     // The pin kept the restore's tier rebuild, and the drain that derived the four
                     // accounts again, from taking back the ids the discarded turns left: the pinned
                     // slot lists acct-3 at the first of them. That drain interned the accounts
@@ -1970,8 +1941,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     // the pinned slot's horizon, so the rebuild behind that drain took the stranded
                     // ids back with the reader still open, and the slot it staged lists no id past
                     // the six. The reads above came from it and named every account under one key.
-                    capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-                    capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+                    events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
                     final LiveViewInstance pending = instance("lv");
                     Assert.assertEquals("the retry must have sent its rows straight to disk", 0, pending.getLeadRowCount());
                     assertAccountIdsStandAt(pending, 6, 6);
@@ -1992,8 +1963,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 execute("INSERT INTO tx VALUES ('2026-01-02T10:00:00.000000Z', 'acct-7', 256.0)");
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
-                capture.drain();
-                capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
+                events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
                 Assert.assertFalse("nothing may leave the tier stale", instance("lv").isTierStale());
 
                 // From here on the drain interns at the committed ids again, so a lead flush
@@ -2003,8 +1973,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             final LiveViewInstance instance = instance("lv");
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             assertSlotStampedAtTheViewTable(instance);
@@ -2128,10 +2097,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             }
             TestUtils.assertEquals(pinnedRows, readerSink);
             Assert.assertTrue("the reader must have read through the slot it pinned", isReaderRouted.get());
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance("lv").getRefreshFaultCount());
             assertViewRows("""
                     created_at\taccount_id\tcumulative_sum\tcumulative_count
@@ -2243,8 +2211,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     }
                     Assert.assertEquals("the hand-off must fault its turn", 1, instance.getRefreshFaultCount());
                     Assert.assertTrue("the fed rows must leave a window-state debt", instance.isWindowStateDirty());
-                    capture.drain();
-                    capture.assertLoggedRE("live view refresh failed \\[view=lv, retryCount=1, error=.*table busy \\[reason=pool size exceeded]");
+                    events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED, "\\[view=lv, retryCount=1, error=.*table busy \\[reason=pool size exceeded]");
                     assertAccountIdsStandAt(instance, 2, 5);
                     cursor.toTop();
                     println(factory.getMetadata(), cursor, pinnedSink);
@@ -2262,12 +2229,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     drainJob(job);
                     Assert.assertEquals("the retry must not fault", 1, instance.getRefreshFaultCount());
                     Assert.assertFalse("the retry must settle the window-state debt", instance.isWindowStateDirty());
-                    capture.drain();
-                    capture.assertLoggedRE(RESTORED + " \\[view=lv, ");
+                    events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, ");
                     assertViewRows(repairedRows);
                     assertViewWindowJoin(repairedJoin);
                     assertViewSymbolTableHoldsEachAccountOnce(5);
-                    capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
+                    events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 5, 5);
                     assertSlotStagedBelowStrandedIds(instance, 5);
 
@@ -2295,9 +2261,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 execute("INSERT INTO tx VALUES ('2026-01-02T10:00:00.000000Z', 'acct-7', 256.0)");
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
-                capture.drain();
-                capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-                capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+                events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+                events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             }
 
             Assert.assertEquals("the failed hand-off is the one fault", 1, instance.getRefreshFaultCount());
@@ -2591,9 +2556,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     fault.arm(2);
                     drainJob(job);
                     Assert.assertTrue("the mid-drain segment read must have been failed exactly once", fault.hasFired());
-                    capture.drain();
-                    capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 2, 6);
                     cursor.toTop();
                     println(factory.getMetadata(), cursor, pinnedSink);
@@ -2615,8 +2579,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     Assert.assertEquals("the retry must go to the view's table", lvSeqTxnBeforeRetry + 1, engine.getTableSequencerAPI().lastTxn(lvToken));
                     Assert.assertEquals(acctThreeTxn, instance.getLastProcessedSeqTxn());
                     Assert.assertEquals(0, instance.getLeadRowCount());
-                    capture.drain();
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 3, 7);
                     assertSlotStagedBelowStrandedIds(instance, 3);
 
@@ -2631,8 +2594,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertViewSymbolTableHoldsEachAccountOnce(3);
                     Assert.assertEquals("the second acct-1 must go to the view's table", lvSeqTxnBeforeRetry + 2, engine.getTableSequencerAPI().lastTxn(lvToken));
                     Assert.assertEquals(secondAcctOneTxn, instance.getLastProcessedSeqTxn());
-                    capture.drain();
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 3, 7);
                     assertSlotStagedBelowStrandedIds(instance, 3);
 
@@ -2646,8 +2608,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertViewSymbolTableHoldsEachAccountOnce(4);
                     Assert.assertEquals("acct-4 must go to the view's table", lvSeqTxnBeforeRetry + 3, engine.getTableSequencerAPI().lastTxn(lvToken));
                     Assert.assertEquals(acctFourTxn, instance.getLastProcessedSeqTxn());
-                    capture.drain();
-                    capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
+                    events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 4, 4);
 
                     // The pinned reader still reads its lead rows under their accounts: the rewind
@@ -2673,9 +2634,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 Assert.assertEquals(0, instance.getLeadRowCount());
             }
 
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             assertSlotStampedAtTheViewTable(instance);
             assertViewRows(durableRows + firstAcctOneRow + acctThreeRow + secondAcctOneRow + acctFourRow + laterRows);
@@ -2782,9 +2742,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     fault.arm(1);
                     drainJob(job);
                     Assert.assertTrue("the mid-drain segment read must have been failed exactly once", fault.hasFired());
-                    capture.drain();
-                    capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     Assert.assertEquals(laterTxns[4], instance.getLastProcessedSeqTxn());
                     for (int i = 0; i < 5; i++) {
                         expectedRows.put(alternatingAccountRow(i));
@@ -2878,8 +2837,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                         assertViewRows(expectedRows.toString());
                         assertViewSymbolTableHoldsEachAccountOnce(2);
                     }
-                    capture.drain();
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 2, 3);
 
                     // The pinned reader still reads the slot it opened on.
@@ -2893,9 +2851,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             Assert.assertFalse(instance.isInvalid());
             assertSlotStampedAtTheViewTable(instance);
@@ -2991,9 +2948,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     fault.arm(1);
                     drainJob(job);
                     Assert.assertTrue("the mid-drain segment read must have been failed exactly once", fault.hasFired());
-                    capture.drain();
-                    capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     Assert.assertEquals(laterTxns[4], instance.getLastProcessedSeqTxn());
                     assertAccountIdsStandAt(instance, 2, 3);
 
@@ -3041,8 +2997,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                         }
                         setCurrentMicros(currentMicros + 100_000);
                     }
-                    capture.drain();
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 2, 3);
                 }
 
@@ -3050,9 +3005,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             Assert.assertFalse(instance.isInvalid());
             assertSlotStampedAtTheViewTable(instance);
@@ -3235,8 +3189,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     cursor.toTop();
                     println(factory.getMetadata(), cursor, pinnedSink);
                     TestUtils.assertEquals(pinnedRows, pinnedSink);
-                    capture.drain();
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                 }
 
                 // With the pin gone, the next drain takes the stranded id back.
@@ -3244,9 +3197,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             Assert.assertFalse(instance.isInvalid());
             Assert.assertEquals(laterTxns[11], instance.getLastProcessedSeqTxn());
@@ -3392,8 +3344,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     cursor.toTop();
                     println(factory.getMetadata(), cursor, pinnedSink);
                     TestUtils.assertEquals(pinnedRows, pinnedSink);
-                    capture.drain();
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                 }
 
                 // With the pin gone, the next drain takes the stranded id back, and the pass one
@@ -3404,9 +3355,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             Assert.assertFalse(instance.isInvalid());
             Assert.assertEquals(laterTxns[8], instance.getLastProcessedSeqTxn());
@@ -3506,9 +3456,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     fault.arm(2);
                     drainJob(job);
                     Assert.assertTrue("the mid-drain segment read must have been failed exactly once", fault.hasFired());
-                    capture.drain();
-                    capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 2, 6);
                     Assert.assertEquals("the streak starts at the first fault", firstFaultUs, instance.getFlushRetryStartUs());
 
@@ -3541,15 +3490,14 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     Assert.assertTrue("the gate turn must fall in the retry's FLUSH EVERY interval", currentMicros - routeUs < 1_000_000);
                     Assert.assertTrue("the gate turn must refresh the view", job.run());
                     Assert.assertFalse("the gate's recovery must settle the window-state debt", instance.isWindowStateDirty());
-                    capture.drain();
-                    capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                    events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
                     Assert.assertEquals("the drain must get past the faulting commits", engine.getTableSequencerAPI().lastTxn(baseToken), instance.getRefreshedUpToSeqTxn());
                     Assert.assertEquals("no flush may land the kept rows yet", durableSeqTxn, instance.getLastProcessedSeqTxn());
                     Assert.assertEquals("the drain that got past the faults ends the streak", 0, instance.getFlushRetryCount());
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
                     assertLeadKeptFromReaders(instance, 5, 2);
                     assertViewRows(durableRows);
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     cursor.toTop();
                     println(factory.getMetadata(), cursor, pinnedSink);
                     TestUtils.assertEquals(pinnedRows, pinnedSink);
@@ -3563,8 +3511,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     Assert.assertEquals(engine.getTableSequencerAPI().lastTxn(baseToken), instance.getLastProcessedSeqTxn());
                     Assert.assertEquals(0, instance.getFlushRetryCount());
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
-                    capture.drain();
-                    capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
+                    events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 7, 7);
                     cursor.toTop();
                     println(factory.getMetadata(), cursor, pinnedSink);
@@ -3655,12 +3602,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                         instance.getSuspendedRepair()
                 );
                 Assert.assertFalse("the restore must have restaged the tier behind the parked repair", instance.isTierStale());
-                capture.drain();
-                capture.assertLoggedRE("live view O3 repair yielded on its turn budget \\[view=lv, turns=1,");
+                events.assertLoggedRE(LiveViewEvent.O3_REPAIR_YIELDED, "\\[view=lv, turns=1,");
                 // The restage ran with the repair attached, so acct-2 keeps the id the
                 // discarded turn interned it at, one past the table's only account.
                 assertAccountIdsStandAt(instance, 1, 2);
-                capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                 assertViewRows(O3_GAP_OUTPUT + DAY_FOUR_FIRST_ROW_OUTPUT);
 
                 driveRefreshToQuiescence(job);
@@ -3673,9 +3619,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertFalse(instance.isWindowStateDirty());
             Assert.assertFalse(instance.isInvalid());
             Assert.assertEquals("the injected mid-drain failure is the one fault", 1, instance.getRefreshFaultCount());
-            capture.drain();
-            capture.assertNotLogged(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER);
             assertAccountIdsStandAt(instance, 2, 2);
             assertSlotStampedAtTheViewTable(instance);
             assertViewRows(O3_GAP_OUTPUT + DAY_FOUR_FIRST_ROW_OUTPUT + """
@@ -3760,8 +3705,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                         TestUtils.assertEquals("acct-3", symbolCache.newSymbolValueOf(accountCol, 2));
                         TestUtils.assertEquals("acct-4", symbolCache.newSymbolValueOf(accountCol, 3));
                     }
-                    capture.drain();
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertViewTrailsAtTheFourAppliedRows();
                 }
 
@@ -3779,9 +3723,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertNotLogged(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
             assertNoRefreshFaults("lv");
             assertAccountIdsStandAt(instance, 5, 5);
             assertSlotStampedAtTheViewTable(instance);
@@ -3916,15 +3859,14 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 assertViewAccountRows("acct-A", "2026-01-03T09:00:00.000000Z\tacct-A\n");
                 assertAccountRowsMatchTheBase("acct-B", "2026-01-04T09:00:00.000000Z\tacct-B\n");
 
-                capture.drain();
-                capture.assertLogged("live view could not restore its runtime from the checkpoint timeline");
-                capture.assertLogged("live view window-state recompute failed [view=lv, cause=mid-drain refresh failure, ");
-                capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                events.assertLogged("live view could not restore its runtime from the checkpoint timeline");
+                events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED, "[view=lv, cause=mid-drain refresh failure, ");
+                events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
                 // No reader pinned the tier, so the restore's own tier rebuild took back the ids
                 // the failed turns interned the two accounts at, and the drain behind it interned
                 // acct-A first again. The flush committed acct-B first, so the lead and the
                 // view's table count the same accounts and only the values tell their ids apart.
-                capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
+                events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
                 final LiveViewInstance pending = instance("lv");
                 final LiveViewInMemoryTier pendingTier = pending.getInMemoryTier();
                 final LiveViewSymbolCache symbolCache = pendingTier.getSymbolCache();
@@ -3940,7 +3882,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 }
                 // The flush detected it and left the slot un-stamped instead of re-stamping ids
                 // the view's table gives to the other account, so the reads above ran disk-only.
-                capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP);
+                events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP);
                 Assert.assertEquals(1, pending.getCheckpointRuntimeRestores());
                 Assert.assertEquals("the mid-drain fault is the one fault", 1, pending.getRefreshFaultCount());
                 Assert.assertEquals(durableSeqTxn + 4, pending.getLastProcessedSeqTxn());
@@ -3964,9 +3906,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP);
             final LiveViewInstance instance = instance("lv");
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             assertSlotStampedAtTheViewTable(instance);
@@ -4076,9 +4017,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     fault.armViewStateOpen();
                     driveRefreshToQuiescence(job);
                     Assert.assertTrue("the flush's first write of the view's state file must have been failed", fault.hasViewStateOpenFired());
-                    capture.drain();
-                    capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
-                    capture.assertLogged("could not advance live view consumed seqTxn after flush [view=lv, ");
+                    events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                    events.assertLogged(LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_FLUSH_FAILED, "[view=lv, ");
                     Assert.assertEquals("the flush must have landed the four commits", durableSeqTxn + 4, instance.getLastProcessedSeqTxn());
                     Assert.assertEquals(
                             "the flush must have left the consumed watermark where the failed write found it",
@@ -4096,7 +4036,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     // The pin held at both rewind attempts - the restore's tier rebuild and the
                     // retry's drain - so the retry interned the four accounts above the three
                     // stranded ids, and the view's table committed them right behind the first two.
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     final LiveViewInMemoryTier tier = instance.getInMemoryTier();
                     try (TableReader reader = getReader("lv")) {
                         final int accountCol = reader.getMetadata().getColumnIndex("account_id");
@@ -4113,7 +4053,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     }
                     // The flush had no re-stamp left to guard, and checked its ids all the same:
                     // it un-stamped the slot and marked the tier stale.
-                    capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP);
+                    events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP);
                     Assert.assertTrue("the out-of-step flush must mark the tier stale", instance.isTierStale());
                     Assert.assertEquals(
                             "the out-of-step flush must un-stamp the published slot",
@@ -4143,8 +4083,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 assertAccountCountsMatchTheBase(sixAccounts + "acct-7\t1\n");
                 assertAccountRowsMatchTheBase("acct-3", "2026-01-02T09:20:00.000000Z\tacct-3\n");
                 assertAccountRowsMatchTheBase("acct-6", "2026-01-02T09:50:00.000000Z\tacct-6\n");
-                capture.drain();
-                capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
+                events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
                 Assert.assertEquals("the stale tier must have sent acct-7 straight to disk", 0, instance.getLeadRowCount());
                 Assert.assertFalse("the rebuild must clear the stale marking", instance.isTierStale());
 
@@ -4155,8 +4094,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP);
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             Assert.assertEquals(
                     "a flush that persists its watermark must bring it level again",
@@ -4268,8 +4206,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                                 instance.getWriterStallStartUs()
                         );
                         Assert.assertEquals("the flush's first write of the view's state file must have been failed", 0, opensToFail.get());
-                        capture.drain();
-                        capture.assertLogged("could not advance live view consumed seqTxn after flush [view=lv, ");
+                        events.assertLogged(LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_FLUSH_FAILED, "[view=lv, ");
                         Assert.assertEquals(
                                 "the flush must have landed the lead and the stalled turn's row",
                                 viewTracker.getSeqTxn(),
@@ -4509,14 +4446,13 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertViewRows(fiveAccountRows);
                     assertAccountCountsMatchTheBase(fiveAccounts);
                     assertAccountRowsMatchTheBase("acct-3", "2026-01-02T09:20:00.000000Z\tacct-3\n");
-                    capture.drain();
-                    capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                    events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
                     // The restore's rebuild took the stranded id back with the reader open, so the
                     // retry interned acct-4 and acct-5 at the ids the apply committed: the cache
                     // stands at the five accounts the view's table committed.
                     assertAccountIdsStandAt(instance("lv"), 5, 5);
-                    capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-                    capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+                    events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER);
                     // The tier is not stale, and the pinned reader still reads the slot it opened
                     // on. Its rows carry committed ids alone, as do all rows a view publishes
                     // while its base deduplicates, and a rewind takes none of those back.
@@ -4533,9 +4469,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER);
             final LiveViewInstance instance = instance("lv");
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             assertSlotStampedAtTheViewTable(instance);
@@ -4622,14 +4557,13 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertAccountCountsMatchTheBase(accounts);
                     assertAccountRowsMatchTheBase("acct-X", "2026-01-02T09:30:00.000000Z\tacct-X\n");
                     assertAccountRowsMatchTheBase("acct-Y", "2026-01-02T09:20:00.000000Z\tacct-Y\n");
-                    capture.drain();
-                    capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                    events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
                     // The restore's rebuild rewound with the reader open, so the retry interned
                     // acct-Y and acct-X at the committed ids: the cache stands at the four accounts
                     // the view's table committed.
                     assertAccountIdsStandAt(instance("lv"), 4, 4);
-                    capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-                    capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+                    events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+                    events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER, SYMBOL_IDS_OUT_OF_STEP_REBUILT);
                     Assert.assertFalse(instance("lv").isTierStale());
                     // The pinned slot carries committed ids alone, which a rewind never takes
                     // back, so this read shows that nothing wrote the slot, not that no rewind ran.
@@ -4653,9 +4587,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals("every turn must have drained the applied base", rawWalCleanCycles, instance.getDedupRawWalCleanCycles());
             assertRestoredInProcess(instance, 1);
             Assert.assertEquals("the applied scan fault is the one fault", 1, instance.getRefreshFaultCount());
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER, SYMBOL_IDS_OUT_OF_STEP_REBUILT);
             assertSlotStampedAtTheViewTable(instance);
             assertViewRows(expectedRows + "2026-01-03T10:00:00.000000Z\tacct-Z\t16.0\t1\n");
             assertAccountCountsMatchTheBase(accounts + "acct-Z\t1\n");
@@ -4810,11 +4743,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             // The third turn rebuilt the slot once, and the turn after it published normally. No
             // turn discarded a pass, so no id was ever stranded: every id above the table's
             // symbol count belonged to a block on its way to the table.
-            capture.drain();
-            capture.assertOnlyOnce(VIEW_BLOCK_PENDING);
-            capture.assertOnlyOnce(TIER_TRAILS_REBUILT);
-            capture.assertNotLogged(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+            events.assertOnlyOnce(LiveViewEvent.OWN_WAL_PENDING_SERVING_FROM_DISK, VIEW_BLOCK_PENDING);
+            events.assertOnlyOnce(LiveViewEvent.IN_MEM_TIER_TRAILS_TABLE, TIER_TRAILS_REBUILT);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER);
         });
     }
 
@@ -4889,9 +4821,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """);
             assertAccountRowsMatchTheBase("acct-3", "2026-01-03T09:00:00.000000Z\tacct-3\n");
             assertAccountRowsMatchTheBase("acct-4", "2026-01-03T09:10:00.000000Z\tacct-4\n");
-            capture.drain();
-            capture.assertOnlyOnce(VIEW_BLOCK_PENDING);
-            capture.assertOnlyOnce(TIER_TRAILS_REBUILT);
+            events.assertOnlyOnce(LiveViewEvent.OWN_WAL_PENDING_SERVING_FROM_DISK, VIEW_BLOCK_PENDING);
+            events.assertOnlyOnce(LiveViewEvent.IN_MEM_TIER_TRAILS_TABLE, TIER_TRAILS_REBUILT);
         });
     }
 
@@ -4966,9 +4897,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     2026-01-02T09:40:00.000000Z\tacct-3
                     """);
             assertAccountRowsMatchTheBase("acct-4", "2026-01-02T09:30:00.000000Z\tacct-4\n");
-            capture.drain();
-            capture.assertOnlyOnce(TIER_TRAILS_REBUILT);
-            capture.assertNotLogged(VIEW_BLOCK_PENDING);
+            events.assertOnlyOnce(LiveViewEvent.IN_MEM_TIER_TRAILS_TABLE, TIER_TRAILS_REBUILT);
+            events.assertNotLogged(LiveViewEvent.OWN_WAL_PENDING_SERVING_FROM_DISK);
         });
     }
 
@@ -4998,8 +4928,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 fault.armViewStateOpen();
                 driveRefreshToQuiescence(job);
                 Assert.assertTrue("the turn's first write of the view's state file must have been failed", fault.hasViewStateOpenFired());
-                capture.drain();
-                capture.assertLogged("could not advance live view consumed seqTxn after apply [view=lv, ");
+                events.assertLogged(LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_APPLY_FAILED, "[view=lv, ");
                 assertNoRefreshFaults("lv");
                 // The table holds the turn's rows, and the slot's stamp trails it.
                 assertViewRows(fiveRows);
@@ -5020,9 +4949,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """);
             assertAccountRowsMatchTheBase("acct-3", "2026-01-02T09:20:00.000000Z\tacct-3\n");
             assertAccountRowsMatchTheBase("acct-4", "2026-01-02T09:30:00.000000Z\tacct-4\n");
-            capture.drain();
-            capture.assertOnlyOnce(TIER_TRAILS_REBUILT);
-            capture.assertNotLogged(VIEW_BLOCK_PENDING);
+            events.assertOnlyOnce(LiveViewEvent.IN_MEM_TIER_TRAILS_TABLE, TIER_TRAILS_REBUILT);
+            events.assertNotLogged(LiveViewEvent.OWN_WAL_PENDING_SERVING_FROM_DISK);
         });
     }
 
@@ -5063,10 +4991,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
             final LiveViewInstance instance = instance("lv");
             Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
             Assert.assertTrue("the rebuild retires the timeline under the marker", instance.getCheckpointTimelineResets() > 0);
@@ -5124,10 +5050,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             // row, so the rebuild reproduces them.
             assertGuardStoodDownBehindADedupRestoreMismatch(
                     guard,
-                    "live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                            + "\\[view=lv, cause=base table metadata change, "
+                    LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING,
+                    "\\[view=lv, cause=base table metadata change, "
             );
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=base table metadata change]");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=base table metadata change]");
             final LiveViewInstance instance = instance("lv");
             Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
             Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
@@ -5154,7 +5080,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             // restore refuses the timeline, and the rebuild it falls back to runs without the
             // guard: the view follows the base and loses the day the base lost.
             assertRebuiltFromAppliedBase("lv");
-            assertGuardStoodDownBehindADedupRestoreMismatch(guard, "could not restore live view from checkpoint timeline, rebuilding derived state \\[view=lv, ");
+            assertGuardStoodDownBehindADedupRestoreMismatch(guard, LiveViewEvent.TIMELINE_RESTORE_FAILED, "\\[view=lv, ");
             assertNoRefreshFaults("lv");
             assertViewRows(COLLAPSED_DUPLICATE_RESTATED_OUTPUT);
 
@@ -5211,7 +5137,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
 
             // The rebuild follows the base, which TTL emptied of day one.
             assertRebuiltFromAppliedBase("lv");
-            assertGuardStoodDownBehindADedupRestoreMismatch(guard, "could not restore live view from checkpoint timeline, rebuilding derived state \\[view=lv, ");
+            assertGuardStoodDownBehindADedupRestoreMismatch(guard, LiveViewEvent.TIMELINE_RESTORE_FAILED, "\\[view=lv, ");
             assertNoRefreshFaults("lv");
             final String restatedRows = """
                     created_at\taccount_id\tcumulative_sum\tcumulative_count
@@ -5254,12 +5180,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals("rebuild_blocked", LiveViewCheckpointRecoveryPhase.routeName(instance.getCheckpointRestoreRoute()));
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
-            capture.drain();
-            capture.assertLogged("could not restore live view from checkpoint timeline, rebuilding derived state [view=lv, ");
-            capture.assertNotLogged("does not match durable materialization");
-            capture.assertNotLogged(GUARD_STAND_DOWN);
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains "
-                    + "[view=lv, cause=timeline restore failed, ");
+            events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_FAILED, "[view=lv, ");
+            events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED, "[view=lv, cause=timeline restore failed, ");
             assertViewRows(COLLAPSED_DUPLICATE_OUTPUT);
         });
     }
@@ -5291,10 +5215,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
 
             assertGuardStoodDownBehindADedupRestoreMismatch(
                     guard,
-                    "live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                            + "\\[view=lv, cause=base table metadata change, "
+                    LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING,
+                    "\\[view=lv, cause=base table metadata change, "
             );
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=base table metadata change]");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=base table metadata change]");
             final LiveViewInstance instance = instance("lv");
             Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
             Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
@@ -5343,10 +5267,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
 
             assertGuardStoodDownBehindADedupRestoreMismatch(
                     guard,
-                    "live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                            + "\\[view=lv, cause=mid-drain refresh failure, "
+                    LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING,
+                    "\\[view=lv, cause=mid-drain refresh failure, "
             );
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
             Assert.assertEquals(0, instance.getCheckpointRuntimeRestores());
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             final String restatedRows = COLLAPSED_DUPLICATE_RESTATED_OUTPUT
@@ -5432,12 +5356,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
-            capture.drain();
-            capture.assertLoggedRE("live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "\\[view=lv, cause=mid-drain refresh failure, .*does not match durable materialization");
-            capture.assertNotLogged(GUARD_STAND_DOWN);
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains "
-                    + "[view=lv, cause=mid-drain refresh failure, ");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, "\\[view=lv, cause=mid-drain refresh failure, .*does not match durable materialization");
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED, "[view=lv, cause=mid-drain refresh failure, ");
             // The refusal committed nothing and rebuilt nothing: the view keeps the day the base
             // lost, under the lead the first of the three commits published before the fault.
             assertViewRows("""
@@ -5586,9 +5507,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     + "2026-01-02T09:30:00.000000Z\tacct-1\t44.0\t3\n"
                     + "2026-01-02T09:40:00.000000Z\tacct-2\t80.0\t2\n");
             // The restore replayed the tied row and both day-two rows, and nothing rebuilt.
-            capture.drain();
-            capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, .*replayedRows=3]");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, .*replayedRows=3]");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
         });
     }
 
@@ -5622,9 +5542,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     2026-01-01T09:10:00.000000Z\tacct-2\t10.0\t2
                     2026-01-01T09:20:00.000000Z\tacct-2\t14.0\t3
                     """);
-            capture.drain();
-            capture.assertLogged("live view resume anchor no longer covers its timestamp group, re-anchoring below it "
-                    + "[view=lv, anchorMaxTs=2026-01-01T09:00:00.000000Z");
+            events.assertLogged(LiveViewEvent.RESUME_ANCHOR_REANCHORED, "[view=lv, anchorMaxTs=2026-01-01T09:00:00.000000Z");
         });
     }
 
@@ -5658,8 +5576,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     2026-01-01T09:10:00.000000000Z\tacct-2\t10.0\t2
                     2026-01-01T09:20:00.000000000Z\tacct-2\t14.0\t3
                     """);
-            capture.drain();
-            capture.assertLoggedRE(Pattern.quote("live view resume anchor no longer covers its timestamp group, re-anchoring below it "
+            events.assertLoggedRE(LiveViewEvent.RESUME_ANCHOR_REANCHORED, Pattern.quote("live view resume anchor no longer covers its timestamp group, re-anchoring below it "
                     + "[view=lv, anchorMaxTs=2026-01-01T09:00:00.000000000Z, anchorCheckpointId=") + "\\d+"
                     + Pattern.quote(", lvRowPosition=1]"));
         });
@@ -5872,8 +5789,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             insertAndRefresh(FOUR_ROWS);
             writeRepairMarker(instance("lv"));
             failMidDrainIntoARebuildThenIdleThenFailOnce(fault, "2026-01-02", "2026-01-03");
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
             assertViewRows(SEVEN_ROWS_OUTPUT + "2026-01-03T09:00:00.000000Z\tacct-1\t128.0\t1\n");
         });
     }
@@ -5891,8 +5807,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             createView();
             insertAndRefresh(COLLAPSED_DUPLICATE_ROWS);
             failMidDrainIntoARebuildThenIdleThenFailOnce(fault, "2026-01-03", "2026-01-04");
-            capture.assertLoggedRE("live view could not restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "\\[view=lv, cause=mid-drain refresh failure, .*does not match durable materialization");
+            events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORE_FAILED_REBUILDING, "\\[view=lv, cause=mid-drain refresh failure, .*does not match durable materialization");
             assertViewRows(COLLAPSED_DUPLICATE_OUTPUT
                     + "2026-01-03T09:20:00.000000Z\tacct-2\t16.0\t1\n"
                     + "2026-01-03T09:30:00.000000Z\tacct-1\t48.0\t2\n"
@@ -5985,15 +5900,13 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             );
             Assert.assertEquals("the restore that got past the first fault ends its streak", 0, retryCountAfterRestore);
             Assert.assertEquals(Numbers.LONG_NULL, retryStartAfterRestore);
-            capture.drain();
-            capture.assertLoggedRE("live view O3 replay \\[view=lv, .*advanceTo=" + processedBeforeFault
+            events.assertLoggedRE(LiveViewEvent.O3_REPLAY, "\\[view=lv, .*advanceTo=" + processedBeforeFault
                     + ", pinnedSeqTxn=" + baseHeadAtFault + ", ");
             // The fault the recovery got past, which nothing else reports.
-            capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, recovery advanced the view "
-                    + "\\[view=lv, fromSeqTxn=" + processedBeforeFault + ", toSeqTxn=" + baseHeadAtFault + ", " + EIO_READ_ERROR_RE);
-            capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed \\[view=lv, retryCount=1, " + EIO_READ_ERROR_RE);
-            capture.assertNotLogged("window state recovered, retrying");
-            capture.assertNotLogged("live view refresh budget exhausted");
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LogLevel.ERROR, "\\[view=lv, fromSeqTxn=" + processedBeforeFault + ", toSeqTxn=" + baseHeadAtFault + ", " + EIO_READ_ERROR_RE);
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED, LogLevel.CRITICAL, "\\[view=lv, retryCount=1, " + EIO_READ_ERROR_RE);
+            events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED);
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
             assertViewRows(O3_GAP_OUTPUT + DAY_FOUR_OUTPUT + "2026-01-05T09:00:00.000000Z\tacct-1\t256.0\t1\n");
         });
     }
@@ -6089,15 +6002,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals("the rebuild that got past the second fault ends the first fault's streak", 0, retryCountAfterAdvance);
             Assert.assertEquals(Numbers.LONG_NULL, retryStartAfterAdvance);
             Assert.assertEquals("every recovery rebuilt", 0, instance.getCheckpointRuntimeRestores());
-            capture.drain();
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
-            capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                    + "\\[view=lv, retryCount=0, elapsedUs=0, " + EIO_READ_ERROR_RE);
-            capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, recovery advanced the view "
-                    + "\\[view=lv, fromSeqTxn=" + appliedSeqTxn + ", toSeqTxn=" + baseHeadAtFault + ", " + EIO_READ_ERROR_RE);
-            capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed \\[view=lv, retryCount=1, " + EIO_READ_ERROR_RE);
-            capture.assertNotLogged("live view refresh budget exhausted");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=0, " + EIO_READ_ERROR_RE);
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LogLevel.ERROR, "\\[view=lv, fromSeqTxn=" + appliedSeqTxn + ", toSeqTxn=" + baseHeadAtFault + ", " + EIO_READ_ERROR_RE);
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED, LogLevel.CRITICAL, "\\[view=lv, retryCount=1, " + EIO_READ_ERROR_RE);
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
             assertViewRows("""
                     created_at\taccount_id\tcumulative_sum\tcumulative_count
                     2026-01-01T09:00:00.000000Z\tacct-1\t1.0\t1
@@ -6171,14 +6080,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             );
             Assert.assertEquals("every rebuild stood where the view stood", appliedSeqTxn, instance.getLastProcessedSeqTxn());
             Assert.assertEquals("every recovery rebuilt", 0, instance.getCheckpointRuntimeRestores());
-            capture.drain();
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
-            capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                    + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS - 1)
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS - 1)
                     + ", " + EIO_READ_ERROR_RE);
-            capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh budget exhausted, invalidating "
-                    + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS) + ", " + EIO_READ_ERROR_RE);
-            capture.assertNotLogged("recovery advanced the view");
+            events.assertLoggedRE(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LogLevel.CRITICAL, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS) + ", " + EIO_READ_ERROR_RE);
+            events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED);
             // Nothing past the base's applied head reached the output.
             assertViewRows("""
                     created_at\taccount_id\tcumulative_sum\tcumulative_count
@@ -6257,14 +6163,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals("the uncharged fault and one per charged turn", 1 + STUCK_REBUILD_CHARGED_TURNS, instance.getRefreshFaultCount());
             Assert.assertEquals("every later rebuild stood where the view stood", baseAppliedAtFault, instance.getLastProcessedSeqTxn());
             Assert.assertEquals("every recovery rebuilt", 0, instance.getCheckpointRuntimeRestores());
-            capture.drain();
-            capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, recovery advanced the view "
-                    + "\\[view=lv, fromSeqTxn=" + appliedSeqTxn + ", toSeqTxn=" + baseAppliedAtFault + ", " + EIO_READ_ERROR_RE);
-            capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                    + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS - 1)
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LogLevel.ERROR, "\\[view=lv, fromSeqTxn=" + appliedSeqTxn + ", toSeqTxn=" + baseAppliedAtFault + ", " + EIO_READ_ERROR_RE);
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS - 1)
                     + ", " + EIO_READ_ERROR_RE);
-            capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh budget exhausted, invalidating "
-                    + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS) + ", " + EIO_READ_ERROR_RE);
+            events.assertLoggedRE(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LogLevel.CRITICAL, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS) + ", " + EIO_READ_ERROR_RE);
             // Nothing past the base's applied head reached the output.
             assertViewRows("""
                     created_at\taccount_id\tcumulative_sum\tcumulative_count
@@ -6356,16 +6258,12 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals("the uncharged fault and one per charged turn", 1 + STUCK_REBUILD_CHARGED_TURNS, instance.getRefreshFaultCount());
             Assert.assertEquals("every later restore put the view back where it stood", stuckAt, instance.getLastProcessedSeqTxn());
             Assert.assertEquals("every recovery restored", 1 + STUCK_REBUILD_CHARGED_TURNS, instance.getCheckpointRuntimeRestores());
-            capture.drain();
-            capture.assertLoggedRE("live view O3 replay \\[view=lv, .*advanceTo=" + processedBeforeFault
+            events.assertLoggedRE(LiveViewEvent.O3_REPLAY, "\\[view=lv, .*advanceTo=" + processedBeforeFault
                     + ", pinnedSeqTxn=" + baseHeadAtFault + ", ");
-            capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, recovery advanced the view "
-                    + "\\[view=lv, fromSeqTxn=" + processedBeforeFault + ", toSeqTxn=" + baseHeadAtFault + ", " + EIO_READ_ERROR_RE);
-            capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                    + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS - 1)
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LogLevel.ERROR, "\\[view=lv, fromSeqTxn=" + processedBeforeFault + ", toSeqTxn=" + baseHeadAtFault + ", " + EIO_READ_ERROR_RE);
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS - 1)
                     + ", " + EIO_READ_ERROR_RE);
-            capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh budget exhausted, invalidating "
-                    + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS) + ", " + EIO_READ_ERROR_RE);
+            events.assertLoggedRE(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LogLevel.CRITICAL, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(STUCK_REBUILD_CHARGED_TURNS) + ", " + EIO_READ_ERROR_RE);
             // Nothing past the commit the view stood on reached the output.
             assertViewRows(O3_GAP_OUTPUT + DAY_FOUR_OUTPUT
                     + "2026-01-05T09:00:00.000000Z\tacct-1\t256.0\t1\n"
@@ -6413,10 +6311,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals("the breach is the one fault", 1, instance.getRefreshFaultCount());
             Assert.assertTrue("a breach of the view's own limit must invalidate it", instance.isInvalid());
             TestUtils.assertContains(instance.getInvalidationReason(), "query memory limit exceeded [workload=LIVE_VIEW_REFRESH");
-            capture.drain();
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
-            capture.assertLogged("live view exceeded its refresh memory limit, invalidating [view=lv");
-            capture.assertNotLogged("recovery advanced the view");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
+            events.assertLogged(LiveViewEvent.REFRESH_MEMORY_LIMIT_EXCEEDED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED);
         });
     }
 
@@ -6508,11 +6405,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
             Assert.assertEquals("the mid-drain faults and the counted one", TRANSIENT_FAULT_TURNS + 2, instance.getRefreshFaultCount());
             Assert.assertEquals(engine.getTableSequencerAPI().lastTxn(baseToken), instance.getLastProcessedSeqTxn());
-            capture.drain();
-            capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                    + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(TRANSIENT_FAULT_TURNS + 1) + ", " + EIO_READ_ERROR_RE);
-            capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed \\[view=lv, retryCount=1, " + EIO_READ_ERROR_RE);
-            capture.assertNotLogged("live view refresh budget exhausted");
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(TRANSIENT_FAULT_TURNS + 1) + ", " + EIO_READ_ERROR_RE);
+            events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED, LogLevel.CRITICAL, "\\[view=lv, retryCount=1, " + EIO_READ_ERROR_RE);
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
             assertViewRows(SEVEN_ROWS_OUTPUT);
         });
     }
@@ -6898,9 +6793,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
             Assert.assertFalse(instance.isWindowStateDirty());
             Assert.assertEquals("the mid-drain read and the refusal are the two faults", 2, instance.getRefreshFaultCount());
-            capture.drain();
-            capture.assertLogged(isGateRestoreFailed ? REBUILD_REFUSED_BY_A_FULL_VIEW_READER_POOL : RESTORE_REFUSED_BY_A_FULL_VIEW_READER_POOL);
-            capture.assertNotLogged(ROW_COUNT_RETIRES_THE_TIMELINE);
+            events.assertLogged(isGateRestoreFailed ? REBUILD_REFUSED_BY_A_FULL_VIEW_READER_POOL : RESTORE_REFUSED_BY_A_FULL_VIEW_READER_POOL);
+            events.assertNotLogged(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED);
 
             shutdown();
             restart();
@@ -6965,8 +6859,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 fault.armAppliedScan("2026-01-03");
                 runOnePass(job);
                 Assert.assertTrue("the applied scan's open of the new day must have been failed", fault.hasAppliedScanFired());
-                capture.drain();
-                capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
 
                 // acct-Y lands before the retry, above the frontier the restore went back to.
                 execute("INSERT INTO tx VALUES ('" + laterTs + "', 'acct-Y', 8.0)");
@@ -6983,14 +6876,13 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals("the turns must have drained the applied base", rawWalCleanCycles, instance.getDedupRawWalCleanCycles());
             assertRestoredInProcess(instance, 1);
             Assert.assertEquals("the applied scan fault is the one fault", 1, instance.getRefreshFaultCount());
-            capture.drain();
             // No reader pinned the tier, so the restore's rebuild took back the id the discarded
             // turn interned acct-X at.
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
             if (isLaterAccountBelow) {
-                capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+                events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER, SYMBOL_IDS_OUT_OF_STEP_REBUILT);
             } else {
-                capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+                events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER);
             }
             assertSlotStampedAtTheViewTable(instance);
 
@@ -7005,11 +6897,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             assertAccountCountsMatchTheBase(accounts + "acct-Z\t1\n");
             assertAccountRowsMatchTheBase("acct-X", "2026-01-02T09:30:00.000000Z\tacct-X\n");
             assertAccountRowsMatchTheBase("acct-Z", "2026-01-03T10:00:00.000000Z\tacct-Z\n");
-            capture.drain();
             if (isLaterAccountBelow) {
-                capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+                events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER, SYMBOL_IDS_OUT_OF_STEP_REBUILT);
             } else {
-                capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+                events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER);
             }
             Assert.assertEquals("the applied scan fault is the one fault", 1, instance("lv").getRefreshFaultCount());
             assertSlotStampedAtTheViewTable(instance("lv"));
@@ -7105,11 +6996,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertTrue("the guard must refuse the second rebuild", instance("lv").isCheckpointRecoveryBlocked());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_HISTORY_FLOOR, guard.getVerdict());
-            capture.drain();
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=base table metadata change, reason=prefix preservation repair marker present]");
-            capture.assertLogged("live view rebuild from the applied base refused, it would drop rows the view retains "
-                    + "[view=lv, cause=base table metadata change, ");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=base table metadata change, reason=prefix preservation repair marker present]");
+            events.assertLogged(LiveViewEvent.REBUILD_REFUSED, "[view=lv, cause=base table metadata change, ");
             assertViewRows(restatedRows);
         });
     }
@@ -7120,18 +7008,22 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
      * the replay gap makes it do - and that the whole-view rebuild behind it ran without the
      * restatement guard, so the view follows its base and keeps refreshing.
      *
-     * @param restoreFailedRE how the recovery's caller logs the failed restore, as a regex
+     * @param restoreFailed   the event the recovery's caller logs the failed restore with
+     * @param restoreFailedRE how that event's line reports the failed restore, as a regex
      */
-    private void assertGuardStoodDownBehindADedupRestoreMismatch(LiveViewRebuildRestatementGuard guard, String restoreFailedRE) {
+    private void assertGuardStoodDownBehindADedupRestoreMismatch(
+            LiveViewRebuildRestatementGuard guard,
+            LiveViewEvent restoreFailed,
+            String restoreFailedRE
+    ) {
         final LiveViewInstance instance = instance("lv");
         Assert.assertFalse("the view must keep refreshing", instance.isCheckpointRecoveryBlocked());
         Assert.assertFalse(instance.isInvalid());
         Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_DEDUP_RESTORE_MISMATCH, guard.getAbstention());
         Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_NONE, guard.getVerdict());
-        capture.drain();
-        capture.assertLoggedRE(restoreFailedRE + ".*does not match durable materialization");
-        capture.assertLogged(DEDUP_RESTORE_MISMATCH_STAND_DOWN);
-        capture.assertNotLogged("live view rebuild from the applied base refused");
+        events.assertLoggedRE(restoreFailed, restoreFailedRE + ".*" + Pattern.quote(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE));
+        events.assertLogged(DEDUP_RESTORE_MISMATCH_STAND_DOWN);
+        events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
     }
 
     /**
@@ -7150,9 +7042,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 Numbers.LONG_NULL,
                 instance.getRefreshRetryNotBeforeUs()
         );
-        capture.drain();
-        capture.assertLogged(cause);
-        capture.assertLogged("live view refresh failed [view=lv, retryCount=" + faultedTurns + ", ");
+        events.assertLogged(cause);
+        events.assertLogged(LiveViewEvent.REFRESH_FAILED, "[view=lv, retryCount=" + faultedTurns + ", ");
     }
 
     /**
@@ -7242,9 +7133,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 }
                 Assert.assertEquals("the flush must have committed the lead's one base commit", durableSeqTxn + 1, instance.getLastProcessedSeqTxn());
                 Assert.assertEquals("the failed un-stamp must fault the flush's turn", 1, instance.getRefreshFaultCount());
-                capture.drain();
-                capture.assertLogged("live view refresh failed [view=lv, retryCount=1, ");
-                capture.assertLogged("injected reverse-index prune failure");
+                events.assertLogged(LiveViewEvent.REFRESH_FAILED, "[view=lv, retryCount=1, ");
+                events.assertLogged("injected reverse-index prune failure");
                 Assert.assertEquals("the flush must have stopped counting the committed lead as un-flushed", 0, instance.getLeadRowCount());
                 Assert.assertTrue("the flush must have marked the tier for a rebuild ahead of the un-stamp", instance.isTierStale());
 
@@ -7370,10 +7260,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                             2,
                             tier.getSlot(tier.getPublishedIdx()).leadRowCount()
                     );
-                    capture.drain();
-                    capture.assertLoggedRE("live view refresh failed \\[view=lv, retryCount=" + handOff
+                    events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED, "\\[view=lv, retryCount=" + handOff
                             + ", error=.*table busy \\[reason=pool size exceeded]");
-                    capture.assertNotLogged("live view O3 replay [view=lv");
+                    events.assertNotLogged(LiveViewEvent.O3_REPLAY);
                     assertViewServesTheLeadUnderItsAccounts();
                 }
             } finally {
@@ -7389,8 +7278,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 assertViewServesTheLeadUnderItsAccounts();
             }
             // The slot holds the lead through all of it, so nothing may take its ids back.
-            capture.drain();
-            capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
 
             driveRefreshToQuiescence(job);
 
@@ -7424,8 +7312,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 """);
         assertAccountRowsMatchTheBase("acct-3", "2026-01-02T09:20:00.000000Z\tacct-3\n");
         assertAccountRowsMatchTheBase("acct-4", "2026-01-02T09:30:00.000000Z\tacct-4\n");
-        capture.drain();
-        capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+        events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
     }
 
     /**
@@ -7529,8 +7416,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 opensToFail.set(isStateFileUnwritable ? 2 : 1);
                 Assert.assertTrue("the queued base commit must give the job work", job.run());
                 Assert.assertEquals("the flush's writes of the view's state file must have been failed", 0, opensToFail.get());
-                capture.drain();
-                capture.assertLogged("could not advance live view consumed seqTxn after flush [view=lv, ");
+                events.assertLogged(LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_FLUSH_FAILED, "[view=lv, ");
                 Assert.assertEquals(
                         "the flush's own apply must have landed the two blocks with its own",
                         viewTracker.getSeqTxn(),
@@ -7612,8 +7498,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 fault.armViewStateOpen();
                 driveRefreshToQuiescence(job);
                 Assert.assertTrue("the turn's first write of the view's state file must have been failed", fault.hasViewStateOpenFired());
-                capture.drain();
-                capture.assertLogged(isDedupedCommit
+                events.assertLogged(isDedupedCommit
                         ? "could not advance live view consumed seqTxn after dedup forward append [view=lv, "
                         : "could not advance live view consumed seqTxn after apply [view=lv, ");
                 assertNoRefreshFaults("lv");
@@ -7741,9 +7626,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     drainJob(job);
                     Assert.assertEquals("the retry must derive the four accounts again as a lead", 4, instance.getLeadRowCount());
                     Assert.assertEquals("no flush is due at the retry's deadline", durableSeqTxn, instance.getLastProcessedSeqTxn());
-                    capture.drain();
-                    capture.assertLoggedRE(RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertLoggedRE(LiveViewEvent.RUNTIME_RESTORED, RESTORED + " \\[view=lv, cause=mid-drain refresh failure, ");
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertAccountIdsStandAt(instance, 2, 9);
 
                     // The flush, on a turn of its own. The base is quiet, so the turn opens no
@@ -7757,19 +7641,17 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     }
                     setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
                     drainJob(job);
-                    capture.drain();
                     if (isIdCheckFailed) {
                         Assert.assertTrue(
                                 "the reload of the reader behind the flush's apply must have been failed",
                                 fault.hasViewSymbolKeyOpenFired()
                         );
-                        capture.assertLoggedRE("live view could not check its symbol ids against the committed symbols "
-                                + "\\[view=lv, error=[^\\n]*account_id\\.k");
+                        events.assertLoggedRE(LiveViewEvent.SYMBOL_ID_CHECK_FAILED, "\\[view=lv, error=[^\\n]*account_id\\.k");
                     }
                     if (isUnstampFailed) {
                         Assert.assertEquals("the failed un-stamp must fault the flush's turn", 2, instance.getRefreshFaultCount());
-                        capture.assertLogged("live view refresh failed [view=lv, retryCount=1, ");
-                        capture.assertLogged(injectedUnstampFailure);
+                        events.assertLogged(LiveViewEvent.REFRESH_FAILED, "[view=lv, retryCount=1, ");
+                        events.assertLogged(injectedUnstampFailure);
                     } else {
                         Assert.assertEquals("the flush must fault no turn of its own", 1, instance.getRefreshFaultCount());
                     }
@@ -7786,7 +7668,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     assertAccountCountsMatchTheBase(sixAccounts);
                     assertAccountRowsMatchTheBase("acct-3", "2026-01-02T09:20:00.000000Z\tacct-3\n");
                     assertAccountRowsMatchTheBase("acct-6", "2026-01-02T09:50:00.000000Z\tacct-6\n");
-                    capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP);
+                    events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP);
                     Assert.assertEquals(
                             "the out-of-step flush must un-stamp the published slot",
                             Numbers.LONG_NULL,
@@ -7815,8 +7697,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     Assert.assertFalse("a drain that fed no row owes no recovery", instance.isWindowStateDirty());
                     Assert.assertTrue("nothing has rebuilt the slot yet", instance.isTierStale());
                     assertAccountIdsStandAt(instance, 6, 9);
-                    capture.drain();
-                    capture.assertNotLogged(SYMBOL_IDS_REWOUND);
+                    events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
                     assertViewRows(sixAccountRows);
                     assertViewAccountCounts(sixAccounts);
                 }
@@ -7833,8 +7714,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 assertAccountCountsMatchTheBase(sixAccounts + "acct-7\t1\n");
                 assertAccountRowsMatchTheBase("acct-3", "2026-01-02T09:20:00.000000Z\tacct-3\n");
                 assertAccountRowsMatchTheBase("acct-6", "2026-01-02T09:50:00.000000Z\tacct-6\n");
-                capture.drain();
-                capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
+                events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
                 Assert.assertFalse("the rebuild must clear the stale marking", instance.isTierStale());
                 assertAccountIdsStandAt(instance, 7, 7);
 
@@ -7845,9 +7725,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
 
-            capture.drain();
-            capture.assertOnlyOnce(SYMBOL_IDS_REWOUND);
-            capture.assertOnlyOnce(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
+            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP);
             Assert.assertEquals("no later turn faults", 2, instance.getRefreshFaultCount());
             assertAccountIdsStandAt(instance, 8, 8);
             assertSlotStampedAtTheViewTable(instance);
@@ -7949,8 +7828,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
                     drainJob(job);
                     Assert.assertEquals("the flush's first write of the view's state file must have been failed", 0, opensToFail.get());
-                    capture.drain();
-                    capture.assertLogged("could not advance live view consumed seqTxn after flush [view=lv, ");
+                    events.assertLogged(LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_FLUSH_FAILED, "[view=lv, ");
                     Assert.assertEquals("the flush must have committed the lead's one base commit", durableSeqTxn + 1, instance.getLastProcessedSeqTxn());
                     Assert.assertEquals(
                             "the flush must have left the consumed watermark where the failed write found it",
@@ -8025,8 +7903,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             assertAccountRowsMatchTheBase("acct-8", "2026-01-02T10:10:00.000000Z\tacct-8\n");
             // No turn discarded a pass, so every id above the table's symbol count belonged to a
             // block on its way to the table, and the last flush found its ids in step.
-            capture.drain();
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK);
         });
     }
 
@@ -8160,11 +8037,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """);
             // The held turn took the tier out of the read path, the retry rebuilt it, and the
             // turn after that found the slot stamped where its apply started from.
-            capture.drain();
-            capture.assertOnlyOnce(VIEW_BLOCK_PENDING);
-            capture.assertNotLogged(TIER_TRAILS_REBUILT);
-            capture.assertNotLogged(SYMBOL_IDS_REWOUND);
-            capture.assertNotLogged(SYMBOL_IDS_OUT_OF_STEP_REBUILT);
+            events.assertOnlyOnce(LiveViewEvent.OWN_WAL_PENDING_SERVING_FROM_DISK, VIEW_BLOCK_PENDING);
+            events.assertNotLogged(LiveViewEvent.IN_MEM_TIER_TRAILS_TABLE);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
+            events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_REBUILDING_TIER);
         });
     }
 
@@ -8467,12 +8343,15 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
             }
             Assert.assertTrue("the repair's write of the view's state file must have been failed", fault.hasViewStateOpenFired());
-            capture.drain();
             // The failed write is the one behind the published splice, on the route under test.
-            capture.assertLoggedRE("(?s)live view checkpoint timeline repair published \\[view=lv, .*"
-                    + (isResume
-                    ? "could not advance live view consumed seqTxn after O3 resume replay \\[view=lv, "
-                    : "could not advance live view consumed seqTxn after O3 replay \\[view=lv, "));
+            events.assertLoggedAfter(
+                    LiveViewEvent.TIMELINE_REPAIR_PUBLISHED,
+                    "[view=lv, ",
+                    isResume
+                            ? LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_O3_RESUME_FAILED
+                            : LiveViewEvent.CONSUMED_SEQTXN_ADVANCE_AFTER_O3_REPLAY_FAILED,
+                    "[view=lv, "
+            );
             final LiveViewInstance instance = instance("lv");
             assertNoRefreshFaults("lv");
             Assert.assertEquals(
@@ -8505,8 +8384,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             // The restore stands on the head root the repair sealed at its frontier, so it
             // replays only what came after the repair: nothing, unless the default cadence left
             // the in-process commit above that root.
-            capture.drain();
-            capture.assertLoggedRE("restored live view from checkpoint timeline \\[view=lv, .*replayedRows="
+            events.assertLoggedRE(LiveViewEvent.TIMELINE_RESTORED, "\\[view=lv, .*replayedRows="
                     + (!isResume && isForwardCommitInProcess ? 1 : 0) + "]");
 
             insertAndRefresh(restartedCommit);
@@ -9065,11 +8943,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
             Assert.assertEquals("the two injected faults", 2, instance.getRefreshFaultCount());
             Assert.assertEquals(engine.getTableSequencerAPI().lastTxn(baseToken), instance.getLastProcessedSeqTxn());
-            capture.drain();
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
-            capture.assertNotLogged("live view refresh budget exhausted");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=mid-drain refresh failure, reason=prefix preservation repair marker present]");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
             final String gateOutput = SEVEN_ROWS_OUTPUT + "2026-01-02T09:50:00.000000Z\tacct-1\t172.0\t4\n";
             assertViewRows(isMidDrain ? gateOutput + "2026-01-02T10:00:00.000000Z\tacct-2\t336.0\t3\n" : gateOutput);
         });
@@ -9145,14 +9021,12 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
         Assert.assertEquals("the rebuild that got past the first fault ends its streak", 0, retryCountAfterRebuild);
         Assert.assertEquals(Numbers.LONG_NULL, retryStartAfterRebuild);
         Assert.assertEquals("the recovery rebuilt rather than restored", 0, instance.getCheckpointRuntimeRestores());
-        capture.drain();
-        capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
+        events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
         // The fault the rebuild got past, which nothing else reports.
-        capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, recovery advanced the view "
-                + "\\[view=lv, fromSeqTxn=\\d+, toSeqTxn=\\d+, " + EIO_READ_ERROR_RE);
-        capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed \\[view=lv, retryCount=1, " + EIO_READ_ERROR_RE);
-        capture.assertNotLogged("window state recovered, retrying");
-        capture.assertNotLogged("live view refresh budget exhausted");
+        events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LogLevel.ERROR, "\\[view=lv, fromSeqTxn=\\d+, toSeqTxn=\\d+, " + EIO_READ_ERROR_RE);
+        events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED, LogLevel.CRITICAL, "\\[view=lv, retryCount=1, " + EIO_READ_ERROR_RE);
+        events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED);
+        events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
     }
 
     /**
@@ -9270,11 +9144,8 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
         Assert.assertFalse(instance.isInvalid());
         assertNoRefreshFaults("lv");
         assertViewRows(expectedRows);
-        capture.drain();
-        capture.assertLoggedRE(
-                "restored live view from checkpoint timeline \\[view=lv, .*replayedRows=" + replayedRows + "]"
-        );
-        capture.assertNotLogged("live view is dropping in-order rows below its START FROM boundary");
+        events.assertLoggedRE(LiveViewEvent.TIMELINE_RESTORED, "\\[view=lv, .*replayedRows=" + replayedRows + "]");
+        events.assertNotLogged(LiveViewEvent.ROWS_BELOW_START_FROM_DROPPED);
     }
 
     /**
@@ -9283,8 +9154,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
      * blocked, over {@code expectedRows}.
      */
     private void assertTimelineSurvivesARestart(String expectedRows) throws Exception {
-        capture.drain();
-        capture.assertNotLogged(ROW_COUNT_RETIRES_THE_TIMELINE);
+        events.assertNotLogged(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED);
         shutdown();
         restart();
         assertRestoredFromTimeline("lv");

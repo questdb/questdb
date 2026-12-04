@@ -31,6 +31,7 @@ import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.client.Sender;
@@ -43,7 +44,6 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.cutlass.qwp.e2e.RestartableQwpServer;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.After;
@@ -125,19 +125,13 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
     private static final String SENDER_VIEW = "ticks_lv";
     private static final int SYMBOL_COUNT = 3;
     private static final int TIMEOUT_SECONDS = 60;
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
     private int httpPort;
     private int pgPort;
 
     @Before
     @Override
     public void setUp() {
-        // A full async log ring drops every record that does not wait for a slot, and a hosted
-        // CI agent that starves the logging worker fills it: a Windows run lost every INFO line
-        // of 750ms of a server's life, the refresh job's among them. The cases assert those
-        // lines through LogCapture, so the refresh job gets a logger that waits instead, as
-        // AbstractLiveViewTest gives it.
-        LogFactory.enableGuaranteedLogging(LiveViewRefreshJob.class);
         super.setUp();
         TestUtils.unchecked(() -> {
             // Free ports rather than the class-wide offset, so a run on a shared machine does not
@@ -154,14 +148,13 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
             pgPort = ports.getQuick(2);
             createDummyConfiguration(httpPort, ports.getQuick(1), pgPort, ports.getQuick(3), root);
         });
-        capture.start();
+        events.start();
     }
 
     @After
     @Override
     public void tearDown() throws Exception {
-        capture.stop();
-        LogFactory.disableGuaranteedLogging(LiveViewRefreshJob.class);
+        events.stop();
         super.tearDown();
     }
 
@@ -292,14 +285,13 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                     assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
                 }
             }
-            capture.drain();
-            capture.assertLogged("live view O3 head miss output ended below its spliced roots, truncating at the frontier [view=" + DEPARTED_VIEW + ",");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_OUTPUT_BELOW_SPLICED_ROOTS, "[view=" + DEPARTED_VIEW + ",");
             Assert.assertEquals(
                     "both restarts must restore from the timeline",
                     2,
-                    capture.countOccurrences("restored live view from checkpoint timeline [view=" + DEPARTED_VIEW + ",")
+                    events.count(LiveViewEvent.TIMELINE_RESTORED, "[view=" + DEPARTED_VIEW + ",")
             );
-            capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+            events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
         });
     }
 
@@ -362,13 +354,12 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 TestUtils.assertEquals(DEPARTED_VIEW + " must come back with the rows it had", expected, readRows(conn, rowsSql));
                 assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
             }
-            capture.drain();
             Assert.assertEquals(
                     "both restarts must restore from the timeline",
                     2,
-                    capture.countOccurrences("restored live view from checkpoint timeline [view=" + DEPARTED_VIEW + ",")
+                    events.count(LiveViewEvent.TIMELINE_RESTORED, "[view=" + DEPARTED_VIEW + ",")
             );
-            capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+            events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
         });
     }
 
@@ -444,8 +435,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                             1
                     ))
             );
-            capture.drain();
-            capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+            events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
         });
     }
 
@@ -503,9 +493,8 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 assertRestartRestoredFromTimeline(serverMain, conn, IN_MEMORY_VIEW);
                 // Both restores stood on the newest root and replayed the tie above it: the one
                 // row no seal recorded.
-                capture.drain();
-                capture.assertLoggedRE("restored live view from checkpoint timeline \\[view=" + PLAIN_VIEW + ", .*replayedRows=1]");
-                capture.assertLoggedRE("restored live view from checkpoint timeline \\[view=" + IN_MEMORY_VIEW + ", .*replayedRows=1]");
+                events.assertLoggedRE(LiveViewEvent.TIMELINE_RESTORED, "\\[view=" + PLAIN_VIEW + ", .*replayedRows=1]");
+                events.assertLoggedRE(LiveViewEvent.TIMELINE_RESTORED, "\\[view=" + IN_MEMORY_VIEW + ", .*replayedRows=1]");
                 TestUtils.assertEquals(
                         PLAIN_VIEW + " must come back with the rows it had",
                         plainBeforeRestart,
@@ -591,8 +580,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 // The round boundary put a commit on the newest root's own timestamp after it
                 // sealed. The next seal then replaces that root rather than stacking a second one
                 // on the same timestamp, which is also why this view's ladder stays short.
-                capture.drain();
-                capture.assertLogged("live view seal replaced the previous root, whose timestamp group grew after it was sealed [view="
+                events.assertLogged(LiveViewEvent.SEAL_REPLACED_GROWN_ROOT, "[view="
                         + SENDER_VIEW + ',');
                 assertViewMatchesRecompute(conn, SENDER_VIEW, SENDER_BASE);
                 assertActive(conn, SENDER_VIEW);
@@ -601,8 +589,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
 
             try (TestServerMain serverMain = startServer(); Connection conn = connect()) {
                 assertRestartRestoredFromTimeline(serverMain, conn, SENDER_VIEW);
-                capture.drain();
-                capture.assertLoggedRE("restored live view from checkpoint timeline \\[view=" + SENDER_VIEW + ", .*replayedRows=1]");
+                events.assertLoggedRE(LiveViewEvent.TIMELINE_RESTORED, "\\[view=" + SENDER_VIEW + ", .*replayedRows=1]");
                 assertViewMatchesRecompute(conn, SENDER_VIEW, SENDER_BASE);
                 // Fresh connections after the restart, one more round each. The first commit
                 // carries on at the timestamp the last round stopped half-way through, on top of
@@ -678,17 +665,14 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
     private static void assertOnlyAddColumnDriftFaults(TestServerMain serverMain, String view) {
         final LiveViewInstance instance = serverMain.getEngine().getLiveViewRegistry().getViewInstance(view);
         Assert.assertNotNull("live view '" + view + "' is not registered", instance);
-        capture.drain();
         final long faults = instance.getRefreshFaultCount();
-        final int driftRestores = capture.countOccurrences(
-                "live view restored its runtime from the checkpoint timeline [view=" + view + ", cause=base table metadata change,"
-        );
+        final int driftRestores = events.count(LiveViewEvent.RUNTIME_RESTORED, "[view=" + view + ", cause=base table metadata change,");
         LOG.info().$("live view refresh faults [view=").$(view)
                 .$(", faults=").$(faults)
                 .$(", driftRestores=").$(driftRestores).I$();
         Assert.assertEquals("the ADD COLUMN must cost '" + view + "' exactly one refresh fault", 1, faults);
         Assert.assertEquals("the drift must restore '" + view + "' in place", 1, driftRestores);
-        capture.assertNotLogged("live view recomputed window state from applied base [view=" + view + ',');
+        events.assertNotLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=" + view + ',');
     }
 
     /**
@@ -947,13 +931,12 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                 assertNoRefreshFaults(serverMain, DEPARTED_VIEW);
             }
         }
-        capture.drain();
         Assert.assertEquals(
                 "both restarts must restore from the timeline",
                 2,
-                capture.countOccurrences("restored live view from checkpoint timeline [view=" + DEPARTED_VIEW + ",")
+                events.count(LiveViewEvent.TIMELINE_RESTORED, "[view=" + DEPARTED_VIEW + ",")
         );
-        capture.assertNotLogged("live view checkpoint timeline rebuild does not match durable materialization");
+        events.assertNotLogged(LiveViewRefreshJob.RESTORE_MISMATCH_MESSAGE);
     }
 
     private TestServerMain startServer() {

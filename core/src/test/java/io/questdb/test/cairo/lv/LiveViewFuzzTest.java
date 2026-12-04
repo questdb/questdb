@@ -44,6 +44,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRepairPlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
 import io.questdb.cairo.lv.LiveViewCompiledPlan;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
@@ -64,6 +65,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.log.LogLevel;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -86,9 +88,9 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.cairo.fuzz.AbstractFuzzTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Rule;
@@ -153,6 +155,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // full. Pinning here unconditionally is what makes this suite independent of the class
         // that happens to precede it.
         setCurrentMicros(MicrosTimestampDriver.floor("2025-12-31T00:00:00.000000Z"));
+    }
+
+    @Before
+    public void startRecordingEvents() {
+        events.start();
+    }
+
+    @After
+    public void stopRecordingEvents() {
+        events.stop();
     }
 
     // Variants 0..4 and 6 are ORDER BY ts bounded-frame aggregates over
@@ -334,21 +346,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int REMOVAL_DROP_PARTITION = 1;
     private static final int REMOVAL_TRUNCATE = 0;
     private static final int REMOVAL_TTL = 2;
-    // Numbers the marker each run of runAnchoredRemovalFuzz logs, so its check of the test's
-    // capture starts at its own run.
-    private static final AtomicLong ANCHORED_REMOVAL_RUN_SEQ = new AtomicLong();
-    // A line live view code logged that holds a date with a year of five digits or more: see
-    // assertNoLiveViewLineReadsNanosAsMicrosAfter.
-    private static final String LIVE_VIEW_LINE_WITH_A_FIVE_DIGIT_YEAR = "live view[^\\n]*\\d{5}-\\d\\d-\\d\\dT";
-    // Numbers the marker each run over a nanosecond base logs, so its check of the test's capture
-    // starts at its own run.
-    private static final AtomicLong NANOS_BASE_RUN_SEQ = new AtomicLong();
-    // What the restatement guard logs when a restore that failed its count stands it down: see
-    // failTheSecondRepairsCommit.
-    private static final String RESTATEMENT_GUARD_STAND_DOWN = "live view rebuild from the applied base runs without the restatement guard";
-    // Numbers the marker each episode of failTheSecondRepairsCommit logs, so the check of the
-    // test's capture after it starts at its own episode.
-    private static final AtomicLong SECOND_REPAIR_EPISODE_SEQ = new AtomicLong();
+    // A date with a year of five digits or more in a live view line: see
+    // assertNoLiveViewLineReadsNanosAsMicrosSince.
+    private static final String DATE_WITH_A_FIVE_DIGIT_YEAR = "\\d{5}-\\d\\d-\\d\\dT";
     // What the restart after failTheOwedSealOfALateRow meets: the repair marker still live over
     // the splice, a root at the frontier that reads it as stale, no timeline, which a streak of
     // failed seals retired, or the timeline and its live marker, which that retire kept under a
@@ -367,9 +367,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final long KEPT_TIMELINE_RETIRE_SALT1 = 0x13198A2E03707344L;
     // What a seed sweep's seal logs when it fails.
     private static final String SEED_SEAL_FAILED = "could not write live view seed checkpoint [view=lv";
-    // What a restart logs when a live repair marker sends it to the rebuild from the applied base.
-    private static final String MARKER_REBUILD = "live view restart rebuilding from applied base [view=lv, "
-            + "cause=prefix preservation repair marker present";
+    // The fields of the line a restart logs when a live repair marker sends it to the rebuild from
+    // the applied base.
+    private static final String MARKER_REBUILD = "[view=lv, cause=" + LiveViewRefreshJob.PREFIX_MARKER_REASON;
     // Salt the draw of a crash at a departure's frontier truncate apart from the run's sequence,
     // for the same reason.
     private static final long FRONTIER_TRUNCATE_CRASH_SALT0 = 0x94D049BB133111EBL;
@@ -573,12 +573,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // removal and a commit that ties the newest row before CREATE
             {4246603056868086564L, 7060182986594725391L, 0}
     };
-    private static final String SUSPENSION_PAUSE_LINE = "live view refresh paused, its WAL is suspended [view=lv";
     // Fails a test during which a WAL apply suspended a table, which would leave the oracles comparing
-    // a frozen base or view table. runAnchoredRemovalFuzz reads its live view lines through the
-    // rule's capture.
+    // a frozen base or view table.
     @Rule
-    public final WalApplySuspensionRule walApplySuspensionRule = new WalApplySuspensionRule();
+    public final WalApplySuspensionRule walApplySuspensionRule = new WalApplySuspensionRule(() -> engine);
+    // The live view lines of the whole test, from setUp to tearDown. The checks of what a run, an
+    // episode or a drive logged read it from the mark they took when they started.
+    private final LiveViewEventRecorder events = new LiveViewEventRecorder();
     // The refresh jobs runDedupFuzz, runReplaceRangeFuzz and runAnchoredFuzz ran, summed, so a batch
     // can assert which repairs its departures or its late commits reached.
     private final LiveViewRouteCoverage coverage = new LiveViewRouteCoverage();
@@ -757,9 +758,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private int secondRepairCommitFaultsInPlace;
     private int secondRepairCommitStops;
     private int secondRepairRebuildsRefusedInPlace;
-    // The marker failTheSecondRepairsCommit logged ahead of its fault, which the check after the
-    // restart that follows it reads the capture from; null outside such an episode.
-    private String secondRepairEpisodeMarker;
+    // The recorder's mark failTheSecondRepairsCommit took ahead of its fault, which the check after
+    // the restart that follows it reads the recorded events from; -1 outside such an episode.
+    private int secondRepairEpisodeMark = -1;
     // Sparse departures whose rebuild re-stamped the head on the root at the new frontier inside a
     // pause the seal's failures armed ahead of them: see departNewestRowsOverSparseRoots.
     private int restampsInsideThePause;
@@ -2064,44 +2065,23 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
     @Test
     public void testRunsUnderTheWalApplySuspensionRule() {
-        final LogCapture capture = walApplySuspensionRule.getCapture();
-        Assert.assertNotNull("the rule must wrap every test of the class", capture);
-        Assert.assertTrue("the rule's capture must hold the console log interceptor", capture.isInstalled());
+        Assert.assertTrue("the rule must wrap every test of the class", WalApplySuspensionRule.isInstalledOn(engine));
     }
 
-    // runAnchoredRemovalFuzz's check that no live view code logged a CRITICAL line during a run.
-    // The logging worker can lag a stalled stdout by seconds, so it waits for the run's lines up to
-    // the bound LogCapture.stop() waits, then reads from the run's marker on: the capture spans the
-    // whole test, and the lines of setUp and of earlier runs sit ahead of the marker.
-    static void assertNoLiveViewCriticalLineAfter(LogCapture capture, String runMarker) {
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
-        capture.assertNotLoggedAfter(runMarker, " C i.q.c.l.");
+    // runAnchoredRemovalFuzz's check that no live view code logged a CRITICAL line during a run. It
+    // reads the events recorded from the run's mark on: the recorder spans the whole test, and the
+    // events of setUp and of earlier runs sit ahead of the mark.
+    static void assertNoLiveViewCriticalLineSince(LiveViewEventRecorder events, int runMark) {
+        events.since(runMark).assertNotLoggedAtLevel(LogLevel.CRITICAL);
     }
 
     // The check of a run over a nanosecond base that every live view line printed its timestamps
     // in nanoseconds. Such a run's dates fall in 2025 to 2026, and the largest nanosecond timestamp
     // in 2262, so a date with a year of five digits or more is a nanosecond value printed as
-    // microseconds, some 56,000 years out. Waits for the run's lines and reads from its marker on,
-    // as assertNoLiveViewCriticalLineAfter does.
-    static void assertNoLiveViewLineReadsNanosAsMicrosAfter(LogCapture capture, String runMarker) {
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
-        capture.assertNotLoggedREAfter(runMarker, LIVE_VIEW_LINE_WITH_A_FIVE_DIGIT_YEAR);
-    }
-
-    // Logs the marker a run of runAnchoredRemovalFuzz opens with, and returns it for
-    // assertNoLiveViewCriticalLineAfter, which reads the run's lines from it on.
-    static String logAnchoredRemovalRunMarker() {
-        final String runMarker = "anchored removal run " + ANCHORED_REMOVAL_RUN_SEQ.incrementAndGet() + " starts";
-        LOG.advisory().$(runMarker).$();
-        return runMarker;
-    }
-
-    // Logs the marker a run over a nanosecond base opens with, and returns it for
-    // assertNoLiveViewLineReadsNanosAsMicrosAfter, which reads the run's lines from it on.
-    static String logNanosBaseRunMarker() {
-        final String runMarker = "nanosecond base run " + NANOS_BASE_RUN_SEQ.incrementAndGet() + " starts";
-        LOG.advisory().$(runMarker).$();
-        return runMarker;
+    // microseconds, some 56,000 years out. Reads the events recorded from the run's mark on, as
+    // assertNoLiveViewCriticalLineSince does.
+    static void assertNoLiveViewLineReadsNanosAsMicrosSince(LiveViewEventRecorder events, int runMark) {
+        events.since(runMark).assertNotLoggedRE(DATE_WITH_A_FIVE_DIGIT_YEAR);
     }
 
     // Oracle (plain query over the base) for an anchored fuzz variant: the anchor
@@ -2848,9 +2828,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return isArmed;
     }
 
-    private static int countPauses(LogCapture capture) {
-        capture.drain();
-        return capture.countOccurrences(SUSPENSION_PAUSE_LINE);
+    private static int countPauses(LiveViewEventRecorder events) {
+        return events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv");
     }
 
     // ALTER LIVE VIEW lv SUSPEND WAL, with or without an operator tag and message.
@@ -4426,9 +4405,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     Numbers.LONG_NULL
             );
         }
-        final LogCapture capture = walApplySuspensionRule.getCapture();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
-        final int seedSealFailuresBefore = capture.countOccurrences(SEED_SEAL_FAILED);
+        final int seedSealFailuresBefore = events.count(LiveViewEvent.SEED_CHECKPOINT_WRITE_FAILED, SEED_SEAL_FAILED);
         final long sealFailuresBefore = instance.getCheckpointSealFailures();
         boolean isSeedRootBesideTheMarker = false;
         checkpointFaults.lockTheMarker();
@@ -4448,8 +4425,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 }
             }
             Assert.assertEquals("the seed completes", LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
-            capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
-            Assert.assertEquals("no seed seal fails on the marker", seedSealFailuresBefore, capture.countOccurrences(SEED_SEAL_FAILED));
+            Assert.assertEquals("no seed seal fails on the marker", seedSealFailuresBefore, events.count(LiveViewEvent.SEED_CHECKPOINT_WRITE_FAILED, SEED_SEAL_FAILED));
             final long completionSealFailures = instance.getCheckpointSealFailures() - sealFailuresBefore;
             Assert.assertTrue("the completion seals once at most", completionSealFailures <= 1);
             Assert.assertEquals("no runtime history opens beside the marker", 0, publishedCheckpointGeneration(instance));
@@ -5454,14 +5430,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
      * episode.
      */
     private void settleTheSecondRepairsCommitFault() throws Exception {
-        if (secondRepairEpisodeMarker == null) {
+        if (secondRepairEpisodeMark < 0) {
             return;
         }
-        final LogCapture capture = walApplySuspensionRule.getCapture();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
-        Assert.assertTrue("the capture must hold the episode's marker", capture.countOccurrences(secondRepairEpisodeMarker) > 0);
-        capture.assertNotLoggedAfter(secondRepairEpisodeMarker, RESTATEMENT_GUARD_STAND_DOWN);
-        secondRepairEpisodeMarker = null;
+        events.since(secondRepairEpisodeMark).assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
+        secondRepairEpisodeMark = -1;
         if (secondRepairShadowValues.length() > 0) {
             execute("INSERT INTO base_shadow (ts, sym, i, x) VALUES " + secondRepairShadowValues);
             drainWalQueue();
@@ -5469,12 +5442,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
-    // The restarts the test's capture shows rebuilding over a live repair marker, read once the
-    // logging worker has delivered what it holds.
+    // The restarts the test's recorder shows rebuilding over a live repair marker.
     private int countRestartRebuildsOverTheMarker() {
-        final LogCapture capture = walApplySuspensionRule.getCapture();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
-        return capture.countOccurrences(MARKER_REBUILD);
+        return events.count(LiveViewEvent.RESTART_REBUILD, MARKER_REBUILD);
     }
 
     private Path checkpointsDirOf(LiveViewInstance instance) {
@@ -5927,8 +5897,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         Assert.assertTrue("the second late row sits between batches A and B", lateTs > batchA[3] && lateTs < batchB[0]);
         secondRepairShadowValues.clear();
         appendEpisodeRow(secondRepairShadowValues, lateTs, episodeRnd.nextInt(symCount), 1 + episodeRnd.nextInt(1000), episodeRnd.nextDouble() * 1000.0);
-        secondRepairEpisodeMarker = "second repair commit fault episode " + SECOND_REPAIR_EPISODE_SEQ.incrementAndGet() + " starts";
-        LOG.advisory().$(secondRepairEpisodeMarker).$();
+        secondRepairEpisodeMark = events.mark();
         LOG.info().$("LV fuzz second repair commit fault [lateTs=").$ts(lateTs).$(", headMissShaped=").$(isHeadMissShaped)
                 .$(", inPlace=").$(isInPlace).$(", dayDropped=").$(droppedDayTs != Numbers.LONG_NULL).I$();
         // The second repair's publications land: its replacement commit is the step that fails.
@@ -6744,7 +6713,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final int baseStepMax = stepMode == 0 ? 5_000_000 : stepMode == 1 ? 60_000_000 : 900_000_000;
         final int dayJumpEvery = stepMode == 0 ? 20 : 12;
 
-        final String runMarker = isNanos ? logNanosBaseRunMarker() : null;
+        final int runMark = events.mark();
         execute("DROP LIVE VIEW IF EXISTS lv");
         execute("DROP TABLE IF EXISTS base");
         execute("CREATE TABLE base (ts " + (isNanos ? "TIMESTAMP_NS" : "TIMESTAMP")
@@ -6861,7 +6830,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         );
         assertNoRefreshFaults("lv");
         if (isNanos) {
-            assertNoLiveViewLineReadsNanosAsMicrosAfter(walApplySuspensionRule.getCapture(), runMarker);
+            assertNoLiveViewLineReadsNanosAsMicrosSince(events, runMark);
         }
 
         execute("DROP LIVE VIEW lv");
@@ -7759,9 +7728,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         drainWalQueue();
         final int retryCount = instance.getFlushRetryCount();
         final long retryStartUs = instance.getFlushRetryStartUs();
-        final LogCapture capture = walApplySuspensionRule.getCapture();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
-        final int cancelledBefore = capture.countOccurrences(RECOVERY_CANCELLED_LINE);
+        final int cancelledBefore = events.count(LiveViewEvent.REFRESH_CANCELLED_DURING_RECOVERY, RECOVERY_CANCELLED_LINE);
         final AtomicBoolean isTripped = new AtomicBoolean();
         hooks(job).setRefreshFaultObserver(t -> {
             if (t instanceof TableReferenceOutOfDateException && isTripped.compareAndSet(false, true)) {
@@ -7782,8 +7749,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         Assert.assertFalse("a shutdown must not invalidate the view [reason=" + instance.getInvalidationReason() + ']', instance.isInvalid());
         Assert.assertEquals("a shutdown must not count toward the flush-retry budget", retryCount, instance.getFlushRetryCount());
         Assert.assertEquals("a shutdown must not start a flush-retry streak", retryStartUs, instance.getFlushRetryStartUs());
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
-        if (capture.countOccurrences(RECOVERY_CANCELLED_LINE) > cancelledBefore) {
+        if (events.count(LiveViewEvent.REFRESH_CANCELLED_DURING_RECOVERY, RECOVERY_CANCELLED_LINE) > cancelledBefore) {
             cancelledDriftRecoveries++;
         }
     }
@@ -8962,7 +8928,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final long hourNs = 3_600_000_000_000L;
         final boolean withWhere = rnd.nextInt(3) == 0;
 
-        final String runMarker = logNanosBaseRunMarker();
+        final int runMark = events.mark();
         execute("DROP LIVE VIEW IF EXISTS lv");
         execute("DROP TABLE IF EXISTS base");
         execute("CREATE TABLE base (ts TIMESTAMP_NS, sym SYMBOL, i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR WAL");
@@ -9066,7 +9032,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 true
         );
         assertNoRefreshFaults("lv");
-        assertNoLiveViewLineReadsNanosAsMicrosAfter(walApplySuspensionRule.getCapture(), runMarker);
+        assertNoLiveViewLineReadsNanosAsMicrosSince(events, runMark);
 
         execute("DROP LIVE VIEW lv");
         execute("DROP TABLE base");
@@ -9157,7 +9123,6 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 .$(", rows=").$(rowCount).$(", preCount=").$(preCount).$(", commits=").$(commitCount)
                 .$(", episodes=").$(episodes).$(", writeDenied=").$(isWriteDenied).$(", sql=").$(viewSql).I$();
 
-        final LogCapture capture = walApplySuspensionRule.getCapture();
         final boolean[] committed = new boolean[rowCount];
         for (int k = 0; k < preCount; k++) {
             committed[k] = true;
@@ -9354,9 +9319,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                         shapes.add(SUSPENSION_SHAPE_PARKED_REPAIR);
                     }
                     final boolean isSeeding = before.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING;
-                    capture.drain();
-                    final int pausesBefore = capture.countOccurrences(SUSPENSION_PAUSE_LINE);
-                    final int restartRebuildsBefore = capture.countOccurrences("live view restart rebuild hit a retryable fault, retrying [view=lv");
+                    final int pausesBefore = countPauses(events);
+                    final int restartRebuildsBefore = events.count(LiveViewEvent.RESTART_REBUILD_RETRYING, "[view=lv");
                     // A sweep commits through the same fence the mint observer sits in, so a seeding view takes
                     // that start in one episode of two.
                     final int startMode = !isStatement ? 0 : isSeeding && rnd.nextBoolean() ? 2 : rnd.nextInt(5);
@@ -9373,7 +9337,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             hooks(job).setSimulatePeerTurnBeforeRefreshLatch(null);
                             if (isArmed.get()) {
                                 suspendLiveView(rnd);
-                            } else if (isWriteDenied && countPauses(capture) > pausesBefore) {
+                            } else if (isWriteDenied && countPauses(events) > pausesBefore) {
                                 shapes.add(SUSPENSION_SHAPE_REFUSED_ACQUIRE);
                             }
                         }
@@ -9384,7 +9348,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             CairoEngine.setRoleSwitchMintObserver(null);
                             if (isArmed.get()) {
                                 suspendLiveView(rnd);
-                            } else if (isWriteDenied && countPauses(capture) > pausesBefore) {
+                            } else if (isWriteDenied && countPauses(events) > pausesBefore) {
                                 shapes.add(isSeeding ? SUSPENSION_SHAPE_REFUSED_SEED : SUSPENSION_SHAPE_REFUSED_COMMIT);
                             }
                         }
@@ -9420,11 +9384,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                                 if (isArmed.get()) {
                                     suspendLiveView(rnd);
                                 } else {
-                                    capture.drain();
-                                    isRestartRebuildPending = capture.countOccurrences(
-                                            "live view restart rebuild hit a retryable fault, retrying [view=lv"
-                                    ) > restartRebuildsBefore;
-                                    if (isWriteDenied && countPauses(capture) > pausesBefore && isRestartRebuildPending) {
+                                    isRestartRebuildPending = events.count(LiveViewEvent.RESTART_REBUILD_RETRYING, "[view=lv") > restartRebuildsBefore;
+                                    if (isWriteDenied && countPauses(events) > pausesBefore && isRestartRebuildPending) {
                                         shapes.add(SUSPENSION_SHAPE_REFUSED_RESTART_REBUILD);
                                     }
                                 }
@@ -10631,7 +10592,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         int phaseTwoFrom = splitPoint;
         boolean isRestartedAfterRemoval = false;
         LiveViewRefreshJob job = null;
-        final String runMarker = logAnchoredRemovalRunMarker();
+        final int runMark = events.mark();
         try {
             if (preCount > 0) {
                 final int[] preOrder = segmentOrder(rnd, 0, preCount, true);
@@ -10769,7 +10730,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             Misc.free(job);
         }
 
-        assertNoLiveViewCriticalLineAfter(walApplySuspensionRule.getCapture(), runMarker);
+        assertNoLiveViewCriticalLineSince(events, runMark);
         final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
         Assert.assertNotNull(instance);
         if (instance.isCheckpointRecoveryBlocked()) {
@@ -10816,7 +10777,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             execute("DROP TABLE shadow");
             if (isLaggingTtlEpisode) {
                 runLaggingTtlEpisode(laggingTtlEpisodeRnd, oracleProjection, symCount, ttlHours);
-                assertNoLiveViewCriticalLineAfter(walApplySuspensionRule.getCapture(), runMarker);
+                assertNoLiveViewCriticalLineSince(events, runMark);
             }
         }
 
@@ -10965,9 +10926,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
         // The open segment's residual plans from its own floor, the late row, where the change set's
         // union range plans from the trigger: see LiveViewRefreshJob.repairChangeSetResidual.
-        final LogCapture capture = walApplySuspensionRule.getCapture();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
-        final boolean isResidualRepair = capture.countOccurrences("live view O3 replay [view=lv, lateRowTs=" + lateTs + ",") > 0;
+        final boolean isResidualRepair = events.count(LiveViewEvent.O3_REPLAY, "[view=lv, lateRowTs=" + lateTs + ",") > 0;
         laggingTtlEpisodes++;
         if (isResidualRepair) {
             laggingTtlResidualRepairs++;
