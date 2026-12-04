@@ -2891,6 +2891,116 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testMidBatchFailuresAfterCommittedFrameReportSchemaFeedback() throws Exception {
+        for (String failure : new String[]{"drop", "rename", "revoke"}) {
+            assertMemoryLeak(() -> {
+                setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+                final String tableName = "mid_batch_" + failure;
+                execute("CREATE TABLE " + tableName + " (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final AtomicBoolean triggered = new AtomicBoolean();
+                final AtomicBoolean isRevoked = new AtomicBoolean();
+                final SecurityContext revocableContext = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeInsert(TableToken tableToken) {
+                        if (isRevoked.get()) {
+                            throw CairoException.authorization().put("test: insert revoked");
+                        }
+                    }
+                };
+                final ObjList<WebSocketResponse> responses;
+                try (Connection connection = new Connection(
+                        engine,
+                        httpConfig,
+                        revocableContext,
+                        false,
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(tableName, 100L, 1_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(tableName, 200L, 2_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(tableName, 300L, 3_000_000L))
+                )) {
+                    connection.getState().setSchemaEnabled(true);
+                    connection.deliverFrames(1);
+                    final ObjList<WebSocketResponse> firstResponses = readResponses(connection.sentFrames());
+                    Assert.assertEquals(1, firstResponses.size());
+                    Assert.assertTrue(firstResponses.getQuick(0).isSuccess());
+                    Assert.assertEquals(1, firstResponses.getQuick(0).getSchemaUpdateCount());
+
+                    connection.getState().setAfterPreparePhaseHook(() -> {
+                        if (!triggered.get()) {
+                            triggered.set(true);
+                            try {
+                                switch (failure) {
+                                    case "drop" -> execute("DROP TABLE " + tableName);
+                                    case "rename" -> execute("RENAME TABLE " + tableName + " TO " + tableName + "_new");
+                                    case "revoke" -> isRevoked.set(true);
+                                    default -> Assert.fail("unexpected failure: " + failure);
+                                }
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        }
+                    });
+                    connection.deliverFrames(2);
+                    responses = readResponses(connection.sentFrames());
+                }
+                Assert.assertTrue("test setup: mid-batch hook must trigger", triggered.get());
+                Assert.assertEquals(2, responses.size());
+                final WebSocketResponse nack = responses.getQuick(1);
+                Assert.assertFalse(failure, nack.isSuccess());
+                if ("revoke".equals(failure)) {
+                    Assert.assertEquals(WebSocketResponse.STATUS_SECURITY_ERROR, nack.getStatus());
+                    Assert.assertTrue("mid-batch REVOKE must invalidate cache", nack.isSchemaInvalidation());
+                    Assert.assertEquals(0, nack.getSchemaUpdateCount());
+                } else {
+                    Assert.assertFalse(failure, nack.isSchemaInvalidation());
+                    Assert.assertEquals(failure, 1, nack.getSchemaUpdateCount());
+                    Assert.assertEquals(tableName, nack.getSchemaUpdateTableName(0));
+                    Assert.assertEquals(QwpSchemaProtocol.RESULT_MISSING, nack.getSchemaUpdate(0).getResult());
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testDeferredMaxUncommittedRowsRenameAfterCommittedFrameReportsMissing() throws Exception {
+        assertMemoryLeak(() -> {
+            final HttpFullFatServerConfiguration customConfig = httpConfigWithMaxUncommittedRows(2);
+            execute("CREATE TABLE cap_rename (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final ObjList<WebSocketResponse> responses;
+            try (Connection connection = new Connection(
+                    engine,
+                    customConfig,
+                    AllowAllSecurityContext.INSTANCE,
+                    false,
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("cap_rename", 100L, 1_000_000L)),
+                    createMaskedFrame(WebSocketOpcode.BINARY, deferred(oneRowMessage("cap_rename", 200L, 2_000_000L))),
+                    createMaskedFrame(WebSocketOpcode.BINARY, deferred(oneRowMessage("cap_rename", 300L, 3_000_000L)))
+            )) {
+                connection.getState().setSchemaEnabled(true);
+                connection.deliverFrames(1);
+                final ObjList<WebSocketResponse> first = readResponses(connection.sentFrames());
+                Assert.assertEquals(1, first.size());
+                Assert.assertTrue(first.getQuick(0).isSuccess());
+                Assert.assertEquals(1, first.getQuick(0).getSchemaUpdateCount());
+
+                // Pure RENAME keeps the cached TUD non-stale so frame 2 hits maxUncommittedRows=2.
+                connection.deliverFrames(1);
+                execute("RENAME TABLE cap_rename TO cap_rename_new");
+                connection.deliverFrames(1);
+                responses = readResponses(connection.sentFrames());
+            }
+            Assert.assertEquals(2, responses.size());
+            final WebSocketResponse nack = responses.getQuick(1);
+            Assert.assertFalse(nack.isSuccess());
+            Assert.assertFalse(nack.isSchemaInvalidation());
+            Assert.assertEquals(1, nack.getSchemaUpdateCount());
+            Assert.assertEquals("cap_rename", nack.getSchemaUpdateTableName(0));
+            Assert.assertEquals(QwpSchemaProtocol.RESULT_MISSING, nack.getSchemaUpdate(0).getResult());
+            drainWalQueue();
+            assertQuery("SELECT v FROM cap_rename_new").noLeakCheck().expectSize().returns("v\n100\n");
+        });
+    }
+
     /**
      * Cap 4: three frames of a, then [b, a], whose block of a would reach the cap: b's row goes back out.
      */

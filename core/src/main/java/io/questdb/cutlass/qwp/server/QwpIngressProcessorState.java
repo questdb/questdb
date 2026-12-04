@@ -776,12 +776,14 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         final boolean isAppended;
                         try {
                             isAppended = walAppender.appendToWalStreaming(securityContext, block, entry.tud, false);
-                        } finally {
-                            captureSchemaFeedback(entry.tud);
+                        } catch (Throwable th) {
+                            captureErrorSchemaFeedback(entry.tud);
+                            throw th;
                         }
                         if (!isAppended) {
                             return leaveCommitBatch(seq);
                         }
+                        captureSchemaFeedback(entry.tud);
                         messageAppendedRows = true;
                         entry.rows += blockRows;
                         assert entry.writer.getUncommittedRowCount() == entry.rows : "a joining block committed or lost batch rows";
@@ -821,7 +823,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         } catch (Throwable th) {
                             // The NACK reports the table's schema, as on the normal path, where
                             // the append captures it before the commit refuses the table.
-                            captureSchemaFeedback(tud);
+                            captureErrorSchemaFeedback(tud);
                             rejectCommitError(th);
                             return leaveCommitBatch(seq);
                         }
@@ -830,16 +832,23 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         newTableWriter = walWriter;
                         try {
                             walAppender.appendToWalStreaming(securityContext, block, tud, true);
-                        } finally {
-                            captureSchemaFeedback(tud);
+                        } catch (Throwable th) {
+                            captureErrorSchemaFeedback(tud);
+                            throw th;
                         }
+                        captureSchemaFeedback(tud);
                         newTableWriter = null;
                         messageAppendedRows = true;
                         assert walWriter.getUncommittedRowCount() == blockRows : "a block joining a new table committed or lost rows";
                         addCommitBatchEntry(tud, walWriter, seq, blockRows);
                     } else {
                         // Rowless: appends nothing, as on the normal path.
-                        walAppender.appendToWalStreaming(securityContext, block, tud, true);
+                        try {
+                            walAppender.appendToWalStreaming(securityContext, block, tud, true);
+                        } catch (Throwable th) {
+                            captureErrorSchemaFeedback(tud);
+                            throw th;
+                        }
                         captureSchemaFeedback(tud);
                     }
                 }
@@ -1671,6 +1680,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         firstRowlessDeferredSequence = -1;
         wsHandshakeSent = false;
         schemaEnabled = false;
+        if (tudCache != null) {
+            tudCache.setFailedSchemaFeedback(null);
+        }
 
         // Drop any durable-ack state; the connection is going away, so even if
         // uploads complete later, there is nobody left to notify.
@@ -1959,9 +1971,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 final boolean blockHasRows = tableBlock.getRowCount() > 0;
                 try {
                     walAppender.appendToWalStreaming(securityContext, tableBlock, tud);
-                } finally {
-                    captureSchemaFeedback(tud);
+                } catch (Throwable th) {
+                    captureErrorSchemaFeedback(tud);
+                    throw th;
                 }
+                captureSchemaFeedback(tud);
                 if (blockHasRows) {
                     messageAppendedRows = true;
                 }
@@ -2121,6 +2135,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     public void setSchemaEnabled(boolean schemaEnabled) {
         this.schemaEnabled = schemaEnabled;
+        if (tudCache != null) {
+            tudCache.setFailedSchemaFeedback(schemaEnabled ? messageSchemaFeedback : null);
+        }
     }
 
     public void setWsHandshakeSent(boolean wsHandshakeSent) {
@@ -2248,6 +2265,23 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         moveFeedback(deferredSchemaFeedback, pendingAckSchemaFeedback);
     }
 
+    // Failure paths bypass reportedSchemaVersion: REVOKE, pure RENAME, and
+    // mid-batch DROP fail without advancing the cached writer's metadataVersion.
+    private void captureErrorSchemaFeedback(WalTableUpdateDetails tud) {
+        captureErrorSchemaFeedback(tud, messageSchemaFeedback);
+    }
+
+    private void captureErrorSchemaFeedback(
+            WalTableUpdateDetails tud,
+            LowerCaseCharSequenceObjHashMap<String> target
+    ) {
+        if (!schemaEnabled) {
+            return;
+        }
+        String tableName = tud.getTableToken().getTableName();
+        target.put(tableName, tableName);
+    }
+
     private void captureSchemaFeedback(WalTableUpdateDetails tud) {
         if (!schemaEnabled) {
             return;
@@ -2362,6 +2396,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                     // once. The distressed cache frees every writer at the clear() the caller owes, which
                     // discards the prepared ones.
                     tudCache.setDistressed();
+                    captureErrorSchemaFeedback(entry.tud, pendingErrorSchemaFeedback);
                     LOG.error().$('[').$(fd).$("] commit batch prepare error [table=").$(entry.tud.getTableToken())
                             .$(", firstSeq=").$(firstCommitBatchSequence)
                             .$("]: ").$(th).$();
@@ -2426,6 +2461,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 tudCache.commitBatch(entry.tud, committedTxnConsumer);
             } catch (Throwable th) {
                 tudCache.setDistressed();
+                captureErrorSchemaFeedback(entry.tud, pendingErrorSchemaFeedback);
                 LOG.error().$('[').$(fd).$("] commit batch error [table=").$(entry.tud.getTableToken())
                         .$(", firstSeq=").$(entry.firstSequence)
                         .$("]: ").$(th).$();

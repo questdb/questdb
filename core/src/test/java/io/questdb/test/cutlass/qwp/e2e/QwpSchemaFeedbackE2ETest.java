@@ -485,6 +485,91 @@ public class QwpSchemaFeedbackE2ETest extends AbstractQwpWebSocketTest {
         assertQuery("select n, extra from feedback_suspended_deferred").expectSize().returns("n\textra\n1\tnull\n");
     }
 
+    @Test
+    public void testPureRenameAfterCommittedFrameReturnsMissingOnNack() throws Exception {
+        for (boolean isDeferred : new boolean[]{false, true}) {
+            String tableName = isDeferred ? "feedback_rename_deferred" : "feedback_rename_plain";
+            String renamedName = tableName + "_new";
+            execute("create table " + tableName + " (n long, ts timestamp) timestamp(ts) partition by day wal");
+            runInContext(port -> {
+                try (WebSocketClient client = connectSchemaClient(port);
+                     QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                     QwpTableBuffer table = longTable(tableName, 1)) {
+                    assertFeedback(client, encoder, table, 0, 1);
+
+                    if (isDeferred) {
+                        encoder.setDeferCommit(true);
+                        sendSchema(client, encoder, table);
+                        execute("rename table " + tableName + " to " + renamedName);
+                        sendCommit(client, encoder);
+                    } else {
+                        execute("rename table " + tableName + " to " + renamedName);
+                        sendSchema(client, encoder, table);
+                    }
+                    WebSocketResponse nack = receiveResponse(client);
+                    Assert.assertFalse(tableName, nack.isSuccess());
+                    Assert.assertFalse(tableName, nack.isSchemaInvalidation());
+                    Assert.assertEquals(tableName, 1, nack.getSchemaUpdateCount());
+                    assertContainsUpdate(nack, tableName, QwpSchemaProtocol.RESULT_MISSING);
+                }
+            });
+            drainWalQueue();
+            assertQuery("select n from " + renamedName).expectSize().returns("n\n1\n");
+        }
+    }
+
+    @Test
+    public void testDeferredDropAfterCommittedFrameReturnsMissingOnNack() throws Exception {
+        execute("create table feedback_drop_deferred (n long, ts timestamp) timestamp(ts) partition by day wal");
+        runInContext(port -> {
+            try (WebSocketClient client = connectSchemaClient(port);
+                 QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                 QwpTableBuffer table = longTable("feedback_drop_deferred", 1)) {
+                assertFeedback(client, encoder, table, 0, 1);
+
+                encoder.setDeferCommit(true);
+                sendSchema(client, encoder, table);
+                execute("drop table feedback_drop_deferred");
+                sendCommit(client, encoder);
+
+                WebSocketResponse nack = receiveResponse(client);
+                Assert.assertFalse(nack.isSuccess());
+                Assert.assertFalse(nack.isSchemaInvalidation());
+                Assert.assertEquals(1, nack.getSchemaUpdateCount());
+                assertContainsUpdate(nack, "feedback_drop_deferred", QwpSchemaProtocol.RESULT_MISSING);
+            }
+        });
+    }
+
+    @Test
+    public void testAppendFailureAfterCommittedFrameReturnsSchemaOnNack() throws Exception {
+        for (boolean isDeferred : new boolean[]{false, true}) {
+            String tableName = isDeferred ? "feedback_append_err_deferred" : "feedback_append_err_plain";
+            execute("create table " + tableName + " (n long, ts timestamp) timestamp(ts) partition by day wal");
+            runInContext(port -> {
+                try (WebSocketClient client = connectSchemaClient(port);
+                     QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                     QwpTableBuffer valid = longTable(tableName, 1);
+                     QwpTableBuffer mismatched = new QwpTableBuffer(tableName)) {
+                    mismatched.getOrCreateColumn("n", QwpConstants.TYPE_UUID, true).addUuid(1, 2);
+                    mismatched.nextRow();
+
+                    assertFeedback(client, encoder, valid, 0, 1);
+
+                    encoder.setDeferCommit(isDeferred);
+                    sendSchema(client, encoder, mismatched);
+                    WebSocketResponse nack = receiveResponse(client);
+                    Assert.assertFalse(tableName, nack.isSuccess());
+                    Assert.assertFalse(tableName, nack.isSchemaInvalidation());
+                    Assert.assertEquals(tableName, 1, nack.getSchemaUpdateCount());
+                    assertContainsUpdate(nack, tableName, QwpSchemaProtocol.RESULT_KNOWN);
+                }
+            });
+            drainWalQueue();
+            assertQuery("select n from " + tableName).expectSize().returns("n\n1\n");
+        }
+    }
+
     private void assertSharedAckCapacity(int fragmentSize) throws Exception {
         createWideTable("feedback_a", 9, true);
         createWideTable("feedback_b", 9, true);

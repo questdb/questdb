@@ -90,6 +90,40 @@ public class QwpSchemaFeedbackAuthorizationE2ETest extends AbstractQwpWebSocketT
     }
 
     @Test
+    public void testRevocationAfterCommittedFrameReturnsNamelessInvalidation() throws Exception {
+        for (boolean isDeferred : new boolean[]{false, true}) {
+            String tableName = isDeferred ? "feedback_acl_revoked_deferred" : "feedback_acl_revoked_plain";
+            execute("create table " + tableName + " (n long, ts timestamp) timestamp(ts) partition by day wal");
+            AtomicBoolean revoked = new AtomicBoolean();
+            SecurityContext context = revocableWriteContext(revoked, null);
+            runInContext(port -> {
+                try (WebSocketClient client = connectSchemaClient(port);
+                     QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                     QwpTableBuffer table = longTable(tableName, 3)) {
+                    send(client, encoder, table);
+                    WebSocketResponse first = receiveResponse(client);
+                    Assert.assertTrue(first.isSuccess());
+                    Assert.assertEquals(1, first.getSchemaUpdateCount());
+                    Assert.assertEquals(QwpSchemaProtocol.RESULT_KNOWN, first.getSchemaUpdate(0).getResult());
+
+                    if (isDeferred) {
+                        encoder.setDeferCommit(true);
+                        send(client, encoder, table);
+                        revoked.set(true);
+                        sendCommit(client, encoder);
+                    } else {
+                        revoked.set(true);
+                        send(client, encoder, table);
+                    }
+                    assertInvalidation(receiveResponse(client));
+                }
+            }, context);
+            drainWalQueue();
+            assertQuery("select count() from " + tableName).expectSize().noRandomAccess().returns("count\n1\n");
+        }
+    }
+
+    @Test
     public void testMixedAuthorizedFeedbackFallsBackToNamelessInvalidation() throws Exception {
         execute("create table feedback_acl_allowed (n long, ts timestamp) timestamp(ts) partition by day wal");
         execute("create table feedback_acl_later_denied (n long, secret string, ts timestamp) timestamp(ts) partition by day wal");
