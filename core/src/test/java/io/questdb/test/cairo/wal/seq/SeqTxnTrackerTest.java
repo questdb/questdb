@@ -35,6 +35,7 @@ import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.FiberWalWaitRegistration;
 import io.questdb.mp.continuation.SourceRegistrationResult;
+import io.questdb.std.Rnd;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.datetime.millitime.MillisecondClockImpl;
 import io.questdb.test.tools.TestUtils;
@@ -275,23 +276,11 @@ public class SeqTxnTrackerTest {
     @Test
     public void testMemoryPressureRegulationEasesOffOnSuccess() {
         final var pressureControl = createPressureControl();
-        int expectedParallelism = 16;
-        pressureControl.updateInflightPartitions(expectedParallelism);
+        pressureControl.updateInflightPartitions(16);
         pressureControl.onOutOfMemory();
-        expectedParallelism /= 4;
-        assertEquals(expectedParallelism, pressureControl.getMemoryPressureRegulationValue());
-        expectedParallelism *= 4;
-        int maxSuccessToEaseOff = 100;
-        retryBlock:
-        {
-            for (int i = 0; i < maxSuccessToEaseOff; i++) {
-                pressureControl.onEnoughMemory();
-                if (pressureControl.getMemoryPressureRegulationValue() == expectedParallelism) {
-                    break retryBlock;
-                }
-            }
-            fail("Regulation did not ease off even after " + maxSuccessToEaseOff + " successes");
-        }
+        assertEquals(4, pressureControl.getMemoryPressureRegulationValue());
+        pressureControl.onEnoughMemory();
+        assertEquals(16, pressureControl.getMemoryPressureRegulationValue());
     }
 
     @Test
@@ -332,6 +321,49 @@ public class SeqTxnTrackerTest {
 
         fixedClock.advanceTimeBy(4000);
         assertTrue(pressureControl.isReadyToProcess());
+    }
+
+    @Test
+    public void testMemoryPressureRegulationKeepsBackingOff() {
+        var fixedClock = new MillisecondClock() {
+            private long time = 0;
+
+            @Override
+            public long getTicks() {
+                return time;
+            }
+        };
+        CairoConfiguration configuration = getConfiguration(fixedClock);
+        final var pressureControl = new TableWriterPressureControlImpl(configuration);
+        // Each apply of one partition and one transaction fails, more times than the five backoffs after
+        // which the control used to report the table ready at once
+        for (int failure = 1; failure <= 10; failure++) {
+            pressureControl.onOutOfMemory();
+            assertFalse("failure " + failure, pressureControl.isReadyToProcess());
+            assertEquals(2, pressureControl.getMemoryPressureLevel());
+            fixedClock.time += configuration.getWriteBackOffTimeoutOnMemPressureMs();
+            assertTrue("failure " + failure, pressureControl.isReadyToProcess());
+        }
+        assertTrue(pressureControl.onEnoughMemory());
+        assertEquals(1, pressureControl.getMemoryPressureLevel());
+        assertEquals(1, pressureControl.getMemoryPressureRegulationValue());
+    }
+
+    @Test
+    public void testMemoryPressureRegulationRecoversWithFewPartitions() {
+        for (int partitions = 1; partitions <= 3; partitions++) {
+            final var pressureControl = createPressureControl();
+            pressureControl.updateInflightPartitions(partitions);
+            pressureControl.updateInflightTxnBlockLength(2, 518);
+            pressureControl.onOutOfMemory();
+            assertEquals(1, pressureControl.getMemoryPressureLevel());
+            for (long limit = 4; limit < Integer.MAX_VALUE; limit *= 4) {
+                assertTrue(pressureControl.onEnoughMemory());
+                assertEquals(limit, pressureControl.getMemoryPressureRegulationValue());
+            }
+            assertTrue(pressureControl.onEnoughMemory());
+            assertEquals("partitions=" + partitions, 0, pressureControl.getMemoryPressureLevel());
+        }
     }
 
     @Test
@@ -505,6 +537,19 @@ public class SeqTxnTrackerTest {
     @NotNull
     private static CairoConfiguration getConfiguration(MillisecondClock instance) {
         return new DefaultCairoConfiguration(null) {
+            private final Rnd random = new Rnd() {
+                @Override
+                public int nextInt(int boundary) {
+                    // Exercise the recovery branch on every successful apply.
+                    return 0;
+                }
+            };
+
+            @Override
+            public @NotNull Rnd getRandom() {
+                return random;
+            }
+
             @Override
             public @NotNull MillisecondClock getMillisecondClock() {
                 return instance;
