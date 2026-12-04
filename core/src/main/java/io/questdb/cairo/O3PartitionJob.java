@@ -89,7 +89,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
     /**
      * Stride of the executor's result piece list: a piece's four longs, then the txn and time it last moved.
      */
-    private static final int PIECES_STRIDE = 6;
+    private static final int PIECES_STRIDE = 7;
 
 
     // Not final: tests swap in a guaranteed logger to assert on its messages.
@@ -176,6 +176,11 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // timestamp, which is a safe routing floor but not necessarily a row it holds. Read it from
             // the data, or that value gets published as the piece's permanent tsLo.
             final boolean wasNotComposite = !txReader.isPartitionComposite(partitionIndex);
+            // A plain partition records its dedup key order as a bit in _txn: its one piece claims the order under
+            // the current dedup version, which is the only version the bit can stand for.
+            final long plainDedupSortVersion = wasNotComposite && txReader.isPartitionDedupSorted(partitionIndex)
+                    ? tableWriter.getDedupVersion()
+                    : PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
             for (int p = 0; p < pieceCount; p++) {
                 final long rowOffset = geometry.getPieceRowOffset(partitionIndex, p);
                 final long rowCount = geometry.getPieceRowCount(partitionIndex, p);
@@ -196,7 +201,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         rowOffset,
                         rowCount,
                         geometry.getPieceWriterTxn(partitionIndex, p),
-                        geometry.getPieceLastWriteMicros(partitionIndex, p)
+                        geometry.getPieceLastWriteMicros(partitionIndex, p),
+                        wasNotComposite ? plainDedupSortVersion : geometry.getPieceDedupSortVersion(partitionIndex, p)
                 );
             }
 
@@ -661,7 +667,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     ctx.pieces.getQuick(i + 2),
                     ctx.pieces.getQuick(i + 3),
                     ctx.pieces.getQuick(i + 4),
-                    ctx.pieces.getQuick(i + 5)
+                    ctx.pieces.getQuick(i + 5),
+                    ctx.pieces.getQuick(i + 6)
             );
             liveRows += ctx.pieces.getQuick(i + 3);
         }
@@ -710,7 +717,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 tableWriter.getTxn() + 1,
                 tableWriter.getCompositePartitionSeqTxn(),
                 tableWriter.getConfiguration().getMicrosecondClock().getTicks(),
-                tableWriter.getFlushCommitMode()
+                tableWriter.getFlushCommitMode(),
+                tableWriter.getConfiguration().isCommitModeAdaptiveDowngrade()
         );
 
         // The floor is the partition's OWN first piece, not the incoming o3TimestampMin, which under a rows-less
@@ -728,6 +736,17 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         Unsafe.putLong(partitionUpdateSinkAddr + 5 * Long.BYTES, 0);
         Unsafe.putLong(partitionUpdateSinkAddr + 7 * Long.BYTES, -1);
         Unsafe.putLong(partitionUpdateSinkAddr + 8 * Long.BYTES, geometryRef);
+        // A partition that stays plain is its one piece: the piece's claim of the dedup key order, when it names the
+        // current dedup version, becomes the partition's bit in _txn. A composite partition keeps the claims per piece.
+        Unsafe.putLong(
+                partitionUpdateSinkAddr + TableWriter.PARTITION_SINK_DEDUP_SORT_OFFSET,
+                !isComposite
+                        && ctx.pieces.size() == PIECES_STRIDE
+                        && tableWriter.isDeduplicationEnabled()
+                        && ctx.pieces.getQuick(6) == tableWriter.getDedupVersion()
+                        ? TableWriter.PARTITION_SINK_DEDUP_SORT_SET
+                        : 0
+        );
         // Publishes ctx.columnTopAfter (see executeCompositePlan) through the sink
         // TableWriter.updateO3ColumnTops applies from; -1 means no change.
         for (int i = 0; i < columnCount; i++) {
@@ -914,6 +933,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         final int commitMode = tableWriter.getFlushCommitMode();
         final long upcomingTableTxn = tableWriter.getTxn() + 1;
         final long nowMicros = tableWriter.getConfiguration().getMicrosecondClock().getTicks();
+        // The incoming rows of a dedup commit arrive sorted by key within each timestamp, so a piece that holds
+        // only them can promise that order; UNSET when the commit does not deduplicate.
+        final long commitDedupSortVersion = tableWriter.getCommitDedupSortVersion();
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(metadata.getTimestampType());
         partitionPath.of(pathToTable);
         TableUtils.setPathForNativePartition(
@@ -1031,7 +1053,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         .I$();
                 switch (action.type) {
                     case APPEND -> // The write already happened above, before this loop, so only the piece record is
-                        // added here: the original piece's tsLo and rowOffset, extended tsHi and rowCount.
+                        // added here: the original piece's tsLo and rowOffset, extended tsHi and rowCount. The
+                        // extended piece keeps its key order only when the appended rows carry the same one
+                        // and start past its last timestamp.
                             addNewPiece(
                                     piecesOut,
                                     O3CompositeMergeStrategy.getTsLo(bounds, action.pieceIndex),
@@ -1039,7 +1063,15 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                     O3CompositeMergeStrategy.getRowOffset(bounds, action.pieceIndex),
                                     appendRowCount,
                                     upcomingTableTxn,
-                                    nowMicros
+                                    nowMicros,
+                                    PartitionGeometry.foldedDedupSortVersion(
+                                            O3CompositeMergeStrategy.getDedupSortVersion(bounds, action.pieceIndex),
+                                            O3CompositeMergeStrategy.getRowCount(bounds, action.pieceIndex),
+                                            O3CompositeMergeStrategy.getTsHi(bounds, action.pieceIndex),
+                                            commitDedupSortVersion,
+                                            o3Rows,
+                                            getTimestampIndexValue(sortedTimestampsAddr, action.o3Lo)
+                                    )
                             );
                     case DROP -> {
                         // The replace range covers this piece and no O3 rows landed on it: nothing is read
@@ -1054,7 +1086,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                     O3CompositeMergeStrategy.getRowOffset(bounds, action.pieceIndex),
                                     O3CompositeMergeStrategy.getRowCount(bounds, action.pieceIndex),
                                     O3CompositeMergeStrategy.getWriterTxn(bounds, action.pieceIndex),
-                                    O3CompositeMergeStrategy.getLastWriteMicros(bounds, action.pieceIndex)
+                                    O3CompositeMergeStrategy.getLastWriteMicros(bounds, action.pieceIndex),
+                                    O3CompositeMergeStrategy.getDedupSortVersion(bounds, action.pieceIndex)
                             );
                     case NEW_PIECE -> {
                         final long at = e;
@@ -1062,7 +1095,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         tableWriter.addPhysicallyWrittenRows(o3Rows);
                         e += o3Rows;
                         // A new piece is founded at the first timestamp it carries - nothing below that
-                        // routes to it - and it holds only the batch.
+                        // routes to it - and it holds only the batch, in the key order dedup gave it.
                         addNewPiece(
                                 piecesOut,
                                 getTimestampIndexValue(sortedTimestampsAddr, action.o3Lo),
@@ -1070,7 +1103,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                 at,
                                 o3Rows,
                                 upcomingTableTxn,
-                                nowMicros
+                                nowMicros,
+                                commitDedupSortVersion
                         );
                     }
                     case MERGE -> {
@@ -1154,6 +1188,25 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                     );
                                 }
                                 if (!isNoop) {
+                                    if (commitDedupSortVersion != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET) {
+                                        // The dedup merge keeps the piece's row order and adds the new keys of a
+                                        // timestamp after its rows. Every row of the piece goes through the
+                                        // index, so ordering the index puts the whole image in key order.
+                                        orderDedupMergeIndexKeys(
+                                                partitionTimestamp,
+                                                srcNameTxn,
+                                                tableWriter.getColumnVersionWriter(),
+                                                pieceHi - 1,
+                                                oooColumns,
+                                                tableWriter.getDedupCommitAddresses(),
+                                                dedupColSinkAddr,
+                                                tableWriter,
+                                                Path.getThreadLocal2(pathToTable),
+                                                mergeIndexAddr,
+                                                mergeRows,
+                                                true
+                                        );
+                                    }
                                     FrameAlgebra.merge(
                                             target,
                                             source,
@@ -1188,13 +1241,15 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                     pieceLo,
                                     pieceRows,
                                     O3CompositeMergeStrategy.getWriterTxn(bounds, action.pieceIndex),
-                                    O3CompositeMergeStrategy.getLastWriteMicros(bounds, action.pieceIndex)
+                                    O3CompositeMergeStrategy.getLastWriteMicros(bounds, action.pieceIndex),
+                                    O3CompositeMergeStrategy.getDedupSortVersion(bounds, action.pieceIndex)
                             );
                             continue;
                         }
                         tableWriter.addPhysicallyWrittenRows(mergeRows);
                         e += mergeRows;
-                        // The merged image spans BOTH sides, so its bounds are the outer pair.
+                        // The merged image spans BOTH sides, so its bounds are the outer pair. A dedup merge
+                        // wrote it through an index in key order, whatever order the piece had before.
                         addNewPiece(
                                 piecesOut,
                                 Math.min(
@@ -1208,7 +1263,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                 at,
                                 mergeRows,
                                 upcomingTableTxn,
-                                nowMicros
+                                nowMicros,
+                                commitDedupSortVersion
                         );
                     }
                 }
@@ -1558,7 +1614,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         O3CompositeMergeStrategy.getRowOffset(bounds, p),
                         O3CompositeMergeStrategy.getRowCount(bounds, p),
                         O3CompositeMergeStrategy.getWriterTxn(bounds, p),
-                        O3CompositeMergeStrategy.getLastWriteMicros(bounds, p)
+                        O3CompositeMergeStrategy.getLastWriteMicros(bounds, p),
+                        O3CompositeMergeStrategy.getDedupSortVersion(bounds, p)
                 );
             }
             foldAdjacentPieces(ctx.pieces);
@@ -1570,7 +1627,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         ctx.pieces.getQuick(i + 2),
                         ctx.pieces.getQuick(i + 3),
                         ctx.pieces.getQuick(i + 4),
-                        ctx.pieces.getQuick(i + 5)
+                        ctx.pieces.getQuick(i + 5),
+                        ctx.pieces.getQuick(i + 6)
                 );
             }
             geometry.commitUpdate(partitionIndex, e);
@@ -1581,7 +1639,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     tableWriter.getTxn() + 1,
                     tableWriter.getCompositePartitionSeqTxn(),
                     tableWriter.getConfiguration().getMicrosecondClock().getTicks(),
-                    tableWriter.getFlushCommitMode()
+                    tableWriter.getFlushCommitMode(),
+                    tableWriter.getConfiguration().isCommitModeAdaptiveDowngrade()
             );
             published = true;
         } finally {
@@ -2055,14 +2114,23 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
 
     /**
      * Records one piece of the geometry being built: {@code tsLo}, {@code tsHi}, {@code rowOffset},
-     * {@code rowCount}, in the order {@link PartitionGeometry#addPiece} takes them.
+     * {@code rowCount}, {@code writerTxn}, {@code lastWriteMicros}, {@code dedupSortVersion}, in the order
+     * {@link PartitionGeometry#addPiece} takes them.
      */
     private static void addNewPiece(
-            LongList piecesOut, long tsLo, long tsHi, long rowOffset, long rowCount, long writerTxn, long lastWriteMicros
+            LongList piecesOut,
+            long tsLo,
+            long tsHi,
+            long rowOffset,
+            long rowCount,
+            long writerTxn,
+            long lastWriteMicros,
+            long dedupSortVersion
     ) {
         piecesOut.add(tsLo, tsHi);
         piecesOut.add(rowOffset, rowCount);
         piecesOut.add(writerTxn, lastWriteMicros);
+        piecesOut.add(dedupSortVersion);
     }
 
     /**
@@ -2082,14 +2150,19 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             final long rowCount = pieces.getQuick(r + 3);
             final long writerTxn = pieces.getQuick(r + 4);
             final long lastWriteMicros = pieces.getQuick(r + 5);
-            if (w > 0 && rowOffset == pieces.getQuick(w - 4) + pieces.getQuick(w - 3)) {
+            final long dedupSortVersion = pieces.getQuick(r + 6);
+            if (w > 0 && rowOffset == pieces.getQuick(w - 5) + pieces.getQuick(w - 4)) {
+                // Before the row count and tsHi move: the survivor's own values decide whether the join is sorted.
+                pieces.setQuick(w - 1, PartitionGeometry.foldedDedupSortVersion(
+                        pieces.getQuick(w - 1), pieces.getQuick(w - 4), pieces.getQuick(w - 6), dedupSortVersion, rowCount, tsLo
+                ));
                 if (rowCount > 0) {
-                    pieces.setQuick(w - 5, tsHi);
+                    pieces.setQuick(w - 6, tsHi);
                 }
-                pieces.setQuick(w - 3, pieces.getQuick(w - 3) + rowCount);
+                pieces.setQuick(w - 4, pieces.getQuick(w - 4) + rowCount);
                 // A fold is as recent as its freshest input.
-                pieces.setQuick(w - 2, Math.max(pieces.getQuick(w - 2), writerTxn));
-                pieces.setQuick(w - 1, Math.max(pieces.getQuick(w - 1), lastWriteMicros));
+                pieces.setQuick(w - 3, Math.max(pieces.getQuick(w - 3), writerTxn));
+                pieces.setQuick(w - 2, Math.max(pieces.getQuick(w - 2), lastWriteMicros));
                 continue;
             }
             if (w != r) {
@@ -2099,6 +2172,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 pieces.setQuick(w + 3, rowCount);
                 pieces.setQuick(w + 4, writerTxn);
                 pieces.setQuick(w + 5, lastWriteMicros);
+                pieces.setQuick(w + 6, dedupSortVersion);
             }
             w += PIECES_STRIDE;
         }
@@ -2632,6 +2706,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             srcPtrs,
                             ctx
                     ));
+                    // the UPSERT identity check is done, the merge it or computeColumnTopRowLimit() kept may sort its keys
+                    sortPendingMergeKeys(tableWriter, dedupColSinkAddr, ctx);
                     if (!isSkipMode) {
                         // Every DROP and every MERGE but the ones the identity check leaves as stored. The partition
                         // updater settles the kept-top MERGE only once the output opens, so the projection does not
@@ -3374,7 +3450,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 } else if (hasSchemaChange) {
                     copyRowGroupWithNullColumns(partitionUpdater, rg, metadata, tableToParquetIdx);
                 } else {
-                    partitionUpdater.copyRowGroup(rg);
+                    // the copy keeps the rows and their order, and with them the dedup version they claim
+                    partitionUpdater.copyRowGroup(rg, parquetMeta);
                 }
                 outputRowOffset += parquetMeta.getRowGroupSize(rg);
             }
@@ -4596,7 +4673,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     o3Hi,
                     mergeIndexAddr
             );
-            partitionUpdater.addRowGroup(metadataPosition, outputRowOffset, descriptor);
+            // The row group holds O3 rows only, and the O3 rows of a dedup commit are in dedup key order within each
+            // timestamp, see TableWriter.getCommitDedupSortVersion(): the row group claims the commit's version when
+            // parquet keeps that order.
+            partitionUpdater.addRowGroup(metadataPosition, outputRowOffset, descriptor, getParquetDedupSortVersion(tableWriter));
         } finally {
             descriptor.clear();
         }
@@ -4605,6 +4685,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
     // Copies an existing row group to the new file of a parquet rewrite. The copy re-encodes the row
     // group with the current schema when a column changed its type or the file needs a full re-encode,
     // adds null chunks for the columns that the file lacks after a schema change, or copies the bytes.
+    // A copy of the bytes keeps the dedup version that the row group claims, as an in-place update keeps
+    // it for a row group it leaves in place. A copy that changes the schema makes no claim: a column it
+    // drops or reads as NULL may be a key of that version.
     private static void copyRowGroupToRewrite(
             O3ParquetMergeContext ctx,
             ParquetPartitionDecoder partitionDecoder,
@@ -4652,7 +4735,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     tableToParquetIdx
             );
         } else {
-            partitionUpdater.copyRowGroup(rowGroupIndex);
+            partitionUpdater.copyRowGroup(rowGroupIndex, partitionDecoder.metadata());
         }
         tableWriter.addPhysicallyWrittenRows(rowCount);
     }
@@ -4863,162 +4946,20 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 .$(", columnRowCount=").$(mergeDataHi - mergeDataLo + 1)
                 .$(", o3RowCount=").$(mergeOOOHi - mergeOOOLo + 1)
                 .I$();
-        TableRecordMetadata metadata = tableWriter.getMetadata();
-        int dedupColumnIndex = 0;
-        int tableRootPathLen = tableRootPath.size();
         FilesFacade ff = tableWriter.getFilesFacade();
-
-        // releaseDedupKeyColumns() unmaps with O3Utils.unmap(), which uses the same tag
-        final int mapMemTag = MemoryTag.MMAP_O3;
         final long dedupRowCount;
         try {
-            // From here on the sink owns every key column resource: each one goes into it as soon as it exists,
-            // so whichever call below throws, the release finds exactly what was acquired. Zeroed slots hold nothing.
-            dedupCommitAddresses.clear(dedupColSinkAddr);
-            for (int i = 0; i < metadata.getColumnCount(); i++) {
-                int columnType = metadata.getColumnType(i);
-                if (columnType > 0 && metadata.isDedupKey(i) && i != metadata.getTimestampIndex()) {
-                    final int columnSize = !ColumnType.isVarSize(columnType) ? ColumnType.sizeOf(columnType) : -1;
-                    final long srcColumnTop = srcColumnVersions.getColumnTop(partitionTimestamp, i);
-                    // -1 is "this partition has no record for the column at all", which puts its top above every
-                    // row the merge reads and makes the whole data side NULL.
-                    final long columnTop = srcColumnTop > -1L ? srcColumnTop : mergeDataHi + 1;
-                    CharSequence columnName = metadata.getColumnName(i);
-                    long columnNameTxn = srcColumnVersions.getColumnNameTxn(partitionTimestamp, i);
-
-                    long addr = DedupColumnCommitAddresses.setColValues(
-                            dedupColSinkAddr,
-                            dedupColumnIndex,
-                            columnType,
-                            columnSize,
-                            columnTop
-                    );
-
-                    if (columnTop > mergeDataHi) {
-                        // column is all nulls because of column top
-                        DedupColumnCommitAddresses.setColAddressValues(addr, DedupColumnCommitAddresses.NULL);
-
-                        if (columnSize > 0) {
-                            final long oooColAddress = oooColumns.get(getPrimaryColumnIndex(i)).addressOf(0);
-                            DedupColumnCommitAddresses.setO3DataAddressValues(addr, oooColAddress);
-                            DedupColumnCommitAddresses.setReservedValuesSet1(
-                                    addr,
-                                    -1,
-                                    -1,
-                                    -1
-                            );
-                        } else {
-                            // Var len columns
-                            final long oooVarColAddress = oooColumns.get(getPrimaryColumnIndex(i)).addressOf(0);
-                            final long oooVarColSize = oooColumns.get(getPrimaryColumnIndex(i)).addressHi() - oooVarColAddress;
-                            final long oooAuxColAddress = oooColumns.get(getSecondaryColumnIndex(i)).addressOf(0);
-
-                            DedupColumnCommitAddresses.setO3DataAddressValues(addr, oooAuxColAddress, oooVarColAddress, oooVarColSize);
-                            DedupColumnCommitAddresses.setReservedValuesSet1(
-                                    addr,
-                                    -1,
-                                    -1,
-                                    -1
-                            );
-                            DedupColumnCommitAddresses.setReservedValuesSet2(
-                                    addr,
-                                    0,
-                                    -1
-                            );
-                        }
-                    } else { // if (columnTop > mergeDataHi)
-                        if (columnSize > 0) {
-                            // Fixed length column
-                            TableUtils.setSinkForNativePartition(
-                                    tableRootPath.trimTo(tableRootPathLen).slash(),
-                                    tableWriter.getMetadata().getTimestampType(),
-                                    tableWriter.getPartitionBy(),
-                                    partitionTimestamp,
-                                    srcNameTxn
-                            );
-                            long fd = TableUtils.openRO(ff, TableUtils.dFile(tableRootPath, columnName, columnNameTxn), LOG);
-                            DedupColumnCommitAddresses.setReservedValuesSet1(addr, 0, 0, fd);
-
-                            long fixMapSize = (mergeDataHi + 1 - columnTop) * columnSize;
-                            long fixMappedAddress = TableUtils.mapAppendColumnBuffer(
-                                    ff,
-                                    fd,
-                                    0,
-                                    fixMapSize,
-                                    false,
-                                    mapMemTag
-                            );
-                            DedupColumnCommitAddresses.setReservedValuesSet1(addr, fixMappedAddress, fixMapSize, fd);
-
-                            DedupColumnCommitAddresses.setColAddressValues(addr, Math.abs(fixMappedAddress) - columnTop * columnSize);
-
-                            final long oooColAddress = oooColumns.get(getPrimaryColumnIndex(i)).addressOf(0);
-                            DedupColumnCommitAddresses.setO3DataAddressValues(addr, oooColAddress);
-                        } else {
-                            // Variable length column
-                            long rows = mergeDataHi + 1 - columnTop;
-                            ColumnTypeDriver driver = ColumnType.getDriver(columnType);
-                            long auxMapSize = driver.getAuxVectorSize(rows);
-
-                            TableUtils.setSinkForNativePartition(
-                                    tableRootPath.trimTo(tableRootPathLen).slash(),
-                                    tableWriter.getMetadata().getTimestampType(),
-                                    tableWriter.getPartitionBy(),
-                                    partitionTimestamp,
-                                    srcNameTxn
-                            );
-                            long auxFd = TableUtils.openRO(ff, TableUtils.iFile(tableRootPath, columnName, columnNameTxn), LOG);
-                            DedupColumnCommitAddresses.setReservedValuesSet1(addr, 0, 0, auxFd);
-                            long auxMappedAddress = TableUtils.mapAppendColumnBuffer(
-                                    ff,
-                                    auxFd,
-                                    0,
-                                    auxMapSize,
-                                    false,
-                                    mapMemTag
-                            );
-                            DedupColumnCommitAddresses.setReservedValuesSet1(addr, auxMappedAddress, auxMapSize, auxFd);
-
-                            long varMapSize = driver.getDataVectorSizeAt(auxMappedAddress, rows - 1);
-                            long varFd = -1;
-                            long varMappedAddress = 0;
-                            if (varMapSize > 0) {
-                                TableUtils.setSinkForNativePartition(
-                                        tableRootPath.trimTo(tableRootPathLen).slash(),
-                                        tableWriter.getMetadata().getTimestampType(),
-                                        tableWriter.getPartitionBy(),
-                                        partitionTimestamp,
-                                        srcNameTxn
-                                );
-                                varFd = TableUtils.openRO(ff, TableUtils.dFile(tableRootPath, columnName, columnNameTxn), LOG);
-                                DedupColumnCommitAddresses.setReservedValuesSet2(addr, 0, varFd);
-                                varMappedAddress = TableUtils.mapAppendColumnBuffer(
-                                        ff,
-                                        varFd,
-                                        0,
-                                        varMapSize,
-                                        false,
-                                        mapMemTag
-                                );
-                            }
-
-                            long auxRecSize = driver.auxRowsToBytes(1);
-                            // Also records varMapSize, the length releaseDedupKeyColumns() unmaps the data with.
-                            DedupColumnCommitAddresses.setColAddressValues(addr, auxMappedAddress - columnTop * auxRecSize, varMappedAddress, varMapSize);
-                            DedupColumnCommitAddresses.setReservedValuesSet2(addr, varMappedAddress, varFd);
-
-                            MemoryCR oooVarCol = oooColumns.get(getPrimaryColumnIndex(i));
-                            final long oooVarColAddress = oooVarCol.addressOf(0);
-                            final long oooVarColSize = oooVarCol.addressHi() - oooVarColAddress;
-                            final long oooAuxColAddress = oooColumns.get(getSecondaryColumnIndex(i)).addressOf(0);
-
-                            DedupColumnCommitAddresses.setO3DataAddressValues(addr, oooAuxColAddress, oooVarColAddress, oooVarColSize);
-                        }
-                    }
-                    dedupColumnIndex++;
-                } // if (columnType > 0 && metadata.isDedupKey(i) && i != metadata.getTimestampIndex())
-            }
-
+            mapDedupKeyColumns(
+                    partitionTimestamp,
+                    srcNameTxn,
+                    srcColumnVersions,
+                    mergeDataHi,
+                    oooColumns,
+                    dedupCommitAddresses,
+                    dedupColSinkAddr,
+                    tableWriter,
+                    tableRootPath
+            );
             dedupRowCount = Vect.mergeDedupTimestampWithLongIndexIntKeys(
                     srcTimestampAddr,
                     mergeDataLo,
@@ -5071,6 +5012,83 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             }
         }
         return deadBytes;
+    }
+
+    /**
+     * The dedup version that a row group claims in {@code _pm} when it holds its rows in the dedup key order of the
+     * commit, see {@link TableWriter#getCommitDedupSortVersion()} and
+     * {@link ParquetMetaFileReader#getRowGroupDedupSortVersion}: the commit's dedup version, or no claim when the
+     * commit has none or when parquet does not keep that order, see {@link TableUtils#getParquetDedupSortVersion}.
+     */
+    private static long getParquetDedupSortVersion(TableWriter tableWriter) {
+        return TableUtils.getParquetDedupSortVersion(tableWriter.getConfiguration(), tableWriter.getMetadata(), tableWriter.getCommitDedupSortVersion());
+    }
+
+    /**
+     * The dedup version that the row groups of a merge claim in {@code _pm} when the merge keeps the rows of the
+     * stored row groups {@code [rowGroupIndex, rowGroupIndexHi]} in their stored order and puts no O3 row among
+     * the stored rows of a timestamp, see {@link ParquetMetaFileReader#getRowGroupDedupSortVersion}: the commit's
+     * dedup version when the stored rows are in its key order and parquet keeps that order, see
+     * {@link #getParquetDedupSortVersion}, otherwise no claim.
+     * <p>
+     * The stored rows are in that order when the designated timestamp is the only dedup key, or when the merge
+     * reads one row group, which claims the commit's dedup version. Row groups that a coalesced merge reads share
+     * a timestamp: each can hold its rows of that timestamp in key order while the rows of both together are not,
+     * and the merge splits its rows into row groups with other boundaries, so their claims do not carry over.
+     */
+    private static long getStoredOrderDedupSortVersion(
+            TableWriter tableWriter,
+            ParquetMetaFileReader parquetMeta,
+            int rowGroupIndex,
+            int rowGroupIndexHi
+    ) {
+        final long commitDedupSortVersion = getParquetDedupSortVersion(tableWriter);
+        if (commitDedupSortVersion == ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET) {
+            return ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+        }
+        final DedupColumnCommitAddresses dedupCommitAddresses = tableWriter.getDedupCommitAddresses();
+        if (dedupCommitAddresses == null || dedupCommitAddresses.getColumnCount() == 0) {
+            // The designated timestamp is the only key: any order is the key order.
+            return commitDedupSortVersion;
+        }
+        return rowGroupIndex == rowGroupIndexHi && parquetMeta.getRowGroupDedupSortVersion(rowGroupIndex) == commitDedupSortVersion
+                ? commitDedupSortVersion
+                : ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+    }
+
+    /**
+     * As {@link #getStoredOrderDedupSortVersion(TableWriter, ParquetMetaFileReader, int, int)}, for a merge whose
+     * index is built: when the stored row groups make no claim, one pass over the merge index checks the key order
+     * of the rows of each timestamp, comparing keys only where timestamps are equal. The row groups claim the
+     * commit's version when the rows are in that order. The dedup key columns at {@code dedupColSinkAddr} describe
+     * the merge.
+     */
+    private static long getStoredOrderDedupSortVersion(
+            TableWriter tableWriter,
+            ParquetMetaFileReader parquetMeta,
+            int rowGroupIndex,
+            int rowGroupIndexHi,
+            long mergeIndexAddr,
+            long mergeRowCount,
+            long dedupColSinkAddr
+    ) {
+        final long storedOrderDedupSortVersion = getStoredOrderDedupSortVersion(tableWriter, parquetMeta, rowGroupIndex, rowGroupIndexHi);
+        if (storedOrderDedupSortVersion != ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET) {
+            return storedOrderDedupSortVersion;
+        }
+        final long commitDedupSortVersion = getParquetDedupSortVersion(tableWriter);
+        if (commitDedupSortVersion == ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET) {
+            return ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+        }
+        // the designated timestamp is not the only key, see getStoredOrderDedupSortVersion()
+        final long unorderedTimestamps = Vect.dedupMergeIndexSortKeys(
+                mergeIndexAddr,
+                mergeRowCount,
+                tableWriter.getDedupCommitAddresses().getColumnCount(),
+                DedupColumnCommitAddresses.getAddress(dedupColSinkAddr),
+                false
+        );
+        return unorderedTimestamps == 0 ? commitDedupSortVersion : ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
     }
 
     /**
@@ -5588,6 +5606,18 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                 action.o3Hi - o3HiUpToPartitionMax,
                                 mergeIndexAddr
                         );
+                        // The index holds the stored rows in their stored order again, whatever order the first
+                        // stage gave them, and the O3 rows past the max after them, in the key order of the commit.
+                        ctx.setMergeDedupSortVersion(getStoredOrderDedupSortVersion(
+                                tableWriter,
+                                decoder.metadata(),
+                                action.rowGroupIndex,
+                                action.rowGroupIndexHi,
+                                mergeIndexAddr,
+                                ctx.getMergeRowCount(),
+                                dedupColSinkAddr
+                        ));
+                        ctx.setMergeKeySortPending(false);
                         ctx.keepRowGroupMerge(i, duplicateCount, false);
                         isMergeKept = true;
                     }
@@ -5614,6 +5644,183 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         }
         ctx.setUnchangedMergeActions(0, i);
         return true;
+    }
+
+    /**
+     * Describes the dedup key columns of a partition and of the O3 data in the sink at {@code dedupColSinkAddr}, for
+     * the native dedup comparisons: opens and maps the partition side of each key through row {@code mergeDataHi}.
+     * The sink owns every resource from the moment it exists, so the caller releases it with
+     * {@link #releaseDedupKeyColumns} when done, or {@link #releaseDedupKeyColumnsQuietly} when this throws.
+     */
+    private static void mapDedupKeyColumns(
+            long partitionTimestamp,
+            long srcNameTxn,
+            ColumnVersionReader srcColumnVersions,
+            long mergeDataHi,
+            ReadOnlyObjList<? extends MemoryCR> oooColumns,
+            DedupColumnCommitAddresses dedupCommitAddresses,
+            long dedupColSinkAddr,
+            TableWriter tableWriter,
+            Path tableRootPath
+    ) {
+        TableRecordMetadata metadata = tableWriter.getMetadata();
+        int dedupColumnIndex = 0;
+        int tableRootPathLen = tableRootPath.size();
+        FilesFacade ff = tableWriter.getFilesFacade();
+
+        // releaseDedupKeyColumns() unmaps with O3Utils.unmap(), which uses the same tag
+        final int mapMemTag = MemoryTag.MMAP_O3;
+        // From here on the sink owns every key column resource: each one goes into it as soon as it exists,
+        // so whichever call below throws, the release finds exactly what was acquired. Zeroed slots hold nothing.
+        dedupCommitAddresses.clear(dedupColSinkAddr);
+        try {
+            for (int i = 0; i < metadata.getColumnCount(); i++) {
+                int columnType = metadata.getColumnType(i);
+                if (columnType > 0 && metadata.isDedupKey(i) && i != metadata.getTimestampIndex()) {
+                    final int columnSize = !ColumnType.isVarSize(columnType) ? ColumnType.sizeOf(columnType) : -1;
+                    final long srcColumnTop = srcColumnVersions.getColumnTop(partitionTimestamp, i);
+                    // -1 is "this partition has no record for the column at all", which puts its top above every
+                    // row the merge reads and makes the whole data side NULL.
+                    final long columnTop = srcColumnTop > -1L ? srcColumnTop : mergeDataHi + 1;
+                    CharSequence columnName = metadata.getColumnName(i);
+                    long columnNameTxn = srcColumnVersions.getColumnNameTxn(partitionTimestamp, i);
+
+                    long addr = DedupColumnCommitAddresses.setColValues(
+                            dedupColSinkAddr,
+                            dedupColumnIndex,
+                            columnType,
+                            columnSize,
+                            columnTop
+                    );
+
+                    if (columnTop > mergeDataHi) {
+                        // column is all nulls because of column top
+                        DedupColumnCommitAddresses.setColAddressValues(addr, DedupColumnCommitAddresses.NULL);
+
+                        if (columnSize > 0) {
+                            final long oooColAddress = oooColumns.get(getPrimaryColumnIndex(i)).addressOf(0);
+                            DedupColumnCommitAddresses.setO3DataAddressValues(addr, oooColAddress);
+                            DedupColumnCommitAddresses.setReservedValuesSet1(
+                                    addr,
+                                    -1,
+                                    -1,
+                                    -1
+                            );
+                        } else {
+                            // Var len columns
+                            final long oooVarColAddress = oooColumns.get(getPrimaryColumnIndex(i)).addressOf(0);
+                            final long oooVarColSize = oooColumns.get(getPrimaryColumnIndex(i)).addressHi() - oooVarColAddress;
+                            final long oooAuxColAddress = oooColumns.get(getSecondaryColumnIndex(i)).addressOf(0);
+
+                            DedupColumnCommitAddresses.setO3DataAddressValues(addr, oooAuxColAddress, oooVarColAddress, oooVarColSize);
+                            DedupColumnCommitAddresses.setReservedValuesSet1(
+                                    addr,
+                                    -1,
+                                    -1,
+                                    -1
+                            );
+                            DedupColumnCommitAddresses.setReservedValuesSet2(
+                                    addr,
+                                    0,
+                                    -1
+                            );
+                        }
+                    } else { // if (columnTop > mergeDataHi)
+                        if (columnSize > 0) {
+                            // Fixed length column
+                            TableUtils.setSinkForNativePartition(
+                                    tableRootPath.trimTo(tableRootPathLen).slash(),
+                                    tableWriter.getMetadata().getTimestampType(),
+                                    tableWriter.getPartitionBy(),
+                                    partitionTimestamp,
+                                    srcNameTxn
+                            );
+                            long fd = TableUtils.openRO(ff, TableUtils.dFile(tableRootPath, columnName, columnNameTxn), LOG);
+                            DedupColumnCommitAddresses.setReservedValuesSet1(addr, 0, 0, fd);
+
+                            long fixMapSize = (mergeDataHi + 1 - columnTop) * columnSize;
+                            long fixMappedAddress = TableUtils.mapAppendColumnBuffer(
+                                    ff,
+                                    fd,
+                                    0,
+                                    fixMapSize,
+                                    false,
+                                    mapMemTag
+                            );
+                            DedupColumnCommitAddresses.setReservedValuesSet1(addr, fixMappedAddress, fixMapSize, fd);
+
+                            DedupColumnCommitAddresses.setColAddressValues(addr, Math.abs(fixMappedAddress) - columnTop * columnSize);
+
+                            final long oooColAddress = oooColumns.get(getPrimaryColumnIndex(i)).addressOf(0);
+                            DedupColumnCommitAddresses.setO3DataAddressValues(addr, oooColAddress);
+                        } else {
+                            // Variable length column
+                            long rows = mergeDataHi + 1 - columnTop;
+                            ColumnTypeDriver driver = ColumnType.getDriver(columnType);
+                            long auxMapSize = driver.getAuxVectorSize(rows);
+
+                            TableUtils.setSinkForNativePartition(
+                                    tableRootPath.trimTo(tableRootPathLen).slash(),
+                                    tableWriter.getMetadata().getTimestampType(),
+                                    tableWriter.getPartitionBy(),
+                                    partitionTimestamp,
+                                    srcNameTxn
+                            );
+                            long auxFd = TableUtils.openRO(ff, TableUtils.iFile(tableRootPath, columnName, columnNameTxn), LOG);
+                            DedupColumnCommitAddresses.setReservedValuesSet1(addr, 0, 0, auxFd);
+                            long auxMappedAddress = TableUtils.mapAppendColumnBuffer(
+                                    ff,
+                                    auxFd,
+                                    0,
+                                    auxMapSize,
+                                    false,
+                                    mapMemTag
+                            );
+                            DedupColumnCommitAddresses.setReservedValuesSet1(addr, auxMappedAddress, auxMapSize, auxFd);
+
+                            long varMapSize = driver.getDataVectorSizeAt(auxMappedAddress, rows - 1);
+                            long varFd = -1;
+                            long varMappedAddress = 0;
+                            if (varMapSize > 0) {
+                                TableUtils.setSinkForNativePartition(
+                                        tableRootPath.trimTo(tableRootPathLen).slash(),
+                                        tableWriter.getMetadata().getTimestampType(),
+                                        tableWriter.getPartitionBy(),
+                                        partitionTimestamp,
+                                        srcNameTxn
+                                );
+                                varFd = TableUtils.openRO(ff, TableUtils.dFile(tableRootPath, columnName, columnNameTxn), LOG);
+                                DedupColumnCommitAddresses.setReservedValuesSet2(addr, 0, varFd);
+                                varMappedAddress = TableUtils.mapAppendColumnBuffer(
+                                        ff,
+                                        varFd,
+                                        0,
+                                        varMapSize,
+                                        false,
+                                        mapMemTag
+                                );
+                            }
+
+                            long auxRecSize = driver.auxRowsToBytes(1);
+                            // Also records varMapSize, the length releaseDedupKeyColumns() unmaps the data with.
+                            DedupColumnCommitAddresses.setColAddressValues(addr, auxMappedAddress - columnTop * auxRecSize, varMappedAddress, varMapSize);
+                            DedupColumnCommitAddresses.setReservedValuesSet2(addr, varMappedAddress, varFd);
+
+                            MemoryCR oooVarCol = oooColumns.get(getPrimaryColumnIndex(i));
+                            final long oooVarColAddress = oooVarCol.addressOf(0);
+                            final long oooVarColSize = oooVarCol.addressHi() - oooVarColAddress;
+                            final long oooAuxColAddress = oooColumns.get(getSecondaryColumnIndex(i)).addressOf(0);
+
+                            DedupColumnCommitAddresses.setO3DataAddressValues(addr, oooAuxColAddress, oooVarColAddress, oooVarColSize);
+                        }
+                    }
+                    dedupColumnIndex++;
+                } // if (columnType > 0 && metadata.isDedupKey(i) && i != metadata.getTimestampIndex())
+            }
+        } finally {
+            // The path is the caller's, which may map the keys again.
+            tableRootPath.trimTo(tableRootPathLen);
+        }
     }
 
     // Decodes the listed columns of the row group, or of the run of row groups that a coalesced merge
@@ -5811,6 +6018,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         final DedupColumnCommitAddresses dedupCommitAddresses = tableWriter.getDedupCommitAddresses();
         final long timestampMergeIndexAddr = ctx.reallocMergeIndex(mergeRowCount);
         final long dedupRows;
+        // The dedup version that the row groups the merge writes claim. The merge keeps the stored row order and
+        // adds the new keys of a timestamp after its rows, so its rows are in key order only where the stored rows
+        // are, unless the pass below puts them in key order.
+        long mergeDedupSortVersion = getStoredOrderDedupSortVersion(tableWriter, decoder.metadata(), rowGroupIndex, rowGroupIndexHi);
         if (dedupCommitAddresses == null || dedupCommitAddresses.getColumnCount() == 0) {
             dedupRows = Vect.mergeDedupTimestampWithLongIndexAsc(
                     timestampDataPtr,
@@ -5901,9 +6112,34 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     DedupColumnCommitAddresses.getAddress(dedupColSinkAddr),
                     isSkipMode
             );
+            if ((dedupRows > rowGroupSize || mergeDedupSortVersion == ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET)
+                    && tableWriter.getCommitDedupSortVersion() != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET) {
+                // The merge keeps the stored row order and adds the new keys of a timestamp after its rows. Put the
+                // rows of each timestamp in key order, as a native merge does, when the commit adds a key or when the
+                // stored rows do not claim that order: the merge writes every row again anyway, and the pass sorts
+                // only the timestamps whose rows are out of order. The new keys may all be past the partition max,
+                // where the UPSERT identity check still compares the index with the stored rows by position, see
+                // isUpsertIdenticalUpToPartitionMax(): an UPSERT first stage of the keys only, which the check
+                // prepares, leaves the pass to sortPendingMergeKeys(), which runs once the check is done.
+                if (isKeyColumnsOnly && !isSkipMode) {
+                    ctx.setMergeKeySortPending(true);
+                } else {
+                    Vect.dedupMergeIndexSortKeys(
+                            timestampMergeIndexAddr,
+                            dedupRows,
+                            dedupCommitAddresses.getColumnCount(),
+                            DedupColumnCommitAddresses.getAddress(dedupColSinkAddr),
+                            true
+                    );
+                    // Every row of the merge is in key order now, whatever order the stored rows had: the row groups
+                    // claim the commit's version when parquet keeps that order.
+                    mergeDedupSortVersion = getParquetDedupSortVersion(tableWriter);
+                }
+            }
         }
 
         ctx.reallocMergeIndex(dedupRows);
+        ctx.setMergeDedupSortVersion(mergeDedupSortVersion);
         return mergeRowCount - dedupRows;
     }
 
@@ -6060,6 +6296,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         final long mergeRowCount = ctx.getMergeRowCount();
         final long timestampMergeIndexAddr = ctx.getMergeIndexAddr();
         assert timestampMergeIndexAddr != 0;
+        final long mergeDedupSortVersion = ctx.getMergeDedupSortVersion();
         final int numChunks = getMergeChunkCount(mergeRowCount, maxRowGroupSize);
         final long maxChunkSize = (mergeRowCount + numChunks - 1) / numChunks;
 
@@ -6260,10 +6497,11 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 }
             }
 
+            // each row group holds a run of the rows of the merge index, in its order
             if (chunk == 0) {
-                partitionUpdater.updateRowGroup(rowGroupIndex, outputRowOffset, chunkDescriptor);
+                partitionUpdater.updateRowGroup(rowGroupIndex, outputRowOffset, chunkDescriptor, mergeDedupSortVersion);
             } else {
-                partitionUpdater.addRowGroup(metadataPosition + chunk, outputRowOffset + chunkLo, chunkDescriptor);
+                partitionUpdater.addRowGroup(metadataPosition + chunk, outputRowOffset + chunkLo, chunkDescriptor, mergeDedupSortVersion);
             }
             chunkLo += chunkRowCount;
         }
@@ -6411,6 +6649,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 parquetFileSize, // existing parquet data-file size (gates first-time vs incremental)
                 seqTxn
         );
+        // a row group written with a dedup sort claim records the keys of its first and last rows
+        TableUtils.collectDedupKeyIds(tableWriter.getMetadata(), ctx.getDedupKeyIds());
+        partitionUpdater.setDedupKeyColumns(ctx.getDedupKeyIds());
         if (isRewrite) {
             // the row groups the rewrite copies keep the ASCII flags of their chunks
             partitionUpdater.setSourceParquetMeta(parquetMetaReader.getAddr(), parquetMetaReader.getResolvedFileSize());
@@ -6443,6 +6684,61 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             previousTsHi = geometry.getPieceTimestampHi(partitionIndex, p);
         }
         return false;
+    }
+
+    /**
+     * Checks the dedup merge index of {@code mergeIndexRows} entries at {@code mergeIndexAddr}, which
+     * {@link #getDedupRows} built over partition rows up to {@code mergeDataHi}, against the dedup key order, and
+     * with {@code isSort} puts the rows of each timestamp in that order. The merge itself keeps the partition's row
+     * order and adds the new keys of a timestamp after its rows.
+     *
+     * @return the number of timestamps whose rows were not in key order
+     */
+    private static long orderDedupMergeIndexKeys(
+            long partitionTimestamp,
+            long srcNameTxn,
+            ColumnVersionReader srcColumnVersions,
+            long mergeDataHi,
+            ReadOnlyObjList<? extends MemoryCR> oooColumns,
+            DedupColumnCommitAddresses dedupCommitAddresses,
+            long dedupColSinkAddr,
+            TableWriter tableWriter,
+            Path tableRootPath,
+            long mergeIndexAddr,
+            long mergeIndexRows,
+            boolean isSort
+    ) {
+        if (mergeIndexRows < 2 || dedupCommitAddresses == null || dedupCommitAddresses.getColumnCount() == 0) {
+            // The designated timestamp is the only key: any order is the key order.
+            return 0;
+        }
+        final FilesFacade ff = tableWriter.getFilesFacade();
+        final long disorderCount;
+        try {
+            mapDedupKeyColumns(
+                    partitionTimestamp,
+                    srcNameTxn,
+                    srcColumnVersions,
+                    mergeDataHi,
+                    oooColumns,
+                    dedupCommitAddresses,
+                    dedupColSinkAddr,
+                    tableWriter,
+                    tableRootPath
+            );
+            disorderCount = Vect.dedupMergeIndexSortKeys(
+                    mergeIndexAddr,
+                    mergeIndexRows,
+                    dedupCommitAddresses.getColumnCount(),
+                    DedupColumnCommitAddresses.getAddress(dedupColSinkAddr),
+                    isSort
+            );
+        } catch (Throwable th) {
+            releaseDedupKeyColumnsQuietly(ff, dedupColSinkAddr, 0, dedupCommitAddresses.getColumnCount());
+            throw th;
+        }
+        releaseDedupKeyColumns(ff, dedupColSinkAddr, dedupCommitAddresses.getColumnCount());
+        return disorderCount;
     }
 
     /**
@@ -6984,6 +7280,12 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         long timestampMergeIndexAddr = 0;
         long timestampMergeIndexSize = 0;
         final TableRecordMetadata metadata = tableWriter.getMetadata();
+        // The O3 rows of a dedup commit are in dedup key order within each timestamp. When the partition this
+        // writes keeps that order for all its rows, the commit sets TxReader.PARTITION_DEDUP_SORTED_BIT on it.
+        final boolean isDedupSortClaimable = tableWriter.getCommitDedupSortVersion() != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
+        final boolean isSourceDedupSorted = isDedupSortClaimable && srcDataMax > 0 && tableWriter.isPartitionDedupSorted(oldPartitionTimestamp);
+        // False when an append puts O3 rows after partition rows of the same timestamp and a bigger key.
+        boolean isAppendKeyOrdered = true;
         try {
             if (mergeType == O3_BLOCK_MERGE) {
                 long mergeRowCount = mergeOOOHi - mergeOOOLo + 1 + mergeDataHi - mergeDataLo + 1;
@@ -7100,6 +7402,26 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     }
 
                     if (appendOnly) {
+                        if (duplicateCount == 0 && isSourceDedupSorted) {
+                            // The O3 rows may start at the partition's last timestamp. An append leaves them
+                            // after its rows of that timestamp, which is the key order only when the merge
+                            // index, read before it is freed below, already has it.
+                            final Path tempTablePath2 = Path.getThreadLocal(tableWriter.getConfiguration().getDbRoot()).concat(tableWriter.getTableToken());
+                            isAppendKeyOrdered = orderDedupMergeIndexKeys(
+                                    oldPartitionTimestamp,
+                                    srcNameTxn,
+                                    tableWriter.getColumnVersionWriter(),
+                                    mergeDataHi,
+                                    oooColumns,
+                                    dedupCommitAddresses,
+                                    dedupColSinkAddr,
+                                    tableWriter,
+                                    tempTablePath2,
+                                    timestampMergeIndexAddr,
+                                    dedupRows,
+                                    false
+                            ) == 0;
+                        }
                         mergeType = O3_BLOCK_NONE;
                         mergeDataHi = -1;
                         mergeDataLo = 0;
@@ -7173,6 +7495,53 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     throw new IllegalStateException("commit mode not supported");
                 }
             }
+
+            long dedupSortFlags = 0;
+            if (isDedupSortClaimable) {
+                if (openColumnMode == OPEN_NEW_PARTITION_FOR_APPEND) {
+                    // The partition holds the O3 rows only.
+                    dedupSortFlags = TableWriter.PARTITION_SINK_DEDUP_SORT_SET;
+                } else if (isOpenColumnModeForAppend(openColumnMode)) {
+                    if (isAppendKeyOrdered) {
+                        dedupSortFlags = TableWriter.PARTITION_SINK_DEDUP_SORT_KEEP;
+                    }
+                } else {
+                    // The partition, or with a split its tail, is written afresh: the merge block through the merge
+                    // index, the data blocks around it as copies of the partition's rows. Only keep or claim the
+                    // dedup key order when the source already has it or no copied data block remains; do not scan
+                    // or widen the merge index to retroactively sort an unmarked partition.
+                    final boolean isSplit = partitionTimestamp != oldPartitionTimestamp;
+                    final boolean isKeyOrdered = isSourceDedupSorted
+                            || (prefixType != O3_BLOCK_DATA && mergeType != O3_BLOCK_DATA && suffixType != O3_BLOCK_DATA);
+                    if (isKeyOrdered) {
+                        if (mergeType == O3_BLOCK_MERGE) {
+                            final DedupColumnCommitAddresses dedupCommitAddresses = tableWriter.getDedupCommitAddresses();
+                            final Path tempTablePath = Path.getThreadLocal(tableWriter.getConfiguration().getDbRoot()).concat(tableWriter.getTableToken());
+                            orderDedupMergeIndexKeys(
+                                    oldPartitionTimestamp,
+                                    srcNameTxn,
+                                    tableWriter.getColumnVersionWriter(),
+                                    mergeDataHi,
+                                    oooColumns,
+                                    dedupCommitAddresses,
+                                    dedupColSinkAddr,
+                                    tableWriter,
+                                    tempTablePath,
+                                    timestampMergeIndexAddr,
+                                    timestampMergeIndexSize / TIMESTAMP_MERGE_ENTRY_BYTES,
+                                    true
+                            );
+                        }
+                        dedupSortFlags = isSplit
+                                ? TableWriter.PARTITION_SINK_DEDUP_SORT_KEEP | TableWriter.PARTITION_SINK_DEDUP_SORT_SPLIT_SET
+                                : TableWriter.PARTITION_SINK_DEDUP_SORT_SET;
+                    } else if (isSplit) {
+                        // The rows that stay in the partition keep their order.
+                        dedupSortFlags = TableWriter.PARTITION_SINK_DEDUP_SORT_KEEP;
+                    }
+                }
+            }
+            Unsafe.putLong(partitionUpdateSinkAddr + TableWriter.PARTITION_SINK_DEDUP_SORT_OFFSET, dedupSortFlags);
 
             if (openColumnMode == OPEN_MID_PARTITION_FOR_APPEND || openColumnMode == OPEN_LAST_PARTITION_FOR_APPEND) {
                 tableWriter.notifyPartitionAppend(oldPartitionTimestamp, srcNameTxn, srcDataMax);
@@ -7473,6 +7842,26 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         if (!ff.rmdir(path)) {
             // This is not critical, the read error will be transient
             LOG.error().$("could not remove phantom partition dir, it may cause transient missing file read errors [errno=").$(ff.errno()).$(", path=").$(path).I$();
+        }
+    }
+
+    /**
+     * Runs the pass that the first stage of the row group merge kept in the context left pending, see
+     * {@link O3ParquetMergeContext#setMergeKeySortPending}: puts the rows of each timestamp of the merge index in
+     * dedup key order, and the row groups that the merge writes claim the commit's version. The dedup key columns at
+     * {@code dedupColSinkAddr} still describe that merge: it is the last one that a first stage prepared.
+     */
+    private static void sortPendingMergeKeys(TableWriter tableWriter, long dedupColSinkAddr, O3ParquetMergeContext ctx) {
+        if (ctx.isMergeKeySortPending()) {
+            Vect.dedupMergeIndexSortKeys(
+                    ctx.getMergeIndexAddr(),
+                    ctx.getMergeRowCount(),
+                    tableWriter.getDedupCommitAddresses().getColumnCount(),
+                    DedupColumnCommitAddresses.getAddress(dedupColSinkAddr),
+                    true
+            );
+            ctx.setMergeDedupSortVersion(getParquetDedupSortVersion(tableWriter));
+            ctx.setMergeKeySortPending(false);
         }
     }
 
@@ -7843,6 +8232,12 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 bloomFilterColumnCount = (int) bloomFilterIndexes.size();
             }
 
+            final long dedupSortVersion = getParquetDedupSortVersion(tableWriter);
+            final DirectIntList dedupKeyIds = ctx.getDedupKeyIds();
+            dedupKeyIds.clear();
+            if (dedupSortVersion != ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET) {
+                TableUtils.collectDedupKeyIds(metadata, dedupKeyIds);
+            }
             PartitionEncoder.encodeWithOptions(
                     descriptor,
                     parquetPath,
@@ -7858,7 +8253,12 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     minCompressionRatio,
                     Files.toOsFd(parquetMetaFd),
                     -1L,
-                    seqTxn
+                    seqTxn,
+                    // the partition holds O3 rows only, in the dedup key order of the commit, see copyO3ToRowGroup()
+                    dedupSortVersion,
+                    dedupKeyIds.getAddress(),
+                    (int) dedupKeyIds.size(),
+                    false
             );
 
             parquetFileSize = ff.length(parquetPath.$());

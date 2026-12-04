@@ -36,6 +36,13 @@ import io.questdb.std.QuietCloseable;
  * logical subframes, then releases the window before the backing views.
  */
 public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietCloseable {
+    /**
+     * Supplies keys from a requested preceding base window; views are consumed synchronously.
+     */
+    default void addBaseWindow(int windowIndex, long baseViewsAddress, int baseViewCount) {
+        throw new UnsupportedOperationException();
+    }
+
     void bind(long state);
 
     /**
@@ -58,6 +65,73 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
      * return the owning, non-zero decode-resource handle.
      */
     long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi);
+
+    /**
+     * Decode leading rows starting at {@code rowLo} up to {@code rowHi}, stopping once
+     * {@code maxRows} surviving rows have been produced or {@code rowHi} is reached.
+     * Install the output views into {@code buffers} and return the owning, non-zero
+     * decode-resource handle.
+     */
+    default long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+        return decodeSubframe(buffers, rowLo, rowHi);
+    }
+
+    /**
+     * Decode trailing rows ending at {@code rowHi} down to {@code rowLo}, stopping once
+     * {@code maxRows} surviving rows have been produced or {@code rowLo} is reached.
+     * Output rows are installed in ascending order into {@code buffers}. When
+     * {@code retainRuns} is true, the decoder retains the resolved row plan for a
+     * follow-up {@link #materializeRetainedWithBase} call.
+     */
+    default long decodeTrailingSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows, boolean retainRuns) {
+        return decodeSubframe(buffers, rowLo, rowHi);
+    }
+
+    /**
+     * Returns the inclusive-exclusive base row range {@code [baseLo, baseHi)} referenced
+     * by the decode owning {@code resource}, packed via
+     * {@link io.questdb.std.Numbers#encodeLowHighInts(int, int)}, or {@code -1} when not
+     * reported. Returns {@code 0} ({@code baseLo == 0, baseHi == 0}) when no base rows
+     * survived.
+     */
+    default long decodedBaseRowRange(long resource) {
+        return -1;
+    }
+
+    /**
+     * Returns the exact number of logical input rows from {@code rowLo} (leading) or
+     * from {@code rowHi} (trailing) consumed by the decode owning {@code resource}, or
+     * {@code -1} when the decoder decoded the whole requested {@code [rowLo, rowHi)} range.
+     */
+    default long decodedInputRowCount(long resource) {
+        return -1;
+    }
+
+    /**
+     * Replays the retained surviving rows from a prior keys-only trailing decode using
+     * {@code projectionPairs} and newly supplied {@code baseViewsAddress} (e.g. a sliced
+     * Parquet base range), installing the output views into {@code buffers}.
+     */
+    default long materializeRetainedWithBase(
+            RowGroupBuffers buffers,
+            int rowLo,
+            int rowHi,
+            DirectIntList projectionPairs,
+            long baseViewsAddress,
+            int baseViewCount
+    ) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns the exact number of output rows the decode owning {@code resource} produced,
+     * including zero, or {@code -1} when the decoder does not report it. A frame whose
+     * declared row count is not exact ({@link PageFrame#isExactRowCount()}) may only be
+     * decoded by a decoder that reports this count.
+     */
+    default long decodedRowCount(long resource) {
+        return -1;
+    }
 
     /**
      * Materialize the requested remaining columns in the supplied order for a previously
@@ -83,6 +157,13 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
      * array whose first {@code primaryColumnCount} entries are the primary
      * projection and the rest the remaining projection. Each column ID is the
      * original writer index, preserved across type changes.
+     *
+     * @param baseDedupSortVersion the dedup version whose keys order the base rows of the window within
+     *                             each designated timestamp, see
+     *                             {@link io.questdb.cairo.ParquetMetaFileReader#getRowGroupDedupSortVersion},
+     *                             or {@link io.questdb.cairo.ParquetMetaFileReader#DEDUP_SORT_VERSION_UNSET}
+     *                             when no such order is known. The caller vouches for the order: a decoder
+     *                             that resolves duplicates may rely on it.
      */
     void prepareWindow(
             int windowIndex,
@@ -90,8 +171,16 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
             int primaryColumnCount,
             long baseViewsAddress,
             int baseViewCount,
+            long baseDedupSortVersion,
             long memoryTrackerAddress
     );
+
+    /**
+     * Earlier base window needed to resolve a shared timestamp, or -1 when ready.
+     */
+    default int requiredBaseWindow() {
+        return -1;
+    }
 
     @Override
     void releaseDecodeResource(long resource);
