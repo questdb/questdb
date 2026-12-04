@@ -399,10 +399,13 @@ public class WalTickExprTest extends AbstractCairoTest {
     public void testLenientTimeSuffixValidationAvoidsQuadraticMerges() throws Exception {
         // When a date list pairs $now with a range that clips to <= max intervals at compile time
         // (22:59:50Z) but turns empty at commit/recompile time (23:00:10Z), lenient WAL apply and
-        // COMPILE VIEW paths invoke validateTimeSuffix() with checks = 0. Discarding validated
-        // leaves on merge avoids quadratic re-sorting (0 merge ops, bounded scratch), and strict
-        // high-cap SELECTs stay linear via unionAppendedIntervals() + mergeWorkDebt amortization.
+        // COMPILE VIEW paths invoke validateTimeSuffix() in discard-only mode (0 merge ops, bounded
+        // scratch) under the lenient safety cap, and strict high-cap SELECTs stay linear via
+        // unionAppendedIntervals() + mergeWorkDebt amortization. Raise max intervals to 200,000 so
+        // the 172,800-leaf suffix stays within both the compile-time dropped-interval cap and the
+        // lenient WAL safety cap.
         assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 200_000);
             final String expr = "[$now, $now + 1h..$today]T[00..23]:[00..59]:[00..59].[5,0]";
             final long t225950 = MicrosFormatUtils.parseTimestamp("2025-01-24T22:59:50.000000Z");
             final long t230010 = MicrosFormatUtils.parseTimestamp("2025-01-24T23:00:10.000000Z");
@@ -497,7 +500,6 @@ public class WalTickExprTest extends AbstractCairoTest {
             Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
 
             // 5. Strict SELECT with max >> threshold stays linear in merge ops
-            setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 200_000);
             callsBefore = IntervalUtils.getTimeSuffixValidateCallCountForTesting();
             mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
             assertQuery("SELECT count() FROM wal_suffix_t WHERE ts IN '[2025-01-24T15:00]T[00..23]:[00..59]:[00..59].[5,0]'")
@@ -694,6 +696,85 @@ public class WalTickExprTest extends AbstractCairoTest {
                     35,
                     "Date range expansion produces too many intervals (max 31)"
             );
+        });
+    }
+
+    @Test
+    public void testNonIrLiteralDriftAndLenientCapInWalUpdate() throws Exception {
+        // A non-IR literal (numeric bracket in time suffix) that compiles within max=31 in February
+        // (30 days) and commits in March (32 days <= 8 * 31) applies in full for both IN and NOT IN.
+        // A runaway legacy non-IR literal exceeding 8 * 31 = 248 intervals evaluates as empty
+        // without suspending the WAL table.
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD, 8);
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 31);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE wn_in (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE wn_not_in (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String rows = """
+                    ('2024-02-01T09:00:00.000000Z', 1),
+                    ('2024-03-01T09:00:00.000000Z', 1),
+                    ('2024-03-31T09:00:00.000000Z', 1),
+                    ('2024-04-01T09:00:00.000000Z', 1),
+                    ('2024-04-02T09:00:00.000000Z', 1)
+                    """;
+            execute("INSERT INTO wn_in VALUES " + rows);
+            execute("INSERT INTO wn_not_in VALUES " + rows);
+            drainWalQueue();
+
+            final String nonIrExpr = "'[$today..$today + 1M]T[09..09]:00'";
+            final long feb1 = MicrosFormatUtils.parseTimestamp("2024-02-01T12:00:00.000000Z");
+            final long mar1 = MicrosFormatUtils.parseTimestamp("2024-03-01T12:00:00.000000Z");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                setCurrentMicros(feb1);
+                final CompiledQuery cqIn = compiler.compile("UPDATE wn_in SET v = 2 WHERE ts IN " + nonIrExpr, sqlExecutionContext);
+                setCurrentMicros(mar1);
+                try (UpdateOperation ignore = cqIn.getUpdateOperation(); OperationFuture fut = cqIn.execute(null)) {
+                    fut.await();
+                }
+
+                setCurrentMicros(feb1);
+                final CompiledQuery cqNotIn = compiler.compile("UPDATE wn_not_in SET v = 2 WHERE ts NOT IN " + nonIrExpr, sqlExecutionContext);
+                setCurrentMicros(mar1);
+                try (UpdateOperation ignore = cqNotIn.getUpdateOperation(); OperationFuture fut = cqNotIn.execute(null)) {
+                    fut.await();
+                }
+            }
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wn_in")));
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("wn_not_in")));
+
+            assertQuery("SELECT ts, v FROM wn_in")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv
+                            2024-02-01T09:00:00.000000Z\t1
+                            2024-03-01T09:00:00.000000Z\t2
+                            2024-03-31T09:00:00.000000Z\t2
+                            2024-04-01T09:00:00.000000Z\t2
+                            2024-04-02T09:00:00.000000Z\t1
+                            """);
+            assertQuery("SELECT ts, v FROM wn_not_in")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv
+                            2024-02-01T09:00:00.000000Z\t2
+                            2024-03-01T09:00:00.000000Z\t1
+                            2024-03-31T09:00:00.000000Z\t1
+                            2024-04-01T09:00:00.000000Z\t1
+                            2024-04-02T09:00:00.000000Z\t2
+                            """);
+
+            // Runaway legacy non-IR WAL UPDATE exceeding 8 * 31 = 248 intervals evaluates as empty
+            // without suspending the table (even though 2024-01-02T09:00 and 2024-01-03T09:00 fall
+            // inside the 501-day range).
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z"));
+            final TableToken token = createTable(true);
+            writeLegacyUpdate(token, "UPDATE " + token.getTableName() + " SET v = 2 WHERE ts IN '[$today..$today + 500d]T[09..09]:00'", "v");
+            assertApplied(token, "11111");
         });
     }
 

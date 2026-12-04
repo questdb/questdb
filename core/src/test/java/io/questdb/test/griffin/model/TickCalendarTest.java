@@ -6414,6 +6414,87 @@ public class TickCalendarTest {
         Assert.assertTrue(IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4096);
     }
 
+    @Test
+    public void testDstGapWithCalendarAndZoneResolutionCount() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final long[] matchZoneCount = new long[1];
+        final CairoConfiguration countingCfg = countingCalendarConfiguration(256, 1024, matchZoneCount);
+        final LongList out = new LongList();
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long springNow = driver.parseFloorLiteral("2030-03-10T12:00:00.000000Z");
+
+            // 1. DST gap + tick calendar fails at the interval cap (both parseTickExpr and compileTickExpr).
+            for (String expr : new String[]{
+                    "2030-03-10T02:[00..59]:[00..59].[0..9]0@America/New_York#XNYS",
+                    "[$today, 2030-03-10T02:[00..59]:[00..59].[0..9]0]@America/New_York#XNYS;1h"
+            }) {
+                out.clear();
+                try {
+                    IntervalUtils.parseTickExpr(driver, countingCfg, expr, 0, expr.length(), 0, out, new StringSink(), springNow);
+                    Assert.fail("Expected cap error for: " + expr);
+                } catch (SqlException e) {
+                    Assert.assertEquals(expr, limitError, e.getFlyweightMessage().toString());
+                    Assert.assertEquals(expr, 0, out.size());
+                }
+            }
+            assertCompileError(
+                    countingCfg,
+                    driver,
+                    "[$today, 2030-03-10T02:[00..59]:[00..59].[0..9]0]@America/New_York#XNYS",
+                    limitError
+            );
+            final String dstCalDur = "[$today, 2030-03-10T02:[00..59]:[00..59].[0..9]0]@America/New_York#XNYS;1h";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, dstCalDur, 0, dstCalDur.length(), 0)) {
+                Assert.assertTrue(dstCalDur, compiled.isParsedOnEvaluation());
+                try {
+                    compiled.validate(springNow);
+                    Assert.fail(dstCalDur + " should fail validate()");
+                } catch (SqlException e) {
+                    Assert.assertEquals(limitError, e.getFlyweightMessage().toString());
+                }
+                try {
+                    out.clear();
+                    compiled.evaluate(out, springNow);
+                    Assert.fail(dstCalDur + " should fail evaluate()");
+                } catch (CairoException e) {
+                    Assert.assertEquals(limitError, e.getFlyweightMessage().toString());
+                }
+            }
+
+            // 2. Deterministic performance property: deferring timezone conversion resolves the
+            // named zone once per expansion instead of once per incremental merge batch.
+            final String denseZoned = "2025-01-24T[00..02]:[00..59]:[00..59]@America/New_York";
+            matchZoneCount[0] = 0;
+            out.clear();
+            IntervalUtils.parseTickExpr(driver, countingCfg, denseZoned, 0, denseZoned.length(), 0, out, new StringSink(), springNow);
+            Assert.assertEquals(denseZoned + " matchZone", 1L, matchZoneCount[0]);
+            Assert.assertEquals(2, out.size());
+
+            // Zoneless time list with enclosing named timezone also resolves the zone once.
+            final String zonelessTimeList = "2025-01-24T[09:,10:][00..59]:[00..59]@America/New_York";
+            matchZoneCount[0] = 0;
+            out.clear();
+            IntervalUtils.parseTickExpr(driver, countingCfg, zonelessTimeList, 0, zonelessTimeList.length(), 0, out, new StringSink(), springNow);
+            Assert.assertEquals(zonelessTimeList + " matchZone", 1L, matchZoneCount[0]);
+            Assert.assertEquals(2, out.size());
+
+            // Fixed-offset named timezone (@UTC) and static own-extent calendar compile.
+            out.clear();
+            final String utcNamed = "2025-01-24T[00..01]:00@UTC";
+            IntervalUtils.parseTickExpr(driver, countingCfg, utcNamed, 0, utcNamed.length(), 0, out, new StringSink(), springNow);
+            Assert.assertEquals(2 * 2, out.size());
+            final String ownExtentDense = "[$today, 2025-01-24T[00..02]:[00..59]:[00..59]]@America/New_York#XNYS;1m";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, ownExtentDense, 0, ownExtentDense.length(), 0)) {
+                Assert.assertFalse(ownExtentDense, compiled.isParsedOnEvaluation());
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
     /**
      * Adds the extent of the time slot on the day: its hour, minute or second, or the point in time
      * of a time with a zone, such as 15:00:00Z, 15:00:00UTC or 15:00:00+01:00. A slot with a

@@ -526,7 +526,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             LongList out,
             int startIndex
     ) {
-        applyTimezone(numericTzOffset, tzRules, out, startIndex, null);
+        applyTimezone(numericTzOffset, tzRules, out, startIndex, null, null);
     }
 
     static long encodeHeader(boolean hasDurationWithExchange, int dayFilterMask) {
@@ -538,12 +538,13 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             @Nullable TimeZoneRules tzRules,
             LongList out,
             int startIndex,
-            @Nullable long[] nextDstCache
+            @Nullable long[] nextDstCache,
+            @Nullable IntervalUtils.MergeRange dropTarget
     ) {
         if (numericTzOffset != Long.MIN_VALUE) {
-            IntervalUtils.applyFixedOffsetToUtc(numericTzOffset, out, startIndex, false);
+            IntervalUtils.applyFixedOffsetToUtc(numericTzOffset, out, startIndex, false, dropTarget);
         } else if (tzRules != null) {
-            IntervalUtils.localIntervalsToUtc(tzRules, out, startIndex, nextDstCache);
+            IntervalUtils.localIntervalsToUtc(tzRules, out, startIndex, nextDstCache, dropTarget);
         }
     }
 
@@ -785,7 +786,18 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     pos += 3;
                 } else {
                     hasRangeAppliedDuration = false;
-                    mergedEnd = emitRange(word, ir.getQuick(pos + 1), outIntervals, outStart, mergedEnd);
+                    final long endWord = ir.getQuick(pos + 1);
+                    final IntervalUtils.MergeRange dropTarget = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0
+                            && (hasElementSteps || !DateVariableExpr.isDayLevel(word) || !DateVariableExpr.isDayLevel(endWord))
+                            ? IntervalUtils.acquireMergeRange()
+                            : null;
+                    try {
+                        mergedEnd = emitRange(word, endWord, outIntervals, outStart, mergedEnd, dropTarget);
+                    } finally {
+                        if (dropTarget != null) {
+                            IntervalUtils.releaseMergeRange(dropTarget);
+                        }
+                    }
                     if (mergedEnd < 0) {
                         return;
                     }
@@ -1269,18 +1281,21 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return applyVariableDuration(timestamp);
     }
 
-    private void applyDayFilter(LongList out, int startIndex) {
+    private void applyDayFilter(LongList out, int startIndex, @Nullable IntervalUtils.MergeRange dropTarget) {
         final int originalSize = out.size();
         int writeIdx = startIndex;
         for (int readIdx = startIndex; readIdx < originalSize; readIdx += 2) {
             final long lo = out.getQuick(readIdx);
+            final long hi = out.getQuick(readIdx + 1);
             final int dayOfWeek = timestampDriver.getDayOfWeek(lo) - 1;
             if ((dayFilterMask & (1 << dayOfWeek)) != 0) {
                 if (writeIdx != readIdx) {
                     out.setQuick(writeIdx, lo);
-                    out.setQuick(writeIdx + 1, out.getQuick(readIdx + 1));
+                    out.setQuick(writeIdx + 1, hi);
                 }
                 writeIdx += 2;
+            } else if (dropTarget != null) {
+                dropTarget.addDropped(lo, hi);
             }
         }
         out.setPos(writeIdx);
@@ -1305,13 +1320,17 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * for every "now", so neither may read "now".
      */
     private void applyElementSteps(LongList out, int startIndex) {
+        applyElementSteps(out, startIndex, null);
+    }
+
+    private void applyElementSteps(LongList out, int startIndex, @Nullable IntervalUtils.MergeRange dropTarget) {
         if (!hasElementSteps) {
             return;
         }
         if (dayFilterMask != 0 && exchangeSchedule == null) {
-            applyDayFilter(out, startIndex);
+            applyDayFilter(out, startIndex, dropTarget);
         }
-        applyTimezone(numericTzOffset, tzRules, out, startIndex, nextDstCache);
+        applyTimezone(numericTzOffset, tzRules, out, startIndex, nextDstCache, dropTarget);
     }
 
     private long applyFixedDurationExact(long timestamp) {
@@ -1600,7 +1619,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * when none of its days merged, or {@code -1} when a lenient evaluation aborted on timestamp
      * overflow (after rolling back {@code out} to {@code outStart}).
      */
-    private int emitRange(long startEncoded, long endEncoded, LongList out, int outStart, int mergedEnd) {
+    private int emitRange(
+            long startEncoded,
+            long endEncoded,
+            LongList out,
+            int outStart,
+            int mergedEnd,
+            @Nullable IntervalUtils.MergeRange dropTarget
+    ) {
         long start = DateExpressionEvaluator.evaluateEncoded(timestampDriver, startEncoded, now);
         if (start == Numbers.LONG_NULL) {
             failTimestampOverflow(out, outStart);
@@ -1710,7 +1736,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     out,
                     outStart,
                     mergeThresholdSize,
-                    mergeSize
+                    mergeSize,
+                    maxIntervals,
+                    dropTarget
             );
             if (currentDay == Numbers.LONG_NULL) {
                 return -1;
@@ -1762,7 +1790,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             LongList out,
             int outStart,
             long mergeThresholdSize,
-            long mergeSize
+            long mergeSize,
+            int maxIntervals,
+            @Nullable IntervalUtils.MergeRange dropTarget
     ) {
         assert DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay);
         while (currentDay <= endDay) {
@@ -1781,9 +1811,17 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 return Numbers.LONG_NULL;
             }
             if (isClipped) {
-                IntervalUtils.clipIntervals(out, dayStart, clipLo, clipHi);
+                IntervalUtils.clipIntervals(out, dayStart, clipLo, clipHi, dropTarget);
             }
-            applyElementSteps(out, dayStart);
+            applyElementSteps(out, dayStart, dropTarget);
+            if (dropTarget != null && dropTarget.hasUncheckedDrops) {
+                final long exceededLimit = dropTarget.checkDroppedLimit(configuration, checks, maxIntervals, false);
+                if (exceededLimit >= 0) {
+                    out.setPos(outStart);
+                    throw CairoException.nonCritical().position(position)
+                            .put("Date range expansion produces too many intervals (max ").put(exceededLimit).put(')');
+                }
+            }
             if (out.size() >= mergeThresholdSize) {
                 final int daySize = out.size() - dayStart;
                 if (daySize == 2) {
@@ -2129,7 +2167,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     outIntervals,
                     parseSink,
                     now,
-                    checks
+                    isLenient ? checks | IntervalUtils.TICK_CHECK_LENIENT_INTERVAL_LIMIT : checks
             );
         } catch (SqlException e) {
             outIntervals.setPos(outStart);

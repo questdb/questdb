@@ -1544,6 +1544,165 @@ public class TickExprEngineJobTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testLenientNonIrParseRespectsSafetyLimitAndMergesInNLogN() throws Exception {
+        assertMemoryLeak(() -> {
+            final CairoConfiguration cfg = tickCalendarConfiguration(8, 16);
+            final CairoConfiguration maxIntCfg = tickCalendarConfiguration(256, Integer.MAX_VALUE);
+            try (
+                    SqlExecutionContextImpl engineJob = newEngineJobContext();
+                    SqlExecutionContextImpl compileProbe = new SqlExecutionContextImpl(engine, 1)
+            ) {
+                compileProbe.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(configuration), null);
+                compileProbe.setCompileProbe(true);
+
+                for (TimestampDriver driver : TIMESTAMP_DRIVERS) {
+                    final long monday = driver.parseFloorLiteral("2024-01-08T12:00:00.000000Z");
+                    engineJob.setNowAndFixClock(monday, driver.getTimestampType());
+                    compileProbe.setNowAndFixClock(monday, driver.getTimestampType());
+
+                    // 1. Exact lenient safety cap (8 * 16 = 128 intervals): 63 days * 2 + 2 = 128 passes.
+                    final String atCap = "[$today..$today + 62d, 2024-01-01]T[09:00,10:00]";
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, atCap, 0, atCap.length(), 0)) {
+                        Assert.assertTrue(atCap, compiled.isParsedOnEvaluation());
+                        for (SqlExecutionContextImpl ctx : new SqlExecutionContextImpl[]{engineJob, compileProbe}) {
+                            compiled.init(null, ctx);
+                            intervals.clear();
+                            compiled.evaluate(intervals);
+                            Assert.assertEquals(atCap, 2 * 128, intervals.size());
+                        }
+                    }
+
+                    // Lenient IR range with day filter skips dropped-interval tracking (dropTarget == null).
+                    final String lenientIrDropped = "[$today..$today + 5bd]T09:00#sat";
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, lenientIrDropped, 0, lenientIrDropped.length(), 0)) {
+                        Assert.assertFalse(lenientIrDropped, compiled.isParsedOnEvaluation());
+                        compiled.init(null, engineJob);
+                        intervals.clear();
+                        compiled.evaluate(intervals);
+                        Assert.assertEquals(lenientIrDropped, 0, intervals.size());
+                    }
+
+                    // 2. Above 8 * 16 = 128 intervals: both engineJob and compileProbe stop early
+                    // and return empty without growing the output list unboundedly.
+                    for (String expr : new String[]{
+                            "[$today..$today + 63d, 2024-01-01]T[09:00,10:00]",
+                            "[$today..$today + 5000d, 2024-01-01]T[09:00,10:00]",
+                            "[$today..$today + 0bd];1s;1m;2000",
+                            "[$now..$today]T[00..23]:[00..59]:[00..09].000",
+                            "[$today..$today]T[00..23]:[00..59]:[00..09].000#sun"
+                    }) {
+                        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, expr, 0, expr.length(), 0)) {
+                            Assert.assertTrue(expr, compiled.isParsedOnEvaluation());
+                            for (SqlExecutionContextImpl ctx : new SqlExecutionContextImpl[]{engineJob, compileProbe}) {
+                                compiled.init(null, ctx);
+                                final int[] peakCapacity = new int[1];
+                                final LongList tracked = new LongList() {
+                                    @Override
+                                    public void checkCapacity(int capacity) {
+                                        peakCapacity[0] = Math.max(peakCapacity[0], capacity);
+                                        super.checkCapacity(capacity);
+                                    }
+                                };
+                                tracked.add(1L, 2L);
+                                compiled.evaluate(tracked);
+                                Assert.assertEquals(expr, 2, tracked.size());
+                                Assert.assertEquals(expr, 1L, tracked.getQuick(0));
+                                Assert.assertEquals(expr, 2L, tracked.getQuick(1));
+                                Assert.assertTrue(expr + " peakCapacity=" + peakCapacity[0], peakCapacity[0] <= 2 * 4096);
+                            }
+                        }
+                    }
+
+                    // 3. Descending non-IR bracket expansion within 8 * max still matches unchecked parse.
+                    final StringBuilder descMin = new StringBuilder();
+                    for (int m = 59; m >= 0; m--) {
+                        if (m < 59) {
+                            descMin.append(',');
+                        }
+                        if (m < 10) {
+                            descMin.append('0');
+                        }
+                        descMin.append(m);
+                    }
+                    final String descExpr = "[$today..$today]T[23,22,21,20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01,00]:[" + descMin + "]:00";
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, descExpr, 0, descExpr.length(), 0)) {
+                        Assert.assertTrue(descExpr, compiled.isParsedOnEvaluation());
+                        compiled.init(null, engineJob);
+                        intervals.clear();
+                        compiled.evaluate(intervals);
+                        Assert.assertEquals(2 * 1_440, intervals.size());
+                        final LongList expected = new LongList();
+                        IntervalUtils.parseTickExpr(driver, configuration, descExpr, 0, descExpr.length(), 0, expected, new StringSink(), monday, 0);
+                        Assert.assertEquals(expected, intervals);
+                    }
+
+                    // 4. max = Integer.MAX_VALUE must not overflow 8L * max in lenient mode.
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, maxIntCfg, atCap, 0, atCap.length(), 0)) {
+                        compiled.init(null, engineJob);
+                        intervals.clear();
+                        compiled.evaluate(intervals);
+                        Assert.assertEquals(2 * 128, intervals.size());
+                    }
+
+                    // 5. Lenient validateTimeSuffix() stays discard-only (0 merge ops) while
+                    //    enforcing the 8 * max safety cap both mid-expansion and post-loop.
+                    final String suffixWithinCap = "[$now, $now + 13h..$today]T[00..01]:[00..59]:00";
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, suffixWithinCap, 0, suffixWithinCap.length(), 0)) {
+                        Assert.assertTrue(suffixWithinCap, compiled.isParsedOnEvaluation());
+                        compiled.init(null, engineJob);
+                        final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                        intervals.clear();
+                        compiled.evaluate(intervals);
+                        Assert.assertEquals(suffixWithinCap, 2, intervals.size());
+                        Assert.assertEquals(suffixWithinCap, 0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+                    }
+                    final String suffixOverCapMid = "[$now, $now + 13h..$today]T[00..23]:[00..59]:00";
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, suffixOverCapMid, 0, suffixOverCapMid.length(), 0)) {
+                        Assert.assertTrue(suffixOverCapMid, compiled.isParsedOnEvaluation());
+                        compiled.init(null, engineJob);
+                        final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                        intervals.clear();
+                        compiled.evaluate(intervals);
+                        Assert.assertEquals(suffixOverCapMid, 0, intervals.size());
+                        Assert.assertEquals(suffixOverCapMid, 0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+                    }
+                    // 3 * 43 = 129 leaves with mergeThreshold=8, discardLimit=128: batches 1..16
+                    // discard 128 leaves cleanly and leaf 129 trips the post-loop discardLimit check.
+                    final String suffixOverCapPost = "[$now, $now + 13h..$today]T[00..02]:[00..42]:00";
+                    try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, cfg, suffixOverCapPost, 0, suffixOverCapPost.length(), 0)) {
+                        Assert.assertTrue(suffixOverCapPost, compiled.isParsedOnEvaluation());
+                        compiled.init(null, engineJob);
+                        intervals.clear();
+                        compiled.evaluate(intervals);
+                        Assert.assertEquals(suffixOverCapPost, 0, intervals.size());
+                    }
+                    // Unchecked (checks=0) validateTimeSuffix() discards without cap (0 merge ops).
+                    final long mergesBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                    intervals.clear();
+                    IntervalUtils.parseTickExpr(driver, cfg, suffixOverCapMid, 0, suffixOverCapMid.length(), 0, intervals, new StringSink(), monday, 0);
+                    Assert.assertEquals(2, intervals.size());
+                    Assert.assertEquals(0L, IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - mergesBefore);
+                    // Strict validateTimeSuffix() with/without brackets and with/without duration.
+                    for (String strictSuffix : new String[]{
+                            "[$now]T00:[00..05]:00",
+                            "[$now]T09:00",
+                            "[$now]T09:00;1h"
+                    }) {
+                        intervals.clear();
+                        IntervalUtils.parseTickExpr(driver, cfg, strictSuffix, 0, strictSuffix.length(), 0, intervals, new StringSink(), monday);
+                        Assert.assertEquals(strictSuffix, 2, intervals.size());
+                    }
+                    // Unchecked zoneless date-variable range with numeric bracket exercises rangeMaxIntervals = Long.MAX_VALUE.
+                    final String zonelessRangeBracket = "[$today..$today]T[00..01]:00";
+                    intervals.clear();
+                    IntervalUtils.parseTickExpr(driver, cfg, zonelessRangeBracket, 0, zonelessRangeBracket.length(), 0, intervals, new StringSink(), monday, 0);
+                    Assert.assertEquals(4, intervals.size());
+                }
+            }
+        });
+    }
+
     /**
      * Returns the intervals united, cut by the sessions of the test calendar, each piece extended by the
      * duration, and merged, as the documented semantics of a tick calendar and a duration make them.
