@@ -169,6 +169,101 @@ public class QueryAssertionLeakCheckUsageTest {
         );
     }
 
+    @Test
+    public void testScanHandlesTextBlockEscapes() {
+        // Text blocks use ''' below so quote runs before the closing delimiter stay readable.
+        final String source = """
+                class Sample {
+                    @Test
+                    public void evenBackslashesCloseBlock() throws Exception {
+                        final String two = '''
+                                foo\\\\''';
+                        final String four = '''
+                                bar\\\\\\\\''';
+                        assertQuery("SELECT 1").noLeakCheck().returns("1\\n");
+                    }
+                
+                    @Test
+                    public void oddBackslashesStayInBlock() throws Exception {
+                        final String one = '''
+                                foo\\'''
+                                assertQuery("fake1").noLeakCheck().returns("1");
+                                ''';
+                        final String three = '''
+                                bar\\\\\\'''
+                                assertQuery("fake3").noLeakCheck().returns("1");
+                                ''';
+                        assertExceptionNoLeakCheck("SELECT", 0, "error");
+                    }
+                
+                    @Test
+                    public void escapedQuoteBeforeClose() throws Exception {
+                        final String oneQuote = '''
+                                foo\\"''';
+                        final String backslashAndQuote = '''
+                                bar\\\\\\"''';
+                        final String threeQuotes = '''
+                                baz""\\"''';
+                        assertQuery("SELECT 2").noLeakCheck().returns("2\\n");
+                    }
+                
+                    @Test
+                    public void lineContinuationBeforeClose() throws Exception {
+                        final String joined = '''
+                                foo\\
+                                ''';
+                        assertQuery("SELECT 3").noLeakCheck().returns("3\\n");
+                    }
+                }
+                """.replace("'''", "\"\"\"");
+        final StringSink problems = new StringSink();
+        Assert.assertEquals(4, scan("Sample", source, problems));
+        TestUtils.assertEquals(
+                """
+                        Sample.evenBackslashesCloseBlock (line 8): assertQuery(...).noLeakCheck() runs with no leak check
+                        Sample.oddBackslashesStayInBlock (line 21): assertExceptionNoLeakCheck(...) runs with no leak check
+                        Sample.escapedQuoteBeforeClose (line 32): assertQuery(...).noLeakCheck() runs with no leak check
+                        Sample.lineContinuationBeforeClose (line 40): assertQuery(...).noLeakCheck() runs with no leak check
+                        """,
+                problems
+        );
+
+        // mask() must close a lone text block ending in \\""" so scan() still sees later @Test methods
+        final String singleEscapedBackslash = """
+                class Sample {
+                    @Test
+                    public void first() {
+                        final String s = '''
+                                foo\\\\''';
+                        Assert.assertNotNull(s);
+                    }
+                
+                    @Test
+                    public void second() throws Exception {
+                        assertQuery("SELECT 1").noLeakCheck().returns("1\\n");
+                        assertExceptionNoLeakCheck("SELECT", 0, "error");
+                    }
+                }
+                """.replace("'''", "\"\"\"");
+        problems.clear();
+        Assert.assertEquals(2, scan("Sample", singleEscapedBackslash, problems));
+        TestUtils.assertEquals(
+                """
+                        Sample.second (line 11): assertQuery(...).noLeakCheck() runs with no leak check
+                        Sample.second (line 12): assertExceptionNoLeakCheck(...) runs with no leak check
+                        """,
+                problems
+        );
+
+        // LF and CRLF line-continuation escapes directly before the closing delimiter
+        assertLineContinuationTextBlock("\n");
+        assertLineContinuationTextBlock("\r\n");
+
+        // Unterminated text blocks, including one ending in a trailing backslash, must not throw
+        assertUnterminatedTextBlock("foo");
+        assertUnterminatedTextBlock("foo\\");
+    }
+
     private static void addStatement(ObjList<String> statements, String body, int lo, int hi) {
         final String statement = body.substring(lo, hi).strip();
         if (!statement.isEmpty()) {
@@ -210,6 +305,35 @@ public class QueryAssertionLeakCheckUsageTest {
                 }
             }
         }
+    }
+
+    private static void assertLineContinuationTextBlock(String eol) {
+        final String source = "class Sample {" + eol
+                + "    @Test" + eol
+                + "    public void a() throws Exception {" + eol
+                + "        final String s = \"\"\"" + eol
+                + "                foo\\" + eol
+                + "\"\"\";" + eol
+                + "        assertQuery(\"SELECT 1\").noLeakCheck().returns(\"1\");" + eol
+                + "    }" + eol
+                + "}" + eol;
+        final StringSink problems = new StringSink();
+        Assert.assertEquals(1, scan("Sample", source, problems));
+        TestUtils.assertEquals(
+                "Sample.a (line 7): assertQuery(...).noLeakCheck() runs with no leak check\n",
+                problems
+        );
+    }
+
+    private static void assertUnterminatedTextBlock(String tail) {
+        final String source = "class Sample {\n"
+                + "    @Test\n"
+                + "    public void a() {\n"
+                + "        final String s = \"\"\"\n"
+                + tail;
+        final StringSink problems = new StringSink();
+        Assert.assertEquals(1, scan("Sample", source, problems));
+        TestUtils.assertEquals("", problems);
     }
 
     private static void blank(char[] chars, int lo, int hi) {
@@ -307,10 +431,10 @@ public class QueryAssertionLeakCheckUsageTest {
                 i = hi;
             } else if (source.startsWith("\"\"\"", i)) {
                 int end = i + 3;
-                while (end < n && !(source.startsWith("\"\"\"", end) && source.charAt(end - 1) != '\\')) {
-                    end++;
+                while (end < n && !source.startsWith("\"\"\"", end)) {
+                    end += source.charAt(end) == '\\' ? 2 : 1;
                 }
-                blank(chars, i + 3, end);
+                blank(chars, i + 3, Math.min(end, n));
                 i = Math.min(n, end + 3);
             } else if (c == '"' || c == '\'') {
                 int end = i + 1;
