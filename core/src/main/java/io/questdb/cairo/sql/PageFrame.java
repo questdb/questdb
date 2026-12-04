@@ -37,7 +37,6 @@ import org.jetbrains.annotations.Nullable;
  * should be used.
  */
 public interface PageFrame {
-
     /**
      * Auxiliary index page for variable-length column types, such as Varchar, String, and Binary.
      * <p>
@@ -65,6 +64,27 @@ public interface PageFrame {
      * @return column count
      */
     int getColumnCount();
+
+    /**
+     * Address of the full designated-timestamp vector used by a borrowed native base view.
+     */
+    default long getDesignatedTimestampPageAddress() {
+        return 0;
+    }
+
+    /**
+     * Size of the full designated-timestamp vector used by a borrowed native base view.
+     */
+    default long getDesignatedTimestampPageSize() {
+        return 0;
+    }
+
+    /**
+     * Physical column top of the designated timestamp.
+     */
+    default long getDesignatedTimestampPageTop() {
+        return 0;
+    }
 
     /**
      * Per-column runtime source tag.
@@ -196,6 +216,13 @@ public interface PageFrame {
      */
     long getPageSize(int columnIndex);
 
+    /**
+     * Physical column top for a borrowed native base view.
+     */
+    default long getPageTop(int columnIndex) {
+        return 0;
+    }
+
     default ParquetDecoder getParquetDecoder() {
         return null;
     }
@@ -216,6 +243,13 @@ public interface PageFrame {
      * Returns low row index within the row group, inclusive.
      */
     int getParquetRowGroupLo();
+
+    /**
+     * Opaque Rust logical-frame state; zero when this frame is base-only.
+     */
+    default long getPartitionFrameState() {
+        return 0;
+    }
 
     /**
      * Return high row index within the frame's partition, exclusive.

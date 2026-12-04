@@ -756,7 +756,7 @@ public class PageFrameMemoryLateMaterializationTest extends AbstractCairoTest {
     }
 
     private int fill(RecordCursorFactory factory, PageFrameCursor cursor, PageFrameAddressCache addressCache) {
-        addressCache.of(factory.getMetadata(), cursor.getColumnMapping(), cursor.isExternal());
+        addressCache.of(factory.getMetadata(), cursor);
         int frameCount = 0;
         PageFrame f;
         while ((f = cursor.next(0)) != null) {

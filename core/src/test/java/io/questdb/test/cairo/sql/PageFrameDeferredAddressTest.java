@@ -145,7 +145,7 @@ public class PageFrameDeferredAddressTest extends AbstractCairoTest {
                 ) {
                     Assert.assertTrue(cursorA.deferFrameAddresses());
                     Assert.assertTrue(cursorB.deferFrameAddresses());
-                    chained.of(factoryA.getMetadata(), cursorA.getColumnMapping(), cursorA.isExternal());
+                    chained.of(factoryA.getMetadata(), cursorA);
                     int n = 0;
                     PageFrame frame;
                     while ((frame = cursorA.next()) != null) {
@@ -409,7 +409,7 @@ public class PageFrameDeferredAddressTest extends AbstractCairoTest {
     }
 
     private int fill(RecordCursorFactory factory, PageFrameCursor cursor, PageFrameAddressCache addressCache) {
-        addressCache.of(factory.getMetadata(), cursor.getColumnMapping(), cursor.isExternal());
+        addressCache.of(factory.getMetadata(), cursor);
         int frameCount = 0;
         PageFrame frame;
         while ((frame = cursor.next()) != null) {

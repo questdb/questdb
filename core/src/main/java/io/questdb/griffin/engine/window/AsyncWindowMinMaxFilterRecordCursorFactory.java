@@ -593,7 +593,7 @@ public class AsyncWindowMinMaxFilterRecordCursorFactory extends AbstractRecordCu
             }
         } finally {
             try {
-                pool.releaseParquetBuffers();
+                pool.releaseDecodedFrameBuffers();
             } finally {
                 atom.release(slotId);
             }
@@ -1126,7 +1126,7 @@ public class AsyncWindowMinMaxFilterRecordCursorFactory extends AbstractRecordCu
                     }
                 }
             } finally {
-                pool.releaseParquetBuffers();
+                pool.releaseDecodedFrameBuffers();
             }
         }
     }
@@ -1633,6 +1633,11 @@ public class AsyncWindowMinMaxFilterRecordCursorFactory extends AbstractRecordCu
         @Override
         public boolean hasActivePushdownFilter() {
             return delegate.hasActivePushdownFilter();
+        }
+
+        @Override
+        public boolean hasCustomFrames() {
+            return delegate.hasCustomFrames();
         }
 
         @Override

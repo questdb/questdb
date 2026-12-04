@@ -56,11 +56,11 @@ final class NativeFrameBoundaries {
             final long frameCount = Math.max((partitionHi - partitionLo) / rowsPerFrame, 1);
             rowsPerFrame += (lastFrameSize + frameCount - 1) / frameCount;
         }
-        // The adjustment above may take a frame past pageFrameMaxRows. Never past the most rows a
-        // frame may hold, though: the batched GROUP BY packs frame-relative row indexes into 24 bits.
-        // A frame of pageFrameMaxRows = 2^24 rows (the index scan default) then leaves a small
-        // trailing frame rather than one too large to address.
-        return Math.min(rowsPerFrame, Map.BATCH_ROW_INDEX_MASK + 1);
+        // Tail balancing must respect the cap: batched GROUP BY packs frame-relative row indexes.
+        // Those indexes take 24 bits, so a frame never holds more than 2^24 rows either, whatever
+        // pageFrameMaxRows says. A frame of the cap's size then leaves a small trailing frame
+        // rather than one too large to address.
+        return Math.min(Math.min(pageFrameMaxRows, rowsPerFrame), Map.BATCH_ROW_INDEX_MASK + 1);
     }
 
     public long getQuick(int index) {

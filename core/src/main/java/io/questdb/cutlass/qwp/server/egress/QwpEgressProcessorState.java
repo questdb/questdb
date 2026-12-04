@@ -49,14 +49,16 @@ import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
+import io.questdb.std.AssociativeCache;
 import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.AssociativeCache;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Zstd;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -458,6 +460,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
             long requestId,
             RecordCursorFactory factory,
             PageFrameCursor pageFrameCursor,
+            @Nullable MemoryTracker memoryTracker,
             int columnCount,
             long initialCredit,
             CharSequence sqlText,
@@ -473,11 +476,8 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
             pageFrameMemoryPool = new PageFrameMemoryPool(cairoConfiguration, 0L);
             pageFrameMemoryRecord = new PageFrameMemoryRecord();
         }
-        pageFrameAddressCache.of(
-                factory.getMetadata(),
-                pageFrameCursor.getColumnMapping(),
-                pageFrameCursor.isExternal()
-        );
+        pageFrameAddressCache.of(factory.getMetadata(), pageFrameCursor);
+        pageFrameMemoryPool.setMemoryTracker(memoryTracker);
         pageFrameMemoryPool.of(pageFrameAddressCache);
         pageFrameMemoryRecord.of(pageFrameCursor);
         this.streamingRequestId = requestId;

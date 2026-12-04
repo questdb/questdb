@@ -1104,6 +1104,14 @@ public class KeyMajorPageFrameRecordCursor extends AbstractPageFrameRecordCursor
         }
 
         @Override
+        public long getPageTop(int columnIndex) {
+            // the address cache keeps page tops only for a cursor with custom frames, 0 elsewhere
+            final DirectLongList pageTops = frameAddressCache.getPageTops();
+            final long offset = frameAddressCache.toColumnOffset(frameIndex) + columnIndex;
+            return offset < pageTops.size() ? pageTops.get(offset) : 0;
+        }
+
+        @Override
         public int getParquetRowGroup() {
             return frameAddressCache.getParquetRowGroup(frameIndex);
         }
@@ -1126,6 +1134,11 @@ public class KeyMajorPageFrameRecordCursor extends AbstractPageFrameRecordCursor
         @Override
         public long getIndexRowLo() {
             return frameIndexLos.getQuick(frameIndex);
+        }
+
+        @Override
+        public long getPartitionFrameState() {
+            return frameAddressCache.getPartitionFrameState(frameIndex);
         }
 
         @Override

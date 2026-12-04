@@ -376,7 +376,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                 // the pool keeps for the query
                 pool.navigateTo(frameIndex);
             } finally {
-                pool.releaseParquetBuffers();
+                pool.releaseDecodedFrameBuffers();
             }
             // each task writes its own frame's entry; the round's latch publishes it to the owner
             frameSequence.decodedFrameSlots.setQuick(frameIndex, slotId);
@@ -737,7 +737,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             }
             localReduceMaxRows = base.getLocalReduceMaxRows(executionContext);
             symbolTableSource = frameCursor;
-            frameAddressCache.of(base.getMetadata(), frameCursor.getColumnMapping(), frameCursor.isExternal());
+            frameAddressCache.of(base.getMetadata(), frameCursor);
 
             id = ID_SEQ.incrementAndGet();
             resetCancellation();

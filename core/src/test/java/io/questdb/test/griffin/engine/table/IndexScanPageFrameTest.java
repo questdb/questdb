@@ -107,8 +107,11 @@ public class IndexScanPageFrameTest extends AbstractCairoTest {
             Assert.assertTrue(rows + " rows: " + limit, limit <= maxRows);
             Assert.assertTrue(rows + " rows: " + limit, limit > 0);
         }
-        // below the cap the adjustment still folds a tiny trailing frame into the others
-        Assert.assertEquals(1_000_050, FwdTableReaderPageFrameCursor.calculatePageFrameRowLimit(0, 2_000_100, 1_000, 1_000_000, 1));
+        // nor past pageFrameMaxRows: two full frames of the maximum leave a 100-row trailing frame
+        Assert.assertEquals(1_000_000, FwdTableReaderPageFrameCursor.calculatePageFrameRowLimit(0, 2_000_100, 1_000, 1_000_000, 1));
+        // below the cap the adjustment still folds a tiny trailing frame into the others: two
+        // frames of 1,000,050 rows leave 1 row, which takes the frame to 1,000,051
+        Assert.assertEquals(1_000_051, FwdTableReaderPageFrameCursor.calculatePageFrameRowLimit(0, 2_000_101, 1_000, 1_500_000, 2));
     }
 
     @Test

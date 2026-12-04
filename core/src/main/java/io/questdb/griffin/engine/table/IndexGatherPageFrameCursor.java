@@ -339,6 +339,11 @@ public class IndexGatherPageFrameCursor implements PageFrameCursor {
         return taskRowCounts;
     }
 
+    @Override
+    public boolean hasCustomFrames() {
+        return inner.hasCustomFrames();
+    }
+
     public boolean hasIntervalFilter() {
         return inner.hasIntervalFilter();
     }

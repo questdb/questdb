@@ -514,6 +514,10 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                     }
                     frameIndex = task.getFrameIndex();
                     frameRowIndex = 0;
+                    // A task over several sub-frames, a run of custom Enterprise frames of one row
+                    // group, has one projected and one gathered values list for all of them, so
+                    // AsyncFilterAtom.project() leaves both empty for it.
+                    assert (!task.isProjected() && !task.isGathered()) || task.getSubFrameCount() == 1;
                     if (projection != null) {
                         projection.ofFrame(rows != null && task.isProjected() ? task.getProjectedValues().getAddress() : 0, frameRowCount);
                     }

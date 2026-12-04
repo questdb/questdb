@@ -156,7 +156,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                         assertFrameValues(record, addressCache, f);
                         assertEquals("charge at frame " + f, frameBytes, tracker.getUsed());
                         // as the reduce queue task releases its frame once collected
-                        freeingPool.releaseParquetBuffers();
+                        freeingPool.releaseDecodedFrameBuffers();
                         assertEquals(0, freeingPool.getCoveredCachedBytes());
                         assertEquals("the free released the charge", 0, tracker.getUsed());
                     }
@@ -167,7 +167,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                     final long globalBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER);
                     tracker.reconcileCovered();
                     assertEquals("the reconciliation released the charge", 0, tracker.getUsed());
-                    freeingPool.releaseParquetBuffers();
+                    freeingPool.releaseDecodedFrameBuffers();
                     assertEquals("the late free released no charge again", 0, tracker.getUsed());
                     assertEquals(globalBefore - frameBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
                 } finally {
@@ -182,7 +182,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                     for (int f = 0; f < frameCount; f++) {
                         keepingPool.navigateTo(f, record);
                         // the release of a reducer keeps the covered frames
-                        keepingPool.releaseParquetBuffers();
+                        keepingPool.releaseDecodedFrameBuffers();
                         assertEquals("charge at frame " + f, (f + 1) * frameBytes, tracker.getUsed());
                     }
                     // the query boundary frees every frame, and its charge with it
@@ -340,7 +340,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                         // what the failed decode allocated stays charged until the frame is released
                         assertTrue(tracker.getUsed() <= frameBytes / 2);
                         assertEquals(pool.getCoveredCachedBytes(), tracker.getUsed());
-                        pool.releaseParquetBuffers();
+                        pool.releaseDecodedFrameBuffers();
                         assertEquals(0, pool.getCoveredFrameCount());
                         assertEquals(0, pool.getCoveredCachedBytes());
                         assertEquals(0, tracker.getUsed());
@@ -422,7 +422,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                     assertFrameValues(record, addressCache, f);
                     valueAddresses[f] = record.getPageAddress(2);
                     // as a reducer releases the decoded frames after each frame
-                    pool.releaseParquetBuffers();
+                    pool.releaseDecodedFrameBuffers();
                     assertEquals(f + 1, pool.getCoveredFrameCount());
                     assertEquals((f + 1) * frameBytes, pool.getCoveredCachedBytes());
                 }
@@ -482,7 +482,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                                 pool.of(addressCache);
                                 pool.navigateTo(0, record);
                                 if (!isKeepingCoveredFrames) {
-                                    pool.releaseParquetBuffers();
+                                    pool.releaseDecodedFrameBuffers();
                                     assertEquals(1, pool.getCoveringShellCount());
                                 }
                                 Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + slack);
@@ -511,7 +511,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                                     // the query boundary frees the frames
                                     pool.of(addressCache);
                                 } else {
-                                    pool.releaseParquetBuffers();
+                                    pool.releaseDecodedFrameBuffers();
                                 }
                                 assertEquals(0, pool.getCoveredFrameCount());
                                 assertEquals(0, pool.getCoveredCachedBytes());
@@ -600,7 +600,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                         assertEquals(1, pool.getCoveredFrameCount());
                         assertEquals(0, pool.getCoveringShellCount());
                         assertEquals(pool.getCoveredCachedBytes() + RUN_DECODE_SCRATCH_BYTES, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER) - before);
-                        pool.releaseParquetBuffers();
+                        pool.releaseDecodedFrameBuffers();
                         assertEquals(0, pool.getCoveredFrameCount());
                         assertEquals(0, pool.getCoveredCachedBytes());
                         assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
@@ -616,7 +616,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                     pool.of(addressCache);
                     for (int f = 0; f < frameCount; f++) {
                         assertTrue(pool.navigateTo(f).isStable());
-                        pool.releaseParquetBuffers();
+                        pool.releaseDecodedFrameBuffers();
                         assertEquals(f + 1, pool.getCoveredFrameCount());
                         assertEquals(pool.getCoveredCachedBytes() + RUN_DECODE_SCRATCH_BYTES, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER) - before);
                     }
@@ -957,7 +957,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                 assertEquals(query, isStable, pool.navigateTo(f, filterColumns).isStable());
                 if (!isKeepingCoveredFrames) {
                     // as a reduce queue task releases its frame once collected
-                    pool.releaseParquetBuffers();
+                    pool.releaseDecodedFrameBuffers();
                 }
             }
             return coveredFrames;
@@ -965,7 +965,7 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
     }
 
     private static int buildAddressCache(RecordCursorFactory factory, PageFrameCursor cursor, PageFrameAddressCache addressCache) {
-        addressCache.of(factory.getMetadata(), cursor.getColumnMapping(), cursor.isExternal());
+        addressCache.of(factory.getMetadata(), cursor);
         int frameCount = 0;
         PageFrame frame;
         while ((frame = cursor.next(0)) != null) {

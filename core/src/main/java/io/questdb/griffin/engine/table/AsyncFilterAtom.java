@@ -319,7 +319,10 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
 
     /**
      * Computes the projection's columns of a filtered native frame into the task, see
-     * {@link FrameProjection}. Does nothing without a projection.
+     * {@link FrameProjection}. Does nothing without a projection, nor for a task that runs over
+     * several sub-frames (custom Enterprise frames of one row group): the task has one projected and
+     * one gathered values list, which each sub-frame's reduce would overwrite, so the collector reads
+     * such a task's columns from the frame memory, which it navigates to sub-frame by sub-frame.
      */
     public void project(
             int workerId,
@@ -329,6 +332,7 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
             SqlExecutionCircuitBreaker circuitBreaker
     ) {
         if (task.isCountOnly() || task.getFilteredRows().size() == 0
+                || task.getSubFrameCount() > 1
                 || task.getFrameMemory().getFrameFormat() != PartitionFormat.NATIVE) {
             return;
         }

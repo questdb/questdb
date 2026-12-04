@@ -126,6 +126,11 @@ public class IndexKeyPageFrameCursor implements PageFrameCursor {
     }
 
     @Override
+    public boolean hasCustomFrames() {
+        return base.hasCustomFrames();
+    }
+
+    @Override
     public boolean isExternal() {
         return base.isExternal();
     }

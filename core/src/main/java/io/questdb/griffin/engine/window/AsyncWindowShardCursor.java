@@ -413,7 +413,7 @@ public class AsyncWindowShardCursor implements RecordCursor {
 
     private void chooseMode() {
         // the frames, every one of which each shard reads
-        frameAddressCache.of(scanMetadata, frameCursor.getColumnMapping(), frameCursor.isExternal());
+        frameAddressCache.of(scanMetadata, frameCursor);
         frameCount = 0;
         PageFrame frame;
         boolean plain = true;
