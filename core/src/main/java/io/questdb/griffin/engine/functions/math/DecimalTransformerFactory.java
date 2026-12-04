@@ -27,6 +27,9 @@ package io.questdb.griffin.engine.functions.math;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DecimalFunction;
 
 import io.questdb.std.Decimal128;
@@ -973,8 +976,25 @@ public final class DecimalTransformerFactory {
         }
 
         @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            ArithmeticUnaryFunction.super.init(symbolTableSource, executionContext);
+            transformer.init(symbolTableSource, executionContext);
+        }
+
+        @Override
+        public boolean isConstant() {
+            return ArithmeticUnaryFunction.super.isConstant() && transformer.isConstant();
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return false;
+        }
+
+        @Override
+        public void toTop() {
+            ArithmeticUnaryFunction.super.toTop();
+            transformer.toTop();
         }
     }
 }

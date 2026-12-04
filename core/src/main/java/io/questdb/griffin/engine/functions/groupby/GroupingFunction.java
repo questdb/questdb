@@ -77,11 +77,6 @@ public class GroupingFunction extends IntFunction implements GroupByFunction {
     }
 
     @Override
-    public void cursorClosed() {
-        Function.cursorClosed(argFunctions);
-    }
-
-    @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         mapValue.putInt(valueIndex, currentValue);
     }

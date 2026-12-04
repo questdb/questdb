@@ -139,6 +139,7 @@ class AsyncMultiHorizonJoinRecordCursor implements RecordCursor {
                 Misc.freeObjList(slaveFrameCursors);
                 Misc.freeObjListAndKeepObjects(slaveTimeFrameStates);
                 isOpen = false;
+                Function.cursorClosed(nonGroupByFunctions);
             }
         }
     }

@@ -82,6 +82,28 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBindVariableQueryId() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setLong(0, 123_456_789);
+            assertQuery("select cancel_query($1) res")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            res
+                            false
+                            """);
+            bindVariableService.setLong(0, -1);
+            assertQuery("select cancel_query($1) res")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            res
+                            false
+                            """);
+        });
+    }
+
+    @Test
     public void testCancelMultipleQueries() throws Exception {
         assertMemoryLeak(() -> {
             final String query = "select 1 t from long_sequence(1) where sleep(120000)";

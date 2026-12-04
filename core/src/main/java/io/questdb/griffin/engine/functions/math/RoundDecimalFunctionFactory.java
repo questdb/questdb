@@ -28,8 +28,10 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -222,6 +224,21 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         @Override
         public String getName() {
             return "round";
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            scale.init(symbolTableSource, executionContext);
+        }
+
+        @Override
+        public boolean isConstant() {
+            return scale.isConstant();
+        }
+
+        @Override
+        public void toTop() {
+            scale.toTop();
         }
 
         @Override
