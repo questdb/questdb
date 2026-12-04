@@ -306,9 +306,7 @@ final class TimestampFloorFunctions {
             this.floor = timestampDriver.getTimestampFloorWithStrideMethod(unit);
             this.addUnit = fixedStrideUnitChar(unit);
             this.bucketWidth = computeBucketWidth();
-            if (this.bucketWidth > 0) {
-                // stride > 1 guarantees bucketWidth > 1 whenever add() reproduces floor boundaries.
-                assert this.bucketWidth > 1;
+            if (this.bucketWidth > 1) {
                 this.firstValidBucket = floorFirstValidBucket(this.bucketWidth);
                 this.wrapped = floorUnderflowWrapped(this.bucketWidth);
                 this.isUnderflowing = shiftInputFloor() < this.firstValidBucket;
@@ -441,8 +439,8 @@ final class TimestampFloorFunctions {
             }
             final long b0 = floor.floor(0, stride);
             final long next = timestampDriver.add(b0, addUnit, stride);
-            if (next > b0 && floor.floor(next, stride) == next) {
-                assert floor.floor(next - 1, stride) == b0;
+            if (next > b0) {
+                assert floor.floor(next, stride) == next && floor.floor(next - 1, stride) == b0;
                 return next - b0;
             }
             return 0;

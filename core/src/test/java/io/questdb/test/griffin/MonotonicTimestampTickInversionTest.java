@@ -3883,7 +3883,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         }
                     }
                     // Non-invertible units decline inversion and report conservative minOutputTimestamp().
-                    for (String nonInvertible : isNano ? new String[]{"w", "2M"} : new String[]{"w", "2M", "5n", "1500n"}) {
+                    for (String nonInvertible : isNano ? new String[]{"w", "2M", "106752d"} : new String[]{"w", "2M", "5n", "1000n", "1500n", "2000n"}) {
                         final Function inputArg = buildFloorTestInput(timestampType, isComposed);
                         final ObjList<Function> args = new ObjList<>();
                         args.add(StrConstant.newInstance(nonInvertible));
@@ -3929,6 +3929,17 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         Assert.assertFalse(floor.isExactForFiniteIntervals(io));
                         io.of(0L, day);
                         Assert.assertEquals(MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+                    }
+                    if (!isNano) {
+                        for (int nsStride : new int[]{1000, 1500, 2000}) {
+                            try (Function fn = new TimestampFloorOffsetFunction("timestamp_floor", buildFloorTestInput(timestampType, isComposed), 'n', nsStride, 0L, timestampType)) {
+                                final MonotonicTimestampFunction floor = (MonotonicTimestampFunction) fn;
+                                Assert.assertEquals(Long.MIN_VALUE + 1, floor.minOutputTimestamp());
+                                Assert.assertFalse(floor.isExactForFiniteIntervals(io));
+                                io.of(0L, day);
+                                Assert.assertEquals(MonotonicTimestampFunction.NONE, floor.invertTimestampInterval(io));
+                            }
+                        }
                     }
                 }
 
