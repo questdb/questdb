@@ -1027,6 +1027,75 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptySetRejectsDisallowedDateVariables() throws Exception {
+        assertMemoryLeak(() -> {
+            final RuntimeIntervalModelBuilder builder = new RuntimeIntervalModelBuilder();
+            try {
+                final String dateVar = "$now";
+                final String staticDate = "2024-01-01";
+                final String malformed = "[$today,garbage]T[09:00,10:00]";
+                for (int operation = 0; operation < 2; operation++) {
+                    // Disallowed date-variable literal on an already-empty builder must still
+                    // reject for both materialized view and live view compiles.
+                    for (boolean isLiveView : new boolean[]{false, true}) {
+                        builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, true, false, isLiveView);
+                        builder.intersectEmpty();
+                        final String expected = "non-deterministic function cannot be used in "
+                                + (isLiveView ? "live view: $now" : "materialized view: $now");
+                        assertTickExprRejected(builder, operation, dateVar, sqlExecutionContext, expected);
+                        Assert.assertTrue(builder.isEmptySet());
+                        builder.clear();
+
+                        // Validation errors still fire before the non-determinism rejection.
+                        builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, true, false, isLiveView);
+                        builder.intersectEmpty();
+                        assertTickExprRejected(builder, operation, malformed, sqlExecutionContext, "Invalid date: garbage");
+                        Assert.assertTrue(builder.isEmptySet());
+                        builder.clear();
+                    }
+
+                    // Static literals, expiry policies, and normal queries remain empty-set no-ops.
+                    builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, true, false, false);
+                    builder.intersectEmpty();
+                    addTickExpr(builder, operation, staticDate, sqlExecutionContext);
+                    Assert.assertTrue(builder.isEmptySet());
+                    builder.clear();
+
+                    builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, true, false, false);
+                    builder.intersectEmpty();
+                    if (operation == 0) {
+                        builder.intersectIntervals(dateVar, 0, dateVar.length(), 42, true, sqlExecutionContext);
+                    } else {
+                        builder.subtractIntervals(dateVar, 0, dateVar.length(), 42, true, sqlExecutionContext);
+                    }
+                    Assert.assertTrue(builder.isEmptySet());
+                    builder.clear();
+
+                    builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, true, true, false);
+                    builder.intersectEmpty();
+                    addTickExpr(builder, operation, dateVar, sqlExecutionContext);
+                    Assert.assertTrue(builder.isEmptySet());
+                    builder.clear();
+
+                    // Expiry policies also bypass the non-determinism rejection on non-empty builders.
+                    builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration, true, false, false);
+                    if (operation == 0) {
+                        builder.intersectIntervals(dateVar, 0, dateVar.length(), 42, true, sqlExecutionContext);
+                    } else {
+                        builder.subtractIntervals(dateVar, 0, dateVar.length(), 42, true, sqlExecutionContext);
+                    }
+                    try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                        Assert.assertFalse(model.isStatic());
+                    }
+                    builder.clear();
+                }
+            } finally {
+                builder.clear();
+            }
+        });
+    }
+
+    @Test
     public void testFreeAndClearClosesPendingFunctionOnce() {
         RuntimeIntervalModelBuilder builder = newBuilder();
         CloseCountingFunction lo = new CloseCountingFunction();

@@ -691,7 +691,12 @@ public class MatViewTickExprTest extends AbstractCairoTest {
                     {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '$TODAY' SAMPLE BY 1h)", "$today"},
                     {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN concat('$', 'today') SAMPLE BY 1h)", "$today"},
                     {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '$today' OR ts IN '$yesterday' SAMPLE BY 1h)", "$today"},
+                    // Cover both AND orderings: WhereClauseParser walks left-associative AND right-to-left,
+                    // so leading predicates reach RuntimeIntervalModelBuilder after the trailing disjoint days empty it.
                     {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '2024-01-01' AND ts IN '2024-01-02' AND ts IN '$now' SAMPLE BY 1h)", "$now"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '$now' AND ts IN '2024-01-01' AND ts IN '2024-01-02' SAMPLE BY 1h)", "$now"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts NOT IN '$now' AND ts IN '2024-01-01' AND ts IN '2024-01-02' SAMPLE BY 1h)", "$now"},
+                    {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts != '$tomorrow' AND ts IN '2024-01-01' AND ts IN '2024-01-02' SAMPLE BY 1h)", "$tomorrow"},
                     {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts2 IN '$today' SAMPLE BY 1h)", "$today"},
                     {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE ts IN '$now - 1h..$now' OR v < 0 SAMPLE BY 1h)", "$now"},
                     {"CREATE MATERIALIZED VIEW bad AS (SELECT ts, count() c FROM base WHERE timestamp_floor('h', ts) IN '$today' SAMPLE BY 1h)", "$today"},

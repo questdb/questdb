@@ -56,6 +56,9 @@ public class LiveViewTickExprTest extends AbstractLiveViewTest {
                     + "FROM base WHERE ";
             final String[][] cases = {
                     {"ts IN '$today'", "$today"},
+                    {"ts IN '$now' AND ts IN '2024-01-01' AND ts IN '2024-01-02'", "$now"},
+                    {"ts NOT IN '$now' AND ts IN '2024-01-01' AND ts IN '2024-01-02'", "$now"},
+                    {"ts != '$tomorrow' AND ts IN '2024-01-01' AND ts IN '2024-01-02'", "$tomorrow"},
                     {"ts2 IN '$today'", "$today"},
                     {"ts2 NOT IN '$now - 1h..$now'", "$now"},
                     {"ts2 IN '$TODAY'", "$today"},
@@ -87,7 +90,13 @@ public class LiveViewTickExprTest extends AbstractLiveViewTest {
             try (LiveViewRefreshSqlExecutionContext ctx = new LiveViewRefreshSqlExecutionContext(engine, 0)) {
                 ctx.setLiveViewCompile(true);
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    for (String where : new String[]{"ts2 IN '$today'", "ts IN '$now - 1h..$now' OR x < 0"}) {
+                    for (String where : new String[]{
+                            "ts2 IN '$today'",
+                            "ts IN '$now - 1h..$now' OR x < 0",
+                            "ts IN '$now' AND ts IN '2024-01-01' AND ts IN '2024-01-02'",
+                            "ts NOT IN '$now' AND ts IN '2024-01-01' AND ts IN '2024-01-02'",
+                            "ts != '$tomorrow' AND ts IN '2024-01-01' AND ts IN '2024-01-02'"
+                    }) {
                         CompiledQuery cq = null;
                         try {
                             cq = compiler.compile(

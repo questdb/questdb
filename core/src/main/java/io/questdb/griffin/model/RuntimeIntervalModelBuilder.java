@@ -253,9 +253,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             @Nullable SqlExecutionContext executionContext
     ) throws SqlException {
         if (isEmptySet()) {
-            if (!isExpiryPolicy && !isNonDeterministicAllowed && DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-                Misc.free(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
-            }
+            rejectDisallowedDateVariable(seq, lo, lim, position, isExpiryPolicy, executionContext);
             return;
         }
 
@@ -675,9 +673,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             @Nullable SqlExecutionContext executionContext
     ) throws SqlException {
         if (isEmptySet()) {
-            if (!isExpiryPolicy && !isNonDeterministicAllowed && DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
-                Misc.free(compileTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext));
-            }
+            rejectDisallowedDateVariable(seq, lo, lim, position, isExpiryPolicy, executionContext);
             return;
         }
 
@@ -1007,7 +1003,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         return result;
     }
 
-    private CompiledTickExpression compileTickExpr(
+    private CompiledTickExpression compileAndValidateTickExpr(
             CharSequence seq,
             int lo,
             int lim,
@@ -1025,16 +1021,21 @@ public class RuntimeIntervalModelBuilder implements Mutable {
                 throw th;
             }
         }
-        if (!isExpiryPolicy && !isNonDeterministicAllowed) {
-            Misc.free(compiled);
-            final String dateVar = DateExpressionEvaluator.firstDateVariableName(seq, lo, lim);
-            throw SqlException.nonDeterministicColumn(
-                    position,
-                    dateVar != null ? dateVar : "$now",
-                    isLiveViewCompile ? "live view" : "materialized view"
-            );
-        }
         return compiled;
+    }
+
+    private CompiledTickExpression compileTickExpr(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (!isExpiryPolicy && !isNonDeterministicAllowed) {
+            throw rejectNonDeterministicTickExpr(seq, lo, lim, position, executionContext);
+        }
+        return compileAndValidateTickExpr(seq, lo, lim, position, isExpiryPolicy, executionContext);
     }
 
     private Throwable freeAndClearBestEffort() {
@@ -1136,6 +1137,35 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      */
     private void parseStaticTickExpr(CharSequence seq, int lo, int lim, int position) throws SqlException {
         IntervalUtils.parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, parsedIntervals, sink);
+    }
+
+    private void rejectDisallowedDateVariable(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            boolean isExpiryPolicy,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (!isExpiryPolicy && !isNonDeterministicAllowed && DateExpressionEvaluator.containsDateVariable(seq, lo, lim)) {
+            throw rejectNonDeterministicTickExpr(seq, lo, lim, position, executionContext);
+        }
+    }
+
+    private SqlException rejectNonDeterministicTickExpr(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        Misc.free(compileAndValidateTickExpr(seq, lo, lim, position, false, executionContext));
+        final String dateVar = DateExpressionEvaluator.firstDateVariableName(seq, lo, lim);
+        return SqlException.nonDeterministicColumn(
+                position,
+                dateVar != null ? dateVar : "$now",
+                isLiveViewCompile ? "live view" : "materialized view"
+        );
     }
 
     /**
