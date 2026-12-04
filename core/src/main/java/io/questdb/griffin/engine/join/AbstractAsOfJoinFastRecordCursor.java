@@ -410,11 +410,12 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
                         lookaheadTimestamp = scaleTimestamp(slaveRecA.getTimestamp(slaveTimestampIndex), slaveTimestampScale);
                         return;
                     }
+                    // nextSlave() falls through to openSlaveFrame(masterTimestamp) even when
+                    // slaveTimestamp == masterTimestamp at the last row of a frame: rows with that
+                    // timestamp may continue at the start of the next page frame or Parquet row
+                    // group, and openSlaveFrame() steps back to this frame if the next frame starts
+                    // strictly later.
                     lookaheadTimestamp = slaveTimestamp;
-                    if (slaveTimestamp == masterTimestamp) {
-                        // We've found the row, so there is no point in checking the next partition.
-                        return;
-                    }
                 }
             }
             if (!openSlaveFrame(masterTimestamp)) {
