@@ -1874,6 +1874,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 // Read BEFORE the append: the cursor is consumed by it, and a
                 // metadata-change retry resets row iteration.
                 final boolean blockHasRows = tableBlock.getRowCount() > 0;
+                if (blockHasRows) {
+                    throwIfReplicatedAckRefused(tud.getTableToken());
+                }
                 walAppender.appendToWalStreaming(securityContext, tableBlock, tud);
                 if (blockHasRows) {
                     messageAppendedRows = true;
@@ -2376,6 +2379,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             throw CairoException.tableSuspended(tableToken);
         }
         tud.authorizeCommit();
+        throwIfReplicatedAckRefused(tableToken);
     }
 
     // The role-switch fence of a batch commit. The caller holds the role-switch read lock, so
@@ -2383,6 +2387,20 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     private void throwIfReadOnlyUnderFence() {
         if (engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
+        }
+    }
+
+    // A connection granted the replicated tier waits for each commit to replicate. A table that
+    // replicates nowhere never does, so the rows are refused before they are appended, as a
+    // write to a non-WAL table is: the replay of the same frame meets the same refusal, which
+    // SCHEMA_MISMATCH tells the client to halt on.
+    private void throwIfReplicatedAckRefused(TableToken tableToken) {
+        if (DurabilityTier.hasReplicated(durableAckTiers)
+                && engine.getDurableAckRegistry().isReplicatedNowhere(tableToken.getDirName())) {
+            throw CairoException.schemaMismatch()
+                    .put("cannot acknowledge a write as replicated to a table that replicates nowhere [table=")
+                    .put(tableToken.getTableName())
+                    .put(']');
         }
     }
 

@@ -86,6 +86,9 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     // SET_DEDUP_ENABLE, which carries only the dedup key writer indexes, implies the UPSERT mode. The builder
     // keeps emitting SET_DEDUP_ENABLE for UPSERT so that versions predating the dedup mode can still apply it.
     public final static short SET_DEDUP_ENABLE_WITH_MODE = FORCE_REINDEX + 1; // 30
+    // A non-structural change that an extension of the engine defines and applies, see applyExtension().
+    // It travels the WAL as its SQL text, as other non-structural changes do, so the code is never stored.
+    public final static short EXTENSION = SET_DEDUP_ENABLE_WITH_MODE + 1; // 31
     private static final int ADD_COLUMN_FLAGS_OFFSET = 3;
     private static final int ADD_COLUMN_PARAM_COUNT = 6;
     // V2 layout (this branch onwards): index type fits in low 3 bits, dedup
@@ -463,6 +466,16 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     @Override
     public void startAsync() {
+    }
+
+    /**
+     * Applies an {@link #EXTENSION} command, which only a subclass that an extension of the engine
+     * builds can carry. Runs where the other commands run: on every node that applies the table's WAL,
+     * at the command's transaction.
+     */
+    protected void applyExtension(MetadataService svc) {
+        throw CairoException.critical(0).put("invalid alter table command [code=").put(command)
+                .put(", table=").put(svc.getTableToken().getTableName()).put(']');
     }
 
     private void applyAddColumn(MetadataService svc) {
@@ -905,6 +918,9 @@ public class AlterOperation extends AbstractOperation implements Mutable {
                 break;
             case SET_TABLE_FORMAT:
                 applyTableFormat(svc);
+                break;
+            case EXTENSION:
+                applyExtension(svc);
                 break;
             default:
                 LOG.error()

@@ -236,6 +236,18 @@ public class AlterOperationBuilder implements Mutable {
         return this;
     }
 
+    /**
+     * Starts an {@link AlterOperation#EXTENSION} command. The builder of an extension adds what the
+     * command carries to the operation it creates, see {@link #createAlterOperation}.
+     */
+    public AlterOperationBuilder ofExtension(int tableNamePosition, TableToken tableToken, int tableId) {
+        this.command = EXTENSION;
+        this.tableNamePosition = tableNamePosition;
+        this.tableToken = tableToken;
+        this.tableId = tableId;
+        return this;
+    }
+
     public AlterOperationBuilder ofForceDropPartition(int tableNamePosition, TableToken tableToken, int tableId) {
         this.command = FORCE_DROP_PARTITION;
         this.tableNamePosition = tableNamePosition;

@@ -336,6 +336,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final TxnScoreboardPool scoreboardPool;
     private final SequencerMetadataPool sequencerMetadataPool;
     private final SymbolMapCachePool symbolMapCachePool;
+    private final TableDefinitionExtension tableDefinitionExtension;
     private final TableDiskSizeCache tableDiskSizeCache = new TableDiskSizeCache(this);
     private final TableFlagResolver tableFlagResolver;
     private final IDGenerator tableIdGenerator;
@@ -465,6 +466,7 @@ public class CairoEngine implements Closeable, WriterSource {
             this.walLocker = walLocker;
             this.ffCache = new FunctionFactoryCache(configuration, getFunctionFactories());
             this.tableFlagResolver = newTableFlagResolver(configuration);
+            this.tableDefinitionExtension = newTableDefinitionExtension(configuration);
             this.configuration = configuration;
             LIVE_ENGINES.add(this);
             this.copyImportContext = new CopyImportContext(this, configuration);
@@ -1380,7 +1382,17 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Refuses {@code ALTER TABLE ... RESUME WAL}, with or without {@code FROM TXN}, on a table that
+     * cannot go on applying its WAL, whatever the client is authorized to do. Overridden by Enterprise
+     * for a remote table, whose source must still let it follow; the check may read beyond this node,
+     * so a statement that is only validated does not consult it.
+     */
+    public void checkTableResumable(TableToken tableToken, int tableNamePosition) {
+    }
+
+    /**
      * Refuses {@code ALTER TABLE ... RESUME WAL FROM TXN} on a table whose committed transactions
+
      * no client may skip, whatever it is authorized to do. Resuming a suspended table from a later
      * transaction marks every transaction before it as applied, so their rows never reach the
      * table. Overridden by Enterprise for the view audit table. A plain {@code RESUME WAL} retries
@@ -2799,6 +2811,14 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public SymbolMapCachePool getSymbolMapCachePool() {
         return symbolMapCachePool;
+    }
+
+    /**
+     * The extension whose definition files every table carries next to the engine's own, see
+     * {@link TableDefinitionExtension}.
+     */
+    public TableDefinitionExtension getTableDefinitionExtension() {
+        return tableDefinitionExtension;
     }
 
     public TableDiskSizeCache getTableDiskSizeCache() {
@@ -4906,11 +4926,11 @@ public class CairoEngine implements Closeable, WriterSource {
                 mem,
                 blockFileWriter,
                 path,
-                tableToken.getDirName(),
+                tableToken,
                 struct,
                 ColumnType.VERSION,
-                tableToken.getTableId(),
-                configuration.getCommitMode()
+                configuration.getCommitMode(),
+                tableDefinitionExtension
         );
     }
 
@@ -4929,11 +4949,11 @@ public class CairoEngine implements Closeable, WriterSource {
                 mem,
                 blockFileWriter,
                 path,
-                tableToken.getDirName(),
+                tableToken,
                 struct,
                 ColumnType.VERSION,
-                tableToken.getTableId(),
-                configuration.getCommitMode()
+                configuration.getCommitMode(),
+                tableDefinitionExtension
         );
     }
 
@@ -5693,6 +5713,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 final long baselineTxn = WalUtils.cloneTableDirForRebase(
                         configuration,
                         getWalDirectoryPolicy(),
+                        tableDefinitionExtension,
                         src.of(root).concat(oldToken),
                         dst.of(root).concat(TableUtils.REBASE_TMP_DIR).concat(newDirName),
                         newToken, newTableId,
@@ -6242,6 +6263,14 @@ public class CairoEngine implements Closeable, WriterSource {
             final Rnd rnd = configuration.getRandom();
             this.dataID.initialize(rnd.nextLong(), rnd.nextLong());
         }
+    }
+
+    /**
+     * Called from the constructor, before the engine recovers a checkpoint, so an override must not use
+     * the subclass's fields.
+     */
+    protected TableDefinitionExtension newTableDefinitionExtension(CairoConfiguration configuration) {
+        return TableDefinitionExtension.NONE;
     }
 
     protected TableFlagResolver newTableFlagResolver(CairoConfiguration configuration) {
