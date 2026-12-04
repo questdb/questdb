@@ -132,6 +132,12 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
     @Before
     @Override
     public void setUp() {
+        // A full async log ring drops every record that does not wait for a slot, and a hosted
+        // CI agent that starves the logging worker fills it: a Windows run lost every INFO line
+        // of 750ms of a server's life, the refresh job's among them. The cases assert those
+        // lines through LogCapture, so the refresh job gets a logger that waits instead, as
+        // AbstractLiveViewTest gives it.
+        LogFactory.enableGuaranteedLogging(LiveViewRefreshJob.class);
         super.setUp();
         TestUtils.unchecked(() -> {
             // Free ports rather than the class-wide offset, so a run on a shared machine does not
@@ -155,6 +161,7 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
     @Override
     public void tearDown() throws Exception {
         capture.stop();
+        LogFactory.disableGuaranteedLogging(LiveViewRefreshJob.class);
         super.tearDown();
     }
 

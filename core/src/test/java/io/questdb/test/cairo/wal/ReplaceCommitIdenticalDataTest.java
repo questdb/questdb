@@ -27,6 +27,7 @@ package io.questdb.test.cairo.wal;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
@@ -36,6 +37,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.RecordToRowCopierUtils;
+import io.questdb.log.LogFactory;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
@@ -413,8 +415,20 @@ public class ReplaceCommitIdenticalDataTest extends AbstractCairoTest {
 
     @Override
     public void setUp() {
+        // The logger drops an INFO record when its queue is full, and the test would then take an identical
+        // commit for one that rewrote its partition.
+        LogFactory.enableGuaranteedLogging(O3PartitionJob.class);
         super.setUp();
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+    }
+
+    @Override
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(O3PartitionJob.class);
+        }
     }
 
     @Test
