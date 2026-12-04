@@ -6006,6 +6006,65 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testOwnExtentCalendarListCompilesStaticOnceInSql() throws Exception {
+        // Compiling a fixed-date calendar list whose duration covers each leaf extent (1,020 slots
+        // with @America/New_York#XNYS;1m) must invoke compileStaticElement() once per compile
+        // (skipping Phase 4) and match bind-variable execution across TIMESTAMP/TIMESTAMP_NS and JIT modes.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final long mondayNoon = MicrosFormatUtils.parseTimestamp("2025-01-27T12:00:00.000000Z");
+            final String expr = "[$today, 2025-01-24T[00..16]:[00..59]:00]@America/New_York#XNYS;1m";
+            setCurrentMicros(mondayNoon);
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                    execute("DROP TABLE IF EXISTS t_cal_once");
+                    execute("""
+                            CREATE TABLE t_cal_once AS (
+                                SELECT timestamp_sequence('2025-01-24T14:00:00.000000Z', 60_000_000L)::%s ts
+                                FROM long_sequence(500)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """.formatted(tsType));
+
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        final long staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+                        final long literalCount;
+                        try (RecordCursorFactory factory = select("SELECT count() FROM t_cal_once WHERE ts IN '" + expr + "'");
+                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertEquals(
+                                    tsType + " jitMode=" + jitMode,
+                                    1L,
+                                    IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore
+                            );
+                            Assert.assertTrue(cursor.hasNext());
+                            literalCount = cursor.getRecord().getLong(0);
+                        }
+                        // On Fri 2025-01-24, XNYS opens at 14:30Z (= 09:30 ET) and the last slot 16:59 ET
+                        // is 21:59Z, past XNYS close 21:00Z, so 14:30Z..21:00Z + 1m holds 14:30Z..21:00Z = 391 minutes.
+                        Assert.assertEquals(tsType + " jitMode=" + jitMode, 391L, literalCount);
+
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, expr);
+                        try (RecordCursorFactory factory = select("SELECT count() FROM t_cal_once WHERE ts IN $1");
+                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(tsType + " bind jitMode=" + jitMode, literalCount, cursor.getRecord().getLong(0));
+                        }
+                        bindVariableService.clear();
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(savedJitMode);
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
     private static void addTickExprBindCase(ObjList<BindVarTuple> cases, String tickExpr, String expectedRow) {
         cases.add(BindVarTuple.ok(
                 tickExpr,

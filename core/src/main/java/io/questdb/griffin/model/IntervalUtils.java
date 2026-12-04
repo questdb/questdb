@@ -115,6 +115,7 @@ public final class IntervalUtils {
     private static final int DAY_FILTER_WORKDAY = (1 << (MONDAY - 1)) | (1 << (TUESDAY - 1)) | (1 << (WEDNESDAY - 1))
             | (1 << (THURSDAY - 1)) | (1 << (FRIDAY - 1)); // Mon-Fri
     private static final AtomicLong durationValidateCallCount = new AtomicLong();
+    private static final AtomicLong staticElementCompileCallCount = new AtomicLong();
     private static final AtomicLong timeSuffixValidateCallCount = new AtomicLong();
     // compileTickExpr thread-locals (3 sinks + 2 LongLists + 1 LongLongHashSet):
     //   tlCompileDateVarElements — the date variable elements of the date list being compiled, by
@@ -128,6 +129,7 @@ public final class IntervalUtils {
     private static final FiberLocal<LongLongHashSet> tlCompileDateVarElements = new FiberLocal<>(
             () -> new LongLongHashSet(16, 0.5, Long.MIN_VALUE, LongLongHashSet.LONG_LONG_STRATEGY)
     );
+    private static final FiberLocal<Phase4SkipProof> tlCompilePhase4Proof = new FiberLocal<>(Phase4SkipProof::new);
     private static final FiberLocal<StringSink> tlCompileSink1 = new FiberLocal<>(StringSink::new);
     private static final FiberLocal<StringSink> tlCompileSink2 = new FiberLocal<>(StringSink::new);
     private static final FiberLocal<StringSink> tlCompileSink3 = new FiberLocal<>(StringSink::new);
@@ -444,6 +446,17 @@ public final class IntervalUtils {
         return tlExpansionSinks.get().getOutieCount()
                 + tlMergeRanges.get().getOutieCount()
                 + tlPendingSteps.get().getOutieCount();
+    }
+
+    /**
+     * Returns the cumulative number of {@link #compileStaticElement} invocations since class load.
+     * Tests capture the count before compiling a tick expression and assert on the delta afterwards.
+     * The assertion in {@link #compileStaticElement} increments this counter only when assertions
+     * are enabled.
+     */
+    @TestOnly
+    public static long getStaticElementCompileCallCountForTesting() {
+        return staticElementCompileCallCount.get();
     }
 
     /**
@@ -2071,7 +2084,24 @@ public final class IntervalUtils {
             applyDayFilter(timestampDriver, out, lo, steps.dayFilterMask, steps.isMultiDayIgnored);
         }
 
-        if (steps.tzLo >= 0) {
+        assert steps.phase4Proof == null || !steps.phase4Proof.isPhase4Required;
+        if (steps.phase4Proof != null && lo < out.size()) {
+            steps.phase4Proof.checkLocalIntervals(out, lo, steps.isBracketedStatic);
+        }
+
+        if (steps.hasParsedTz) {
+            if (steps.numericTzOffset != Long.MIN_VALUE) {
+                applyFixedOffsetToUtc(steps.numericTzOffset, out, lo, false);
+            } else {
+                assert steps.tzRules != null;
+                final long[] dstCache = steps.phase4Proof != null ? steps.phase4Proof.dstCache : null;
+                final boolean isSingleRange = localIntervalsToUtc(steps.tzRules, out, lo, dstCache);
+                if (steps.phase4Proof != null && !isSingleRange) {
+                    steps.phase4Proof.isPhase4Required = true;
+                }
+            }
+            steps.isTzUsed = true;
+        } else if (steps.tzLo >= 0) {
             applyTimezoneToIntervals(timestampDriver, configuration, out, lo, steps.tzSeq, steps.tzLo, steps.tzHi, errorPos);
             steps.isTzUsed = true;
         }
@@ -2264,7 +2294,8 @@ public final class IntervalUtils {
             StringSink parseSink,
             LongList tmp,
             boolean isStaticOwnExtent,
-            boolean isStaticCapChecked
+            boolean isStaticCapChecked,
+            @Nullable Phase4SkipProof phase4Proof
     ) throws SqlException {
         // Every evaluate() emits all static intervals of the list, so the list keeps at most the cap
         // of them, as parseTickExpr() keeps a list within the cap.
@@ -2276,7 +2307,7 @@ public final class IntervalUtils {
                     elemListLo, elemListHi,
                     timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                     dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                    position, irList, parseSink, tmp, staticIntervals, isStaticOwnExtent, isStaticCapChecked
+                    position, irList, parseSink, tmp, staticIntervals, isStaticOwnExtent, isStaticCapChecked, phase4Proof
             );
         } finally {
             releaseOversizedScratch(tlCompileStaticIntervals, staticIntervals);
@@ -2306,7 +2337,8 @@ public final class IntervalUtils {
             LongList tmp,
             LongList staticIntervals,
             boolean isStaticOwnExtent,
-            boolean isStaticCapChecked
+            boolean isStaticCapChecked,
+            @Nullable Phase4SkipProof phase4Proof
     ) throws SqlException {
         // evaluate() emits up to max(1, T) intervals for each date variable element, per day of a
         // range, on every execution, so the list keeps at most the cap of them, as parseTickExpr()
@@ -2369,6 +2401,10 @@ public final class IntervalUtils {
                         final boolean isDayRange = isRange
                                 && (DateVariableExpr.isDayLevel(firstWord) || DateVariableExpr.isDayLevel(secondWord));
                         if (isDayRange && staticIntervals.size() > 0) {
+                            if (phase4Proof != null && flushedStaticCount > 0 && !phase4Proof.isAllCoveredByDuration) {
+                                phase4Proof.isPhase4Required = true;
+                                return 0;
+                            }
                             irList.setPos(elementLo);
                             flushedStaticCount = flushStaticIntervals(
                                     irList,
@@ -2395,8 +2431,11 @@ public final class IntervalUtils {
                             durationSemicolon, durationHi, tzContentHi,
                             dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
                             maxIntervalsAfterMerge, mergeThreshold,
-                            position, staticIntervals, parseSink, tmp, isStaticOwnExtent
+                            position, staticIntervals, parseSink, tmp, isStaticOwnExtent, phase4Proof
                     );
+                    if (phase4Proof != null && phase4Proof.isPhase4Required) {
+                        return 0;
+                    }
                     checkStaticIntervalCount(staticIntervals, mergeThreshold, maxIntervalsAfterMerge, isStaticCapChecked, position);
                     if (staticIrIndex < 0 && staticIntervals.size() > 0) {
                         staticIrIndex = irList.size();
@@ -2404,6 +2443,10 @@ public final class IntervalUtils {
                 }
                 elementStart = elementEnd + 1;
             }
+        }
+        if (phase4Proof != null && flushedStaticCount > 0 && staticIntervals.size() > 0 && !phase4Proof.isAllCoveredByDuration) {
+            phase4Proof.isPhase4Required = true;
+            return 0;
         }
         flushedStaticCount = flushStaticIntervals(
                 irList,
@@ -2576,7 +2619,7 @@ public final class IntervalUtils {
                 elemListLo, elemListHi,
                 timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                 dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                position, irList, parseSink, tmp, false, isStaticCapChecked
+                position, irList, parseSink, tmp, false, isStaticCapChecked, null
         );
     }
 
@@ -2640,9 +2683,10 @@ public final class IntervalUtils {
     }
 
     /**
-     * Returns whether the bracket list holds a static element, one that does not start with '$', split
-     * at the commas outside brackets and trimmed as {@link #compileBracketListElements} splits it,
-     * which has compiled the list, so no element is empty.
+     * Returns whether the bracket list holds a non-empty static element (one that does not start
+     * with '$'), splitting at commas outside brackets as {@link #compileBracketListElements} does.
+     * Skips empty elements so callers can invoke this before {@link #compileBracketListElements}
+     * validates the list.
      */
     private static boolean compileHasStaticElement(CharSequence seq, int elemListLo, int elemListHi) {
         int depth = 0;
@@ -2655,11 +2699,10 @@ public final class IntervalUtils {
                 depth--;
             } else if (c == ',' && depth == 0) {
                 int es = elementStart;
-                while (Chars.isAsciiWhitespace(seq.charAt(es))) {
+                while (es < i && Chars.isAsciiWhitespace(seq.charAt(es))) {
                     es++;
                 }
-                assert es < i : "empty element in a compiled date list";
-                if (seq.charAt(es) != '$') {
+                if (es < i && seq.charAt(es) != '$') {
                     return true;
                 }
                 elementStart = i + 1;
@@ -2907,8 +2950,10 @@ public final class IntervalUtils {
             LongList staticIntervals,
             StringSink parseSink,
             LongList tmp,
-            boolean isStaticOwnExtent
+            boolean isStaticOwnExtent,
+            @Nullable Phase4SkipProof phase4Proof
     ) throws SqlException {
+        assert recordStaticElementCompileCallForTesting();
         // When the date has month or year precision and a time override follows,
         // expand to individual days first so each day receives the correct time.
         // Without this, "2024-01T09:30" would reach parseInterval which only
@@ -2961,6 +3006,7 @@ public final class IntervalUtils {
         final ObjectStackPool<PendingSteps> stepsPool = tlPendingSteps.get();
         final PendingSteps elementSteps = stepsPool.next();
         final boolean hasTimeList;
+        boolean hasCompleted = false;
         try {
             elementSteps.isElement = true;
             elementSteps.isDayFiltered = dayFilterMask != 0 && exchangeSchedule == null;
@@ -2979,9 +3025,20 @@ public final class IntervalUtils {
             if (isStaticOwnExtent) {
                 elementSteps.isDurationAfterCalendar = true;
                 elementSteps.isAppendedUnion = true;
-                elementSteps.tzSeq = listTzSeq;
-                elementSteps.tzLo = listTzLo;
-                elementSteps.tzHi = listTzHi;
+                if (tzMarkerPos >= 0) {
+                    elementSteps.hasParsedTz = true;
+                    elementSteps.numericTzOffset = numericTzOffset;
+                    elementSteps.tzRules = tzRules;
+                }
+                if (phase4Proof != null) {
+                    if (elemHasBrackets && phase4Proof.fixedDurationDelta <= 0) {
+                        phase4Proof.isPhase4Required = true;
+                        hasCompleted = true;
+                        return;
+                    }
+                    elementSteps.phase4Proof = phase4Proof;
+                    elementSteps.isBracketedStatic = elemHasBrackets;
+                }
             }
             if (elemHasBrackets) {
                 StringSink expansionSink = tlCompileSink3.get();
@@ -3001,6 +3058,10 @@ public final class IntervalUtils {
                 } finally {
                     mergeRanges.release(mergeRange);
                 }
+                if (phase4Proof != null && phase4Proof.isPhase4Required) {
+                    hasCompleted = true;
+                    return;
+                }
             } else {
                 parseIntervalSuffix(
                         timestampDriver,
@@ -3018,7 +3079,11 @@ public final class IntervalUtils {
                 applyPendingSteps(timestampDriver, configuration, tmp, elementSteps, position);
             }
             hasTimeList = elementSteps.hasTimeList;
+            hasCompleted = true;
         } finally {
+            if (phase4Proof != null && !hasCompleted && !phase4Proof.isPhase4Required && tmp.size() > elementSteps.lo) {
+                phase4Proof.checkLocalIntervals(tmp, elementSteps.lo, elementSteps.isBracketedStatic);
+            }
             stepsPool.release(elementSteps);
         }
 
@@ -3226,6 +3291,8 @@ public final class IntervalUtils {
         int timeOverrideCount = 0;
         final int irElementsLo;
         int elemCount;
+        boolean isParseFirst = false;
+        boolean isOwnExtentBuilt = false;
         // A time list whose slots name their own timezone builds the IR only to bound its intervals
         // for the JIT filter; evaluate() parses the expression like a bind variable. Any compile
         // error falls back to parse-on-evaluation without IR so validate() and lenient engine jobs
@@ -3273,16 +3340,76 @@ public final class IntervalUtils {
                 }
             }
 
-            // Phase 4: Append elements to IR
+            // Phase 4 / Phase 6: Append elements to IR.
+            // For a calendar list whose only ';' starts a fixed-length duration and that holds a
+            // static element, compile own-extent Phase 6 directly and skip Phase 4 whenever
+            // Phase4SkipProof proves Phase 4 cannot fail or return -1. Otherwise fall back lazily
+            // to Phase 4 so every compile error, error precedence, and lenient fallback matches.
+            assert durationSemicolon < 0 || compileFindCharOrNeg1(effectiveSeq, durationSemicolon + 1, effectiveSeqLim, ';') < 0;
             irElementsLo = irList.size();
-            elemCount = compileElements(
-                    timestampDriver, configuration, effectiveSeq,
-                    elemListLo, elemListHi, isBareVar, isBoundOnlyTimeList,
-                    timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationPartCount,
-                    tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
-                    dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                    position, irList, parseSink, tmp, !isOwnExtentCalendarList
-            );
+            final Phase4SkipProof phase4Proof = isOwnExtentCalendarList
+                    && durationPartCount >= 0
+                    && compileHasStaticElement(effectiveSeq, elemListLo, elemListHi)
+                    ? preparePhase4SkipProof(timestampDriver, irList, durationPartCount, numericTzOffset, tzRules)
+                    : null;
+            if (phase4Proof != null) {
+                assert !isBoundOnlyTimeList;
+                try {
+                    elemCount = compileBracketListElements(
+                            timestampDriver, configuration, effectiveSeq,
+                            elemListLo, elemListHi,
+                            timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
+                            dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
+                            position, irList, parseSink, tmp, true, true, phase4Proof
+                    );
+                } catch (SqlException e) {
+                    if (Chars.startsWith(e.getFlyweightMessage(), "Bracket expansion produces too many intervals")) {
+                        // Own extents exceeded the interval limit: build the Phase-4 window
+                        // fallback IR lazily and set HDR_PARSE_FIRST_BIT.
+                        irList.setPos(irElementsLo);
+                        elemCount = compileBracketListElements(
+                                timestampDriver, configuration, effectiveSeq,
+                                elemListLo, elemListHi,
+                                timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
+                                dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
+                                position, irList, parseSink, tmp, false, false, null
+                        );
+                        isParseFirst = true;
+                        isOwnExtentBuilt = true;
+                        phase4Proof.isPhase4Required = false;
+                    } else if (phase4Proof.isPhase4Required) {
+                        // An earlier leaf could have failed Phase 4 first (e.g. addDuration
+                        // overflow); fall through to Phase 4 below to preserve exact error precedence.
+                        elemCount = 0;
+                    } else {
+                        throw e;
+                    }
+                }
+                if (phase4Proof.isPhase4Required) {
+                    // Phase 6 bailed out on a leaf, DST, time-list, or multi-segment condition
+                    // where Phase 4 can disagree: fall back to the standard Phase 4 -> Phase 6 path.
+                    irList.setPos(irElementsLo);
+                    elemCount = compileElements(
+                            timestampDriver, configuration, effectiveSeq,
+                            elemListLo, elemListHi, isBareVar, isBoundOnlyTimeList,
+                            timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationPartCount,
+                            tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
+                            dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
+                            position, irList, parseSink, tmp, false
+                    );
+                } else {
+                    isOwnExtentBuilt = true;
+                }
+            } else {
+                elemCount = compileElements(
+                        timestampDriver, configuration, effectiveSeq,
+                        elemListLo, elemListHi, isBareVar, isBoundOnlyTimeList,
+                        timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationPartCount,
+                        tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
+                        dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
+                        position, irList, parseSink, tmp, !isOwnExtentCalendarList
+                );
+            }
         } catch (SqlException e) {
             if (isBoundOnlyTimeList) {
                 return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
@@ -3298,24 +3425,16 @@ public final class IntervalUtils {
         }
 
         // Phase 5: Finalize header and counts
-        final long header = CompiledTickExpression.encodeHeader(hasDurationWithExchange, dayFilterMask);
+        final long header = CompiledTickExpression.encodeHeader(hasDurationWithExchange, dayFilterMask)
+                | (isParseFirst ? CompiledTickExpression.HDR_PARSE_FIRST_BIT : 0L);
         irList.setQuick(CompiledTickExpression.IR_HEADER_INDEX, header);
         irList.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, elemCount);
         irList.setQuick(CompiledTickExpression.IR_TIME_OVERRIDE_COUNT_INDEX, timeOverrideCount);
         irList.setQuick(CompiledTickExpression.IR_DURATION_COUNT_INDEX, durationPartCount);
 
-        // Phase 6: The elements above parse each fixed date with the duration of the list into a window
-        // as long as the duration, in local time, which the tick calendar cuts and the duration extends
-        // again. In a list with a tick calendar whose only ';' starts its duration, a fixed date keeps
-        // its own extent instead, converted to UTC as the parser converts it for a bind variable, see
-        // compileStaticElement(). Every other list keeps the IR above, and any error came from building
-        // it, so every text compiles or fails as it did. Only the interval limit fails the fixed dates
-        // here, where their own extents stay apart and the windows merged: such a list parses as its
-        // bind variable on each evaluation, and the IR above evaluates it where the evaluation is lenient
-        // and the parse fails, see CompiledTickExpression.evaluate(). The duration holds no ';', as
-        // compileMode() returns COMPILE_NONE for any second ';'.
-        assert durationSemicolon < 0 || compileFindCharOrNeg1(effectiveSeq, durationSemicolon + 1, effectiveSeqLim, ';') < 0;
-        if (isOwnExtentCalendarList && compileHasStaticElement(effectiveSeq, elemListLo, elemListHi)) {
+        // Phase 6 fallback when Phase 4 ran first (e.g. non-fixed durations like ;1M or ;1y, or
+        // when Phase 6 bailed out via Phase4SkipProof): rebuild static elements with own extents.
+        if (!isOwnExtentBuilt && isOwnExtentCalendarList && compileHasStaticElement(effectiveSeq, elemListLo, elemListHi)) {
             assert durationPartCount >= 0;
             final LongList ownExtentIr = new LongList(irList.size());
             for (int i = 0; i < irElementsLo; i++) {
@@ -3327,7 +3446,7 @@ public final class IntervalUtils {
                         elemListLo, elemListHi,
                         timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                         dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                        position, ownExtentIr, parseSink, tmp, true, true
+                        position, ownExtentIr, parseSink, tmp, true, true, null
                 );
                 // the header and the counts other than the element count stay those of the IR above
                 assert ownExtentElemCount >= 0;
@@ -3975,8 +4094,11 @@ public final class IntervalUtils {
 
         // Save sink state before modifications
         int startLen = sink.length();
+        final Phase4SkipProof phase4Proof = pendingSteps != null ? pendingSteps.phase4Proof : null;
 
         if (bracketStart < 0) {
+            final int beforeLeaf = out.size();
+            boolean isExpanded = false;
             // No more brackets - parse the accumulated expansion.
             // Check if the accumulated date text is an imprecise date (month level)
             // and the remaining suffix starts with a time override or duration.
@@ -3986,19 +4108,21 @@ public final class IntervalUtils {
                         && pos + 1 < fullLim && Chars.isAsciiDigit(seq.charAt(pos + 1));
                 boolean hasSuffixDuration = seq.charAt(pos) == ';';
                 if (hasSuffixTime || hasSuffixDuration) {
-                    boolean isExpanded = expandImpreciseDateInBracket(
+                    isExpanded = expandImpreciseDateInBracket(
                             timestampDriver, seq, pos, fullLim, errorPos, out,
                             sink, isDurationAfterCalendar(pendingSteps), mergeRange
                     );
-                    if (isExpanded) {
-                        sink.clear(startLen);
-                        return false;
-                    }
                 }
             }
-            // Note: sink always has content here (at minimum the expanded bracket value)
-            sink.put(seq, pos, fullLim);
-            parseExpandedInterval(timestampDriver, sink, errorPos, out, isDurationAfterCalendar(pendingSteps), mergeRange);
+            if (!isExpanded) {
+                // Note: sink always has content here (at minimum the expanded bracket value)
+                sink.put(seq, pos, fullLim);
+                parseExpandedInterval(timestampDriver, sink, errorPos, out, isDurationAfterCalendar(pendingSteps), mergeRange);
+            }
+            if (beforeLeaf == 0 && phase4Proof != null) {
+                assert out.size() > 0;
+                phase4Proof.checkLocalIntervals(out, 0, pendingSteps.isBracketedStatic);
+            }
             sink.clear(startLen);
             return false; // No time list bracket processed
         }
@@ -4013,6 +4137,11 @@ public final class IntervalUtils {
         // Check if bracket contains time list (has ':' inside, e.g., [09:00,14:30])
         // vs numeric expansion (no ':', e.g., [09,14])
         if (isTimeListBracket(seq, bracketStart, bracketEnd)) {
+            if (phase4Proof != null) {
+                phase4Proof.isPhase4Required = true;
+                sink.clear(startLen);
+                return true;
+            }
             // When the prefix (before 'T') is an imprecise date, expand to
             // individual days so each day gets the time list applied correctly.
             if (afterPrefixLen > startLen + 1
@@ -4134,6 +4263,10 @@ public final class IntervalUtils {
                     foundTimeListBracket = true;
                 }
                 sink.clear(afterPrefixLen);
+                if (phase4Proof != null && phase4Proof.isPhase4Required) {
+                    sink.clear(startLen);
+                    return foundTimeListBracket;
+                }
 
                 // Incremental merge: once the current merge range grew by the threshold since its
                 // last union, merge it to bound memory. This prevents unbounded growth from large
@@ -4143,6 +4276,10 @@ public final class IntervalUtils {
                 // also when a union leaves the threshold or more separate intervals in the range.
                 if ((out.size() - mergeRange.mergedLim) / 2 >= configuration.getSqlIntervalIncrementalMergeThreshold()) {
                     mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
+                    if (phase4Proof != null && phase4Proof.isPhase4Required) {
+                        sink.clear(startLen);
+                        return foundTimeListBracket;
+                    }
                 }
             }
 
@@ -5695,6 +5832,7 @@ public final class IntervalUtils {
         final boolean isClipped = enclosingSteps != null && enclosingSteps.isClipped;
         final boolean isDayFiltered = enclosingSteps != null && enclosingSteps.isDayFiltered;
         final boolean isDurationAfterCalendar = enclosingSteps != null && enclosingSteps.isDurationAfterCalendar;
+        final boolean hasEnclosingParsedTz = enclosingSteps != null && enclosingSteps.hasParsedTz;
 
         // Check once if suffix contains brackets that need expansion (same for all elements)
         boolean hasSuffixBrackets = false;
@@ -5772,9 +5910,15 @@ public final class IntervalUtils {
                     if (slotSteps != null) {
                         slotSteps.parent = pendingSteps;
                         slotSteps.startAt(outSizeBeforeElement);
-                        slotSteps.tzSeq = tzLo >= 0 ? seq : globalTzSeq;
-                        slotSteps.tzLo = slotTzLo;
-                        slotSteps.tzHi = tzLo >= 0 ? tzHi : globalTzHi;
+                        if (tzLo < 0 && hasEnclosingParsedTz) {
+                            slotSteps.hasParsedTz = true;
+                            slotSteps.numericTzOffset = enclosingSteps.numericTzOffset;
+                            slotSteps.tzRules = enclosingSteps.tzRules;
+                        } else {
+                            slotSteps.tzSeq = tzLo >= 0 ? seq : globalTzSeq;
+                            slotSteps.tzLo = slotTzLo;
+                            slotSteps.tzHi = tzLo >= 0 ? tzHi : globalTzHi;
+                        }
                         if (isDayFiltered) {
                             slotSteps.isDayFiltered = true;
                             slotSteps.dayFilterMask = enclosingSteps.dayFilterMask;
@@ -7123,8 +7267,66 @@ public final class IntervalUtils {
         throw SqlException.$(position, "Invalid day name: ").put(seq, lo, hi);
     }
 
+    @Nullable
+    private static Phase4SkipProof preparePhase4SkipProof(
+            TimestampDriver timestampDriver,
+            LongList irList,
+            int durationPartCount,
+            long numericTzOffset,
+            @Nullable TimeZoneRules tzRules
+    ) {
+        long running = 0;
+        long minPrefix = 0;
+        long maxPrefix = 0;
+        final int durationEnd = CompiledTickExpression.IR_PREFIX_SIZE + durationPartCount;
+        for (int d = CompiledTickExpression.IR_PREFIX_SIZE; d < durationEnd; d++) {
+            final long encoded = irList.getQuick(d);
+            final char unit = (char) ((encoded >>> 32) & 0xFFFF);
+            if (unit == 'M' || unit == 'y') {
+                return null;
+            }
+            final int value = (int) encoded;
+            final long next = DateExpressionEvaluator.safeAdd(timestampDriver, running, unit, value);
+            if (next == Numbers.LONG_NULL) {
+                return null;
+            }
+            running = next;
+            if (running < minPrefix) {
+                minPrefix = running;
+            }
+            if (running > maxPrefix) {
+                maxPrefix = running;
+            }
+        }
+        long minSafeAnchor = minPrefix < 0 ? (Long.MIN_VALUE + 1) - minPrefix : Long.MIN_VALUE + 1;
+        final long maxSafeAnchor = maxPrefix > 0 ? Long.MAX_VALUE - maxPrefix : Long.MAX_VALUE;
+        long maxSafeTzHi = Long.MAX_VALUE;
+        long fixedTzOffset = Long.MIN_VALUE;
+        if (numericTzOffset != Long.MIN_VALUE) {
+            fixedTzOffset = numericTzOffset;
+        } else if (tzRules != null && tzRules.hasFixedOffset()) {
+            fixedTzOffset = tzRules.getOffset(0);
+        }
+        if (fixedTzOffset != Long.MIN_VALUE) {
+            if (fixedTzOffset > 0) {
+                final long minTzLo = (Long.MIN_VALUE + 1) + fixedTzOffset;
+                if (minTzLo > minSafeAnchor) {
+                    minSafeAnchor = minTzLo;
+                }
+            } else if (fixedTzOffset < 0) {
+                maxSafeTzHi = Long.MAX_VALUE + fixedTzOffset;
+            }
+        }
+        return tlCompilePhase4Proof.get().of(running, minSafeAnchor, maxSafeAnchor, maxSafeTzHi);
+    }
+
     private static boolean recordDurationValidateCallForTesting() {
         durationValidateCallCount.incrementAndGet();
+        return true;
+    }
+
+    private static boolean recordStaticElementCompileCallForTesting() {
+        staticElementCompileCallCount.incrementAndGet();
         return true;
     }
 
@@ -7808,14 +8010,14 @@ public final class IntervalUtils {
         intervals.setPos(writeIndex);
     }
 
-    static void localIntervalsToUtc(TimeZoneRules tzRules, LongList intervals, int startIndex, @Nullable long[] nextDstCache) {
+    static boolean localIntervalsToUtc(TimeZoneRules tzRules, LongList intervals, int startIndex, @Nullable long[] nextDstCache) {
         final int size = intervals.size();
         if (size <= startIndex) {
-            return;
+            return true;
         }
         if (tzRules.hasFixedOffset()) {
             applyFixedOffsetToUtc(tzRules.getOffset(0), intervals, startIndex, true);
-            return;
+            return true;
         }
         // Single-interval uncached fast path skips FiberLocal lookup when no cross-interval cache exists.
         if (nextDstCache == null && size - startIndex == 2) {
@@ -7823,12 +8025,12 @@ public final class IntervalUtils {
             final long hi = intervals.getQuick(startIndex + 1);
             if (lo > hi || convertLocalIntervalToUtcSlow(tzRules, intervals, startIndex, lo, hi, null) == startIndex) {
                 intervals.setPos(startIndex);
-                return;
+                return false;
             }
             if (intervals.size() > size) {
                 unionBracketExpandedIntervals(intervals, startIndex);
             }
-            return;
+            return false;
         }
         // Every local time x in [safeLocalLo, safeLocalHi) maps bijectively to UTC via
         // x - cachedOffset: constant offset, no DST gap, no fall-back repeat, no subtraction
@@ -7851,12 +8053,15 @@ public final class IntervalUtils {
             runBuf[1] = Long.MIN_VALUE;
             runBuf[2] = 0;
         }
+        long initialSafeLo = safeLocalLo;
+        boolean isSingleTransitionFreeRange = true;
         // the converted intervals go to writeIndex, and their extra pieces after the others
         int writeIndex = startIndex;
         for (int i = startIndex; i < size; i += 2) {
             final long lo = intervals.getQuick(i);
             final long hi = intervals.getQuick(i + 1);
             if (lo > hi) {
+                isSingleTransitionFreeRange = false;
                 continue;
             }
             if (lo >= safeLocalLo && hi < safeLocalHi) {
@@ -7866,6 +8071,11 @@ public final class IntervalUtils {
                 continue;
             }
             if (lo != Long.MIN_VALUE && hi != Long.MAX_VALUE && tzRules.getLocalTransitionFreeRange(lo, runBuf)) {
+                if (initialSafeLo == Long.MAX_VALUE) {
+                    initialSafeLo = runBuf[0];
+                } else if (runBuf[0] != initialSafeLo) {
+                    isSingleTransitionFreeRange = false;
+                }
                 safeLocalLo = runBuf[0];
                 safeLocalHi = runBuf[1];
                 cachedOffset = runBuf[2];
@@ -7876,6 +8086,7 @@ public final class IntervalUtils {
                     continue;
                 }
             }
+            isSingleTransitionFreeRange = false;
             writeIndex = convertLocalIntervalToUtcSlow(tzRules, intervals, writeIndex, lo, hi, runBuf);
             safeLocalLo = runBuf[0];
             safeLocalHi = runBuf[1];
@@ -7898,6 +8109,7 @@ public final class IntervalUtils {
         if (pieceSize > 0) {
             unionBracketExpandedIntervals(intervals, startIndex);
         }
+        return isSingleTransitionFreeRange;
     }
 
     // Returns the even index in [startIndex, endIndex) of the last interval whose lo <= targetLo,
@@ -8230,18 +8442,20 @@ public final class IntervalUtils {
         int durationLo;
         CharSequence durationSeq;
         LongList exchangeSchedule;
+        boolean hasParsedTz;
         // the intervals of this element come from a time list, which has run the clip, day filter
         // and timezone steps of this element on them
         boolean hasTimeList;
-        boolean isClipped;
-        // the clip runs after the timezone step, to clipWindows
-        boolean isClippedInUtc;
         // Each incremental merge of the expansion of this element unions the intervals added since
         // the last merge of its range into those that merge left, see unionAppendedIntervals(), rather
         // than all of them. compileStaticElement() sets it for the own extents of a fixed date, and
         // expandDateList() for each element of a list that CompiledTickExpression parses first, as own
         // extents stay apart where windows merged.
         boolean isAppendedUnion;
+        boolean isBracketedStatic;
+        boolean isClipped;
+        // the clip runs after the timezone step, to clipWindows
+        boolean isClippedInUtc;
         boolean isDayFiltered;
         // the dates of this element parse with the duration of the list after their only ';', which
         // fails them as it does without a tick calendar, but keep their own extent: the tick calendar
@@ -8257,9 +8471,12 @@ public final class IntervalUtils {
         // the start of the intervals that the steps an incremental merge runs before it unions them
         // have not run on yet
         int lo;
+        long numericTzOffset = Long.MIN_VALUE;
         PendingSteps parent;
+        Phase4SkipProof phase4Proof;
         int tzHi;
         int tzLo;
+        TimeZoneRules tzRules;
         CharSequence tzSeq;
 
         @Override
@@ -8273,8 +8490,10 @@ public final class IntervalUtils {
             durationLo = -1;
             durationSeq = null;
             exchangeSchedule = null;
+            hasParsedTz = false;
             hasTimeList = false;
             isAppendedUnion = false;
+            isBracketedStatic = false;
             isClipped = false;
             isClippedInUtc = false;
             isDayFiltered = false;
@@ -8283,9 +8502,12 @@ public final class IntervalUtils {
             isMultiDayIgnored = false;
             isTzUsed = false;
             lo = 0;
+            numericTzOffset = Long.MIN_VALUE;
             parent = null;
+            phase4Proof = null;
             tzHi = -1;
             tzLo = -1;
+            tzRules = null;
             tzSeq = null;
         }
 
@@ -8303,6 +8525,59 @@ public final class IntervalUtils {
         void startAt(int lo) {
             this.lo = lo;
             this.deferredLo = lo;
+        }
+    }
+
+    /**
+     * Tracks whether Phase 6 own-extent compilation of a fixed-date calendar list satisfies the
+     * conditions that guarantee Phase 4 cannot fail or return -1: bounded fixed tick duration,
+     * safe addDuration bounds for every static leaf, own-extent containment within each Phase-4
+     * duration window (for bracketed elements and multi-segment lists), no nested time list, and a
+     * single constant-offset transition-free timezone mapping across all static leaves.
+     */
+    private static final class Phase4SkipProof {
+        final long[] dstCache = new long[3];
+        long fixedDurationDelta;
+        boolean isAllCoveredByDuration;
+        boolean isPhase4Required;
+        long maxSafeAnchor;
+        long maxSafeTzHi;
+        long minSafeAnchor;
+
+        void checkLocalIntervals(LongList out, int lo, boolean isBracketedStatic) {
+            final long minLo = minSafeAnchor;
+            final long maxLo = maxSafeAnchor;
+            final long maxHi = maxSafeTzHi;
+            final long delta = fixedDurationDelta;
+            final boolean isPositiveDelta = delta > 0;
+            for (int i = lo, n = out.size(); i < n; i += 2) {
+                final long ownLo = out.getQuick(i);
+                final long ownHi = out.getQuick(i + 1);
+                if (ownLo < minLo || ownLo > maxLo || ownHi > maxHi) {
+                    isPhase4Required = true;
+                    return;
+                }
+                if (!isPositiveDelta || ownHi >= ownLo + delta) {
+                    isAllCoveredByDuration = false;
+                    if (isBracketedStatic) {
+                        isPhase4Required = true;
+                        return;
+                    }
+                }
+            }
+        }
+
+        Phase4SkipProof of(long fixedDurationDelta, long minSafeAnchor, long maxSafeAnchor, long maxSafeTzHi) {
+            this.fixedDurationDelta = fixedDurationDelta;
+            this.minSafeAnchor = minSafeAnchor;
+            this.maxSafeAnchor = maxSafeAnchor;
+            this.maxSafeTzHi = maxSafeTzHi;
+            this.isAllCoveredByDuration = fixedDurationDelta > 0;
+            this.isPhase4Required = false;
+            this.dstCache[0] = Long.MAX_VALUE;
+            this.dstCache[1] = Long.MIN_VALUE;
+            this.dstCache[2] = 0;
+            return this;
         }
     }
 }

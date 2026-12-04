@@ -43,8 +43,11 @@ import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.DateLocale;
+import io.questdb.std.datetime.TimeZoneRuleFactory;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.cairo.TestTickCalendarService;
@@ -54,6 +57,7 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.text.DateFormatSymbols;
 import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -62,6 +66,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.function.Predicate;
@@ -5354,6 +5359,346 @@ public class TickCalendarTest {
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
+    @Test
+    public void testOwnExtentCalendarListPhase4FallbackParity() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final long[] matchZoneCount = new long[1];
+        final CairoConfiguration defaultCounting = countingCalendarConfiguration(256, 1024, matchZoneCount);
+        final CairoConfiguration smallCounting = countingCalendarConfiguration(8, 16, matchZoneCount);
+        final LongList out = new LongList();
+
+        final String nonBracketMultiSeg = "[2025-01-01,2025-01-02,2025-01-03,2025-01-04,2025-01-05,"
+                + "2025-01-06,2025-01-07,2025-01-08,2025-01-09,2025-01-10,$today..$today,"
+                + "2025-02-01,2025-02-02,2025-02-03,2025-02-04,2025-02-05,"
+                + "2025-02-06,2025-02-07,2025-02-08,2025-02-09,2025-02-10]#XNYS;1h";
+        final String threeSegNonBracket = "[2025-01-01,2025-01-02,2025-01-03,2025-01-04,2025-01-05,"
+                + "2025-01-06,2025-01-07,2025-01-08,2025-01-09,2025-01-10,$today..$today,"
+                + "2025-02-01,2025-02-02,2025-02-03,2025-02-04,2025-02-05,"
+                + "2025-02-06,2025-02-07,2025-02-08,2025-02-09,2025-02-10,$today..$today+1d,"
+                + "2025-03-01]#XNYS;1h";
+
+        final String microRangeError = "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        final String nanoRangeError = "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]";
+
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final String rangeError = timestampType == ColumnType.TIMESTAMP_MICRO ? microRangeError : nanoRangeError;
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+            final long monday = driver.parseFloorLiteral(MONDAY_NOON);
+
+            // 1. Duration shorter than leaf extent triggers 1-leaf bailout and preserves Phase-4 cap errors.
+            assertCompileError(smallCounting, driver, "[$today, 2025-01-[01..20]]#XNYS;1h", "Bracket expansion produces too many intervals (max 16)");
+            assertCompileError(defaultCounting, driver, "[$today, [2022..2025]-[01..12]-[01..28]]#XNYS;1h", "Bracket expansion produces too many intervals (max 1024)");
+            assertCompileError(smallCounting, driver, "[2025-01-[01..20,32], $today]#XNYS;1h", "Invalid date: 2025-01-32");
+            assertCompileError(smallCounting, driver, "[2025-01-[01..25,32], $today]#XNYS;1h", "Bracket expansion produces too many intervals (max 16)");
+
+            // 2. Bracketed static elements with zero/empty/negative or calendar-unit durations fall back
+            // to Phase 4 -> Phase 6 cleanly and match parseTickExpr().
+            for (String dur : new String[]{";0h", ";", ";-1h", ";1M", ";1y"}) {
+                final String expr = "[$today, 2025-01-[23..24]]@America/New_York#XNYS" + dur;
+                matchZoneCount[0] = 0;
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, defaultCounting, expr, 0, expr.length(), 0)) {
+                    Assert.assertEquals(expr + " matchZone", 1L, matchZoneCount[0]);
+                    Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                    out.clear();
+                    compiled.evaluate(out, monday);
+                    Assert.assertEquals(expr, parseTickExpr(driver, expr, monday), intervalToString(driver, out));
+                }
+            }
+
+            // 3. DST spring-forward gap cap parity, cross-DST transitions, and DST fall-back.
+            matchZoneCount[0] = 0;
+            assertCompileError(
+                    smallCounting,
+                    driver,
+                    "[$today, 2025-03-09T02:[00..59]:00]@America/New_York#XNYS;10s",
+                    "Bracket expansion produces too many intervals (max 16)"
+            );
+            Assert.assertEquals("DST gap matchZone", 1L, matchZoneCount[0]);
+
+            for (String dstExpr : new String[]{
+                    "[$today, 2025-03-09T[01,03]:00:00]@America/New_York#XNYS;1m",
+                    "[2025-03-09T01:00:00, 2025-03-09T03:00:00, $today]@America/New_York#XNYS;1m",
+                    "[$today, 2025-11-02T[00..03]:[00..59]:00]@America/New_York#XNYS;1m",
+                    "[$today, 2025-03-09T02:30:00]@America/New_York#XNYS;1M"
+            }) {
+                matchZoneCount[0] = 0;
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, defaultCounting, dstExpr, 0, dstExpr.length(), 0)) {
+                    Assert.assertEquals(dstExpr + " matchZone", 1L, matchZoneCount[0]);
+                    Assert.assertFalse(dstExpr, compiled.isParsedOnEvaluation());
+                    out.clear();
+                    compiled.evaluate(out, friday);
+                    Assert.assertEquals(dstExpr, parseTickExpr(driver, dstExpr, friday), intervalToString(driver, out));
+                }
+            }
+
+            // Cross-DST transition inside an overflowing incremental merge batch falls back to Phase 4.
+            final String dstOverflowBatch = "[$today, 2025-03-09T[01,03]:[00..20]:00]@America/New_York#XNYS;1m";
+            matchZoneCount[0] = 0;
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCounting, dstOverflowBatch, 0, dstOverflowBatch.length(), 0)) {
+                Assert.assertEquals(dstOverflowBatch + " matchZone", 1L, matchZoneCount[0]);
+                Assert.assertTrue(dstOverflowBatch, compiled.isParsedOnEvaluation());
+                Assert.assertEquals(
+                        dstOverflowBatch,
+                        "error: Bracket expansion produces too many intervals (max 16)",
+                        parseTickExpr(smallCounting, driver, dstOverflowBatch, friday, IntervalUtils.TICK_CHECK_ALL)
+                );
+                try {
+                    out.clear();
+                    compiled.evaluate(out, friday);
+                    Assert.fail(dstOverflowBatch + " should fail on evaluation");
+                } catch (CairoException e) {
+                    Assert.assertEquals("Bracket expansion produces too many intervals (max 16)", e.getFlyweightMessage().toString());
+                }
+            }
+
+            // 4. Empty elements, malformed dates/variables, and unknown duration/offset unit precedence.
+            assertCompileError(defaultCounting, driver, "[, $today]#XNYS;1m", "Empty element in date list");
+            assertCompileError(defaultCounting, driver, "[$today, ]#XNYS;1m", "Empty element in date list");
+            assertCompileError(defaultCounting, driver, "[ ]#XNYS;1m", "Empty element in date list");
+            assertCompileError(defaultCounting, driver, "[, 2025-01-24]#XNYS;1x", "Empty element in date list");
+            assertCompileError(defaultCounting, driver, "[$badvar, 2025-01-24]#XNYS;1x", "Unknown date variable: $badvar");
+            assertCompileError(defaultCounting, driver, "[2025-99-99, $today]#XNYS;1x", "Invalid date: 2025-99-99");
+            assertCompileError(defaultCounting, driver, "[$today, 2025-01-24T[15:00,25:00]]#XNYS;1x", "Invalid duration unit: x");
+            assertCompileError(defaultCounting, driver, "[$today, 2025-01-24T[25:00,15:00]]#XNYS;1x", "Invalid date: 2025-01-24T25:00");
+            assertCompileError(defaultCounting, driver, "[2025-01-24T[00..23]:[00..59]:00, 2025-99-99]#XNYS;1m", "Invalid date: 2025-99-99");
+            assertCompileError(defaultCounting, driver, "[2025-01-24T[00..16]:[00..59]:00, 2025-99-99]@America/New_York#XNYS;1m", "Invalid date: 2025-99-99");
+            assertCompileError(smallCounting, driver, "[$today+1z, 2025-01-[01..20]]#XNYS;1h", "Bracket expansion produces too many intervals (max 16)");
+            assertCompileError(defaultCounting, driver, "[$today, 2025-01-24]#XNYS;2147483647d", rangeError);
+
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                    driver, defaultCounting, "[$today+1z, 2025-01-24]#XNYS;1m", 0, "[$today+1z, 2025-01-24]#XNYS;1m".length(), 0
+            )) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+            }
+
+            // 5. Multi-segment static lists (bracketed and non-bracketed) split by a day range fall
+            // back to parse-on-evaluation identically when Phase 4 windows exceed the cap.
+            for (String multiSeg : new String[]{
+                    "[2025-01-[01..10], $today..$today, 2025-02-[01..10]]#XNYS;1h",
+                    nonBracketMultiSeg,
+                    threeSegNonBracket
+            }) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallCounting, multiSeg, 0, multiSeg.length(), 0)) {
+                    Assert.assertTrue(multiSeg, compiled.isParsedOnEvaluation());
+                    out.clear();
+                    compiled.evaluate(out, friday);
+                    Assert.assertEquals(multiSeg, parseTickExpr(smallCounting, driver, multiSeg, friday, IntervalUtils.TICK_CHECK_ALL), intervalToString(driver, out));
+                }
+            }
+
+            // 6. Nested time lists (including imprecise date with nested time list), bare brackets,
+            // dynamic-only calendar lists, and non-calendar lists match parseTickExpr().
+            for (String timeListExpr : new String[]{
+                    "[$today, 2025-01-24T[09:00,14:00]]@America/New_York#XNYS;1m",
+                    "[$today, 2025-01-24T[09:00@UTC,14:00]]@America/New_York#XNYS;1m",
+                    "[$today, 2025-01T[15:00@-05:00]]#XNYS;1m",
+                    "[$today]T[09:00,14:00]@America/New_York#XNYS;1m",
+                    "[$today]@America/New_York#XNYS;1m",
+                    "[$today, 2025-01-24]@America/New_York;1m"
+            }) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, defaultCounting, timeListExpr, 0, timeListExpr.length(), 0)) {
+                    Assert.assertFalse(timeListExpr, compiled.isParsedOnEvaluation());
+                    out.clear();
+                    compiled.evaluate(out, friday);
+                    Assert.assertEquals(timeListExpr, parseTickExpr(driver, timeListExpr, friday), intervalToString(driver, out));
+                }
+            }
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T00:00:00.000000Z, hi=2025-01-25T23:59:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, "2025-01-[24..25]", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T19:00:00.000000Z, hi=2025-01-24T19:01:59.999999Z}]", timestampType),
+                    parseTickExpr(driver, "2025-01-24T[09:00,14:00]@America/New_York#XNYS;1m", friday)
+            );
+            Assert.assertEquals(
+                    forTimestampType("[{lo=2025-01-24T20:00:00.000000Z, hi=2025-01-24T20:01:00.999999Z}]", timestampType),
+                    parseTickExpr(driver, "[2025-01-24T15:00:00]T[09:00,14:00]@America/New_York#XNYS;1m", friday)
+            );
+        }
+
+        // 7. Timestamp-range overflow precedence and extreme-boundary fixed-TZ clamping.
+        final TimestampDriver micros = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO);
+        final TimestampDriver nanos = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO);
+        assertCompileError(defaultCounting, micros, "[$today, 2025-01-25]#XNYS;99999999y", microRangeError);
+        assertCompileError(defaultCounting, nanos, "[$today, 2025-01-25]#XNYS;500y", nanoRangeError);
+        assertCompileError(defaultCounting, nanos, "[2262-04-[10,32]T23:47:16, $today]#XNYS;48h", nanoRangeError);
+        assertCompileError(defaultCounting, nanos, "[2262-04-[09,10,32]T23:47:16, $today]#XNYS;48h", nanoRangeError);
+        assertCompileError(defaultCounting, nanos, "[2262-04-[08,11,32]T23:00:00, $today]@-05:00#XNYS;1m", "Invalid date: 2262-04-32T23:00:00");
+        assertCompileError(defaultCounting, nanos, "[2262-04-10T23:47:16, $today]#XNYS;48h1x", nanoRangeError);
+        assertCompileError(defaultCounting, nanos, "[$today, 2025-01-24]#XNYS;200000d-200000d", nanoRangeError);
+
+        final long fridayNanos = nanos.parseFloorLiteral(FRIDAY_NOON);
+        for (String boundaryExpr : new String[]{
+                "[$today, 2262-04-11T23:00:00]@-05:00#XNYS;1m",
+                "[$today, 1677-09-21T01:00:00]@+05:00#XNYS;1m"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, defaultCounting, boundaryExpr, 0, boundaryExpr.length(), 0)) {
+                Assert.assertFalse(boundaryExpr, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, fridayNanos);
+                Assert.assertEquals(boundaryExpr, parseTickExpr(nanos, boundaryExpr, fridayNanos), intervalToString(nanos, out));
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4096);
+        Assert.assertTrue(IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4096);
+    }
+
+    @Test
+    public void testOwnExtentCalendarListSkipsPhase4AndReusesParsedTimezone() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final long[] matchZoneCount = new long[1];
+        final CairoConfiguration countingCfg = countingCalendarConfiguration(256, 1024, matchZoneCount);
+        final LongList out = new LongList();
+
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long monday = driver.parseFloorLiteral(MONDAY_NOON);
+            final long friday = driver.parseFloorLiteral(FRIDAY_NOON);
+
+            // 1. 1,020-slot fixed-date calendar list with named timezone compiles static elements once
+            // (skipping Phase 4) and parses the zone once (not 6x).
+            final String slots1020Ny = "[$today, 2025-01-24T[00..16]:[00..59]:00]@America/New_York#XNYS;1m";
+            matchZoneCount[0] = 0;
+            long staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+            long durCallsBefore = IntervalUtils.getDurationValidateCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, slots1020Ny, 0, slots1020Ny.length(), 0)) {
+                Assert.assertEquals(slots1020Ny + " matchZone", 1L, matchZoneCount[0]);
+                Assert.assertEquals(slots1020Ny + " staticCompileCalls", 1L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore);
+                Assert.assertEquals(slots1020Ny + " durationValidateCalls", 0L, IntervalUtils.getDurationValidateCallCountForTesting() - durCallsBefore);
+                Assert.assertFalse(slots1020Ny, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(slots1020Ny, parseTickExpr(driver, slots1020Ny, monday), intervalToString(driver, out));
+            }
+
+            // 2. Adjacent multi-batch expansion (10,800 leaves across 43 merge batches) also skips
+            // Phase 4 and calls matchZone() once instead of 44x.
+            final String adjacentNy = "[$today, 2025-01-24T[00..02]:[00..59]:[00..59]]@America/New_York#XNYS;1m";
+            matchZoneCount[0] = 0;
+            staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, adjacentNy, 0, adjacentNy.length(), 0)) {
+                Assert.assertEquals(adjacentNy + " matchZone", 1L, matchZoneCount[0]);
+                Assert.assertEquals(adjacentNy + " staticCompileCalls", 1L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore);
+                Assert.assertFalse(adjacentNy, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(adjacentNy, parseTickExpr(driver, adjacentNy, monday), intervalToString(driver, out));
+            }
+
+            // 3. Sub-threshold bracket, fixed-offset zones (+05:00, -05:00, UTC), and no zone.
+            final String[][] singlePassCases = {
+                    {"[$today, 2025-01-24T[00..00]:[00..09]:00]@America/New_York#XNYS;1m", "1"},
+                    {"[$today, 2025-01-24T[00..16]:[00..59]:00]@+05:00#XNYS;1m", "0"},
+                    {"[$today, 2025-01-24T[00..16]:[00..59]:00]@-05:00#XNYS;1m", "0"},
+                    {"[$today, 2025-01-24T[00..16]:[00..59]:00]@UTC#XNYS;1m", "1"},
+                    {"[$today, 2025-01-24T[00..16]:[00..59]:00]#XNYS;1m", "0"},
+                    {"[2025-01-24T[00..23]:[00..59], $today]#XNYS;1h30m15s", "0"},
+                    {"[$today, 2025-01-24]#XNYS;1h", "0"},
+                    {"[$today, 2025-01-24]@America/New_York#XNYS;1h", "1"},
+                    {"[$today, 2025-01-24]@+05:00#XNYS;-1h", "0"},
+                    {"[$today, 2025-01-24]@+01:00#XNYS;-2h", "0"},
+                    {"[$today, 2025-01-24]#XNYS;0h", "0"},
+                    {"[$today, 2025-01-24]#XNYS;", "0"},
+                    {"[$today, 2025-01-24]#XNYS;2h-1h", "0"},
+                    {"[$today, 2025-01-24]#XNYS;-1h+1h", "0"},
+                    {"[$today, 2025-[01..02]T15:00:00-05]#XNYS;1h", "0"},
+                    {"[2025-01-24, $today..$today]@America/New_York#XNYS;1h", "1"},
+            };
+            for (String[] c : singlePassCases) {
+                final String expr = c[0];
+                final long expectedMz = Long.parseLong(c[1]);
+                matchZoneCount[0] = 0;
+                staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, expr, 0, expr.length(), 0)) {
+                    Assert.assertEquals(expr + " matchZone", expectedMz, matchZoneCount[0]);
+                    Assert.assertEquals(expr + " staticCompileCalls", 1L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore);
+                    Assert.assertFalse(expr, compiled.isParsedOnEvaluation());
+                    out.clear();
+                    compiled.evaluate(out, monday);
+                    Assert.assertEquals(expr, parseTickExpr(driver, expr, monday), intervalToString(driver, out));
+                }
+            }
+
+            // 4. Multi-segment static lists where every leaf is covered by the duration skip Phase 4.
+            final String coveredMultiSeg = "[2025-01-24T[14..15]:00:00, $today..$today, 2025-01-27T[14..15]:00:00]@America/New_York#XNYS;1m";
+            matchZoneCount[0] = 0;
+            staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, coveredMultiSeg, 0, coveredMultiSeg.length(), 0)) {
+                Assert.assertEquals(coveredMultiSeg + " matchZone", 1L, matchZoneCount[0]);
+                Assert.assertEquals(coveredMultiSeg + " staticCompileCalls", 2L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore);
+                Assert.assertFalse(coveredMultiSeg, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, friday);
+                Assert.assertEquals(coveredMultiSeg, parseTickExpr(driver, coveredMultiSeg, friday), intervalToString(driver, out));
+            }
+
+            final String coveredThreeSeg = "[2025-01-24T14:00:00, $today..$today, 2025-01-27T14:00:00, $today..$today+1d, 2025-01-28T14:00:00]@America/New_York#XNYS;1m";
+            matchZoneCount[0] = 0;
+            staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, coveredThreeSeg, 0, coveredThreeSeg.length(), 0)) {
+                Assert.assertEquals(coveredThreeSeg + " matchZone", 1L, matchZoneCount[0]);
+                Assert.assertEquals(coveredThreeSeg + " staticCompileCalls", 3L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore);
+                Assert.assertFalse(coveredThreeSeg, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, friday);
+                Assert.assertEquals(coveredThreeSeg, parseTickExpr(driver, coveredThreeSeg, friday), intervalToString(driver, out));
+            }
+
+            // 5. Own-extent overflow falls back lazily to Phase 4, sets HDR_PARSE_FIRST_BIT, and
+            // still parses the named timezone once during compile (not 6x).
+            final String overflow1440Ny = "[$today, 2025-01-24T[00..23]:[00..59]:00]@America/New_York#XNYS;1m";
+            matchZoneCount[0] = 0;
+            staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, overflow1440Ny, 0, overflow1440Ny.length(), 0)) {
+                Assert.assertEquals(overflow1440Ny + " matchZone", 1L, matchZoneCount[0]);
+                Assert.assertEquals(overflow1440Ny + " staticCompileCalls", 2L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore);
+                Assert.assertTrue(overflow1440Ny, compiled.isParsedOnEvaluation());
+                Assert.assertEquals(
+                        overflow1440Ny,
+                        "error: Bracket expansion produces too many intervals (max 1024)",
+                        parseTickExpr(driver, overflow1440Ny, friday)
+                );
+                try {
+                    out.clear();
+                    compiled.evaluate(out, friday);
+                    Assert.fail(overflow1440Ny + " should fail on evaluation");
+                } catch (CairoException e) {
+                    Assert.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage().toString());
+                }
+            }
+
+            final String overflow1440 = "[$today, 2025-01-24T[00..23]:[00..59]:00]#XNYS;1m";
+            staticCallsBefore = IntervalUtils.getStaticElementCompileCallCountForTesting();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, overflow1440, 0, overflow1440.length(), 0)) {
+                Assert.assertEquals(overflow1440 + " staticCompileCalls", 2L, IntervalUtils.getStaticElementCompileCallCountForTesting() - staticCallsBefore);
+                Assert.assertTrue(overflow1440, compiled.isParsedOnEvaluation());
+                out.clear();
+                compiled.evaluate(out, friday);
+                Assert.assertEquals(overflow1440, parseTickExpr(driver, overflow1440, friday), intervalToString(driver, out));
+                Assert.assertEquals(
+                        overflow1440 + " on monday",
+                        "error: Bracket expansion produces too many intervals (max 1024)",
+                        parseTickExpr(driver, overflow1440, monday)
+                );
+                try {
+                    out.clear();
+                    compiled.evaluate(out, monday);
+                    Assert.fail(overflow1440 + " should fail on monday evaluation");
+                } catch (CairoException e) {
+                    Assert.assertEquals("Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage().toString());
+                }
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4096);
+        Assert.assertTrue(IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4096);
+    }
+
     /**
      * Adds the extent of the time slot on the day: its hour, minute or second, or the point in time
      * of a time with a zone, such as 15:00:00Z, 15:00:00UTC or 15:00:00+01:00. A slot with a
@@ -5680,6 +6025,37 @@ public class TickCalendarTest {
      */
     private static CairoConfiguration calendarConfiguration(int mergeThreshold, int maxIntervals) {
         return new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir")) {
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return configuration.getFactoryProvider();
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return mergeThreshold;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return maxIntervals;
+            }
+        };
+    }
+
+    private static CairoConfiguration countingCalendarConfiguration(int mergeThreshold, int maxIntervals, long[] matchZoneCount) {
+        final DateLocale countingLocale = new DateLocale("en", new DateFormatSymbols(Locale.forLanguageTag("en")), TimeZoneRuleFactory.INSTANCE) {
+            @Override
+            public long matchZone(CharSequence content, int lo, int hi) throws NumericException {
+                matchZoneCount[0]++;
+                return super.matchZone(content, lo, hi);
+            }
+        };
+        return new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir")) {
+            @Override
+            public @NotNull DateLocale getDefaultDateLocale() {
+                return countingLocale;
+            }
+
             @Override
             public @NotNull FactoryProvider getFactoryProvider() {
                 return configuration.getFactoryProvider();
