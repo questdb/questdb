@@ -4123,8 +4123,8 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         assertFilter(modelOf("timestamp != null"), "null timestamp !=");
         assertInterval(modelOf("timestamp in (null)"), "[{lo=, hi=}]");
         assertInterval(modelOf("timestamp in (null, null)"), "[{lo=, hi=}]");
-        assertInterval(modelOf("timestamp not in (null)"), "[{lo=-290308-01-01T19:59:05.224193Z, hi=294247-01-10T04:00:54.775807Z}]");
-        assertInterval(modelOf("timestamp not in (null, null)"), "[{lo=-290308-01-01T19:59:05.224193Z, hi=294247-01-10T04:00:54.775807Z}]");
+        assertInterval(modelOf("timestamp not in (null)"), "[{lo=-290308-12-21T19:59:05.224193Z, hi=294247-01-10T04:00:54.775807Z}]");
+        assertInterval(modelOf("timestamp not in (null, null)"), "[{lo=-290308-12-21T19:59:05.224193Z, hi=294247-01-10T04:00:54.775807Z}]");
         assertFilter(modelOf("timestamp >= null"), "null timestamp >=");
         assertFilter(modelOf("timestamp > null"), "null timestamp >");
         assertFilter(modelOf("timestamp <= null"), "null timestamp <=");
@@ -5141,7 +5141,7 @@ public class WhereClauseParserTest extends AbstractCairoTest {
                 .replaceAll("294247-01-09T04:00:54.775807Z", "2262-04-10T23:47:16.854775807Z")
                 .replaceAll("294247-01-10T02:00:54.775807Z", "2262-04-11T21:47:16.854775807Z")
                 .replaceAll("294247-01-10T03:00:54.775807Z", "2262-04-11T22:47:16.854775807Z")
-                .replaceAll("-290308-01-01T19:59:05.224193Z", "1677-01-01T00:12:43.145224193Z")
+                .replaceAll("-290308-12-21T19:59:05.224193Z", "1677-09-21T00:12:43.145224193Z")
                 : expected;
     }
 

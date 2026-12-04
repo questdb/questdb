@@ -586,7 +586,12 @@ public class TickExprTest {
         Assert.assertEquals("201 non-adjacent year intervals", 201, out.size() / 2);
 
         // Test 3: Max interval limit (1024) enforced
-        assertBracketIntervalError("[1000..3000]-01-01", "too many intervals");
+        if (ColumnType.isTimestampNano(timestampType.getTimestampType())) {
+            assertBracketIntervalError("[1970..2170]-[01,03,05,07,09,11]-01", "too many intervals");
+            assertBracketIntervalError("[1000..3000]-01-01", "Invalid date");
+        } else {
+            assertBracketIntervalError("[1000..3000]-01-01", "too many intervals");
+        }
 
         // Test 4: 12 months × 28 days merge to 12 intervals (one per month)
         out.clear();

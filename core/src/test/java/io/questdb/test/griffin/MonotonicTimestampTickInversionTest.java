@@ -76,6 +76,7 @@ import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.TimeZoneRules;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.millitime.TimeZoneRulesMillis;
 import io.questdb.std.datetime.nanotime.TimeZoneRulesNanos;
 import io.questdb.std.str.Path;
@@ -2162,34 +2163,42 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
             try {
                 createTable("TIMESTAMP", "2023-12-31T00:00:00.000000Z", 720, 600_000_000L);
                 final String[] microFilteredChains = {
-                        "timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ")",
+                        "timestamp_floor('1h', timestamp_ceil('h', timestamp_floor('1m', {ts})), " + origin + ")",
                         "timestamp_floor('1h', dateadd('h', 1, {ts}, 'UTC'), " + origin + ")",
                         "timestamp_floor('1h', dateadd('h', 1, {ts}, 'America/New_York'), " + origin + ")",
                         "timestamp_floor('1h', to_timezone(to_timezone({ts}, '+01:00'), '+01:00'), " + origin + ")",
                         "timestamp_floor('1h', dateadd('h', 1, timestamp_floor('1m', {ts})), " + origin + ")",
-                        "timestamp_floor('1h', timestamp_floor('1m', timestamp_ceil('h', {ts})), " + origin + ")",
                         "timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ", '00:00', '+02:00')",
                         "timestamp_floor('1h', to_timezone(to_timezone({ts}, 'Europe/London'), '-02:00'), " + origin + ")",
-                        "timestamp_floor('1h', dateadd('h', -2, to_timezone({ts}, '+03:00')), " + origin + ")",
-                        "cast(timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ") AS timestamp_ns)"
+                        "timestamp_floor('1h', dateadd('h', -2, to_timezone({ts}, '+03:00')), " + origin + ")"
                 };
                 for (String chain : microFilteredChains) {
                     assertHeldFactoryAcrossClocks(chain + " IN '$today'", true, compileTime, runTimes);
                 }
                 // Compile 1s before origin and re-execute 1s after origin on a multi-interval TICK list.
+                final long[] acrossOriginTimes = {
+                        parseMicros("2024-01-01T23:59:59.000000Z"),
+                        parseMicros("2024-01-02T00:00:01.000000Z"),
+                        parseMicros("2024-01-02T00:10:00.000000Z")
+                };
                 assertHeldFactoryAcrossClocks(
                         "timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ") IN '[$now - 5m..$now, 2024-01-04]'",
+                        false,
+                        acrossOriginTimes[0],
+                        acrossOriginTimes
+                );
+                assertHeldFactoryAcrossClocks(
+                        "timestamp_floor('1h', timestamp_ceil('h', timestamp_floor('1m', {ts})), " + origin + ") IN '[$now - 5m..$now, 2024-01-04]'",
                         true,
-                        parseMicros("2024-01-01T23:59:59.000000Z"),
-                        new long[]{
-                                parseMicros("2024-01-01T23:59:59.000000Z"),
-                                parseMicros("2024-01-02T00:00:01.000000Z"),
-                                parseMicros("2024-01-02T00:10:00.000000Z")
-                        }
+                        acrossOriginTimes[0],
+                        acrossOriginTimes
                 );
                 final String[] microExactChains = {
                         "timestamp_floor('1h', {ts}, " + origin + ")",
                         "timestamp_floor('1h', {ts}::timestamp_ns, " + origin + ")",
+                        "timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ")",
+                        "timestamp_floor('1h', timestamp_floor('1m', timestamp_ceil('h', {ts})), " + origin + ")",
+                        "cast(timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ") AS timestamp_ns)",
                         "timestamp_floor('1h', timestamp_floor('15m', {ts}), " + origin + ")",
                         "timestamp_floor('1h', to_timezone({ts}, '+02:00'), " + origin + ")",
                         "timestamp_floor('1h', to_timezone({ts}, 'Europe/London'), " + origin + ")",
@@ -2202,6 +2211,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
 
                 createTable("TIMESTAMP_NS", "2023-12-31T00:00:00.000000Z", 720, 600_000_000L);
                 final String[] nanoFilteredChains = {
+                        "timestamp_floor('1h', timestamp_ceil('h', {ts}), " + origin + ")",
                         "timestamp_floor('1h', to_timezone({ts}, '+02:00'), " + origin + ")",
                         "timestamp_floor('1h', dateadd('h', 2, {ts}), " + origin + ")",
                         "timestamp_floor('1h', to_timezone({ts}, '+02:00'), " + origin + ", '00:00', '+02:00')"
@@ -3326,24 +3336,45 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     @Test
     public void testTimestampCeilInversionAgreesWithEvaluation() throws Exception {
         // timestamp_ceil rounds its top partial bucket [topBucket, Long.MAX_VALUE] past Long.MAX_VALUE,
-        // which wraps to topBucket + size near Long.MIN_VALUE. For every unit of both precisions, this
-        // inverts each pair of bounds placed around the open ends, the first bucket boundary above
-        // Long.MIN_VALUE, the wrapped value, zero and the top bucket, then evaluates timestamp_ceil
-        // itself at the designated timestamps next to every bound and bucket edge: an EXACT inversion
-        // must select exactly the timestamps whose ceil falls in [lo, hi], a SUPERSET at least those.
-        // Below topBucket timestamp_ceil never decreases, so the timestamps it maps into [lo, hi] are
-        // one run of buckets and, at most, the top bucket, and the timestamps checked pin the ends of
-        // both. Designated timestamps are never negative, nanosecond ones reach Long.MAX_VALUE in
-        // tables written before the nano ceiling, and the check covers that whole range for both types.
+        // which wraps to topBucket + size near Long.MIN_VALUE. A bare TIMESTAMP (micros) designated
+        // column is capped at 9999-12-31, well below topBucket, so it never wraps; bare TIMESTAMP_NS
+        // (legacy rows reach Long.MAX_VALUE) and composed expressions (e.g. dateadd + ceil) can wrap.
+        // For every unit and both precisions, this inverts every bound pair around the open ends, the
+        // first bucket boundary above Long.MIN_VALUE, the wrapped value, zero and topBucket, then
+        // evaluates timestamp_ceil at inputs next to every bound and bucket edge:
+        //   - wrapping shapes (bare TIMESTAMP_NS and composed TIMESTAMP_MICRO) check the full signed
+        //     64-bit domain [Long.MIN_VALUE + 1, Long.MAX_VALUE], including negative shifted inputs;
+        //   - non-wrapping bare TIMESTAMP_MICRO checks the storable domain [0, Micros.YEAR_10000 - 1].
         assertMemoryLeak(() -> {
             final TimestampRecord record = new TimestampRecord();
             final Interval io = new Interval();
             final LongList inputs = new LongList();
-            for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final int[][] modes = {
+                    // {timestampType, isComposed (0 = bare column, 1 = dateadd('h', 0, ts))}
+                    {ColumnType.TIMESTAMP_MICRO, 0},
+                    {ColumnType.TIMESTAMP_MICRO, 1},
+                    {ColumnType.TIMESTAMP_NANO, 0},
+            };
+            for (int[] mode : modes) {
+                final int timestampType = mode[0];
+                final boolean isComposed = mode[1] == 1;
+                final boolean isWrapping = isComposed || ColumnType.isTimestampNano(timestampType);
+                final long minInput = isWrapping ? Long.MIN_VALUE + 1 : 0L;
+                final long maxInput = isWrapping ? Long.MAX_VALUE : Micros.YEAR_10000 - 1;
                 for (char unit : new char[]{'n', 'U', 'T', 's', 'm', 'h', 'd'}) {
+                    final Function inputArg;
+                    if (isComposed) {
+                        final ObjList<Function> addArgs = new ObjList<>();
+                        addArgs.add(CharConstant.newInstance('h'));
+                        addArgs.add(IntConstant.newInstance(0));
+                        addArgs.add(TimestampColumn.newInstance(0, timestampType));
+                        inputArg = new TimestampAddFunctionFactory().newInstance(0, addArgs, positions(3), configuration, sqlExecutionContext);
+                    } else {
+                        inputArg = TimestampColumn.newInstance(0, timestampType);
+                    }
                     final ObjList<Function> args = new ObjList<>();
                     args.add(CharConstant.newInstance(unit));
-                    args.add(TimestampColumn.newInstance(0, timestampType));
+                    args.add(inputArg);
                     try (Function fn = new TimestampCeilFunctionFactory().newInstance(0, args, positions(2), configuration, sqlExecutionContext)) {
                         final MonotonicTimestampFunction ceil = (MonotonicTimestampFunction) fn;
                         final long size = fn.getTimestamp(record.of(0));
@@ -3362,6 +3393,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                                 Long.MIN_VALUE + 1, firstBoundary - 1, firstBoundary, firstBoundary + 1,
                                 wrapped - 1, wrapped, wrapped + 1,
                                 -size - 1, -size, -1, 0, 1, size - 1, size, size + 1,
+                                Micros.YEAR_10000 - 1, Micros.YEAR_10000,
                                 topBucket - size - 1, topBucket - size, topBucket - 1, topBucket, topBucket + 1,
                                 Long.MAX_VALUE - 1, Long.MAX_VALUE
                         };
@@ -3378,8 +3410,8 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                                 final long selectedLo = io.getLo();
                                 final long selectedHi = io.getHi();
                                 inputs.clear();
-                                for (long v : new long[]{Long.MIN_VALUE + 1, firstBoundary, topBucket, Long.MAX_VALUE, lo, hi, selectedLo, selectedHi}) {
-                                    addInputsAround(inputs, v, size);
+                                for (long v : new long[]{minInput, firstBoundary, 0L, Micros.YEAR_10000 - 1, topBucket, maxInput, lo, hi, selectedLo, selectedHi}) {
+                                    addInputsAround(inputs, v, size, minInput, maxInput);
                                 }
                                 for (int i = 0, n = inputs.size(); i < n; i++) {
                                     final long x = inputs.getQuick(i);
@@ -3388,6 +3420,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                                     final boolean isSelected = (selectedLo == Numbers.LONG_NULL || x >= selectedLo) && x <= selectedHi;
                                     if (grade == MonotonicTimestampFunction.EXACT ? isMatch != isSelected : isMatch && !isSelected) {
                                         Assert.fail("timestamp_ceil('" + unit + "') on " + ColumnType.nameOf(timestampType)
+                                                + (isComposed ? " (composed)" : " (bare)")
                                                 + " inverted [" + lo + ", " + hi + "] to [" + selectedLo + ", " + selectedHi
                                                 + "] with grade " + grade + ", but input " + x + " rounds to " + c
                                                 + (isMatch ? ", inside [lo, hi]" : ", outside [lo, hi]"));
@@ -3398,7 +3431,13 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                         // The checks above accept any decline, so pin the answers interval pruning relies on:
                         // the runtime-bound probe keeps both ends open, and ordinary bounds invert exactly.
                         assertInverted(ceil, io, MonotonicTimestampFunction.EXACT, Numbers.LONG_NULL, Long.MAX_VALUE, Numbers.LONG_NULL, Long.MAX_VALUE);
-                        assertInverted(ceil, io, MonotonicTimestampFunction.EXACT, 1, Long.MAX_VALUE, 0, topBucket - 1);
+                        if (isWrapping) {
+                            assertInverted(ceil, io, MonotonicTimestampFunction.NONE, Numbers.LONG_NULL, size);
+                            assertInverted(ceil, io, MonotonicTimestampFunction.EXACT, 1, Long.MAX_VALUE, 0, topBucket - 1);
+                        } else {
+                            assertInverted(ceil, io, MonotonicTimestampFunction.EXACT, Numbers.LONG_NULL, size, Numbers.LONG_NULL, size - 1);
+                            assertInverted(ceil, io, MonotonicTimestampFunction.EXACT, 1, Long.MAX_VALUE, 0, Long.MAX_VALUE);
+                        }
                         assertInverted(ceil, io, MonotonicTimestampFunction.EXACT, 1, size, 0, size - 1);
                     }
                 }
@@ -3669,9 +3708,9 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
         }
     }
 
-    // Adds v, its neighbours and the edges of the buckets around v, short of the values a designated
-    // timestamp cannot hold: negative ones, and those past the long range.
-    private static void addInputsAround(LongList inputs, long v, long size) {
+    // Adds v, its neighbours and the edges of the buckets around v, clipped to [minInput, maxInput]
+    // and skipping signed 64-bit overflows.
+    private static void addInputsAround(LongList inputs, long v, long size, long minInput, long maxInput) {
         final long toBucketStart = -Math.floorMod(v, size);
         for (long delta : new long[]{
                 -1, 0, 1,
@@ -3681,7 +3720,7 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
                 toBucketStart + 2 * size - 1, toBucketStart + 2 * size
         }) {
             final long x = v + delta;
-            if (((v ^ x) & (delta ^ x)) >= 0 && x >= 0) {
+            if (((v ^ x) & (delta ^ x)) >= 0 && x >= minInput && x <= maxInput) {
                 inputs.add(x);
             }
         }

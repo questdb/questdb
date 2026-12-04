@@ -2576,18 +2576,155 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     public void testTimestampCeilNearMaxBound() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            // ceil rounds the top partial bucket past the domain max, wrapping to a low value that an
-            // open lower bound would match, so the predicate cannot prune and stays a row filter
+            // A bare TIMESTAMP (micros) designated column is capped at 9999-12-31, well below
+            // topBucket (year 294247), so open-lower predicates prune filter-free.
             assertQuery("SELECT * FROM trades WHERE timestamp_ceil('d', timestamp) <= 9223372036854775806")
+                    .noLeakCheck()
                     .timestamp("timestamp")
-                    .withPlanContaining("Frame forward scan on: trades")
-                    .withPlanContaining("filter:")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .withPlanNotContaining("filter:")
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
                             150.0\t2022-01-02T12:00:00.000000Z
                             200.0\t2022-01-03T12:00:00.000000Z
                             250.0\t2022-01-04T12:00:00.000000Z
+                            """);
+
+            assertQuery("SELECT * FROM trades WHERE timestamp_ceil('d', timestamp) <= '2022-01-03'")
+                    .noLeakCheck()
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            100.0\t2022-01-01T12:00:00.000000Z
+                            150.0\t2022-01-02T12:00:00.000000Z
+                            """);
+
+            assertQuery("SELECT * FROM trades WHERE timestamp_ceil('d', timestamp) < '2022-01-03'")
+                    .noLeakCheck()
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            100.0\t2022-01-01T12:00:00.000000Z
+                            """);
+
+            assertQuery("SELECT * FROM trades WHERE timestamp_ceil('d', timestamp) >= '2022-01-03' AND timestamp_ceil('d', timestamp) <= '2022-01-04'")
+                    .noLeakCheck()
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            150.0\t2022-01-02T12:00:00.000000Z
+                            200.0\t2022-01-03T12:00:00.000000Z
+                            """);
+
+            // Runtime upper bound on bare micros prunes with the inverter and keeps the residual filter.
+            setCurrentMicros(MicrosTimestampDriver.floor("2022-01-03T12:00:00.000000Z"));
+            try {
+                assertQuery("SELECT * FROM trades WHERE timestamp_ceil('d', timestamp) <= now()")
+                        .noLeakCheck()
+                        .timestamp("timestamp")
+                        .withPlanContaining("Interval forward scan on: trades")
+                        .withPlanContaining("intervals: [(\"MIN\",\"2022-01-02T23:59:59.999999Z\")]")
+                        .returns("""
+                                price\ttimestamp
+                                100.0\t2022-01-01T12:00:00.000000Z
+                                150.0\t2022-01-02T12:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+
+            // Extreme negative bound whose floorDiv overflows falls back cleanly to a residual filter.
+            assertQuery("SELECT * FROM trades WHERE timestamp_ceil('d', timestamp) <= (-9223372036854775807L)::TIMESTAMP")
+                    .noLeakCheck()
+                    .timestamp("timestamp")
+                    .withPlanContaining("Frame forward scan on: trades")
+                    .withPlanContaining("filter:")
+                    .returns("price\ttimestamp\n");
+        });
+    }
+
+    @Test
+    public void testTimestampCeilNegativeShiftAndComposedMicrosWrap() throws Exception {
+        assertMemoryLeak(() -> {
+            // Regression for Nanos.ceilDD / Micros.ceilDD / getYear on negative-shifted designated
+            // timestamps: monotonic pruning must agree with a non-designated twin column both near
+            // Long.MIN_VALUE and at pre-1970 year-end boundaries (e.g. 1964-12-31).
+            execute("CREATE TABLE t_neg_ns (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("""
+                    INSERT INTO t_neg_ns VALUES
+                        (1, '1970-01-01T00:00:00.000000000Z', '1970-01-01T00:00:00.000000000Z'),
+                        (2, '1970-01-01T23:00:00.000000000Z', '1970-01-01T23:00:00.000000000Z'),
+                        (3, '1970-01-02T23:00:00.000000000Z', '1970-01-02T23:00:00.000000000Z')
+                    """);
+            for (String pred : new String[]{
+                    "timestamp_ceil('d', {col} - 9223372036854775807L) = (-9223286400000000000L)::TIMESTAMP_NS",
+                    "timestamp_ceil('d', dateadd('d', -106751, {col})) = (-9223200000000000000L)::TIMESTAMP_NS",
+                    "timestamp_ceil('d', dateadd('d', -1827, {col})) = '1965-01-01T00:00:00.000000000Z'::TIMESTAMP_NS",
+                    "timestamp_ceil('d', dateadd('d', -1827, {col})) = '1965-01-02T00:00:00.000000000Z'::TIMESTAMP_NS",
+                    "date_trunc('day', dateadd('d', -1827, {col})) = '1964-12-31T00:00:00.000000000Z'::TIMESTAMP_NS",
+                    "year(dateadd('d', -1827, {col})) = 1964"
+            }) {
+                assertSqlCursors(
+                        "SELECT id FROM t_neg_ns WHERE " + pred.replace("{col}", "ts2"),
+                        "SELECT id FROM t_neg_ns WHERE " + pred.replace("{col}", "ts")
+                );
+            }
+            assertQuery("SELECT id FROM t_neg_ns WHERE timestamp_ceil('d', dateadd('d', -1827, ts)) = '1965-01-01T00:00:00.000000000Z'::TIMESTAMP_NS")
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: t_neg_ns")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+
+            execute("CREATE TABLE t_neg_us (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("""
+                    INSERT INTO t_neg_us VALUES
+                        (1, '1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z'),
+                        (2, '1970-01-01T23:00:00.000000Z', '1970-01-01T23:00:00.000000Z'),
+                        (3, '1970-01-02T23:00:00.000000Z', '1970-01-02T23:00:00.000000Z'),
+                        (4, '2262-04-11T23:47:00.000000Z', '2262-04-11T23:47:00.000000Z')
+                    """);
+            for (String pred : new String[]{
+                    "timestamp_ceil('d', {col} - 9223372036854775807L) = (-9223372022400000000L)::TIMESTAMP",
+                    "timestamp_ceil('d', dateadd('d', -1827, {col})) = '1965-01-01T00:00:00.000000Z'::TIMESTAMP",
+                    "timestamp_ceil('d', dateadd('d', -1827, {col})) = '1965-01-02T00:00:00.000000Z'::TIMESTAMP",
+                    "year(dateadd('d', -1827, {col})) = 1964",
+                    // Composed expressions over a micros column can still reach topBucket and wrap,
+                    // so open-lower predicates on them must keep the residual filter and match wrapped rows.
+                    "timestamp_ceil('d', {col} + 9223372032000000000L) <= '1970-01-01'",
+                    "timestamp_ceil('m', {col}::TIMESTAMP_NS) <= '1970-01-01'"
+            }) {
+                assertSqlCursors(
+                        "SELECT id FROM t_neg_us WHERE " + pred.replace("{col}", "ts2"),
+                        "SELECT id FROM t_neg_us WHERE " + pred.replace("{col}", "ts")
+                );
+            }
+            assertQuery("SELECT id FROM t_neg_us WHERE timestamp_ceil('d', ts + 9223372032000000000L) <= '1970-01-01'")
+                    .noLeakCheck()
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id
+                            1
+                            2
+                            3
+                            4
+                            """);
+            assertQuery("SELECT id FROM t_neg_us WHERE timestamp_ceil('m', ts::TIMESTAMP_NS) <= '1970-01-01'")
+                    .noLeakCheck()
+                    .withPlanContaining("filter:")
+                    .returns("""
+                            id
+                            4
                             """);
         });
     }

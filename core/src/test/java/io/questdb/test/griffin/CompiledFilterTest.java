@@ -3498,11 +3498,11 @@ public class CompiledFilterTest extends AbstractCairoTest {
                     fixedCtx.setNowAndFixClock(nowNs2026, ColumnType.TIMESTAMP_NANO);
                     assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '$now-127470d@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
 
-                    // 3. TIMESTAMP_NS static 1677-01-01T09:18:59 (IN, NOT IN, and bind variable parity).
-                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '1677-01-01T09:18:59@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
-                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 NOT IN '1677-01-01T09:18:59@Asia/Tokyo;10s'", expectedNotInFirst3, isJitExpected);
+                    // 3. TIMESTAMP_NS static 1677-09-21T09:31:42.145224192 (Long.MIN_VALUE + tokyoLmtNs).
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN '1677-09-21T09:31:42.145224192@Asia/Tokyo;10s'", expectedFirst3, isJitExpected);
+                    assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 NOT IN '1677-09-21T09:31:42.145224192@Asia/Tokyo;10s'", expectedNotInFirst3, isJitExpected);
                     bindVariableService.clear();
-                    bindVariableService.setStr(0, "1677-01-01T09:18:59@Asia/Tokyo;10s");
+                    bindVariableService.setStr(0, "1677-09-21T09:31:42.145224192@Asia/Tokyo;10s");
                     assertNamedZoneQuery(fixedCtx, "SELECT id FROM t_ns WHERE ts2 IN $1", expectedFirst3, false);
 
                     // 4. TIMESTAMP_NS underflow (drops instead of wrapping to 2262) and straddle (clamps start).

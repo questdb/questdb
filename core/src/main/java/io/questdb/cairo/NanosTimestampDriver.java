@@ -944,8 +944,8 @@ public class NanosTimestampDriver implements TimestampDriver {
                                     nano += c - '0';
                                 }
                                 nano *= CommonUtils.tenPow(nanoLim - p);
-                                // micros
-                                ts = Nanos.yearNanos(year, l)
+                                // nanos
+                                ts = Nanos.yearNanosRaw(year, l)
                                         + Nanos.monthOfYearNanos(month, l)
                                         + (day - 1) * Nanos.DAY_NANOS
                                         + hour * Nanos.HOUR_NANOS
@@ -955,7 +955,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                                         + checkTimezoneTail(str, p, hi);
                             } else {
                                 // seconds
-                                ts = Nanos.yearNanos(year, l)
+                                ts = Nanos.yearNanosRaw(year, l)
                                         + Nanos.monthOfYearNanos(month, l)
                                         + (day - 1) * Nanos.DAY_NANOS
                                         + hour * Nanos.HOUR_NANOS
@@ -965,7 +965,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                             }
                         } else {
                             // minute
-                            ts = Nanos.yearNanos(year, l)
+                            ts = Nanos.yearNanosRaw(year, l)
                                     + Nanos.monthOfYearNanos(month, l)
                                     + (day - 1) * Nanos.DAY_NANOS
                                     + hour * Nanos.HOUR_NANOS
@@ -974,7 +974,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                         }
                     } else {
                         // year + month + day + hour
-                        ts = Nanos.yearNanos(year, l)
+                        ts = Nanos.yearNanosRaw(year, l)
                                 + Nanos.monthOfYearNanos(month, l)
                                 + (day - 1) * Nanos.DAY_NANOS
                                 + hour * Nanos.HOUR_NANOS;
@@ -982,19 +982,19 @@ public class NanosTimestampDriver implements TimestampDriver {
                     }
                 } else {
                     // year + month + day
-                    ts = Nanos.yearNanos(year, l)
+                    ts = Nanos.yearNanosRaw(year, l)
                             + Nanos.monthOfYearNanos(month, l)
                             + (day - 1) * Nanos.DAY_NANOS;
                 }
             } else {
                 // year + month
-                ts = (Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(month, l));
+                ts = (Nanos.yearNanosRaw(year, l) + Nanos.monthOfYearNanos(month, l));
             }
         } else {
             // year
-            ts = (Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(1, l));
+            ts = (Nanos.yearNanosRaw(year, l) + Nanos.monthOfYearNanos(1, l));
         }
-        return ts;
+        return Nanos.validateParsedNanos(year, ts);
     }
 
     @Override
@@ -1048,7 +1048,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                                 nano *= CommonUtils.tenPow(nanoLim - p);
 
                                 // nanos
-                                ts = Nanos.yearNanos(year, l)
+                                ts = Nanos.yearNanosRaw(year, l)
                                         + Nanos.monthOfYearNanos(month, l)
                                         + (day - 1) * Nanos.DAY_NANOS
                                         + hour * Nanos.HOUR_NANOS
@@ -1058,7 +1058,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                                         + checkTimezoneTail(str, p, hi);
                             } else {
                                 // seconds
-                                ts = Nanos.yearNanos(year, l)
+                                ts = Nanos.yearNanosRaw(year, l)
                                         + Nanos.monthOfYearNanos(month, l)
                                         + (day - 1) * Nanos.DAY_NANOS
                                         + hour * Nanos.HOUR_NANOS
@@ -1068,7 +1068,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                             }
                         } else {
                             // minute
-                            ts = Nanos.yearNanos(year, l)
+                            ts = Nanos.yearNanosRaw(year, l)
                                     + Nanos.monthOfYearNanos(month, l)
                                     + (day - 1) * Nanos.DAY_NANOS
                                     + hour * Nanos.HOUR_NANOS
@@ -1077,7 +1077,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                         }
                     } else {
                         // year + month + day + hour
-                        ts = Nanos.yearNanos(year, l)
+                        ts = Nanos.yearNanosRaw(year, l)
                                 + Nanos.monthOfYearNanos(month, l)
                                 + (day - 1) * Nanos.DAY_NANOS
                                 + hour * Nanos.HOUR_NANOS;
@@ -1085,19 +1085,19 @@ public class NanosTimestampDriver implements TimestampDriver {
                     }
                 } else {
                     // year + month + day
-                    ts = Nanos.yearNanos(year, l)
+                    ts = Nanos.yearNanosRaw(year, l)
                             + Nanos.monthOfYearNanos(month, l)
                             + (day - 1) * Nanos.DAY_NANOS;
                 }
             } else {
                 // year + month
-                ts = (Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(month, l));
+                ts = (Nanos.yearNanosRaw(year, l) + Nanos.monthOfYearNanos(month, l));
             }
         } else {
             // year
-            ts = (Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(1, l));
+            ts = (Nanos.yearNanosRaw(year, l) + Nanos.monthOfYearNanos(1, l));
         }
-        return ts;
+        return Nanos.validateParsedNanos(year, ts);
     }
 
     public void parseInterval(CharSequence input, int pos, int lim, short operation, LongList out) throws NumericException {
@@ -1151,117 +1151,91 @@ public class NanosTimestampDriver implements TimestampDriver {
                                 }
                                 int remainingDigits = nanoLim - p;
                                 nanos *= CommonUtils.tenPow(remainingDigits);
-                                long baseTime = Nanos.yearNanos(year, l)
+                                long baseTime = Nanos.yearNanosRaw(year, l)
                                         + Nanos.monthOfYearNanos(month, l)
                                         + (day - 1) * Nanos.DAY_NANOS
                                         + hour * Nanos.HOUR_NANOS
                                         + min * Nanos.MINUTE_NANOS
                                         + sec * Nanos.SECOND_NANOS;
                                 int rangeNanos = CommonUtils.tenPow(remainingDigits) - 1;
-                                IntervalUtils.encodeInterval(baseTime + nanos,
-                                        baseTime + nanos + rangeNanos,
-                                        operation,
-                                        out);
+                                encodeValidatedInterval(year, baseTime + nanos, baseTime + nanos + rangeNanos, operation, out);
                             } else if (p == lim) {
                                 // seconds
-                                IntervalUtils.encodeInterval(Nanos.yearNanos(year, l)
-                                                + Nanos.monthOfYearNanos(month, l)
-                                                + (day - 1) * Nanos.DAY_NANOS
-                                                + hour * Nanos.HOUR_NANOS
-                                                + min * Nanos.MINUTE_NANOS
-                                                + sec * Nanos.SECOND_NANOS,
-                                        Nanos.yearNanos(year, l)
-                                                + Nanos.monthOfYearNanos(month, l)
-                                                + (day - 1) * Nanos.DAY_NANOS
-                                                + hour * Nanos.HOUR_NANOS
-                                                + min * Nanos.MINUTE_NANOS
-                                                + sec * Nanos.SECOND_NANOS
-                                                + 999999999,
-                                        operation,
-                                        out);
+                                long loTs = Nanos.yearNanosRaw(year, l)
+                                        + Nanos.monthOfYearNanos(month, l)
+                                        + (day - 1) * Nanos.DAY_NANOS
+                                        + hour * Nanos.HOUR_NANOS
+                                        + min * Nanos.MINUTE_NANOS
+                                        + sec * Nanos.SECOND_NANOS;
+                                encodeValidatedInterval(year, loTs, loTs + 999_999_999L, operation, out);
                             } else {
                                 throw NumericException.instance();
                             }
                         } else {
                             // minute
-                            IntervalUtils.encodeInterval(
-                                    Nanos.yearNanos(year, l)
-                                            + Nanos.monthOfYearNanos(month, l)
-                                            + (day - 1) * Nanos.DAY_NANOS
-                                            + hour * Nanos.HOUR_NANOS
-                                            + min * Nanos.MINUTE_NANOS,
-                                    Nanos.yearNanos(year, l)
-                                            + Nanos.monthOfYearNanos(month, l)
-                                            + (day - 1) * Nanos.DAY_NANOS
-                                            + hour * Nanos.HOUR_NANOS
-                                            + min * Nanos.MINUTE_NANOS
-                                            + 59 * Nanos.SECOND_NANOS
-                                            + 999999999,
-                                    operation,
-                                    out
-                            );
+                            long loTs = Nanos.yearNanosRaw(year, l)
+                                    + Nanos.monthOfYearNanos(month, l)
+                                    + (day - 1) * Nanos.DAY_NANOS
+                                    + hour * Nanos.HOUR_NANOS
+                                    + min * Nanos.MINUTE_NANOS;
+                            encodeValidatedInterval(year, loTs, loTs + 59 * Nanos.SECOND_NANOS + 999_999_999L, operation, out);
                         }
                     } else {
                         // year + month + day + hour
-                        IntervalUtils.encodeInterval(
-                                Nanos.yearNanos(year, l)
-                                        + Nanos.monthOfYearNanos(month, l)
-                                        + (day - 1) * Nanos.DAY_NANOS
-                                        + hour * Nanos.HOUR_NANOS,
-                                Nanos.yearNanos(year, l)
-                                        + Nanos.monthOfYearNanos(month, l)
-                                        + (day - 1) * Nanos.DAY_NANOS
-                                        + hour * Nanos.HOUR_NANOS
-                                        + 59 * Nanos.MINUTE_NANOS
-                                        + 59 * Nanos.SECOND_NANOS
-                                        + 999999999,
+                        long loTs = Nanos.yearNanosRaw(year, l)
+                                + Nanos.monthOfYearNanos(month, l)
+                                + (day - 1) * Nanos.DAY_NANOS
+                                + hour * Nanos.HOUR_NANOS;
+                        encodeValidatedInterval(
+                                year,
+                                loTs,
+                                loTs + 59 * Nanos.MINUTE_NANOS + 59 * Nanos.SECOND_NANOS + 999_999_999L,
                                 operation,
                                 out
                         );
                     }
                 } else {
                     // year + month + day
-                    IntervalUtils.encodeInterval(
-                            Nanos.yearNanos(year, l)
-                                    + Nanos.monthOfYearNanos(month, l)
-                                    + (day - 1) * Nanos.DAY_NANOS,
-                            Nanos.yearNanos(year, l)
-                                    + Nanos.monthOfYearNanos(month, l)
-                                    + (day - 1) * Nanos.DAY_NANOS
-                                    + 23 * Nanos.HOUR_NANOS
-                                    + 59 * Nanos.MINUTE_NANOS
-                                    + 59 * Nanos.SECOND_NANOS
-                                    + 999999999,
+                    long loTs = Nanos.yearNanosRaw(year, l)
+                            + Nanos.monthOfYearNanos(month, l)
+                            + (day - 1) * Nanos.DAY_NANOS;
+                    encodeValidatedInterval(
+                            year,
+                            loTs,
+                            loTs + 23 * Nanos.HOUR_NANOS + 59 * Nanos.MINUTE_NANOS + 59 * Nanos.SECOND_NANOS + 999_999_999L,
                             operation,
                             out
                     );
                 }
             } else {
                 // year + month
-                IntervalUtils.encodeInterval(
-                        Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(month, l),
-                        Nanos.yearNanos(year, l)
-                                + Nanos.monthOfYearNanos(month, l)
+                long loTs = Nanos.yearNanosRaw(year, l) + Nanos.monthOfYearNanos(month, l);
+                encodeValidatedInterval(
+                        year,
+                        loTs,
+                        loTs
                                 + (CommonUtils.getDaysPerMonth(month, l) - 1) * Nanos.DAY_NANOS
                                 + 23 * Nanos.HOUR_NANOS
                                 + 59 * Nanos.MINUTE_NANOS
                                 + 59 * Nanos.SECOND_NANOS
-                                + 999999999,
+                                + 999_999_999L,
                         operation,
                         out
                 );
             }
         } else {
             // year
-            IntervalUtils.encodeInterval(
-                    Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(1, l),
-                    Nanos.yearNanos(year, l)
+            long yearStart = Nanos.yearNanosRaw(year, l);
+            encodeValidatedInterval(
+                    year,
+                    yearStart + Nanos.monthOfYearNanos(1, l),
+                    yearStart
                             + Nanos.monthOfYearNanos(12, l)
                             + (CommonUtils.getDaysPerMonth(12, l) - 1) * Nanos.DAY_NANOS
                             + 23 * Nanos.HOUR_NANOS
                             + 59 * Nanos.MINUTE_NANOS
                             + 59 * Nanos.SECOND_NANOS
-                            + 999999999,
+                            + 999_999_999L,
                     operation,
                     out
             );
@@ -1289,7 +1263,7 @@ public class NanosTimestampDriver implements TimestampDriver {
 
         // Calculate Monday of the week
         boolean leap = CommonUtils.isLeapYear(year);
-        long ts = Nanos.yearNanos(year, leap)
+        long ts = Nanos.yearNanosRaw(year, leap)
                 + CommonUtils.getIsoYearDayOffset(year) * Nanos.DAY_NANOS
                 + (week - 1) * Nanos.WEEK_NANOS;
 
@@ -1351,7 +1325,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                 }
             }
         }
-        return ts;
+        return Nanos.validateParsedNanos(year, ts);
     }
 
     /**
@@ -1369,7 +1343,7 @@ public class NanosTimestampDriver implements TimestampDriver {
 
         // Calculate Monday of the week
         boolean leap = CommonUtils.isLeapYear(year);
-        long ts = Nanos.yearNanos(year, leap)
+        long ts = Nanos.yearNanosRaw(year, leap)
                 + CommonUtils.getIsoYearDayOffset(year) * Nanos.DAY_NANOS
                 + (week - 1) * Nanos.WEEK_NANOS;
 
@@ -1431,7 +1405,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                 }
             }
         }
-        return ts;
+        return Nanos.validateParsedNanos(year, ts);
     }
 
     /**
@@ -1450,7 +1424,7 @@ public class NanosTimestampDriver implements TimestampDriver {
 
         // Calculate Monday of the week
         boolean leap = CommonUtils.isLeapYear(year);
-        long mondayTs = Nanos.yearNanos(year, leap)
+        long mondayTs = Nanos.yearNanosRaw(year, leap)
                 + CommonUtils.getIsoYearDayOffset(year) * Nanos.DAY_NANOS
                 + (week - 1) * Nanos.WEEK_NANOS;
 
@@ -1511,39 +1485,39 @@ public class NanosTimestampDriver implements TimestampDriver {
                                     + min * Nanos.MINUTE_NANOS
                                     + sec * Nanos.SECOND_NANOS;
                             int rangeNanos = CommonUtils.tenPow(remainingDigits) - 1;
-                            IntervalUtils.encodeInterval(baseTime + nanos, baseTime + nanos + rangeNanos, operation, out);
+                            encodeValidatedInterval(year, baseTime + nanos, baseTime + nanos + rangeNanos, operation, out);
                         } else if (p == lim) {
                             // seconds
-                            IntervalUtils.encodeInterval(
-                                    dayStart + hour * Nanos.HOUR_NANOS + min * Nanos.MINUTE_NANOS + sec * Nanos.SECOND_NANOS,
-                                    dayStart + hour * Nanos.HOUR_NANOS + min * Nanos.MINUTE_NANOS + sec * Nanos.SECOND_NANOS + 999999999,
-                                    operation, out);
+                            long loTs = dayStart + hour * Nanos.HOUR_NANOS + min * Nanos.MINUTE_NANOS + sec * Nanos.SECOND_NANOS;
+                            encodeValidatedInterval(year, loTs, loTs + 999_999_999L, operation, out);
                         } else {
                             throw NumericException.instance();
                         }
                     } else {
                         // minute
-                        IntervalUtils.encodeInterval(
-                                dayStart + hour * Nanos.HOUR_NANOS + min * Nanos.MINUTE_NANOS,
-                                dayStart + hour * Nanos.HOUR_NANOS + min * Nanos.MINUTE_NANOS + 59 * Nanos.SECOND_NANOS + 999999999,
-                                operation, out);
+                        long loTs = dayStart + hour * Nanos.HOUR_NANOS + min * Nanos.MINUTE_NANOS;
+                        encodeValidatedInterval(year, loTs, loTs + 59 * Nanos.SECOND_NANOS + 999_999_999L, operation, out);
                     }
                 } else {
                     // hour only
-                    IntervalUtils.encodeInterval(
-                            dayStart + hour * Nanos.HOUR_NANOS,
-                            dayStart + hour * Nanos.HOUR_NANOS + 59 * Nanos.MINUTE_NANOS + 59 * Nanos.SECOND_NANOS + 999999999,
-                            operation, out);
+                    long loTs = dayStart + hour * Nanos.HOUR_NANOS;
+                    encodeValidatedInterval(
+                            year,
+                            loTs,
+                            loTs + 59 * Nanos.MINUTE_NANOS + 59 * Nanos.SECOND_NANOS + 999_999_999L,
+                            operation,
+                            out
+                    );
                 }
             } else if (p == lim) {
                 // Entire day
-                IntervalUtils.encodeInterval(dayStart, dayStart + Nanos.DAY_NANOS - 1, operation, out);
+                encodeValidatedInterval(year, dayStart, dayStart + Nanos.DAY_NANOS - 1, operation, out);
             } else {
                 throw NumericException.instance();
             }
         } else if (p == lim) {
             // No day specified - entire week (Mon 00:00:00 to Sun 23:59:59.999999999)
-            IntervalUtils.encodeInterval(mondayTs, mondayTs + 7 * Nanos.DAY_NANOS - 1, operation, out);
+            encodeValidatedInterval(year, mondayTs, mondayTs + 7 * Nanos.DAY_NANOS - 1, operation, out);
         } else {
             throw NumericException.instance();
         }
@@ -1789,6 +1763,15 @@ public class NanosTimestampDriver implements TimestampDriver {
             }
         }
         throw NumericException.instance();
+    }
+
+    private static void encodeValidatedInterval(int year, long lo, long hi, short operation, LongList out) throws NumericException {
+        IntervalUtils.encodeInterval(
+                Nanos.validateParsedNanos(year, lo),
+                Nanos.validateParsedNanos(year, hi),
+                operation,
+                out
+        );
     }
 
     private static long partitionCeilDD(long nanos) {

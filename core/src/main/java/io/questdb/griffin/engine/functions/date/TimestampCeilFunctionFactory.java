@@ -76,7 +76,10 @@ public class TimestampCeilFunctionFactory implements FunctionFactory {
         private final Function arg;
         private final TimestampDriver.TimestampCeilMethod ceil;
         private final long fixedSize;
+        private final boolean isWrapping;
         private final char symbol;
+        private final long topBucket;
+        private final long wrapped;
 
         public TimestampCeilFunction(Function arg, char symbol, int timestampType) {
             super(timestampType);
@@ -86,6 +89,18 @@ public class TimestampCeilFunctionFactory implements FunctionFactory {
             // Only fixed-size, epoch-aligned units have boundaries at integer
             // multiples of the bucket size, which the arithmetic inverse needs.
             this.fixedSize = CommonUtils.isFixedAlignedUnit(symbol) ? ceil.ceil(0) : 0;
+            if (fixedSize > 0) {
+                this.topBucket = (Long.MAX_VALUE / fixedSize) * fixedSize;
+                this.wrapped = topBucket + fixedSize;
+                // A bare micros designated column is capped at 9999-12-31, far below topBucket
+                // (year 294247), so ceil cannot wrap. Composed chains and nanos columns report
+                // Long.MAX_VALUE from shiftInputCeiling() and stay conservative.
+                this.isWrapping = shiftInputCeiling(timestampType) >= topBucket;
+            } else {
+                this.topBucket = 0;
+                this.wrapped = 0;
+                this.isWrapping = false;
+            }
         }
 
         @Override
@@ -122,35 +137,46 @@ public class TimestampCeilFunctionFactory implements FunctionFactory {
                 // finite bound that makes inner positive shifts decline.
                 return EXACT;
             }
-            if (lo == Numbers.LONG_NULL) {
-                // ceil rounds the top partial bucket past Long.MAX_VALUE, wrapping to a low value;
-                // with an open lower but finite upper bound that wrapped value matches and splits
-                // the preimage into two disjoint ranges.
-                return NONE;
+            if (isWrapping) {
+                if (lo == Numbers.LONG_NULL) {
+                    // ceil rounds the top partial bucket past Long.MAX_VALUE, wrapping to a low
+                    // value; with an open lower but finite upper bound that wrapped value matches
+                    // and splits the preimage into two disjoint ranges.
+                    return NONE;
+                }
+                // ceil rounds the top partial bucket [topBucket, Long.MAX_VALUE] past Long.MAX_VALUE,
+                // wrapping to wrapped = topBucket + fixedSize near Long.MIN_VALUE. When wrapped falls
+                // inside [lo, hi] (including open-upper hi == Long.MAX_VALUE), the top bucket matches
+                // the predicate and either splits a finite preimage or prevents capping an open upper end.
+                assert wrapped != Numbers.LONG_NULL;
+                if (lo <= wrapped && wrapped <= hi) {
+                    return NONE;
+                }
             }
-            // ceil rounds the top partial bucket [topBucket, Long.MAX_VALUE] past Long.MAX_VALUE,
-            // wrapping to wrapped = topBucket + fixedSize near Long.MIN_VALUE. When wrapped falls
-            // inside [lo, hi] (including open-upper hi == Long.MAX_VALUE), the top bucket matches
-            // the predicate and either splits a finite preimage or prevents capping an open upper end.
-            final long topBucket = (Long.MAX_VALUE / fixedSize) * fixedSize;
-            final long wrapped = topBucket + fixedSize;
-            assert wrapped != Numbers.LONG_NULL;
-            if (lo <= wrapped && wrapped <= hi) {
-                return NONE;
+            if (lo != Numbers.LONG_NULL) {
+                final long ql = Numbers.ceilDiv(lo, fixedSize) - 1;
+                if (mulOverflows(ql, fixedSize)) {
+                    return NONE;
+                }
+                lo = ql * fixedSize;
             }
-            final long ql = Numbers.ceilDiv(lo, fixedSize) - 1;
-            if (mulOverflows(ql, fixedSize)) {
-                return NONE;
+            if (hi == Long.MAX_VALUE) {
+                if (!isWrapping) {
+                    // No storable input reaches topBucket, so an open upper bound stays open.
+                    io.of(lo, Long.MAX_VALUE);
+                    return EXACT;
+                }
+                if (hasOpenUpperCastOverflow()) {
+                    // Keep the upper bound open when an inner widening cast can throw on overflow so
+                    // the cast layer still observes Long.MAX_VALUE and preserves the error.
+                    io.of(lo, Long.MAX_VALUE);
+                    return SUPERSET;
+                }
+                // Cap an open upper end at the largest timestamp whose ceil stays in-domain,
+                // excluding the wrapping top bucket.
+                io.of(lo, topBucket - 1);
+                return EXACT;
             }
-            lo = ql * fixedSize;
-            if (hi == Long.MAX_VALUE && hasOpenUpperCastOverflow()) {
-                // Keep the upper bound open when an inner widening cast can throw on overflow so
-                // the cast layer still observes Long.MAX_VALUE and preserves the error.
-                io.of(lo, Long.MAX_VALUE);
-                return SUPERSET;
-            }
-            // Cap an open upper end on a bare column at the largest timestamp whose ceil stays
-            // in-domain, excluding the wrapping top bucket.
             final long qh = Math.floorDiv(hi, fixedSize);
             if (mulOverflows(qh, fixedSize)) {
                 return NONE;
