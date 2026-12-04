@@ -27,6 +27,7 @@ package io.questdb.test.cairo.lv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -36,12 +37,40 @@ import org.junit.Test;
  * A SEED live view reads base partitions through a page-frame cursor. When
  * those partitions are parquet and the view carries a WHERE clause, the filter is
  * pushed down to the parquet row-group level, so a fully non-matching row group is
- * pruned before the scan yields any of its rows. The seed sweep resumes across
- * turns with {@code skipRows()}; that skip must land on the same row the pruned scan
- * next yields, or the sweep re-reads already-consumed rows (double-counted output).
- * This suite pins that equivalence.
+ * pruned before the scan yields any of its rows. Each turn of the seed sweep re-opens
+ * the scan at the last row the sweep fed and skips the rows there it fed; that skip
+ * must land on the same row the pruned scan next yields, or the sweep re-reads
+ * already-consumed rows (double-counted output), and it must read only the rows at
+ * that timestamp, not the whole swept prefix again. This suite pins both.
  */
 public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
+    // The base rows of the seed turn cases, in timestamp order: day of January 2026, second of the
+    // day, symbol and value. Day one holds only rows the WHERE i > 0 rejects, a row group its
+    // pushdown prunes whole. Three rows tie at 2026-01-02T00:00:03, all passing, and three at
+    // 2026-01-03T00:00:01, with a rejected one between the two passing ones. Days one to three are
+    // the ones the parquet cases convert.
+    private static final SeedTurnRow[] SEED_TURN_ROWS = {
+            new SeedTurnRow(1, 0, "a", -1),
+            new SeedTurnRow(1, 1, "b", -2),
+            new SeedTurnRow(1, 2, "a", -3),
+            new SeedTurnRow(2, 0, "a", 10),
+            new SeedTurnRow(2, 1, "b", -1),
+            new SeedTurnRow(2, 2, "a", 11),
+            new SeedTurnRow(2, 3, "a", 12),
+            new SeedTurnRow(2, 3, "b", 13),
+            new SeedTurnRow(2, 3, "c", 14),
+            new SeedTurnRow(2, 4, "c", -5),
+            new SeedTurnRow(2, 5, "b", 15),
+            new SeedTurnRow(3, 0, "a", -7),
+            new SeedTurnRow(3, 1, "b", 16),
+            new SeedTurnRow(3, 1, "a", -8),
+            new SeedTurnRow(3, 1, "c", 17),
+            new SeedTurnRow(4, 0, "a", 18),
+            new SeedTurnRow(4, 1, "b", -9),
+            new SeedTurnRow(4, 2, "c", 19)
+    };
+    private static final String SEED_TURN_SELECT = "SELECT ts, sym, i, sum(i) OVER (PARTITION BY sym ORDER BY ts "
+            + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base";
 
     @Before
     public void pinClockBelowTestData() {
@@ -164,6 +193,29 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testFilteredSeedOverNativeSkipsOnlyTheRowsAtTheLastFedTimestamp() throws Exception {
+        assertSeedTurnsSkipOnlyTheRowsAtTheLastFedTimestamp(false, true);
+    }
+
+    @Test
+    public void testFilteredSeedOverParquetSkipsOnlyTheRowsAtTheLastFedTimestamp() throws Exception {
+        // The case that read the whole swept prefix again on every turn: the pushdown of the WHERE
+        // prunes day one's row group, so a skip of the rows the sweep consumed walks the scan row
+        // by row from the view's lower bound.
+        assertSeedTurnsSkipOnlyTheRowsAtTheLastFedTimestamp(true, true);
+    }
+
+    @Test
+    public void testUnfilteredSeedOverNativeSkipsOnlyTheRowsAtTheLastFedTimestamp() throws Exception {
+        assertSeedTurnsSkipOnlyTheRowsAtTheLastFedTimestamp(false, false);
+    }
+
+    @Test
+    public void testUnfilteredSeedOverParquetSkipsOnlyTheRowsAtTheLastFedTimestamp() throws Exception {
+        assertSeedTurnsSkipOnlyTheRowsAtTheLastFedTimestamp(true, false);
+    }
+
+    @Test
     public void testLimitWhereSkipOverParquetIsStable() throws Exception {
         // A plain LIMIT lo,hi with a pushdown-filterable WHERE over a parquet base
         // routes skipRows() through the filtered cursor's row-by-row path, so it was
@@ -183,6 +235,90 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             assertQuery("SELECT i FROM base WHERE i > 0 LIMIT 2,5")
                     .noLeakCheck()
                     .returns("i\n30\n40\n50\n");
+            execute("DROP TABLE base");
+        });
+    }
+
+    private static long expectedSeedTurnFedRows(boolean isFiltered) {
+        long fed = 0;
+        for (SeedTurnRow row : SEED_TURN_ROWS) {
+            if (!isFiltered || row.i > 0) {
+                fed++;
+            }
+        }
+        return fed;
+    }
+
+    /**
+     * The base rows the seed's turns read to skip back to where the turn before them stopped, by a
+     * model of the sweep's resume: each turn feeds one row and the next turn re-opens the snapshot at
+     * that row's timestamp, where it reads the rows up to and including that row. A rejected row
+     * there is read too when it sits ahead of it. Each fed row therefore costs its position among the
+     * base rows at its timestamp, which the rows' insertion order fixes: one in-order commit keeps it.
+     */
+    private static long expectedSeedTurnSkippedRows(boolean isFiltered) {
+        long skipped = 0;
+        long groupTs = Long.MIN_VALUE;
+        long groupPosition = 0;
+        for (SeedTurnRow row : SEED_TURN_ROWS) {
+            final long ts = row.day * 86_400L + row.second;
+            groupPosition = ts == groupTs ? groupPosition + 1 : 1;
+            groupTs = ts;
+            if (!isFiltered || row.i > 0) {
+                skipped += groupPosition;
+            }
+        }
+        return skipped;
+    }
+
+    private void assertSeedTurnsSkipOnlyTheRowsAtTheLastFedTimestamp(boolean isParquet, boolean isFiltered) throws Exception {
+        // One row a turn: a turn that skipped every row the sweep had consumed read the swept prefix
+        // again on every turn, so the seed's reads grew with the square of its rows.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, i LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final StringBuilder sb = new StringBuilder("INSERT INTO base (ts, sym, i) VALUES ");
+            for (int r = 0; r < SEED_TURN_ROWS.length; r++) {
+                final SeedTurnRow row = SEED_TURN_ROWS[r];
+                if (r > 0) {
+                    sb.append(", ");
+                }
+                sb.append("('2026-01-0").append(row.day).append("T00:00:0").append(row.second).append(".000000Z', '")
+                        .append(row.sym).append("', ").append(row.i).append(')');
+            }
+            execute(sb.toString());
+            drainWalQueue();
+            if (isParquet) {
+                execute("ALTER TABLE base CONVERT PARTITION TO PARQUET WHERE ts < '2026-01-04'");
+                drainWalQueue();
+            }
+            final String where = isFiltered ? " WHERE i > 0" : "";
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + SEED_TURN_SELECT + where);
+
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv");
+                // Every turn after the first re-opens the snapshot at the row the turn before it fed.
+                Assert.assertEquals(
+                        expectedSeedTurnFedRows(isFiltered),
+                        job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT)
+                );
+                Assert.assertEquals(
+                        expectedSeedTurnSkippedRows(isFiltered),
+                        job.getStatsForTest().get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS)
+                );
+            }
+            drainWalQueue();
+
+            TestUtils.assertSqlCursors(
+                    engine,
+                    sqlExecutionContext,
+                    "(" + SEED_TURN_SELECT + where + ") ORDER BY 1, 2",
+                    "(lv) ORDER BY 1, 2",
+                    LOG,
+                    true
+            );
+            assertNoRefreshFaults("lv");
+            execute("DROP LIVE VIEW lv");
             execute("DROP TABLE base");
         });
     }
@@ -269,5 +405,8 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             execute("DROP LIVE VIEW lv");
             execute("DROP TABLE base");
         });
+    }
+
+    private record SeedTurnRow(int day, int second, String sym, long i) {
     }
 }

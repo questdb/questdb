@@ -26,10 +26,12 @@ package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.log.LogFactory;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
@@ -51,9 +53,21 @@ public class ReplaceCommitLargeColumnTopTest extends AbstractCairoTest {
 
     @Override
     public void setUp() {
+        // The logger drops an INFO record when its queue is full, and the test would then take an identical
+        // commit for one that rewrote its partition.
+        LogFactory.enableGuaranteedLogging(O3PartitionJob.class);
         super.setUp();
         // the identity check runs on the native O3 merge path only, which this production default selects
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+    }
+
+    @Override
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(O3PartitionJob.class);
+        }
     }
 
     @Test
