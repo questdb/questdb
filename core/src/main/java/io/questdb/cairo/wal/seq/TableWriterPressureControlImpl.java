@@ -77,10 +77,10 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
     }
 
     /**
-     * ApplyWal2TableJob calls it once it holds the table writer, before each attempt to apply the table's
-     * WAL transactions. The attempt starts with nothing in flight, so an out-of-memory error before it
-     * reaches a transaction block, such as in an ALTER, finds nothing to reduce and backs off instead of
-     * counting an earlier block.
+     * ApplyWal2TableJob calls it once it holds the table writer, and again before each transaction or
+     * block of transactions it applies. Each starts with nothing in flight, so an out-of-memory error in
+     * an ALTER, even one right after a block, finds nothing to reduce and backs off instead of counting
+     * that block.
      */
     public void onApplyStart() {
         inflightTxnCount = 0;
@@ -124,7 +124,7 @@ public class TableWriterPressureControlImpl implements TableWriterPressureContro
      * {@link #isReadyToProcess()} returns false and the apply job suspends the table. It backs off
      * after every later out-of-memory error at that level too, so the table is suspended again each
      * time, until a successful apply calls {@link #onEnoughMemory()}. ApplyWal2TableJob calls it before it
-     * returns the table writer, so the in-flight counts it reads are those of the failed apply.
+     * returns the table writer, so the in-flight counts it reads are those of the failed transaction or block.
      */
     @Override
     public void onOutOfMemory() {

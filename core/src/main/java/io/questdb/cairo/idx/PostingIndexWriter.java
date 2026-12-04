@@ -3523,14 +3523,20 @@ public class PostingIndexWriter implements IndexWriter {
                 // past it. The slot of the first new key doubles the buffers again.
                 maxCapacity = keyCount;
             }
-            if (limit <= directKeyFloor) {
+            boolean isFloorCapped = false;
+            if (limit <= directKeyFloor && directKeyFloor < maxCapacity) {
                 // Doubling must not take a sparse batch below the floor past it
-                maxCapacity = Math.min(maxCapacity, directKeyFloor);
+                maxCapacity = directKeyFloor;
+                isFloorCapped = directKeyFloor < 2L * keyCapacity;
             }
             growKeyBuffers(limit, maxCapacity);
+            if (isFloorCapped) {
+                PostingSlotCounters.onFloorCappedGrowth();
+            }
         }
         if (sparseKeySlots.size() > 0) {
             moveSparseKeysToDirectSlots(limit);
+            PostingSlotCounters.onMoveToDirectSlots();
             // The batch has no compact slots left, so the map it grew goes back to its initial size
             sparseKeySlots.restoreInitialCapacity();
             maxSparseKey = -1;
@@ -6891,6 +6897,7 @@ public class PostingIndexWriter implements IndexWriter {
             }
         }
         if (sparseKeySlots.size() > 0) {
+            PostingSlotCounters.onCompactSlotFlush();
             if (activeKeySlots == null || activeKeySlots.length < activeKeyCount) {
                 activeKeySlots = new int[activeKeyIds.length];
             }

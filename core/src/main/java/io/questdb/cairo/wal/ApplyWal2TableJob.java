@@ -422,7 +422,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             OperationExecutor operationExecutor,
             Path tempPath,
             WorkerContext runStatus,
-            TableWriterPressureControl pressureControl
+            TableWriterPressureControlImpl pressureControl
     ) {
         final TableSequencerAPI tableSequencerAPI = engine.getTableSequencerAPI();
         // Long-lived, never-evicted per-table home for the live-view dedup-base signal.
@@ -479,6 +479,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         final long seqTxn = transactionLogCursor.getTxn();
 
                         lastAttemptSeqTxn = seqTxn;
+                        pressureControl.onApplyStart();
                         if (seqTxn != writer.getAppliedSeqTxn() + 1) {
                             throw CairoException.critical(0)
                                     .put("unexpected sequencer transaction, expected ").put(writer.getAppliedSeqTxn() + 1)

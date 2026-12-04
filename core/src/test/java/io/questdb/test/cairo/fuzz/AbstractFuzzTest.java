@@ -201,9 +201,10 @@ public class AbstractFuzzTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, TestUtils.randomSymbolIndexTypeName(setUpRnd));
-        // Draws from the set-up Rnd, so that the seeds a test pins still generate the same transactions
+        // Draws from the set-up Rnd, so that the seeds a test pins still generate the same transactions. Most fuzz
+        // tests generate up to 1,000 symbols.
         if (setUpRnd.nextBoolean()) {
-            lowerPostingDirectKeyFloor(setUpRnd);
+            lowerPostingDirectKeyFloor(setUpRnd, 1_000);
         }
         super.setUp();
         fuzzer.withDb(engine, sqlExecutionContext);
@@ -310,10 +311,12 @@ public class AbstractFuzzTest extends AbstractCairoTest {
         fuzzer.setHasPoolColumnPurgeJob(false);
     }
 
-    // The symbols of a fuzz table stay far below PostingIndexWriter.DIRECT_KEY_FLOOR. A floor of a few dozen IDs
-    // puts the keys of sparse POSTING batches in compact slots, which a batch that turns dense moves to direct slots.
-    protected void lowerPostingDirectKeyFloor(Rnd rnd) {
-        final int floor = rnd.nextInt(65);
+    // The symbols of a fuzz table stay far below PostingIndexWriter.DIRECT_KEY_FLOOR. The direct range of a POSTING
+    // batch starts at 64 slots, so any floor up to 64 puts every higher key of a sparse batch in a compact slot, which
+    // a batch that turns dense moves to a direct slot. A floor among the higher symbol IDs stops the direct range of a
+    // batch there instead: the keys below it take direct slots, and the sparse keys above it compact slots.
+    protected void lowerPostingDirectKeyFloor(Rnd rnd, int symbolCountMax) {
+        final int floor = rnd.nextBoolean() ? 0 : 65 + rnd.nextInt(Math.max(1, symbolCountMax - 65));
         node1.setProperty(PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, floor);
         LOG.info().$("posting index direct key floor [floor=").$(floor).I$();
     }

@@ -1488,7 +1488,9 @@ public class WalTableFailureTest extends AbstractCairoTest {
         FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public long openRW(LPSZ name, int opts) {
-                if (failIndexOpen.get() && Utf8s.endsWithAscii(name, "sym.k")) {
+                // The table directory holds the symbol table's sym.k too, which the writer opens
+                if (failIndexOpen.get() && Utf8s.endsWithAscii(name, Files.SEPARATOR + "sym.k")
+                        && Utf8s.containsAscii(name, Files.SEPARATOR + "2024-01-01")) {
                     throw CairoException.nonCritical().setOutOfMemory(true).put("out of memory creating index");
                 }
                 return super.openRW(name, opts);
@@ -1498,7 +1500,7 @@ public class WalTableFailureTest extends AbstractCairoTest {
             final long backoffMicros = (configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000;
             long micros = 0;
             // The ALTER that fails holds one transaction, whether the block before it applied in an earlier run or in
-            // the same one, so the table backs off and suspends instead of being retried with nothing to reduce
+            // the same one, so the apply that meets the error suspends the table instead of retrying it
             for (boolean isSameRun : new boolean[]{false, true}) {
                 final String table = isSameRun ? "alter_oom_same_run" : "alter_oom_later_run";
                 setCurrentMicros(micros);
@@ -1510,7 +1512,9 @@ public class WalTableFailureTest extends AbstractCairoTest {
                 }
                 execute("ALTER TABLE " + table + " ALTER COLUMN sym ADD INDEX");
                 failIndexOpen.set(true);
-                drainWalQueue();
+                try (ApplyWal2TableJob job = createWalApplyJob()) {
+                    Assert.assertTrue(job.run());
+                }
                 failIndexOpen.set(false);
                 assertQuery("SELECT suspended, errorTag, errorMessage, memoryPressure FROM wal_tables() WHERE name = '" + table + "'")
                         .noLeakCheck()

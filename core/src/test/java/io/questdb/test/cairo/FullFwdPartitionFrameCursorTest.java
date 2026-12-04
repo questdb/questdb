@@ -337,7 +337,7 @@ public class FullFwdPartitionFrameCursorTest extends AbstractCairoTest {
 
     @Test
     public void testParallelIndexByDayBusyFirstColumn() throws Exception {
-        testParallelIndex(PartitionBy.DAY, 1000000, 5, WORK_STEALING_BUSY_FIRST_COLUMN);
+        testParallelIndex(PartitionBy.DAY, 1_000_000, 5, WORK_STEALING_BUSY_FIRST_COLUMN);
     }
 
     @Test
