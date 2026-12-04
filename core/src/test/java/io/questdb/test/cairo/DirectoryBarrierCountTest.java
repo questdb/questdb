@@ -65,9 +65,11 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Stream;
@@ -318,6 +320,46 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
             Assert.assertEquals(ff.dump(), durable ? 4 : 0, ff.countOther());
             Assert.assertEquals(ff.dump(), durable ? 4 : 0, ff.countChildren(tableDir));
             Assert.assertEquals(ff.dump(), durable ? 4 : 0, ff.total());
+
+            assertQuery("SELECT count() FROM x WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
+            assertQuery("SELECT count() FROM x WHERE s = 'b'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
+        });
+    }
+
+    /**
+     * REINDEX of a POSTING column fsyncs, under SYNC and ADAPTIVE, the value file it reserves and then the partition
+     * directory before it unlinks the old key, and the rebuilt key and then the directory before it removes the
+     * generations the rebuilt key no longer names. The column holds rows in 2024-01-01, and none in 2024-01-02, whose
+     * only row predates the column.
+     */
+    @Test
+    public void testReindexPostingBarriersPrecedeRemovals() throws Exception {
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x VALUES ('2024-01-02T00:00:00.000000Z', 1)");
+            execute("ALTER TABLE x ADD COLUMN s SYMBOL INDEX TYPE POSTING");
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 2, 'a'), ('2024-01-01T01:00:00.000000Z', 3, 'b')");
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            // The first REINDEX leaves a key that counted a sealTxn in 2024-01-02 too, so the second reserves past it
+            execute("REINDEX TABLE x COLUMN s LOCK EXCLUSIVE");
+            final String tableDir = tableDir("x");
+
+            ff.clear();
+            execute("REINDEX TABLE x COLUMN s LOCK EXCLUSIVE");
+            if (isSyncOrAdaptive()) {
+                Assert.assertEquals(
+                        List.of("fsync value", "fsync dir", "remove key", "fsync key", "fsync dir", "remove value", "remove value"),
+                        ff.partitionEvents(tableDir, "2024-01-01")
+                );
+                Assert.assertEquals(
+                        List.of("fsync value", "fsync dir", "remove key", "fsync key", "fsync dir", "remove value"),
+                        ff.partitionEvents(tableDir, "2024-01-02")
+                );
+            } else {
+                Assert.assertEquals(List.of("remove key", "remove value", "remove value"), ff.partitionEvents(tableDir, "2024-01-01"));
+                Assert.assertEquals(List.of("remove key", "remove value"), ff.partitionEvents(tableDir, "2024-01-02"));
+            }
 
             assertQuery("SELECT count() FROM x WHERE s = 'a'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
             assertQuery("SELECT count() FROM x WHERE s = 'b'").noLeakCheck().expectSize().noRandomAccess().returns("count()\n1\n");
@@ -743,6 +785,9 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
         private final Map<String, Integer> counts = new HashMap<>();
         private final Map<String, Integer> dataSyncCounts = new HashMap<>();
         private final Map<Long, String> dirFds = new HashMap<>();
+        // the fsyncs of directories and of files opened read-write existing, and the files removed, in order
+        private final List<String> events = new ArrayList<>();
+        private final Map<Long, String> existingFds = new HashMap<>();
         private final Map<Long, String> fileFds = new HashMap<>();
         private final Map<String, Integer> renameCounts = new HashMap<>();
         private final Map<Long, String> rwFds = new HashMap<>();
@@ -753,6 +798,7 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
         @Override
         public synchronized boolean close(long fd) {
             dirFds.remove(fd);
+            existingFds.remove(fd);
             fileFds.remove(fd);
             rwFds.remove(fd);
             return super.close(fd);
@@ -812,8 +858,9 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
             final long fd = super.openRWExisting(name);
             if (fd > -1) {
                 final String path = toPathString(name);
-                if (path.endsWith("/_meta.swp") || path.endsWith("/_todo_")) {
-                    synchronized (this) {
+                synchronized (this) {
+                    existingFds.put(fd, path);
+                    if (path.endsWith("/_meta.swp") || path.endsWith("/_todo_")) {
                         fileFds.put(fd, path);
                     }
                 }
@@ -833,6 +880,20 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
                 }
             }
             return fd;
+        }
+
+        @Override
+        public boolean removeQuiet(LPSZ name) {
+            final String path = toPathString(name);
+            // removeQuiet() also succeeds on a missing file, which removes nothing
+            final boolean isExisting = Files.exists(Paths.get(path));
+            final boolean isRemoved = super.removeQuiet(name);
+            if (isRemoved && isExisting) {
+                synchronized (this) {
+                    events.add("remove " + path);
+                }
+            }
+            return isRemoved;
         }
 
         @Override
@@ -868,6 +929,7 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
             Assert.assertEquals(3_600_000, cfg.getAdaptiveEpochIntervalMs());
             counts.clear();
             dataSyncCounts.clear();
+            events.clear();
             renameCounts.clear();
             emptyCount = 0;
             otherCount = 0;
@@ -933,6 +995,35 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
             return " fsyncs=" + counts + ", dataSyncs=" + dataSyncCounts + ", renames=" + renameCounts;
         }
 
+        /**
+         * The events in the partition directory of table directory {@code tableDir} whose name starts with
+         * {@code day}: the fsyncs of that directory ("fsync dir") and the fsyncs and removals of the POSTING files of
+         * column {@code s} in it, by kind ("key", "value").
+         */
+        synchronized List<String> partitionEvents(String tableDir, String day) {
+            final List<String> partitionEvents = new ArrayList<>();
+            for (int i = 0, n = events.size(); i < n; i++) {
+                final String event = events.get(i);
+                final int space = event.indexOf(' ');
+                final Path path = Paths.get(event.substring(space + 1));
+                final Path parent = path.getParent();
+                if (parent == null || parent.getParent() == null) {
+                    continue;
+                }
+                if (parent.toString().equals(tableDir) && path.getFileName().toString().startsWith(day)) {
+                    partitionEvents.add(event.substring(0, space) + " dir");
+                } else if (parent.getParent().toString().equals(tableDir) && parent.getFileName().toString().startsWith(day)) {
+                    final String name = path.getFileName().toString();
+                    if (name.startsWith("s.pk")) {
+                        partitionEvents.add(event.substring(0, space) + " key");
+                    } else if (name.startsWith("s.pv.")) {
+                        partitionEvents.add(event.substring(0, space) + " value");
+                    }
+                }
+            }
+            return partitionEvents;
+        }
+
         synchronized int total() {
             int total = 0;
             for (int c : counts.values()) {
@@ -942,6 +1033,11 @@ public class DirectoryBarrierCountTest extends AbstractCairoTest {
         }
 
         private synchronized void record(long fd, boolean isClosing) {
+            final String existing = isClosing ? existingFds.remove(fd) : existingFds.get(fd);
+            final String dirPath = dirFds.get(fd);
+            if (existing != null || dirPath != null) {
+                events.add("fsync " + (existing != null ? existing : dirPath));
+            }
             final String file = isClosing ? fileFds.remove(fd) : fileFds.get(fd);
             if (file != null) {
                 counts.merge(file, 1, Integer::sum);

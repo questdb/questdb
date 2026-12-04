@@ -117,6 +117,17 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAddIndexRemovesSupersededFilesOfNonPartitionedTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
+            execute("INSERT INTO t SELECT timestamp_sequence('2024-01-01', 1_800_000_000L), 'k' || (x % 4), x FROM long_sequence(144)");
+            execute("ALTER TABLE t ALTER COLUMN s ADD INDEX TYPE POSTING INCLUDE (v)");
+            assertOnlyLiveSealedFilesInEveryPartition(1);
+            assertKeyCountsAndSums();
+        });
+    }
+
+    @Test
     public void testBackoffRetryEventuallyPurges() throws Exception {
         assertMemoryLeak(() -> {
             if (configuration.disableColumnPurgeJob()) {
@@ -1426,6 +1437,16 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUpdateRemovesSupersededFiles() throws Exception {
+        assertUpdateRemovesSupersededFiles("BYPASS WAL");
+    }
+
+    @Test
+    public void testUpdateRemovesSupersededFilesOfWalTable() throws Exception {
+        assertUpdateRemovesSupersededFiles("WAL");
+    }
+
     private void assertAddIndexRemovesSupersededFiles(String walClause) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
@@ -1518,10 +1539,9 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
         }
     }
 
-    private void assertOnlyLiveSealedFiles(String day) {
-        try (TableReader reader = engine.getReader(engine.verifyTableName("t")); Path path = new Path()) {
-            final long partitionTimestamp = MicrosTimestampDriver.floor(day + "T00:00:00.000000Z");
-            final int partitionIndex = reader.getTxFile().getPartitionIndex(partitionTimestamp);
+    private void assertOnlyLiveSealedFiles(TableReader reader, int partitionIndex) {
+        try (Path path = new Path()) {
+            final long partitionTimestamp = reader.getTxFile().getPartitionTimestampByIndex(partitionIndex);
             final long postingColumnNameTxn = reader.getColumnVersionReader().getColumnNameTxn(
                     partitionTimestamp,
                     reader.getMetadata().getWriterIndex(reader.getMetadata().getColumnIndex("s"))
@@ -1547,7 +1567,22 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
             for (int i = 0, n = sealTxns.size(); i < n; i++) {
                 sealTxnList.put(i > 0 ? ", " : "").put(sealTxns.get(i));
             }
-            assertEquals("sealTxns of the value and cover files of " + day, "[" + headSealTxn + "]", "[" + sealTxnList + "]");
+            assertEquals("sealTxns of the value and cover files of " + path.trimTo(plen), "[" + headSealTxn + "]", "[" + sealTxnList + "]");
+        }
+    }
+
+    private void assertOnlyLiveSealedFiles(String day) {
+        try (TableReader reader = engine.getReader(engine.verifyTableName("t"))) {
+            assertOnlyLiveSealedFiles(reader, reader.getTxFile().getPartitionIndex(MicrosTimestampDriver.floor(day + "T00:00:00.000000Z")));
+        }
+    }
+
+    private void assertOnlyLiveSealedFilesInEveryPartition(int partitionCount) {
+        try (TableReader reader = engine.getReader(engine.verifyTableName("t"))) {
+            assertEquals("partitions", partitionCount, reader.getPartitionCount());
+            for (int i = 0; i < partitionCount; i++) {
+                assertOnlyLiveSealedFiles(reader, i);
+            }
         }
     }
 
@@ -1652,6 +1687,19 @@ public class PostingSealPurgeTest extends AbstractCairoTest {
                         .col("c", ColumnType.INT)
                         .timestamp("ts")
         );
+    }
+
+    private void assertUpdateRemovesSupersededFiles(String walClause) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, s SYMBOL INDEX TYPE POSTING INCLUDE (v), v LONG) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
+            execute("INSERT INTO t SELECT timestamp_sequence('2024-01-01', 1_800_000_000L), 'k' || ((x + 1) % 4), x FROM long_sequence(144)");
+            drainWalQueue();
+            // Every row of the three partitions takes a new symbol, so UPDATE rebuilds the index of each one
+            execute("UPDATE t SET s = 'k' || (v % 4)");
+            drainWalQueue();
+            assertOnlyLiveSealedFilesInEveryPartition(3);
+            assertKeyCountsAndSums();
+        });
     }
 
     // Collects garbage until the referent is unreachable, then asserts that it is. A full collection, which

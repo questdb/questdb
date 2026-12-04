@@ -10746,15 +10746,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         });
     }
 
-    /**
-     * The seal path must be poison-symmetric with rollback / rebuildSidecarsByCopy.
-     * A post-switch (sealTxn advanced to newSealTxn) but pre-publish (.pc sync)
-     * failure leaves valueMem at newSealTxn while the chain head still references
-     * oldSealTxn, so the writer is inconsistent. seal() must poison it and
-     * orphan-purge the staged newSealTxn files -- and must NOT queue a purge for
-     * the still-live oldSealTxn chain head (the isSealed gate). Without the fix the
-     * writer stays usable and seal()'s finally records a purge for the live file.
-     */
     @Test
     public void testSealAfterPurgeOfReservedGenerationQueuesNoPurge() throws Exception {
         assertSealFailingToGrowKeyFile(false, true);
@@ -10770,6 +10761,15 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         assertSealFailingToGrowKeyFile(true, false);
     }
 
+    /**
+     * The seal path must be poison-symmetric with rollback / rebuildSidecarsByCopy.
+     * A post-switch (sealTxn advanced to newSealTxn) but pre-publish (.pc sync)
+     * failure leaves valueMem at newSealTxn while the chain head still references
+     * oldSealTxn, so the writer is inconsistent. seal() must poison it and
+     * orphan-purge the staged newSealTxn files -- and must NOT queue a purge for
+     * the still-live oldSealTxn chain head (the isSealed gate). Without the fix the
+     * writer stays usable and seal()'s finally records a purge for the live file.
+     */
     @Test
     public void testSealPostSwitchSidecarSyncFailurePoisonsWriterAndOrphanPurgesStagedFiles() throws Exception {
         pinSealFlushingCommitMode();
@@ -14612,6 +14612,66 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * The live mappings of the files a facade tracks, so that the facade can tell whether an msync targets one of
+     * them. The facade passes it the tracked files it opens and every mapping call.
+     */
+    private static final class MappedFileTracker {
+        private final ConcurrentHashMap<Long, Boolean> fds = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Long, Long> mappings = new ConcurrentHashMap<>();
+
+        void clear() {
+            fds.clear();
+            mappings.clear();
+        }
+
+        boolean hasMapping() {
+            return !mappings.isEmpty();
+        }
+
+        boolean isMapped(long addr) {
+            for (var mapping : mappings.entrySet()) {
+                final long base = mapping.getKey();
+                if (addr >= base && addr < base + mapping.getValue()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void onClose(long fd) {
+            fds.remove(fd);
+        }
+
+        void onMmap(long fd, long addr, long len) {
+            if (addr != -1 && fds.containsKey(fd)) {
+                mappings.put(addr, len);
+            }
+        }
+
+        void onMremap(long addr, long newAddr, long newSize) {
+            if (mappings.remove(addr) != null && newAddr != -1) {
+                mappings.put(newAddr, newSize);
+            }
+        }
+
+        void onMunmap(long addr) {
+            mappings.remove(addr);
+        }
+
+        void track(long fd) {
+            if (fd != -1) {
+                fds.put(fd, Boolean.TRUE);
+            }
+        }
+
+        void trackIfNamed(LPSZ name, String marker, long fd) {
+            if (name != null && Utf8s.containsAscii(name, marker)) {
+                track(fd);
+            }
+        }
+    }
+
     private static class PcOpenFailingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger failures = new AtomicInteger(0);
@@ -14643,57 +14703,47 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     private static class PcSyncFailingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger failures = new AtomicInteger(0);
-        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> pcFds = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Long> pcMappings = new java.util.concurrent.ConcurrentHashMap<>();
+        private final MappedFileTracker pc = new MappedFileTracker();
         private volatile boolean isDataSyncFailure;
         private volatile boolean isStagedOnly;
 
         @Override
         public boolean close(long fd) {
-            pcFds.remove(fd);
+            pc.onClose(fd);
             return super.close(fd);
         }
 
         @Override
         public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-            long addr = super.mmap(fd, len, offset, flags, memoryTag);
-            if (addr != -1 && pcFds.containsKey(fd)) {
-                pcMappings.put(addr, len);
-            }
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            pc.onMmap(fd, addr, len);
             return addr;
         }
 
         @Override
         public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-            long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-            if (pcMappings.remove(addr) != null && newAddr != -1) {
-                pcMappings.put(newAddr, newSize);
-            }
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            pc.onMremap(addr, newAddr, newSize);
             return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
-            if (armed.get()) {
-                for (var mapping : pcMappings.entrySet()) {
-                    long base = mapping.getKey();
-                    if (addr >= base && addr < base + mapping.getValue()) {
-                        armed.set(false);
-                        failures.incrementAndGet();
-                        if (isDataSyncFailure) {
-                            // what FilesFacadeImpl.msync() raises for a failed synchronous msync
-                            throw CairoException.dataSyncFailureOfMapping(this, addr, 5, "msync", "[test] could not msync");
-                        }
-                        throw CairoException.critical(0).put("[test] staged .pc sync failed");
-                    }
+            if (armed.get() && pc.isMapped(addr)) {
+                armed.set(false);
+                failures.incrementAndGet();
+                if (isDataSyncFailure) {
+                    // what FilesFacadeImpl.msync() raises for a failed synchronous msync
+                    throw CairoException.dataSyncFailureOfMapping(this, addr, 5, "msync", "[test] could not msync");
                 }
+                throw CairoException.critical(0).put("[test] staged .pc sync failed");
             }
             super.msync(addr, len, async);
         }
 
         @Override
         public void munmap(long address, long size, int memoryTag) {
-            pcMappings.remove(address);
+            pc.onMunmap(address);
             super.munmap(address, size, memoryTag);
         }
 
@@ -14702,9 +14752,9 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             final boolean isPc0 = name != null && Utf8s.containsAscii(name, ".pc0");
             // a seal stages its sidecar under a new sealTxn, so in a file that does not exist yet
             final boolean isTarget = isPc0 && (!isStagedOnly || !exists(name));
-            long fd = super.openRW(name, opts);
-            if (fd != -1 && isTarget) {
-                pcFds.put(fd, Boolean.TRUE);
+            final long fd = super.openRW(name, opts);
+            if (isTarget) {
+                pc.track(fd);
             }
             return fd;
         }
@@ -14720,8 +14770,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
          * would fail instead.
          */
         void armStaged() {
-            pcFds.clear();
-            pcMappings.clear();
+            pc.clear();
             isStagedOnly = true;
             arm();
         }
@@ -14746,60 +14795,48 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     // A PcSyncFailingFacade that also fails the first msync of a .pk after the .pc sync failed: the sync of the
     // reservation that the failed reseal writes into the .pk
     private static class PcThenPkSyncFailingFacade extends PcSyncFailingFacade {
+        private final MappedFileTracker pk = new MappedFileTracker();
         private final AtomicInteger pkFailures = new AtomicInteger();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> pkFds = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Long> pkMappings = new java.util.concurrent.ConcurrentHashMap<>();
 
         @Override
         public boolean close(long fd) {
-            pkFds.remove(fd);
+            pk.onClose(fd);
             return super.close(fd);
         }
 
         @Override
         public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
             final long addr = super.mmap(fd, len, offset, flags, memoryTag);
-            if (addr != -1 && pkFds.containsKey(fd)) {
-                pkMappings.put(addr, len);
-            }
+            pk.onMmap(fd, addr, len);
             return addr;
         }
 
         @Override
         public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
             final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-            if (pkMappings.remove(addr) != null && newAddr != -1) {
-                pkMappings.put(newAddr, newSize);
-            }
+            pk.onMremap(addr, newAddr, newSize);
             return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
-            if (failureCount() > 0 && pkFailures.get() == 0) {
-                for (var mapping : pkMappings.entrySet()) {
-                    final long base = mapping.getKey();
-                    if (addr >= base && addr < base + mapping.getValue()) {
-                        pkFailures.incrementAndGet();
-                        throw CairoException.critical(0).put("[test] .pk sync failed");
-                    }
-                }
+            if (failureCount() > 0 && pkFailures.get() == 0 && pk.isMapped(addr)) {
+                pkFailures.incrementAndGet();
+                throw CairoException.critical(0).put("[test] .pk sync failed");
             }
             super.msync(addr, len, async);
         }
 
         @Override
         public void munmap(long address, long size, int memoryTag) {
-            pkMappings.remove(address);
+            pk.onMunmap(address);
             super.munmap(address, size, memoryTag);
         }
 
         @Override
         public long openRW(LPSZ name, int opts) {
             final long fd = super.openRW(name, opts);
-            if (fd != -1 && name != null && Utf8s.containsAscii(name, ".pk")) {
-                pkFds.put(fd, Boolean.TRUE);
-            }
+            pk.trackIfNamed(name, ".pk", fd);
             return fd;
         }
 
@@ -14819,59 +14856,46 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     private static class PkSyncCountingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger armedPkSyncs = new AtomicInteger(0);
-        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> pkFds = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Long> pkMappings = new java.util.concurrent.ConcurrentHashMap<>();
+        private final MappedFileTracker pk = new MappedFileTracker();
 
         @Override
         public boolean close(long fd) {
-            pkFds.remove(fd);
+            pk.onClose(fd);
             return super.close(fd);
         }
 
         @Override
         public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-            long addr = super.mmap(fd, len, offset, flags, memoryTag);
-            if (addr != -1 && pkFds.containsKey(fd)) {
-                pkMappings.put(addr, len);
-            }
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            pk.onMmap(fd, addr, len);
             return addr;
         }
 
         @Override
         public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-            long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-            if (pkMappings.remove(addr) != null && newAddr != -1) {
-                pkMappings.put(newAddr, newSize);
-            }
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            pk.onMremap(addr, newAddr, newSize);
             return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
-            if (armed.get()) {
-                for (var mapping : pkMappings.entrySet()) {
-                    long base = mapping.getKey();
-                    if (addr >= base && addr < base + mapping.getValue()) {
-                        armedPkSyncs.incrementAndGet();
-                        break;
-                    }
-                }
+            if (armed.get() && pk.isMapped(addr)) {
+                armedPkSyncs.incrementAndGet();
             }
             super.msync(addr, len, async);
         }
 
         @Override
         public void munmap(long address, long size, int memoryTag) {
-            pkMappings.remove(address);
+            pk.onMunmap(address);
             super.munmap(address, size, memoryTag);
         }
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            long fd = super.openRW(name, opts);
-            if (fd != -1 && name != null && Utf8s.containsAscii(name, ".pk")) {
-                pkFds.put(fd, Boolean.TRUE);
-            }
+            final long fd = super.openRW(name, opts);
+            pk.trackIfNamed(name, ".pk", fd);
             return fd;
         }
 
@@ -14889,7 +14913,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
 
         boolean hasPkMapping() {
-            return !pkMappings.isEmpty();
+            return pk.hasMapping();
         }
     }
 
@@ -14902,60 +14926,48 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     private static class PkSyncFailingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger failures = new AtomicInteger(0);
-        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> pkFds = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Long> pkMappings = new java.util.concurrent.ConcurrentHashMap<>();
+        private final MappedFileTracker pk = new MappedFileTracker();
 
         @Override
         public boolean close(long fd) {
-            pkFds.remove(fd);
+            pk.onClose(fd);
             return super.close(fd);
         }
 
         @Override
         public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-            long addr = super.mmap(fd, len, offset, flags, memoryTag);
-            if (addr != -1 && pkFds.containsKey(fd)) {
-                pkMappings.put(addr, len);
-            }
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            pk.onMmap(fd, addr, len);
             return addr;
         }
 
         @Override
         public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-            long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-            if (pkMappings.remove(addr) != null && newAddr != -1) {
-                pkMappings.put(newAddr, newSize);
-            }
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            pk.onMremap(addr, newAddr, newSize);
             return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
-            if (armed.get()) {
-                for (var mapping : pkMappings.entrySet()) {
-                    long base = mapping.getKey();
-                    if (addr >= base && addr < base + mapping.getValue()) {
-                        armed.set(false);
-                        failures.incrementAndGet();
-                        throw CairoException.critical(0).put("[test] .pk sync failed");
-                    }
-                }
+            if (armed.get() && pk.isMapped(addr)) {
+                armed.set(false);
+                failures.incrementAndGet();
+                throw CairoException.critical(0).put("[test] .pk sync failed");
             }
             super.msync(addr, len, async);
         }
 
         @Override
         public void munmap(long address, long size, int memoryTag) {
-            pkMappings.remove(address);
+            pk.onMunmap(address);
             super.munmap(address, size, memoryTag);
         }
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            long fd = super.openRW(name, opts);
-            if (fd != -1 && name != null && Utf8s.containsAscii(name, ".pk")) {
-                pkFds.put(fd, Boolean.TRUE);
-            }
+            final long fd = super.openRW(name, opts);
+            pk.trackIfNamed(name, ".pk", fd);
             return fd;
         }
 
@@ -14987,59 +14999,49 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     private static class PvSyncFailingFacade extends TestFilesFacadeImpl {
         private final AtomicBoolean armed = new AtomicBoolean(false);
         private final AtomicInteger failures = new AtomicInteger(0);
-        private final java.util.concurrent.ConcurrentHashMap<Long, Long> pvMappings = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> stagedPvFds = new java.util.concurrent.ConcurrentHashMap<>();
+        private final MappedFileTracker stagedPv = new MappedFileTracker();
 
         @Override
         public boolean close(long fd) {
-            stagedPvFds.remove(fd);
+            stagedPv.onClose(fd);
             return super.close(fd);
         }
 
         @Override
         public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-            long addr = super.mmap(fd, len, offset, flags, memoryTag);
-            if (addr != -1 && stagedPvFds.containsKey(fd)) {
-                pvMappings.put(addr, len);
-            }
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            stagedPv.onMmap(fd, addr, len);
             return addr;
         }
 
         @Override
         public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-            long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-            if (pvMappings.remove(addr) != null && newAddr != -1) {
-                pvMappings.put(newAddr, newSize);
-            }
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            stagedPv.onMremap(addr, newAddr, newSize);
             return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
-            if (armed.get()) {
-                for (var mapping : pvMappings.entrySet()) {
-                    long base = mapping.getKey();
-                    if (addr >= base && addr < base + mapping.getValue()) {
-                        armed.set(false);
-                        failures.incrementAndGet();
-                        throw CairoException.critical(0).put("[test] staged .pv sync failed");
-                    }
-                }
+            if (armed.get() && stagedPv.isMapped(addr)) {
+                armed.set(false);
+                failures.incrementAndGet();
+                throw CairoException.critical(0).put("[test] staged .pv sync failed");
             }
             super.msync(addr, len, async);
         }
 
         @Override
         public void munmap(long address, long size, int memoryTag) {
-            pvMappings.remove(address);
+            stagedPv.onMunmap(address);
             super.munmap(address, size, memoryTag);
         }
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            long fd = super.openRW(name, opts);
-            if (fd != -1 && armed.get() && name != null && Utf8s.containsAscii(name, ".pv")) {
-                stagedPvFds.put(fd, Boolean.TRUE);
+            final long fd = super.openRW(name, opts);
+            if (armed.get()) {
+                stagedPv.trackIfNamed(name, ".pv", fd);
             }
             return fd;
         }

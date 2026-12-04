@@ -275,6 +275,7 @@ public class PostingIndexWriter implements IndexWriter {
     private long[] genMetaBases;
     private int[] genMetaKeyCounts;
     private int[] genMetaStrideCounts;
+    private boolean hasO3CtxNoFiles;
     private boolean hasPendingData;
     private boolean hasSpillData;
     private boolean isCoverStreaming;
@@ -297,7 +298,6 @@ public class PostingIndexWriter implements IndexWriter {
     // chain.updateHeadMaxValue between flushes).
     private long maxValue;
     private long o3CtxColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
-    private boolean o3CtxHasNoFiles;
     private long o3CtxUpcomingTxn = -1L;
     private long packedResidualsAddr;
     private int packedResidualsCapacity;
@@ -1640,7 +1640,7 @@ public class PostingIndexWriter implements IndexWriter {
         // o3CtxName mid-call; this method clears them after of() returns.
         long upcomingTxn = o3CtxUpcomingTxn;
         try {
-            of(p, o3CtxName, o3CtxColumnNameTxn, isInit, false, o3CtxHasNoFiles);
+            of(p, o3CtxName, o3CtxColumnNameTxn, isInit, false, hasO3CtxNoFiles);
             if (upcomingTxn >= 0) {
                 setNextTxnAtSeal(upcomingTxn);
             }
@@ -1648,7 +1648,7 @@ public class PostingIndexWriter implements IndexWriter {
             o3CtxName.clear();
             o3CtxPartitionPath.clear();
             o3CtxColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
-            o3CtxHasNoFiles = false;
+            hasO3CtxNoFiles = false;
         }
     }
 
@@ -2259,7 +2259,7 @@ public class PostingIndexWriter implements IndexWriter {
         o3CtxName.put(name);
         o3CtxColumnNameTxn = columnNameTxn;
         o3CtxUpcomingTxn = upcomingTxn;
-        o3CtxHasNoFiles = hasNoFiles;
+        hasO3CtxNoFiles = hasNoFiles;
     }
 
     @Override
