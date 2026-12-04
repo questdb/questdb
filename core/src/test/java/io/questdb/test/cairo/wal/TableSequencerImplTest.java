@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
@@ -40,26 +41,30 @@ import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.MetadataServiceStub;
 import io.questdb.cairo.wal.seq.SequencerMetadata;
+import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
 import io.questdb.cairo.wal.seq.TableSequencerImpl;
 import io.questdb.cairo.wal.seq.TableTransactionLog;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
+import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -290,6 +295,36 @@ public class TableSequencerImplTest extends AbstractCairoTest {
     public void testOpenFailsClosedWhenSequencerMetaVersionIsUnsupportedV2() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
         testOpenFailsClosedWhenSequencerMetaVersionIsUnsupported();
+    }
+
+    @Test
+    public void testOpenMetadataChangeLogOfDirectoryCopy() throws Exception {
+        // A copy of the metadata change files, outside any sequencer directory, reads up to the structure version
+        // the caller gives: changes past it are left out, as a copy may hold uncommitted ones.
+        assertMemoryLeak(() -> {
+            final TableToken created = createWalTable("t");
+            renameTable("t", "t2");
+            execute("alter table t2 add column y int");
+            renameTable("t2", "t3");
+            final TableToken tableToken = engine.verifyTableName("t3");
+            Assert.assertEquals(created.getDirName(), tableToken.getDirName());
+            assertMaxStructureVersion(tableToken, 3);
+            final FilesFacade ff = configuration.getFilesFacade();
+            try (Path from = new Path(); Path copy = new Path()) {
+                copy.of(root).concat("seq_copy").slash();
+                Assert.assertEquals(0, ff.mkdirs(copy, configuration.getMkDirMode()));
+                final int copyLen = copy.size();
+                for (String name : new String[]{WalUtils.TXNLOG_FILE_NAME_META_INX, WalUtils.TXNLOG_FILE_NAME_META_VAR}) {
+                    pathToSequencerFile(from, tableToken, name);
+                    Assert.assertTrue(ff.copy(from.$(), copy.trimTo(copyLen).concat(name).$()) >= 0);
+                }
+                copy.trimTo(copyLen);
+                Assert.assertEquals("t2,t3", renamesUpTo(ff, copy, 3));
+                Assert.assertEquals("t2", renamesUpTo(ff, copy, 2));
+                Assert.assertEquals("t2", renamesUpTo(ff, copy, 1));
+                Assert.assertEquals("", renamesUpTo(ff, copy, 0));
+            }
+        });
     }
 
     @Test
@@ -706,6 +741,57 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             }
             Assert.assertNull(failure.get());
         });
+    }
+
+    // The table renames the metadata changes of the directory record, up to the structure version.
+    private static String renamesUpTo(FilesFacade ff, Path seqDir, long structureVersionHi) {
+        final StringSink renames = new StringSink();
+        final MetadataServiceStub renameCollector = new MetadataServiceStub() {
+            @Override
+            public void addColumn(CharSequence columnName, int columnType, int symbolCapacity, boolean symbolCacheFlag, byte indexType, int indexValueBlockCapacity, boolean isSequential, boolean isDedupKey, SecurityContext securityContext) {
+            }
+
+            @Override
+            public void changeColumnType(CharSequence columnName, int newType, int symbolCapacity, boolean symbolCacheFlag, byte indexType, int indexValueBlockCapacity, boolean isSequential, SecurityContext securityContext) {
+            }
+
+            @Override
+            public TableRecordMetadata getMetadata() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public TableToken getTableToken() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int getTimestampType() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void removeColumn(@NotNull CharSequence columnName, SecurityContext securityContext) {
+            }
+
+            @Override
+            public void renameColumn(@NotNull CharSequence columnName, @NotNull CharSequence newName, SecurityContext securityContext) {
+            }
+
+            @Override
+            public void renameTable(@NotNull CharSequence fromNameTable, @NotNull CharSequence toTableName) {
+                if (renames.length() > 0) {
+                    renames.put(',');
+                }
+                renames.put(toTableName);
+            }
+        };
+        try (TableMetadataChangeLog changeLog = TableTransactionLog.openMetadataChangeLog(ff, seqDir, structureVersionHi)) {
+            while (changeLog.hasNext()) {
+                changeLog.next().apply(renameCollector, true);
+            }
+        }
+        return renames.toString();
     }
 
     private void addIntColumn(TableToken tableToken, String columnName) {

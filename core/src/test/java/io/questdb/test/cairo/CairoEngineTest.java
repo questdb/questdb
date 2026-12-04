@@ -44,6 +44,7 @@ import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
+import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.mp.Job;
 import io.questdb.mp.SOCountDownLatch;
@@ -665,6 +666,31 @@ public class CairoEngineTest extends AbstractCairoTest {
 
                 assertReader(engine, y);
                 assertWriter(engine, y);
+            }
+        });
+    }
+
+    @Test
+    public void testRenameUnsafe() throws Exception {
+        // renameUnsafe renames a WAL table as rename does: the registry, the sequencer's log and the _name file.
+        // It skips the read-only gate the enterprise engine puts on getWalWriter, which a replica test covers.
+        assertMemoryLeak(() -> {
+            final TableToken x = TestUtils.createTable(
+                    engine,
+                    new TableModel(configuration, "x", PartitionBy.DAY).col("a", ColumnType.INT).timestamp("ts").wal()
+            );
+            try (
+                    MemoryMARW mem = Vm.getCMARWInstance();
+                    MemoryCMR nameMem = Vm.getCMRInstance()
+            ) {
+                final TableToken y = engine.renameUnsafe(securityContext, path, mem, "x", otherPath, "y");
+                Assert.assertEquals("y", y.getTableName());
+                Assert.assertEquals(x.getDirName(), y.getDirName());
+                Assert.assertNull(engine.getTableTokenIfExists("x"));
+                Assert.assertEquals(y, engine.getTableTokenIfExists("y"));
+                Assert.assertEquals(1, engine.getTableSequencerAPI().lastTxn(y));
+                path.of(configuration.getDbRoot()).concat(y);
+                Assert.assertEquals("y", TableUtils.readTableName(path, path.size(), nameMem, configuration.getFilesFacade()));
             }
         });
     }
