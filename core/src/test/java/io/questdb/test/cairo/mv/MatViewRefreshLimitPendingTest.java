@@ -35,6 +35,8 @@ import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateStoreImpl;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.wal.DefaultWalListener;
+import io.questdb.cairo.wal.WalListener;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -657,6 +659,57 @@ public class MatViewRefreshLimitPendingTest extends AbstractCairoTest {
                 }
                 Assert.assertFalse(restarted.isMatViewBackfillOpening(viewToken));
             });
+        });
+    }
+
+    @Test
+    public void testWriteAtRefreshLimitSequencerCommitCountsAsPending() throws Exception {
+        // The view's sequencer commits the ALTER and tells the WAL listener before the statement's write to the view's
+        // WAL returns, and so before the statement records the ALTER: a write at that moment finds the statement counted
+        // in flight, which it is from before its write to the WAL, and the gate answers with the refusal a retry can
+        // pass.
+        assertMemoryLeak(() -> {
+            createRefreshedView();
+            final TableToken viewToken = viewToken();
+            final MatViewState state = viewState();
+            final long limitSeqTxn = viewSeqTxn() + 1;
+            final StringSink observed = new StringSink();
+            final AtomicReference<Throwable> listenerFailure = new AtomicReference<>();
+            final WalListener listener = engine.getWalListener();
+            // The sequencer calls the listener under its write lock, so the callback stays off the view's sequencer and
+            // takes the ALTER's seqTxn from the call.
+            engine.setWalListener(new DefaultWalListener() {
+                @Override
+                public void dataTxnCommitted(TableToken tableToken, long txn, long timestamp, int walId, int segmentId, int segmentTxn) {
+                    if (!viewToken.equals(tableToken)) {
+                        return;
+                    }
+                    try {
+                        observed.put("txn=").put(txn)
+                                .put(", opening=").put(engine.isMatViewBackfillOpening(viewToken))
+                                .put(", pending=").put(state.getPendingRefreshLimitSeqTxnForTesting())
+                                .put(", backfillable=").put(engine.isBackfillableMatView(viewToken))
+                                .put('\n');
+                        assertQwpGateRefusal(engine, true);
+                    } catch (Throwable th) {
+                        listenerFailure.compareAndSet(null, th);
+                    }
+                }
+            });
+            try {
+                execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+            } finally {
+                engine.setWalListener(listener);
+            }
+            TestUtils.assertEquals("txn=" + limitSeqTxn + ", opening=true, pending=-1, backfillable=false\n", observed);
+            if (listenerFailure.get() != null) {
+                throw new AssertionError(listenerFailure.get());
+            }
+            Assert.assertEquals(limitSeqTxn, viewSeqTxn());
+            Assert.assertEquals(limitSeqTxn, state.getPendingRefreshLimitSeqTxnForTesting());
+            Assert.assertTrue(engine.isMatViewBackfillOpening(viewToken));
+            drainWalQueue();
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken));
         });
     }
 
