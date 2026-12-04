@@ -1130,6 +1130,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getPostingIndexDirectKeyFloor() {
+        return getDelegate().getPostingIndexDirectKeyFloor();
+    }
+
+    @Override
     public long getPostingIndexerSpillBytesMax() {
         return getDelegate().getPostingIndexerSpillBytesMax();
     }
