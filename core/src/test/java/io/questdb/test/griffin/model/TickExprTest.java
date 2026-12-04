@@ -2082,6 +2082,203 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledDateRangeWithNonPositiveMergeThreshold() throws SqlException {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long fridayNoon = timestampDriver.parseFloorLiteral("2025-01-24T12:00:00.000000Z");
+        final long saturdayNoon = timestampDriver.parseFloorLiteral("2025-01-25T12:00:00.000000Z");
+
+        // unionBracketExpandedIntervals() leaves empty (fresh or reused) and single-interval slices untouched
+        final LongList unionList = new LongList();
+        IntervalUtils.unionBracketExpandedIntervalsForTesting(unionList, 0);
+        Assert.assertEquals(0, unionList.size());
+        unionList.add(100L, 200L);
+        unionList.add(300L, 400L);
+        unionList.clear();
+        IntervalUtils.unionBracketExpandedIntervalsForTesting(unionList, 0);
+        Assert.assertEquals(0, unionList.size());
+        unionList.add(500L, 600L);
+        IntervalUtils.unionBracketExpandedIntervalsForTesting(unionList, 0);
+        Assert.assertEquals(2, unionList.size());
+        Assert.assertEquals(500L, unionList.getQuick(0));
+        Assert.assertEquals(600L, unionList.getQuick(1));
+
+        final LongList expectedWorkdays = new LongList();
+        for (int day = 27; day <= 30; day++) {
+            addLocalBlock(expectedWorkdays, LocalDateTime.of(2025, 1, day, 0, 0), ZoneOffset.UTC, 8 * Micros.HOUR_MICROS);
+        }
+        final String expectedWorkdaysStr = intervalToString(timestampDriver, expectedWorkdays).toString();
+
+        final LongList expectedClipped = new LongList();
+        for (int day = 25; day <= 26; day++) {
+            addLocalBlock(expectedClipped, LocalDateTime.of(2025, 1, day, 9, 0), ZoneOffset.UTC, Micros.HOUR_MICROS);
+        }
+        final String expectedClippedStr = intervalToString(timestampDriver, expectedClipped).toString();
+
+        final LongList expectedBracketDays = new LongList();
+        addLocalBlock(expectedBracketDays, LocalDateTime.of(2025, 1, 21, 0, 0), ZoneOffset.UTC, 3 * Micros.DAY_MICROS);
+        final String expectedBracketDaysStr = intervalToString(timestampDriver, expectedBracketDays).toString();
+
+        final LongList expectedBracketSingleDay = new LongList();
+        addLocalBlock(expectedBracketSingleDay, LocalDateTime.of(2025, 1, 21, 0, 0), ZoneOffset.UTC, Micros.DAY_MICROS);
+        final String expectedBracketSingleDayStr = intervalToString(timestampDriver, expectedBracketSingleDay).toString();
+
+        final LongList expectedDateListTwoDays = new LongList();
+        addLocalBlock(expectedDateListTwoDays, LocalDateTime.of(2025, 1, 21, 0, 0), ZoneOffset.UTC, 2 * Micros.DAY_MICROS);
+        final String expectedDateListTwoDaysStr = intervalToString(timestampDriver, expectedDateListTwoDays).toString();
+
+        final LongList expectedTimeSlots = new LongList();
+        addLocalBlock(expectedTimeSlots, LocalDateTime.of(2025, 1, 24, 9, 0, 0), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        addLocalBlock(expectedTimeSlots, LocalDateTime.of(2025, 1, 24, 9, 0, 30), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        addLocalBlock(expectedTimeSlots, LocalDateTime.of(2025, 1, 24, 10, 0, 0), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        addLocalBlock(expectedTimeSlots, LocalDateTime.of(2025, 1, 24, 10, 0, 30), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        final String expectedTimeSlotsStr = intervalToString(timestampDriver, expectedTimeSlots).toString();
+
+        final LongList expectedTwoTimeSlots = new LongList();
+        addLocalBlock(expectedTwoTimeSlots, LocalDateTime.of(2025, 1, 24, 9, 0, 0), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        addLocalBlock(expectedTwoTimeSlots, LocalDateTime.of(2025, 1, 24, 10, 0, 0), ZoneOffset.UTC, Micros.SECOND_MICROS);
+        final String expectedTwoTimeSlotsStr = intervalToString(timestampDriver, expectedTwoTimeSlots).toString();
+
+        final int[][] configs = {
+                {0, 1_024},
+                {-1, 1_024},
+                {Integer.MIN_VALUE, 1_024},
+                {0, 1},
+                {1, 1_024},
+                {2, 1_024}
+        };
+        final LongList reused = new LongList();
+        for (int[] cfgPair : configs) {
+            final int threshold = cfgPair[0];
+            final int maxIntervals = cfgPair[1];
+            final CairoConfiguration customCfg = intervalLimitConfiguration(threshold, maxIntervals);
+
+            // 1. All days dropped by day filter: fresh list, reused list with stale data, and non-empty prefix
+            final String satExpr = "[$today-3d..$today]#Sat";
+            try (CompiledTickExpression compiledSat = IntervalUtils.compileTickExpr(timestampDriver, customCfg, satExpr, 0, satExpr.length(), 0)) {
+                Assert.assertNotNull(compiledSat);
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, satExpr, 0, satExpr.length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(0, out.size());
+                a.clear();
+                compiledSat.evaluate(a, fridayNoon);
+                Assert.assertEquals(0, a.size());
+
+                reused.clear();
+                reused.add(111L, 222L);
+                reused.add(333L, 444L);
+                reused.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, satExpr, 0, satExpr.length(), 0, reused, sink, fridayNoon);
+                Assert.assertEquals(0, reused.size());
+                reused.add(555L, 666L);
+                reused.clear();
+                compiledSat.evaluate(reused, fridayNoon);
+                Assert.assertEquals(0, reused.size());
+
+                // Non-empty prefix (outStart > 0, simulating OR branches)
+                b.clear();
+                b.add(1_000L, 2_000L);
+                compiledSat.evaluate(b, fridayNoon);
+                Assert.assertEquals(2, b.size());
+                Assert.assertEquals(1_000L, b.getQuick(0));
+                Assert.assertEquals(2_000L, b.getQuick(1));
+            }
+
+            // 2. First days dropped by day filter, subsequent days emit intervals (re-run on reused list)
+            final String workExpr = "[$today..$today+5d]#workday;8h";
+            if (maxIntervals >= 4) {
+                try (CompiledTickExpression compiledWork = IntervalUtils.compileTickExpr(timestampDriver, customCfg, workExpr, 0, workExpr.length(), 0)) {
+                    Assert.assertNotNull(compiledWork);
+                    reused.clear();
+                    for (int run = 0; run < 2; run++) {
+                        reused.clear();
+                        IntervalUtils.parseTickExpr(timestampDriver, customCfg, workExpr, 0, workExpr.length(), 0, reused, sink, saturdayNoon);
+                        Assert.assertEquals(expectedWorkdaysStr, intervalToString(timestampDriver, reused).toString());
+                    }
+                    reused.clear();
+                    for (int run = 0; run < 2; run++) {
+                        reused.clear();
+                        compiledWork.evaluate(reused, saturdayNoon);
+                        Assert.assertEquals(expectedWorkdaysStr, intervalToString(timestampDriver, reused).toString());
+                    }
+                }
+
+                // 3. First day dropped by point-in-time clip
+                final String clipExpr = "[$now..$today+2d]T09:00;1h";
+                try (CompiledTickExpression compiledClip = IntervalUtils.compileTickExpr(timestampDriver, customCfg, clipExpr, 0, clipExpr.length(), 0)) {
+                    Assert.assertNotNull(compiledClip);
+                    out.clear();
+                    IntervalUtils.parseTickExpr(timestampDriver, customCfg, clipExpr, 0, clipExpr.length(), 0, out, sink, fridayNoon);
+                    Assert.assertEquals(expectedClippedStr, intervalToString(timestampDriver, out).toString());
+                    a.clear();
+                    compiledClip.evaluate(a, fridayNoon);
+                    Assert.assertEquals(expectedClippedStr, intervalToString(timestampDriver, a).toString());
+                }
+
+                // 4. Static date list, bracket expansion, and time list with suffix brackets
+                final String staticEmptyList = "[2025-01-21,2025-01-22,2025-01-24,$today]#Sat";
+                try (CompiledTickExpression compiledStatic = IntervalUtils.compileTickExpr(timestampDriver, customCfg, staticEmptyList, 0, staticEmptyList.length(), 0)) {
+                    Assert.assertNotNull(compiledStatic);
+                    out.clear();
+                    IntervalUtils.parseTickExpr(timestampDriver, customCfg, staticEmptyList, 0, staticEmptyList.length(), 0, out, sink, fridayNoon);
+                    Assert.assertEquals(0, out.size());
+                    a.clear();
+                    compiledStatic.evaluate(a, fridayNoon);
+                    Assert.assertEquals(0, a.size());
+                }
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-[21..24]#Sat", 0, "2025-01-[21..24]#Sat".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(0, out.size());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-[21]", 0, "2025-01-[21]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedBracketSingleDayStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-[21..23]", 0, "2025-01-[21..23]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedBracketDaysStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "[2025-01-21,2025-01-22]", 0, "[2025-01-21,2025-01-22]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedDateListTwoDaysStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-24T[09:00,10:00]:[00,30]#Sat", 0, "2025-01-24T[09:00,10:00]:[00,30]#Sat".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(0, out.size());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-24T[09:00,10:00]:[00,30]", 0, "2025-01-24T[09:00,10:00]:[00,30]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedTimeSlotsStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-24T[09:00,10:00]:[00]", 0, "2025-01-24T[09:00,10:00]:[00]".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedTwoTimeSlotsStr, intervalToString(timestampDriver, out).toString());
+
+                out.clear();
+                IntervalUtils.parseTickExpr(timestampDriver, customCfg, "2025-01-24T[09:00,10:00]:[00]@+00:00", 0, "2025-01-24T[09:00,10:00]:[00]@+00:00".length(), 0, out, sink, fridayNoon);
+                Assert.assertEquals(expectedTwoTimeSlotsStr, intervalToString(timestampDriver, out).toString());
+            } else {
+                // maxIntervals == 1 with threshold == 0: dropped weekend days do not crash, and the 2nd workday hits the cap
+                try {
+                    out.clear();
+                    IntervalUtils.parseTickExpr(timestampDriver, customCfg, workExpr, 0, workExpr.length(), 0, out, sink, saturdayNoon);
+                    Assert.fail("Expected SqlException for " + workExpr + " at maxIntervals=1");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1)");
+                }
+                try (CompiledTickExpression compiledWork = IntervalUtils.compileTickExpr(timestampDriver, customCfg, workExpr, 0, workExpr.length(), 0)) {
+                    Assert.assertNotNull(compiledWork);
+                    a.clear();
+                    compiledWork.evaluate(a, saturdayNoon);
+                    Assert.fail("Expected CairoException for " + workExpr + " at maxIntervals=1");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1)");
+                }
+            }
+        }
+    }
+
+    @Test
     public void testCompiledDateVariableListAtConfiguredCap() throws SqlException {
         // The list reads the cap from the configuration: at a cap of 4, two date variables take two
         // time list values, and five copies of one take four. $today is the Monday 2024-01-08.

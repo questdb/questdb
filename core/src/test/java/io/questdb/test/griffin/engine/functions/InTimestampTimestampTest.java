@@ -2805,6 +2805,137 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongTickDateRangeAtMinimumMergeThresholdWithDroppedFirstDays() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD, 1);
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z', 0),
+                    ('2025-01-14T09:00:00.000000Z', '2025-01-14T09:00:00.000000Z', 1),
+                    ('2025-01-21T09:00:00.000000Z', '2025-01-21T09:00:00.000000Z', 2),
+                    ('2025-01-22T09:00:00.000000Z', '2025-01-22T09:00:00.000000Z', 3),
+                    ('2025-01-24T09:00:00.000000Z', '2025-01-24T09:00:00.000000Z', 4),
+                    ('2025-01-25T09:00:00.000000Z', '2025-01-25T09:00:00.000000Z', 5),
+                    ('2025-01-27T09:00:00.000000Z', '2025-01-27T09:00:00.000000Z', 6)
+                    """);
+            final long saturdayNoon = MicrosFormatUtils.parseTimestamp("2025-01-25T12:00:00.000000Z");
+            setCurrentMicros(FRIDAY_NOON);
+            try {
+                assertQuery("SELECT ts, v FROM t WHERE ts IN '[$today-3d..$today]#Sat'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("ts\tv\n");
+
+                assertQuery("SELECT count() FROM t WHERE ts NOT IN '[$today-3d..$today]#Sat'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n7\n");
+
+                // Compile on Friday (day 1 kept), then re-run the same factory on Saturday (day 1 dropped)
+                try (RecordCursorFactory factory = select("SELECT ts, v FROM t WHERE ts IN '[$today..$today + 5d]#workday;12h'")) {
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tv
+                                    2025-01-24T09:00:00.000000Z\t4
+                                    2025-01-27T09:00:00.000000Z\t6
+                                    """);
+                    setCurrentMicros(saturdayNoon);
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tv
+                                    2025-01-27T09:00:00.000000Z\t6
+                                    """);
+                }
+
+                // OR with preceding interval (outStart > 0) re-run across Friday -> Saturday
+                setCurrentMicros(FRIDAY_NOON);
+                try (RecordCursorFactory factory = select("SELECT ts, v FROM t WHERE ts IN '2025-01-14' OR ts IN '[$today..$today + 5d]#workday;12h'")) {
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tv
+                                    2025-01-14T09:00:00.000000Z\t1
+                                    2025-01-24T09:00:00.000000Z\t4
+                                    2025-01-27T09:00:00.000000Z\t6
+                                    """);
+                    setCurrentMicros(saturdayNoon);
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tv
+                                    2025-01-14T09:00:00.000000Z\t1
+                                    2025-01-27T09:00:00.000000Z\t6
+                                    """);
+                }
+
+                // Row-filter literal on non-designated column (JIT off and on) re-run across Friday -> Saturday
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    setCurrentMicros(FRIDAY_NOON);
+                    try (RecordCursorFactory factory = select("SELECT ts, v FROM t WHERE ts2 IN '[$today..$today + 5d]#workday;12h'")) {
+                        assertFactory(factory)
+                                .withContext(sqlExecutionContext)
+                                .timestamp("ts")
+                                .returns("""
+                                        ts\tv
+                                        2025-01-24T09:00:00.000000Z\t4
+                                        2025-01-27T09:00:00.000000Z\t6
+                                        """);
+                        setCurrentMicros(saturdayNoon);
+                        assertFactory(factory)
+                                .withContext(sqlExecutionContext)
+                                .timestamp("ts")
+                                .returns("""
+                                        ts\tv
+                                        2025-01-27T09:00:00.000000Z\t6
+                                        """);
+                    }
+                }
+
+                // Bind variable re-run twice on the same factory (reused interval list)
+                setCurrentMicros(FRIDAY_NOON);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "[$today-3d..$today]#Sat");
+                try (RecordCursorFactory factory = select("SELECT ts, v FROM t WHERE ts IN $1")) {
+                    assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").returns("ts\tv\n");
+                    assertFactory(factory).withContext(sqlExecutionContext).timestamp("ts").returns("ts\tv\n");
+                }
+                setCurrentMicros(saturdayNoon);
+                bindVariableService.setStr(0, "[$today..$today + 5d]#workday;12h");
+                try (RecordCursorFactory factory = select("SELECT ts, v FROM t WHERE ts IN $1")) {
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tv
+                                    2025-01-27T09:00:00.000000Z\t6
+                                    """);
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tv
+                                    2025-01-27T09:00:00.000000Z\t6
+                                    """);
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            }
+        });
+    }
+
+    @Test
     public void testLongTickDateRangeMergingEveryTwoIntervals() throws Exception {
         // With a merge after every 2 intervals, the days of 3 later days, then of the 4 days before
         // them, merge into the intervals so far. EXPLAIN shows the 7 intervals, a factory that the

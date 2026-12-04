@@ -1691,7 +1691,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final boolean isClipped = !isStartDay || !isEndDay;
         final long clipLo = isStartDay ? Long.MIN_VALUE : start;
         final long clipHi = isEndDay ? Long.MAX_VALUE : end;
-        final int mergeThreshold = configuration.getSqlIntervalIncrementalMergeThreshold();
+        final int mergeThreshold = IntervalUtils.incrementalMergeThreshold(configuration);
         final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
         final boolean isLimitChecked = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0;
         // below the threshold, the days only append their intervals

@@ -2342,7 +2342,7 @@ public final class IntervalUtils {
         final int dateVarIntervalsPerElement = Math.max(1, timeOverrideCount);
         long dateVarIntervalCount = 0;
         final int maxIntervalsAfterMerge = configuration.getSqlIntervalMaxIntervalsAfterMerge();
-        final int mergeThreshold = configuration.getSqlIntervalIncrementalMergeThreshold();
+        final int mergeThreshold = incrementalMergeThreshold(configuration);
         // where the first static element of the current segment stands among the date variables, or -1
         int staticIrIndex = -1;
         // total STATIC entries flushed across earlier segments, or -1 after a multi-segment cap overflow
@@ -4191,7 +4191,7 @@ public final class IntervalUtils {
                 // see MergeRange, after the steps that the enclosing elements owe them. Counting the
                 // growth, not the size of the range, keeps the merges at one per threshold leaves
                 // also when a union leaves the threshold or more separate intervals in the range.
-                if ((out.size() - mergeRange.mergedLim) / 2 >= configuration.getSqlIntervalIncrementalMergeThreshold()) {
+                if ((out.size() - mergeRange.mergedLim) / 2 >= incrementalMergeThreshold(configuration)) {
                     mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
                 }
             }
@@ -4225,7 +4225,7 @@ public final class IntervalUtils {
         if (depth == 0
                 && !isDatePreciseDayFilterPending(pendingSteps)
                 && out.size() > mergeRange.mergedLim
-                && (out.size() - mergeRange.mergeBase) / 2 >= configuration.getSqlIntervalIncrementalMergeThreshold()) {
+                && (out.size() - mergeRange.mergeBase) / 2 >= incrementalMergeThreshold(configuration)) {
             mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
         }
 
@@ -4860,7 +4860,7 @@ public final class IntervalUtils {
                     // counts the intervals that the elements added since the last union of the list, after
                     // each element's steps, against the list's merge watermark. The union then joins
                     // finished intervals only.
-                    if ((out.size() - mergeRange.mergedLim) / 2 >= configuration.getSqlIntervalIncrementalMergeThreshold()) {
+                    if ((out.size() - mergeRange.mergedLim) / 2 >= incrementalMergeThreshold(configuration)) {
                         unionRange(configuration, checks, out, isAppendedUnion, mergeRange, errorPos, "Bracket expansion");
                     }
 
@@ -5240,7 +5240,7 @@ public final class IntervalUtils {
         boolean hasActiveElementCalendar = false;
         boolean elemTzValidated = false;
         boolean rangeGlobalTzUsed = false;
-        final int mergeThreshold = configuration.getSqlIntervalIncrementalMergeThreshold();
+        final int mergeThreshold = incrementalMergeThreshold(configuration);
         final int maxIntervalsAfterMerge = configuration.getSqlIntervalMaxIntervalsAfterMerge();
         final boolean isLimitChecked = (checks & TICK_CHECK_INTERVAL_LIMIT) != 0;
         // below the threshold, the days only append their intervals
@@ -5928,7 +5928,7 @@ public final class IntervalUtils {
                 // of this time list. A value without bracketed suffixes adds the one interval it
                 // spells out.
                 if (hasSuffixBrackets
-                        && (out.size() - mergeRange.mergedLim) / 2 >= configuration.getSqlIntervalIncrementalMergeThreshold()) {
+                        && (out.size() - mergeRange.mergedLim) / 2 >= incrementalMergeThreshold(configuration)) {
                     mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
                 }
 
@@ -7978,6 +7978,13 @@ public final class IntervalUtils {
         return startIndex + 2 * low;
     }
 
+    // Returns the incremental merge threshold clamped to at least 1 so custom CairoConfiguration
+    // implementations bypassing PropServerConfiguration cannot trigger empty-slice merges or signed
+    // overflow in static slack calculations.
+    static int incrementalMergeThreshold(CairoConfiguration configuration) {
+        return Math.max(1, configuration.getSqlIntervalIncrementalMergeThreshold());
+    }
+
     // Returns true when out[appendedIdx] starts inside or immediately after out[targetIdx], so
     // unioning out[appendedIdx] with out[targetIdx] keeps them a single interval.
     static boolean joinsInterval(LongList out, int targetIdx, int appendedIdx) {
@@ -7993,6 +8000,7 @@ public final class IntervalUtils {
     // new intervals are as many as the merged ones, and at least the merge threshold, or, where the
     // interval limit applies, once both together exceed it.
     static long nextRangeMergeSize(int outStart, int mergedEnd, int mergeThreshold, int maxIntervals, boolean isLimitChecked) {
+        assert mergeThreshold >= 1;
         final int mergedCount = (mergedEnd - outStart) / 2;
         final long batchSize = mergedEnd + 2L * Math.max(mergeThreshold, mergedCount);
         if (isLimitChecked) {
