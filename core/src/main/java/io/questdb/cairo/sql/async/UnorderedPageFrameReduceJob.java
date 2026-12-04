@@ -46,10 +46,10 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Consumes tasks from the single unordered page frame reduce queue.
- * Unlike {@link PageFrameReduceJob}, tasks are released immediately after reading
- * the frame index and sequence reference. Completion is signaled via the sequence's
- * {@link io.questdb.mp.SOUnboundedCountDownLatch}.
+ * Consumes tickets from the single unordered page frame reduce queue.
+ * Unlike {@link PageFrameReduceJob}, tickets are released immediately after reading
+ * the sequence reference and id; frames are then claimed from the sequence.
+ * Completion is signaled via the sequence's {@link io.questdb.mp.SOUnboundedCountDownLatch}.
  */
 public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
     private static final Log LOG = LogFactory.getLog(UnorderedPageFrameReduceJob.class);

@@ -4279,7 +4279,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             final FiberRuntime ownerRuntime = new FiberRuntime(1);
             final FiberWalWaitQueue dispatcherWaitQueue = new FiberWalWaitQueue();
             final FiberWalWaitQueue reducerWaitQueue = new FiberWalWaitQueue();
-            final AtomicInteger directStealCount = new AtomicInteger();
+            final AtomicInteger ownerStepCount = new AtomicInteger();
             final WorkStealingStrategy countingStrategy = new WorkStealingStrategy() {
                 @Override
                 public WorkStealingStrategy of(AtomicInteger startedCounter) {
@@ -4288,7 +4288,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
                 @Override
                 public void onBeforeOwnerStep() {
-                    directStealCount.incrementAndGet();
+                    ownerStepCount.incrementAndGet();
                 }
 
                 @Override
@@ -4361,7 +4361,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertEquals(1, ownerRuntime.getParkedFiberCount());
                 Assert.assertEquals(0, dispatcher.getCreatedTaskCount());
                 Assert.assertEquals(0, frameSequence.getDoneLatch().getCount());
-                Assert.assertEquals(1, directStealCount.get());
+                Assert.assertEquals(1, ownerStepCount.get());
 
                 Assert.assertTrue(dispatcher.tryAcquirePublication());
                 dispatcher.releasePublication();
@@ -4371,7 +4371,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertFalse(ownerTask.isDone());
                 Assert.assertEquals(1, ownerRuntime.getParkedFiberCount());
                 Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
-                Assert.assertEquals(2, directStealCount.get());
+                Assert.assertEquals(2, ownerStepCount.get());
 
                 reducerWaitQueue.fire(1, false);
                 Assert.assertEquals(1, ownerRuntime.drain(1));
