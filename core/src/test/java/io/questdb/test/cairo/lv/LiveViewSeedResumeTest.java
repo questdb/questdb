@@ -1396,6 +1396,14 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
         drainWalQueue();
     }
 
+    // A copy that worked returns zero on Linux and macOS and one on Windows; a failed copy returns a negative.
+    private void assertCopied(Path src, Path dst) {
+        Assert.assertTrue(
+                "could not copy " + src + " to " + dst,
+                engine.getConfiguration().getFilesFacade().copy(src.$(), dst.$()) >= 0
+        );
+    }
+
     private void assertViewEquals(String source, String where) throws Exception {
         TestUtils.assertSqlCursors(
                 engine,
@@ -1424,7 +1432,9 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
         try (Path src = new Path(); Path dst = new Path()) {
             src.of(engine.getConfiguration().getDbRoot()).concat(lvToken).concat(fileName);
             imagePath(dst, imageName);
-            Assert.assertEquals(0, engine.getConfiguration().getFilesFacade().copy(src.$(), dst.$()));
+            // The images outlive a test, and Windows does not copy over a file that exists.
+            engine.getConfiguration().getFilesFacade().removeQuiet(dst.$());
+            assertCopied(src, dst);
         }
     }
 
@@ -1471,7 +1481,7 @@ public class LiveViewSeedResumeTest extends AbstractLiveViewTest {
             imagePath(src, imageName);
             dst.of(engine.getConfiguration().getDbRoot()).concat(lvToken).concat(fileName);
             engine.getConfiguration().getFilesFacade().remove(dst.$());
-            Assert.assertEquals(0, engine.getConfiguration().getFilesFacade().copy(src.$(), dst.$()));
+            assertCopied(src, dst);
         }
     }
 
