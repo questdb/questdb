@@ -25,11 +25,13 @@
 package io.questdb.griffin.model;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
@@ -84,6 +86,7 @@ public final class IntervalUtils {
     public static final int TICK_CHECK_RANGE_ORDER = 1;
     public static final int TICK_CHECK_ALL = TICK_CHECK_RANGE_ORDER | TICK_CHECK_INTERVAL_LIMIT;
 
+    static final String MAX_EXPANDED_LEAVES_ERROR_PREFIX = "Interval expansion exceeds maximum leaf count";
     static final int PRE_INTERSECT_OK = 1;
     static final int PRE_INTERSECT_OVERFLOW = -1;
     static final int PRE_INTERSECT_SKIPPED = 0;
@@ -170,6 +173,9 @@ public final class IntervalUtils {
     private static final FiberLocal<StringSink> tlSink2 = new FiberLocal<>(StringSink::new);
     // the intervals of the time part of a date list that validateTimeSuffix() parses and drops
     private static final FiberLocal<LongList> tlTimeSuffixIntervals = new FiberLocal<>(LongList::new);
+    // Scratch output buffer for out-of-order merges in unionAppendedIntervals() so out never grows
+    // past its pre-merge size during incremental unions.
+    private static final FiberLocal<LongList> tlUnionScratch = new FiberLocal<>(LongList::new);
     // Test-only observability: the intervals that the incremental merges of
     // expandDateVariableRange() sorted, merged, moved or compared, see
     // getDateVarRangeMergeIntervalCountForTesting(). Tests read it on the thread that parsed or
@@ -263,12 +269,24 @@ public final class IntervalUtils {
             int lim,
             int position
     ) throws SqlException {
+        return compileTickExpr(timestampDriver, configuration, seq, lo, lim, position, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+    }
+
+    public static CompiledTickExpression compileTickExpr(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) throws SqlException {
         StringSink sink = tlCompileSink1.get();
         sink.clear();
         LongList tmp = tlCompileTmp.get();
         tmp.clear();
         try {
-            return compileTickExpr0(timestampDriver, configuration, seq, lo, lim, position, sink, tmp);
+            return compileTickExpr0(timestampDriver, configuration, seq, lo, lim, position, sink, tmp, circuitBreaker);
         } finally {
             releaseOversizedScratch(tlCompileTmp, tmp);
         }
@@ -511,6 +529,15 @@ public final class IntervalUtils {
     @TestOnly
     public static long getUnionRangeMergeIntervalCountForTesting() {
         return unionRangeMergeIntervalCount;
+    }
+
+    /**
+     * Returns the backing capacity (in longs) of the current thread/fiber's {@code tlUnionScratch}
+     * list, for tests asserting that out-of-order incremental unions never retain oversized scratch.
+     */
+    @TestOnly
+    public static int getUnionScratchCapacityForTesting() {
+        return tlUnionScratch.get().capacity();
     }
 
     /**
@@ -895,7 +922,23 @@ public final class IntervalUtils {
             long nowTimestamp,
             int checks
     ) throws SqlException {
-        parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, checks, false);
+        parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, checks, false, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+    }
+
+    public static void parseTickExpr(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            LongList out,
+            StringSink sink,
+            long nowTimestamp,
+            int checks,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) throws SqlException {
+        parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, out, sink, nowTimestamp, checks, false, circuitBreaker);
     }
 
     /**
@@ -923,7 +966,8 @@ public final class IntervalUtils {
             StringSink sink,
             long nowTimestamp,
             int checks,
-            boolean isDateListDurationAfterCalendar
+            boolean isDateListDurationAfterCalendar,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         assert configuration.getSqlIntervalMaxIntervalsAfterMerge() > configuration.getSqlIntervalIncrementalMergeThreshold()
                 : "sqlIntervalMaxIntervalsAfterMerge must be greater than sqlIntervalIncrementalMergeThreshold";
@@ -1020,7 +1064,8 @@ public final class IntervalUtils {
                         dayFilterMask,
                         nowTimestamp,
                         isDateListDurationAfterCalendar,
-                        isDateListDurationAfterCalendar
+                        isDateListDurationAfterCalendar,
+                        circuitBreaker
                 );
                 // Apply tick calendar filter if specified. Own extents can hold one another, as a day
                 // holds its minutes, and the filter unions them before it intersects them. When no
@@ -1033,7 +1078,7 @@ public final class IntervalUtils {
                 }
                 // Union all bracket-expanded intervals and validate count
                 mergeAndValidateIntervals(configuration, checks, out, outSize, position);
-            } catch (SqlException e) {
+            } catch (SqlException | CairoException e) {
                 out.setPos(outSize);
                 throw e;
             }
@@ -1109,7 +1154,8 @@ public final class IntervalUtils {
                         dayFilterMask,
                         nowTimestamp,
                         isDurationAfterCalendar,
-                        false
+                        false,
+                        circuitBreaker
                 );
                 if (exchangeSchedule != null) {
                     // own extents can hold one another, as a minute holds its seconds, and the tick
@@ -1120,7 +1166,7 @@ public final class IntervalUtils {
                             semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position, !isDurationAfterCalendar);
                 }
                 mergeAndValidateIntervals(configuration, checks, out, outSize, position);
-            } catch (SqlException e) {
+            } catch (SqlException | CairoException e) {
                 out.setPos(outSize);
                 throw e;
             }
@@ -1161,7 +1207,7 @@ public final class IntervalUtils {
                     expandDateList(
                             timestampDriver, configuration, checks, wrappedSink, 0, wrappedSink.length(),
                             position, out, dateSink, outSize,
-                            dayFilterMask, nowTimestamp, false, false
+                            dayFilterMask, nowTimestamp, false, false, circuitBreaker
                     );
                     if (exchangeSchedule != null) {
                         int semicolon = findDurationSemicolon(wrappedSink, 0, wrappedSink.length());
@@ -1171,7 +1217,7 @@ public final class IntervalUtils {
                                 semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position, hasExtraSemicolon);
                     }
                     mergeAndValidateIntervals(configuration, checks, out, outSize, position);
-                } catch (SqlException e) {
+                } catch (SqlException | CairoException e) {
                     out.setPos(outSize);
                     throw e;
                 }
@@ -1314,7 +1360,7 @@ public final class IntervalUtils {
         final ObjectStackPool<PendingSteps> stepsPool = tlPendingSteps.get();
         final PendingSteps expressionSteps = stepsPool.next();
         final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
-        final MergeRange mergeRange = mergeRanges.next().of(outSize);
+        final MergeRange mergeRange = mergeRanges.next().of(outSize, configuration, circuitBreaker);
         try {
             expressionSteps.isElement = true;
             expressionSteps.startAt(outSize);
@@ -1343,6 +1389,7 @@ public final class IntervalUtils {
                     out,
                     expansionSink,
                     0,
+                    true,
                     mergeRange,
                     expressionSteps,
                     effectiveSeq, // globalTzSeq - sequence with timezone
@@ -1375,7 +1422,7 @@ public final class IntervalUtils {
                             .put(intervalLimit).put(')');
                 }
             }
-        } catch (SqlException e) {
+        } catch (SqlException | CairoException e) {
             // Unwind output on error
             out.setPos(outSize);
             throw e;
@@ -1412,8 +1459,32 @@ public final class IntervalUtils {
             long nowTimestamp,
             int checks
     ) throws SqlException {
+        parseTickExprAndIntersect(
+                timestampDriver,
+                configuration,
+                seq,
+                out,
+                position,
+                sink,
+                nowTimestamp,
+                checks,
+                SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+        );
+    }
+
+    public static void parseTickExprAndIntersect(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            @Nullable CharSequence seq,
+            LongList out,
+            int position,
+            StringSink sink,
+            long nowTimestamp,
+            int checks,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) throws SqlException {
         if (seq != null) {
-            parseTickExpr(timestampDriver, configuration, seq, 0, seq.length(), position, out, sink, nowTimestamp, checks);
+            parseTickExpr(timestampDriver, configuration, seq, 0, seq.length(), position, out, sink, nowTimestamp, checks, circuitBreaker);
         } else {
             // null expression
             encodeInterval(Numbers.LONG_NULL, Numbers.LONG_NULL, IntervalOperation.INTERSECT, out);
@@ -2380,21 +2451,26 @@ public final class IntervalUtils {
             LongList tmp,
             boolean isStaticOwnExtent,
             boolean isStaticCapChecked,
-            boolean isDurationValidated
+            boolean isDurationValidated,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         // Every evaluate() emits all static intervals of the list, so the list keeps at most the cap
         // of them, as parseTickExpr() keeps a list within the cap.
         final LongList staticIntervals = tlCompileStaticIntervals.get();
         staticIntervals.clear();
+        final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
+        final MergeRange compileMergeRange = mergeRanges.next().of(0, configuration, circuitBreaker);
         try {
             return compileBracketListElements0(
                     timestampDriver, configuration, effectiveSeq,
                     elemListLo, elemListHi,
                     timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                     dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                    position, irList, parseSink, tmp, staticIntervals, isStaticOwnExtent, isStaticCapChecked, isDurationValidated
+                    position, irList, parseSink, tmp, staticIntervals,
+                    isStaticOwnExtent, isStaticCapChecked, isDurationValidated, compileMergeRange
             );
         } finally {
+            mergeRanges.release(compileMergeRange);
             releaseOversizedScratch(tlCompileStaticIntervals, staticIntervals);
         }
     }
@@ -2423,7 +2499,8 @@ public final class IntervalUtils {
             LongList staticIntervals,
             boolean isStaticOwnExtent,
             boolean isStaticCapChecked,
-            boolean isDurationValidated
+            boolean isDurationValidated,
+            MergeRange compileMergeRange
     ) throws SqlException {
         // evaluate() emits up to max(1, T) intervals for each date variable element, per day of a
         // range, on every execution, so the list keeps at most the cap of them, as parseTickExpr()
@@ -2517,7 +2594,7 @@ public final class IntervalUtils {
                                     durationSemicolon, durationHi, tzContentHi,
                                     dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
                                     maxIntervalsAfterMerge, mergeThreshold,
-                                    position, staticIntervals, parseSink, tmp, true, isDurationValidated
+                                    position, staticIntervals, parseSink, tmp, true, isDurationValidated, compileMergeRange
                             );
                         } catch (SqlException e) {
                             if (Chars.startsWith(e.getFlyweightMessage(), "Bracket expansion produces too many intervals")) {
@@ -2535,7 +2612,7 @@ public final class IntervalUtils {
                                 durationSemicolon, durationHi, tzContentHi,
                                 dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
                                 maxIntervalsAfterMerge, mergeThreshold,
-                                position, staticIntervals, parseSink, tmp, false, isDurationValidated
+                                position, staticIntervals, parseSink, tmp, false, isDurationValidated, compileMergeRange
                         );
                         if (checkStaticIntervalCount(staticIntervals, mergeThreshold, maxIntervalsAfterMerge, isStaticCapChecked)) {
                             throw SqlException.$(position, "Bracket expansion produces too many intervals (max ")
@@ -2643,7 +2720,8 @@ public final class IntervalUtils {
             int position,
             LongList irList,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         if (isBareVar) {
             final int elementLo = irList.size();
@@ -2722,7 +2800,7 @@ public final class IntervalUtils {
                 elemListLo, elemListHi,
                 timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                 dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                position, irList, parseSink, tmp, false, true, true
+                position, irList, parseSink, tmp, false, true, true, circuitBreaker
         );
     }
 
@@ -2815,7 +2893,8 @@ public final class IntervalUtils {
             int position,
             LongList staticIntervals,
             StringSink parseSink,
-            LongList tmp
+            LongList tmp,
+            MergeRange compileMergeRange
     ) throws SqlException {
         // Step 1: Parse date-only portion (with bracket expansion if needed)
         parseSink.clear();
@@ -2834,19 +2913,15 @@ public final class IntervalUtils {
             StringSink expansionSink = tlCompileSink3.get();
             expansionSink.clear();
             // step 2 below filters every day of every interval, so no step is pending here
-            final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
-            final MergeRange mergeRange = mergeRanges.next().of(0);
-            try {
-                expandBracketsRecursive(
-                        timestampDriver, configuration, TICK_CHECK_ALL, parseSink,
-                        0, parseSink.length(), parseSink.length(),
-                        position, tmp,
-                        expansionSink, 0, mergeRange, null,
-                        null, -1, -1
-                );
-            } finally {
-                mergeRanges.release(mergeRange);
-            }
+            compileMergeRange.openMergeRange(0);
+            compileMergeRange.isDurationValidated = false;
+            expandBracketsRecursive(
+                    timestampDriver, configuration, TICK_CHECK_ALL, parseSink,
+                    0, parseSink.length(), parseSink.length(),
+                    position, tmp,
+                    expansionSink, 0, true, compileMergeRange, null,
+                    null, -1, -1
+            );
         } else {
             parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, tmp, IntervalOperation.INTERSECT, DURATION_APPLY);
             applyLastEncodedInterval(timestampDriver, tmp);
@@ -2873,6 +2948,7 @@ public final class IntervalUtils {
             final long hiDay = timestampDriver.startOfDay(hi, 0);
             long currentDay = loDay;
             while (currentDay != Numbers.LONG_NULL && currentDay <= hiDay) {
+                compileMergeRange.checkWorkUnit(position);
                 if (preFilterMask == 0 || (preFilterMask & (1 << (timestampDriver.getDayOfWeek(currentDay) - 1))) != 0) {
                     final int year = timestampDriver.getYear(currentDay);
                     final int month = timestampDriver.getMonthOfYear(currentDay);
@@ -3027,7 +3103,8 @@ public final class IntervalUtils {
             StringSink parseSink,
             LongList tmp,
             boolean isStaticOwnExtent,
-            boolean isDurationValidated
+            boolean isDurationValidated,
+            MergeRange compileMergeRange
     ) throws SqlException {
         assert recordStaticElementCompileCallForTesting();
         // When the date has month or year precision and a time override follows,
@@ -3041,7 +3118,7 @@ public final class IntervalUtils {
                     timestampDriver, configuration, effectiveSeq, es, ee,
                     timeLo, timeHi, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                     dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                    maxIntervalsAfterMerge, mergeThreshold, position, staticIntervals, parseSink, tmp
+                    maxIntervalsAfterMerge, mergeThreshold, position, staticIntervals, parseSink, tmp, compileMergeRange
             );
             return;
         }
@@ -3110,7 +3187,7 @@ public final class IntervalUtils {
                 StringSink expansionSink = tlCompileSink3.get();
                 expansionSink.clear();
                 final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
-                final MergeRange mergeRange = mergeRanges.next().of(0);
+                final MergeRange mergeRange = mergeRanges.next().ofChild(0, compileMergeRange);
                 // Phase 3c (compileDurationParts) already verified every duration unit when
                 // isDurationValidated holds; otherwise validate on the first leaf without
                 // adding duration to static dates.
@@ -3120,7 +3197,7 @@ public final class IntervalUtils {
                             timestampDriver, configuration, TICK_CHECK_ALL, parseSink,
                             0, dateLimInSink, parseSink.length(),
                             position, tmp,
-                            expansionSink, 0, mergeRange, elementSteps,
+                            expansionSink, 0, true, mergeRange, elementSteps,
                             listTzSeq, listTzLo, listTzHi
                     );
                     if (tmp.size() >= 2) {
@@ -3129,9 +3206,11 @@ public final class IntervalUtils {
                         mergeRange.checkDroppedIntervals(configuration, TICK_CHECK_ALL, maxIntervalsAfterMerge, true, position, "Bracket expansion");
                     }
                 } finally {
+                    compileMergeRange.copyBudgetStateFrom(mergeRange);
                     mergeRanges.release(mergeRange);
                 }
             } else {
+                compileMergeRange.checkWorkUnit(position);
                 parseIntervalSuffix(
                         timestampDriver,
                         parseSink,
@@ -3185,7 +3264,8 @@ public final class IntervalUtils {
             int lim,
             int position,
             StringSink sink,
-            LongList tmp
+            LongList tmp,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         // Phase 1: Strip whitespace and day filter
         int firstNonSpace = lo;
@@ -3417,7 +3497,7 @@ public final class IntervalUtils {
                         elemListLo, elemListHi,
                         timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                         dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                        position, irList, parseSink, tmp, true, true, isDurationValidated
+                        position, irList, parseSink, tmp, true, true, isDurationValidated, circuitBreaker
                 );
                 if (elemCount == COMPILE_OWN_EXTENT_OVERFLOW) {
                     // Any unknown duration unit already failed on the first valid leaf above.
@@ -3439,7 +3519,7 @@ public final class IntervalUtils {
                                 elemListLo, elemListHi,
                                 timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                                 dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                                position, irList, parseSink, tmp, false, false, true
+                                position, irList, parseSink, tmp, false, false, true, circuitBreaker
                         );
                         isParseFirst = true;
                     } catch (SqlException e) {
@@ -3460,7 +3540,7 @@ public final class IntervalUtils {
                         timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationPartCount,
                         tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                         dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                        position, irList, parseSink, tmp
+                        position, irList, parseSink, tmp, circuitBreaker
                 );
             }
         } catch (SqlException e) {
@@ -4099,6 +4179,7 @@ public final class IntervalUtils {
             LongList out,
             StringSink sink,
             int depth,
+            boolean isMergeRangeRoot,
             MergeRange mergeRange,
             @Nullable PendingSteps pendingSteps, // steps of the enclosing elements, null if none
             CharSequence globalTzSeq, // original sequence containing timezone (for applying global TZ)
@@ -4168,7 +4249,7 @@ public final class IntervalUtils {
                 expandImpreciseDateWithTimeListBracket(
                         timestampDriver, configuration, checks, seq,
                         bracketStart, bracketEnd, fullLim, errorPos, out,
-                        sink, startLen, afterPrefixLen,
+                        sink, startLen, afterPrefixLen, depth,
                         mergeRange, pendingSteps,
                         globalTzSeq, globalTzLo, globalTzHi
                 );
@@ -4187,6 +4268,7 @@ public final class IntervalUtils {
                     out,
                     sink,
                     afterPrefixLen,
+                    depth,
                     mergeRange,
                     pendingSteps,
                     globalTzSeq,
@@ -4275,7 +4357,7 @@ public final class IntervalUtils {
                 appendPaddedInt(sink, v, padWidth);
                 if (expandBracketsRecursive(
                         timestampDriver, configuration, checks, seq, bracketEnd + 1, dateLim, fullLim,
-                        errorPos, out, sink, depth + 1, mergeRange,
+                        errorPos, out, sink, depth + 1, false, mergeRange,
                         pendingSteps, globalTzSeq, globalTzLo, globalTzHi
                 )) {
                     foundTimeListBracket = true;
@@ -4312,16 +4394,17 @@ public final class IntervalUtils {
             throw SqlException.$(errorPos, "Empty bracket expansion");
         }
 
-        // The outermost bracket of an expansion merges its range once more after its last leaf
+        // The root expansion of a merge range merges its range once more after its last leaf
         // when the range holds the threshold or more intervals, so the range ends merged and
         // counted against the cap before a later time zone, expanding day filter, tick calendar or
-        // covering element shrinks it. The leaves under a date-precise day filter wait for the
-        // element, which filters them after the expansion. On a zoneless day of a date variable
-        // range, skip this merge inside time-list slots (so all slots of the day merge together in
-        // expandDateVariableRange()) and otherwise trigger it only once total intervals exceed the
-        // cached cap, letting expandDateVariableRange() batch cross-day merges without re-merging
-        // after every day.
-        if (depth == 0
+        // covering element shrinks it. Nested expansions sharing an enclosing merge range skip this
+        // flush so small suffixes never trigger per-leaf merges. The leaves under a date-precise
+        // day filter wait for the element, which filters them after the expansion. On a zoneless day
+        // of a date variable range, skip this merge inside time-list slots (so all slots of the day
+        // merge together in expandDateVariableRange()) and otherwise trigger it only once total
+        // intervals exceed the cached cap, letting expandDateVariableRange() batch cross-day merges
+        // without re-merging after every day.
+        if (isMergeRangeRoot
                 && !isDatePreciseDayFilterPending(pendingSteps)
                 && !mergeRange.isInRangeTimeListSlot
                 && out.size() > mergeRange.mergedLim
@@ -4372,11 +4455,12 @@ public final class IntervalUtils {
             int dayFilterMask,
             long nowTimestamp,
             boolean isDurationAfterCalendar,
-            boolean isAppendedUnion
+            boolean isAppendedUnion,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         // the list's merge range: the elements' bracket expansions count their growth from here
         final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
-        final MergeRange mergeRange = mergeRanges.next().of(outSizeBeforeExpansion);
+        final MergeRange mergeRange = mergeRanges.next().of(outSizeBeforeExpansion, configuration, circuitBreaker);
         try {
             expandDateList0(
                     timestampDriver, configuration, checks, seq, lo, lim, errorPos, out, sink,
@@ -4554,7 +4638,7 @@ public final class IntervalUtils {
                             // Handle date variable range - expand into multiple dates using a
                             // per-range dropped-interval budget matching CompiledTickExpression.emitRange().
                             final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
-                            final MergeRange rangeMergeRange = mergeRanges.next().of(mergeRange.mergeBase);
+                            final MergeRange rangeMergeRange = mergeRanges.next().ofChild(mergeRange.mergeBase, mergeRange);
                             rangeMergeRange.mergedLim = mergeRange.mergedLim;
                             rangeMergeRange.mergeWorkDebt = mergeRange.mergeWorkDebt;
                             rangeMergeRange.isDurationValidated = mergeRange.isDurationValidated;
@@ -4586,6 +4670,7 @@ public final class IntervalUtils {
                                         timeSuffixDateSink
                                 );
                             } finally {
+                                mergeRange.copyBudgetStateFrom(rangeMergeRange);
                                 mergeRange.mergedLim = rangeMergeRange.mergedLim;
                                 mergeRange.mergeWorkDebt = rangeMergeRange.mergeWorkDebt;
                                 mergeRange.isDurationValidated = rangeMergeRange.isDurationValidated;
@@ -4762,7 +4847,8 @@ public final class IntervalUtils {
                                         suffixStart,
                                         suffixTimeEnd,
                                         globalDurationSemicolon >= 0,
-                                        errorPos
+                                        errorPos,
+                                        mergeRange
                                 );
                                 suffixTimeUsed = true;
                             } else if (timeSuffixDateSink == null || timeSuffixDateSink.isEmpty()) {
@@ -4943,6 +5029,7 @@ public final class IntervalUtils {
                                         out,
                                         expansionSink,
                                         0,
+                                        true,
                                         mergeRange,
                                         elementSteps,
                                         activeTzSeq,   // tzSeq - for time list TZ fallback
@@ -5031,7 +5118,8 @@ public final class IntervalUtils {
                             globalDurationSemicolon,
                             lim,
                             false,
-                            errorPos
+                            errorPos,
+                            mergeRange
                     );
                     suffixDurationUsed = true;
                     hasAppliedDuration = true;
@@ -5047,7 +5135,8 @@ public final class IntervalUtils {
                             suffixStart,
                             suffixHeadEnd,
                             globalDurationSemicolon >= 0 && !hasEmptyCalendarDayRange,
-                            errorPos
+                            errorPos,
+                            mergeRange
                     );
                 }
             } else if (suffixStart < suffixHeadEnd && hasEmptyCalendarDayRange && !hasSuffixTimeWithoutDuration) {
@@ -5068,7 +5157,8 @@ public final class IntervalUtils {
                         suffixStart,
                         suffixHeadEnd,
                         false,
-                        errorPos
+                        errorPos,
+                        mergeRange
                 );
             }
             if (globalDurationSemicolon >= 0) {
@@ -5252,7 +5342,8 @@ public final class IntervalUtils {
                             suffixStart,
                             suffixTimeEnd,
                             durationSemicolon >= 0,
-                            errorPos
+                            errorPos,
+                            mergeRange
                     );
                     suffixTimeHandled = true;
                 } else if (timeSuffixDateSink != null && timeSuffixDateSink.isEmpty()) {
@@ -5430,6 +5521,7 @@ public final class IntervalUtils {
 
             // For business day ranges, skip weekends
             if (isBusinessDayRange && (dow == SATURDAY || dow == SUNDAY)) {
+                mergeRange.checkWorkUnit(errorPos);
                 currentTimestamp = timestampDriver.addDays(currentTimestamp, 1);
                 continue;
             }
@@ -5600,6 +5692,7 @@ public final class IntervalUtils {
                                 out,
                                 expansionSink,
                                 0,
+                                true,
                                 mergeRange,
                                 daySteps,
                                 activeTzSeq,
@@ -5859,6 +5952,7 @@ public final class IntervalUtils {
             StringSink sink,
             int startLen,
             int afterPrefixLen,
+            int depth,
             MergeRange mergeRange,
             @Nullable PendingSteps pendingSteps,
             CharSequence globalTzSeq,
@@ -5872,7 +5966,7 @@ public final class IntervalUtils {
             // Not a recognized month-level date — fall back to normal expansion
             expandTimeListBracket(timestampDriver, configuration, checks, seq,
                     bracketStart, bracketEnd, fullLim, errorPos, out,
-                    sink, afterPrefixLen, mergeRange, pendingSteps,
+                    sink, afterPrefixLen, depth, mergeRange, pendingSteps,
                     globalTzSeq, globalTzLo, globalTzHi);
             return;
         }
@@ -5891,7 +5985,7 @@ public final class IntervalUtils {
             int newPrefixLen = sink.length();
             expandTimeListBracket(timestampDriver, configuration, checks, seq,
                     bracketStart, bracketEnd, fullLim, errorPos, out,
-                    sink, newPrefixLen, mergeRange, pendingSteps,
+                    sink, newPrefixLen, depth, mergeRange, pendingSteps,
                     globalTzSeq, globalTzLo, globalTzHi);
         }
     }
@@ -5936,6 +6030,7 @@ public final class IntervalUtils {
             LongList out,
             StringSink sink,
             int sinkPrefixLen,
+            int depth,
             MergeRange mergeRange,
             @Nullable PendingSteps pendingSteps,
             CharSequence globalTzSeq,
@@ -6003,6 +6098,13 @@ public final class IntervalUtils {
                     }
                 }
 
+                // Count this time-list bracket toward the bracket-depth budget so chained time lists
+                // (including leaf time lists without suffix brackets) cannot bypass maxBracketDepth.
+                int maxBracketDepth = configuration.getSqlIntervalMaxBracketDepth();
+                if (depth >= maxBracketDepth) {
+                    throw SqlException.$(errorPos, "Too many bracket groups (max ").put(maxBracketDepth).put(')');
+                }
+
                 // Check for per-element timezone (@)
                 int tzMarker = -1;
                 for (int j = elemStart; j < elemEnd; j++) {
@@ -6016,8 +6118,9 @@ public final class IntervalUtils {
                 int tzLo = tzMarker >= 0 ? tzMarker + 1 : -1;
                 int tzHi = tzMarker >= 0 ? elemEnd : -1;
 
-                // Remember output size before parsing this element
-                int outSizeBeforeElement = out.size();
+                // Remember output size and leaf count before parsing this element
+                final int outSizeBeforeElement = out.size();
+                final int leafCountBeforeSlot = mergeRange.leafCount;
 
                 // Build full timestamp: prefix + time element (without @tz) + suffix after bracket
                 sink.put(seq, elemStart, timeEnd);          // time value (e.g., "09:00")
@@ -6119,7 +6222,8 @@ public final class IntervalUtils {
                                     errorPos,
                                     out,
                                     recursionSink,
-                                    0,              // depth
+                                    depth + 1,
+                                    slotTzLo >= 0,
                                     mergeRange,
                                     slotSteps != null ? slotSteps : pendingSteps,
                                     globalTzSeq,
@@ -6167,12 +6271,20 @@ public final class IntervalUtils {
                 // A value with bracketed suffixes may add many intervals, more so when its suffix
                 // holds another time list, which no numeric bracket merges. Once the value's steps
                 // ran, its intervals are final, and the enclosing merge range unions them once it
-                // grew by the threshold since its last union, which may have run in an earlier call
-                // of this time list. A value without bracketed suffixes adds the one interval it
-                // spells out.
-                if ((hasSuffixBrackets || mergeRange.isDiscardOnly)
-                        && mergeRange.shouldMerge(configuration, out, isAppendedUnion(pendingSteps))) {
-                    mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
+                // grew by the threshold since its last union, or when this slot itself processed at
+                // least threshold leaves outside a range-day time list (keeping total merges bounded
+                // by O(leaves / threshold) while flushing large slots immediately for early cap
+                // checks and compact IR). A value without bracketed suffixes adds the one interval
+                // it spells out.
+                if (hasSuffixBrackets || mergeRange.isDiscardOnly) {
+                    if (mergeRange.shouldMerge(configuration, out, isAppendedUnion(pendingSteps))
+                            || (hasSuffixBrackets
+                            && mergeRange.rangeMaxIntervals < 0
+                            && out.size() > mergeRange.mergedLim
+                            && mergeRange.leafCount - leafCountBeforeSlot >= incrementalMergeThreshold(configuration)
+                            && (out.size() - mergeRange.mergeBase) / 2 >= incrementalMergeThreshold(configuration))) {
+                        mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
+                    }
                 }
 
                 // Reset sink to prefix for next element
@@ -6955,18 +7067,17 @@ public final class IntervalUtils {
                 applyLocalSteps(timestampDriver, configuration, checks, out, steps, steps.lo, mergeRange, errorPos);
             }
         }
-        final long intervalLimit = mergeRange.isDiscardOnly ? LIMIT_UNREAD : effectiveIntervalLimit(configuration, checks);
+        unionRange(configuration, checks, out, isAppendedUnion(pendingSteps), mergeRange, errorPos, "Bracket expansion");
         if (mergeRange.hasUncheckedDrops) {
             mergeRange.checkDroppedIntervals(
                     configuration,
                     checks,
-                    intervalLimit,
+                    mergeRange.lastKnownIntervalLimit,
                     false,
                     errorPos,
                     "Bracket expansion"
             );
         }
-        unionRange(out, isAppendedUnion(pendingSteps), mergeRange, intervalLimit, errorPos, "Bracket expansion");
         // the intervals expanded from now on still need the steps
         for (PendingSteps steps = pendingSteps; steps != null; steps = steps.parent) {
             steps.lo = out.size();
@@ -7129,9 +7240,10 @@ public final class IntervalUtils {
             LongList out,
             int durationMode,
             boolean isDayFiltered,
-            @Nullable MergeRange mergeRange,
+            MergeRange mergeRange,
             String expansion
     ) throws SqlException {
+        mergeRange.checkWorkUnit(errorPos);
         if (parseIntervalSuffix(
                 timestampDriver,
                 seq,
@@ -7142,7 +7254,6 @@ public final class IntervalUtils {
                 IntervalOperation.INTERSECT,
                 durationMode
         )) {
-            assert mergeRange != null;
             mergeRange.isDurationValidated = true;
         }
         final int idx = out.size() - 4;
@@ -7158,7 +7269,6 @@ public final class IntervalUtils {
                     final long hi = decodeIntervalHi(out, idx);
                     final long minStep = minPeriodSpan(timestampDriver, periodType, period);
                     if (lo > hi || Long.compareUnsigned(hi - lo, minStep - 1) < 0) {
-                        assert mergeRange != null;
                         long maxBridged = 0;
                         if (idx > mergeRange.mergeBase) {
                             for (int i = mergeRange.mergeBase; i < idx; i += 2) {
@@ -7728,17 +7838,6 @@ public final class IntervalUtils {
             int errorPos,
             String expansion
     ) throws SqlException {
-        unionRange(out, isAppendedUnion, mergeRange, effectiveIntervalLimit(configuration, checks), errorPos, expansion);
-    }
-
-    private static void unionRange(
-            LongList out,
-            boolean isAppendedUnion,
-            MergeRange mergeRange,
-            long intervalLimit,
-            int errorPos,
-            String expansion
-    ) throws SqlException {
         final int mergeBase = mergeRange.mergeBase;
         if (mergeRange.isDiscardOnly) {
             if (mergeRange.discardLimit >= 0) {
@@ -7773,6 +7872,7 @@ public final class IntervalUtils {
             final long nextDebt = (long) mergeRange.mergeWorkDebt + overhead - pendingBefore;
             mergeRange.mergeWorkDebt = nextDebt <= 0 ? 0 : (int) Math.min(nextDebt, intervalCount);
         }
+        final long intervalLimit = effectiveIntervalLimit(configuration, checks);
         if (intervalLimit >= 0) {
             mergeRange.lastKnownIntervalLimit = intervalLimit;
             if (intervalCount > intervalLimit) {
@@ -7951,7 +8051,8 @@ public final class IntervalUtils {
             int timeLo,
             int timeHi,
             boolean isAnyFormatDateOnly,
-            int errorPos
+            int errorPos,
+            MergeRange parentMergeRange
     ) throws SqlException {
         validateTimeSuffix(
                 timestampDriver,
@@ -7966,7 +8067,8 @@ public final class IntervalUtils {
                 -1,
                 -1,
                 isAnyFormatDateOnly,
-                errorPos
+                errorPos,
+                parentMergeRange
         );
     }
 
@@ -7983,7 +8085,8 @@ public final class IntervalUtils {
             int durationLo,
             int durationLim,
             boolean isAnyFormatDateOnly,
-            int errorPos
+            int errorPos,
+            MergeRange parentMergeRange
     ) throws SqlException {
         assert !(durationLo >= 0 && isAnyFormatDateOnly);
         assert recordTimeSuffixValidateCallForTesting();
@@ -8016,15 +8119,16 @@ public final class IntervalUtils {
                         intervals,
                         isAnyFormatDateOnly ? DURATION_ANY_FORMAT_ONLY : DURATION_APPLY,
                         false,
-                        null,
+                        parentMergeRange,
                         "Bracket expansion"
                 );
                 return;
             }
             final StringSink expansionSink = sinks.next();
-            // the time part expands apart from the list that the caller expands
+            // the time part expands apart from the list that the caller expands, while sharing
+            // the caller's leaf budget and circuit breaker
             final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
-            final MergeRange mergeRange = mergeRanges.next().of(0);
+            final MergeRange mergeRange = mergeRanges.next().ofChild(0, parentMergeRange);
             final boolean isStrictLimitChecked = (checks & TICK_CHECK_INTERVAL_LIMIT) != 0;
             mergeRange.isAnyFormatDateOnly = isAnyFormatDateOnly;
             mergeRange.isDiscardOnly = !isStrictLimitChecked;
@@ -8042,6 +8146,7 @@ public final class IntervalUtils {
                         intervals,
                         expansionSink,
                         0,
+                        true,
                         mergeRange,
                         null,
                         null,
@@ -8056,6 +8161,7 @@ public final class IntervalUtils {
                             .put(mergeRange.discardLimit).put(')');
                 }
             } finally {
+                parentMergeRange.copyBudgetStateFrom(mergeRange);
                 mergeRanges.release(mergeRange);
                 sinks.release(expansionSink);
             }
@@ -8496,6 +8602,12 @@ public final class IntervalUtils {
         return Math.max(1, configuration.getSqlIntervalIncrementalMergeThreshold());
     }
 
+    // Returns the expanded leaf budget clamped to at least max(1, maxIntervalsAfterMerge) so
+    // raising maxIntervalsAfterMerge above the default leaf cap never undercuts the interval limit.
+    static int maxExpandedLeaves(CairoConfiguration configuration, int maxIntervalsAfterMerge) {
+        return Math.max(Math.max(1, configuration.getSqlIntervalMaxExpandedLeaves()), maxIntervalsAfterMerge);
+    }
+
     // Returns true when out[appendedIdx] starts inside or immediately after out[targetIdx], so
     // unioning out[appendedIdx] with out[targetIdx] keeps them a single interval.
     static boolean joinsInterval(LongList out, int targetIdx, int appendedIdx) {
@@ -8642,8 +8754,9 @@ public final class IntervalUtils {
         final int landing = low;
         // The merged groups before the landing place stay. Run the union's merge pass from the last of
         // them, or from the first new group, over the merged and the new groups in sorted order, and
-        // write its output after the list. Once the new groups run out, stop at the first merged group
-        // that does not join: the union writes it and every merged group after it as they are.
+        // write its output to a FiberLocal scratch list so out never grows past size. Once the new
+        // groups run out, stop at the first merged group that does not join: the union leaves it and
+        // every merged group after it as they are.
         final int regionLo;
         int mergedIndex;
         int appendedIndex = mergedEnd;
@@ -8661,50 +8774,61 @@ public final class IntervalUtils {
             appendedIndex += 2;
             mergedIndex = startIndex;
         }
-        while (true) {
-            final long lo;
-            final long hi;
-            if (appendedIndex < size) {
-                final long appendedLo = out.getQuick(appendedIndex);
-                final long appendedHi = out.getQuick(appendedIndex + 1);
-                if (mergedIndex < mergedEnd && isGroupBefore(out.getQuick(mergedIndex), out.getQuick(mergedIndex + 1), appendedLo, appendedHi)) {
+        final LongList scratch = tlUnionScratch.get();
+        scratch.clear();
+        final int movedLongs;
+        try {
+            while (true) {
+                final long lo;
+                final long hi;
+                if (appendedIndex < size) {
+                    final long appendedLo = out.getQuick(appendedIndex);
+                    final long appendedHi = out.getQuick(appendedIndex + 1);
+                    if (mergedIndex < mergedEnd && isGroupBefore(out.getQuick(mergedIndex), out.getQuick(mergedIndex + 1), appendedLo, appendedHi)) {
+                        lo = out.getQuick(mergedIndex);
+                        hi = out.getQuick(mergedIndex + 1);
+                        mergedIndex += 2;
+                    } else {
+                        lo = appendedLo;
+                        hi = appendedHi;
+                        appendedIndex += 2;
+                    }
+                } else if (mergedIndex < mergedEnd && (out.getQuick(mergedIndex) <= curHi || out.getQuick(mergedIndex) == curHi + 1)) {
                     lo = out.getQuick(mergedIndex);
                     hi = out.getQuick(mergedIndex + 1);
                     mergedIndex += 2;
                 } else {
-                    lo = appendedLo;
-                    hi = appendedHi;
-                    appendedIndex += 2;
+                    break;
                 }
-            } else if (mergedIndex < mergedEnd && (out.getQuick(mergedIndex) <= curHi || out.getQuick(mergedIndex) == curHi + 1)) {
-                lo = out.getQuick(mergedIndex);
-                hi = out.getQuick(mergedIndex + 1);
-                mergedIndex += 2;
-            } else {
-                break;
+                // the merge rule of unionBracketExpandedIntervals()
+                if (lo <= curHi || lo == curHi + 1) {
+                    curHi = Math.max(hi, curHi);
+                } else {
+                    scratch.add(curLo, curHi);
+                    curLo = lo;
+                    curHi = hi;
+                }
             }
-            // the merge rule of unionBracketExpandedIntervals()
-            if (lo <= curHi || lo == curHi + 1) {
-                curHi = Math.max(hi, curHi);
+            scratch.add(curLo, curHi);
+            // replace the merged groups [regionLo, mergedIndex) with the output, after moving the
+            // merged groups that follow them when the output has another number of groups
+            final int outputLongs = scratch.size();
+            final int tailLongs = mergedEnd - mergedIndex;
+            final int tailLo = regionLo + outputLongs;
+            assert tailLo + tailLongs <= size;
+            if (tailLo != mergedIndex && tailLongs > 0) {
+                out.arrayCopy(mergedIndex, tailLo, tailLongs);
+                movedLongs = tailLongs;
             } else {
-                out.add(curLo, curHi);
-                curLo = lo;
-                curHi = hi;
+                movedLongs = 0;
             }
+            for (int i = 0; i < outputLongs; i++) {
+                out.setQuick(regionLo + i, scratch.getQuick(i));
+            }
+            out.setPos(tailLo + tailLongs);
+        } finally {
+            releaseOversizedScratch(tlUnionScratch, scratch);
         }
-        out.add(curLo, curHi);
-        // replace the merged groups [regionLo, mergedIndex) with the output, after moving the merged
-        // groups that follow them when the output has another number of groups
-        final int outputLongs = out.size() - size;
-        final int tailLongs = mergedEnd - mergedIndex;
-        final int tailLo = regionLo + outputLongs;
-        int movedLongs = 0;
-        if (tailLo != mergedIndex && tailLongs > 0) {
-            out.arrayCopy(mergedIndex, tailLo, tailLongs);
-            movedLongs = tailLongs;
-        }
-        out.arrayCopy(size, regionLo, outputLongs);
-        out.setPos(tailLo + tailLongs);
         return (size - mergedEnd + mergedIndex - regionLo + movedLongs) / 2 + comparedCount;
     }
 
@@ -8744,7 +8868,10 @@ public final class IntervalUtils {
     // enclosing elements run on the intervals added since the last one, see PendingSteps, so a union
     // joins finished intervals only, and the intervals before mergedLim are the output of that union.
     static final class MergeRange implements Mutable {
+        private static final int CIRCUIT_BREAKER_CHECK_MASK = 0x3FF;
         boolean hasUncheckedDrops;
+        private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        private CairoConfiguration configuration;
         // Safety cap on discarded leaves in discard-only validateTimeSuffix() mode (LIMIT_UNREAD
         // when unchecked).
         private long discardLimit = LIMIT_UNREAD;
@@ -8763,11 +8890,16 @@ public final class IntervalUtils {
         private boolean isDiscardOnly;
         private boolean isDurationValidated;
         // True while expandTimeListBracket() expands a zoneless slot's suffix brackets inside a
-        // zoneless date-variable range day, deferring depth-0 end merges until the day completes.
+        // zoneless date-variable range day, deferring root end merges until the day completes.
         private boolean isInRangeTimeListSlot;
+        private boolean isMaxExpandedLeavesClampedToCap;
         // Interval limit cached by unionRange() or checkDroppedIntervals() to avoid duplicate
         // configuration reads across repeated drops.
         private long lastKnownIntervalLimit = LIMIT_UNREAD;
+        // Monotonic count of expanded leaves and skipped range days across the entire expression;
+        // nested openMergeRange()/restoreMergeRange() preserve it so zoned scopes cannot reset the budget.
+        private int leafCount;
+        private int maxExpandedLeaves = Integer.MAX_VALUE;
         // The incremental merge joins out[mergeBase, size), the intervals of the current merge range
         private int mergeBase;
         // Unpaid non-append merge overhead (in intervals) that bounds total unionRange() work to O(N)
@@ -8787,6 +8919,8 @@ public final class IntervalUtils {
                     droppedIntervals.clear();
                 }
             }
+            circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+            configuration = null;
             discardLimit = LIMIT_UNREAD;
             discardedCount = 0;
             droppedMergedLim = 0;
@@ -8796,17 +8930,44 @@ public final class IntervalUtils {
             isDiscardOnly = false;
             isDurationValidated = false;
             isInRangeTimeListSlot = false;
+            isMaxExpandedLeavesClampedToCap = false;
             lastKnownIntervalLimit = LIMIT_UNREAD;
+            leafCount = 0;
+            maxExpandedLeaves = Integer.MAX_VALUE;
             mergeBase = 0;
             mergeWorkDebt = 0;
             mergedLim = 0;
             rangeMaxIntervals = -1L;
         }
 
+        void checkWorkUnit(int errorPos) throws SqlException {
+            if (leafCount >= maxExpandedLeaves) {
+                // Lazily enforce the maxIntervalsAfterMerge floor only on the slow path so
+                // expressions under the leaf budget never add extra configuration getter calls.
+                if (!isMaxExpandedLeavesClampedToCap) {
+                    maxExpandedLeaves = Math.max(maxExpandedLeaves, configuration.getSqlIntervalMaxIntervalsAfterMerge());
+                    isMaxExpandedLeavesClampedToCap = true;
+                }
+                if (leafCount >= maxExpandedLeaves) {
+                    throw SqlException.$(errorPos, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
+                            .put(" (max ").put(maxExpandedLeaves).put(')');
+                }
+            }
+            if ((++leafCount & CIRCUIT_BREAKER_CHECK_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
+        }
+
         void clampWorkDebt(int intervalCount) {
             if (mergeWorkDebt > intervalCount) {
                 mergeWorkDebt = intervalCount;
             }
+        }
+
+        void copyBudgetStateFrom(MergeRange child) {
+            this.leafCount = child.leafCount;
+            this.maxExpandedLeaves = child.maxExpandedLeaves;
+            this.isMaxExpandedLeavesClampedToCap = child.isMaxExpandedLeavesClampedToCap;
         }
 
         // Growth (in intervals since mergedLim) that triggers a mid-expansion incremental merge.
@@ -8882,11 +9043,13 @@ public final class IntervalUtils {
             mergedLim = out.size();
         }
 
-        // Starts an expansion, or a date list, whose intervals begin at base.
+        // Starts a drop-only merge range (used by CompiledTickExpression for dropped-interval tracking).
         MergeRange of(int base) {
             if (droppedIntervals != null) {
                 droppedIntervals.clear();
             }
+            this.circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+            this.configuration = null;
             this.discardLimit = LIMIT_UNREAD;
             this.discardedCount = 0;
             this.droppedMergedLim = 0;
@@ -8896,11 +9059,33 @@ public final class IntervalUtils {
             this.isDiscardOnly = false;
             this.isDurationValidated = false;
             this.isInRangeTimeListSlot = false;
+            this.isMaxExpandedLeavesClampedToCap = false;
             this.lastKnownIntervalLimit = LIMIT_UNREAD;
+            this.leafCount = 0;
+            this.maxExpandedLeaves = Integer.MAX_VALUE;
             this.mergeBase = base;
             this.mergeWorkDebt = 0;
             this.mergedLim = base;
             this.rangeMaxIntervals = -1L;
+            return this;
+        }
+
+        // Starts an expansion, or a date list, whose intervals begin at base.
+        MergeRange of(int base, CairoConfiguration configuration, @Nullable SqlExecutionCircuitBreaker circuitBreaker) {
+            of(base);
+            this.circuitBreaker = circuitBreaker != null ? circuitBreaker : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+            this.configuration = configuration;
+            this.maxExpandedLeaves = Math.max(1, configuration.getSqlIntervalMaxExpandedLeaves());
+            return this;
+        }
+
+        MergeRange ofChild(int base, MergeRange parent) {
+            of(base);
+            this.circuitBreaker = parent.circuitBreaker;
+            this.configuration = parent.configuration;
+            this.isMaxExpandedLeavesClampedToCap = parent.isMaxExpandedLeavesClampedToCap;
+            this.leafCount = parent.leafCount;
+            this.maxExpandedLeaves = parent.maxExpandedLeaves;
             return this;
         }
 

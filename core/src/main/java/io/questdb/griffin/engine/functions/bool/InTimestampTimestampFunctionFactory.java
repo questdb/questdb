@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
@@ -126,7 +127,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         );
                     }
                     CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                            driver, configuration, right, 0, right.length(), argPositions.getQuick(1));
+                            driver, configuration, right, 0, right.length(), argPositions.getQuick(1), sqlExecutionContext.getCircuitBreaker());
                     if (!sqlExecutionContext.isBackgroundJob()) {
                         // the SQL that the engine runs on its own was validated when its user compiled it
                         try {
@@ -152,7 +153,8 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                         timestampType,
                         right,
                         argPositions.getQuick(1),
-                        configuration
+                        configuration,
+                        sqlExecutionContext.getCircuitBreaker()
                 );
                 if (func.intervals.size() == 0) {
                     // The expression holds no instant, e.g. '2024-01-06#workday', where the day
@@ -311,7 +313,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 intervals.clear();
                 if (compiledExpr == null) {
                     final CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
-                            driver, configuration, expression, 0, expression.length(), rightPosition);
+                            driver, configuration, expression, 0, expression.length(), rightPosition, executionContext.getCircuitBreaker());
                     if (isExpiryPolicy) {
                         compiled.setExpiryPolicy(true);
                     }
@@ -384,11 +386,23 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                 int leftTimestampType,
                 CharSequence right,
                 int rightPosition,
-                CairoConfiguration configuration
+                CairoConfiguration configuration,
+                SqlExecutionCircuitBreaker circuitBreaker
         ) throws SqlException {
             this.left = left;
             final StringSink sink = new StringSink();
-            IntervalUtils.parseTickExprAndIntersect(ColumnType.getTimestampDriver(leftTimestampType), configuration, right, intervals, rightPosition, sink);
+            final TimestampDriver driver = ColumnType.getTimestampDriver(leftTimestampType);
+            IntervalUtils.parseTickExprAndIntersect(
+                    driver,
+                    configuration,
+                    right,
+                    intervals,
+                    rightPosition,
+                    sink,
+                    driver.getTicks(),
+                    IntervalUtils.TICK_CHECK_ALL,
+                    circuitBreaker
+            );
         }
 
         @Override
@@ -420,6 +434,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         private final TimestampDriver timestampDriver;
         private final StringSink sink = new StringSink();
         private int checks = IntervalUtils.TICK_CHECK_ALL;
+        private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
         // see setExpiryPolicy()
         private boolean isExpiryPolicy;
         // set where IntervalUtils.isTickEvaluationLenient() holds, and for the values of an EXPIRE ROWS
@@ -436,6 +451,12 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void close() {
+            circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+            BinaryFunction.super.close();
+        }
+
+        @Override
         public boolean getBool(Record rec) {
             long ts = left.getTimestamp(rec);
             if (ts == Numbers.LONG_NULL) {
@@ -447,7 +468,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
             }
             intervals.clear();
             try {
-                IntervalUtils.parseTickExprAndIntersect(timestampDriver, configuration, timestampAsString, intervals, rightPosition, sink, now, checks);
+                IntervalUtils.parseTickExprAndIntersect(timestampDriver, configuration, timestampAsString, intervals, rightPosition, sink, now, checks, circuitBreaker);
             } catch (SqlException e) {
                 if (isLenient) {
                     // An engine job has no caller to report to, and WAL apply would suspend the table
@@ -477,6 +498,7 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             BinaryFunction.super.init(symbolTableSource, executionContext);
+            circuitBreaker = executionContext.getCircuitBreaker();
             // a value resolves its date variables against the "now" of the query, as a literal does
             now = executionContext.getNow(timestampDriver.getTimestampType());
             // the values of an EXPIRE ROWS policy evaluate leniently, see ExpiryPolicyFunction
@@ -664,7 +686,17 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
                             : 0;
                     final int checks = (isLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL) | disallowDateVars;
                     try {
-                        IntervalUtils.parseTickExprAndIntersect(driver, configuration, intervalFunc.getStrA(null), intervals, intervalFuncPos, sink, now, checks);
+                        IntervalUtils.parseTickExprAndIntersect(
+                                driver,
+                                configuration,
+                                intervalFunc.getStrA(null),
+                                intervals,
+                                intervalFuncPos,
+                                sink,
+                                now,
+                                checks,
+                                executionContext.getCircuitBreaker()
+                        );
                     } catch (SqlException e) {
                         if (isLenient) {
                             intervals.clear();

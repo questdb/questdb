@@ -862,10 +862,10 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             Misc.freeObjList(args, e);
             throw e;
         } catch (Throwable e) {
-            if (e instanceof CairoException ce && ce.isAuthorizationError()) {
-                // A factory that authorizes the caller, e.g. a table-name function in a view the caller
-                // may see but not read, failed the caller, not itself: keep the authorization error, which
-                // the protocols report as such, and do not log it as an internal error.
+            if (e instanceof CairoException ce && (ce.isAuthorizationError() || ce.isInterruption())) {
+                // A factory that authorizes the caller or checks the execution circuit breaker
+                // failed the caller or was interrupted, not itself: preserve the error so the
+                // protocols report it as such, and do not log it as an internal error.
                 Misc.freeObjList(args, ce);
                 throw ce;
             }

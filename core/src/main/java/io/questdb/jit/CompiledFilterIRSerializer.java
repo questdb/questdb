@@ -5056,7 +5056,8 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                 intervalEx,
                 0,
                 intervalEx.length(),
-                position
+                position,
+                executionContext.getCircuitBreaker()
         );
         compiledExpr.setExpiryPolicy(predicateContext.inOperationNode.isExpiryPolicy);
         final int threshold = configuration.getSqlJitMaxInListSizeThreshold();
@@ -5133,7 +5134,10 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                 intervalEx,
                 intervals,
                 position,
-                sink
+                sink,
+                driver.getTicks(),
+                IntervalUtils.TICK_CHECK_ALL,
+                executionContext.getCircuitBreaker()
         );
 
         final int intervalCount = intervals.size() / 2;

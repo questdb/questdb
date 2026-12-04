@@ -35,8 +35,11 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -51,6 +54,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
@@ -5451,6 +5455,277 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickExprBracketDepthAndMaxExpandedLeavesSql() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-01T12:00:00.000000Z"));
+            try {
+                final String deepExpr = "2024-01-01T" + "[@+00:00]".repeat(8) + "[09:00]";
+                final String overLeavesStatic = "2024-01-01T[00..23]:[00..59]:[00..01]";
+                final String overLeavesDynamic = "$today..$today+2000d";
+                execute("""
+                        CREATE TABLE t_limits AS (
+                            SELECT
+                                timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts,
+                                timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts2,
+                                '%s'::STRING deep_s,
+                                '%s'::STRING leaves_s
+                            FROM long_sequence(24)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """.formatted(deepExpr, overLeavesStatic));
+
+                // 1. Default maxBracketDepth (8) rejects 9 chained time-list brackets across all SQL paths.
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (String col : new String[]{"ts", "ts2"}) {
+                        final String litSql = "SELECT count() FROM t_limits WHERE " + col + " IN '" + deepExpr + "'";
+                        assertExceptionNoLeakCheck(litSql, litSql.indexOf('\''), "Too many bracket groups (max 8)");
+
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, deepExpr);
+                        final String bindSql = "SELECT count() FROM t_limits WHERE " + col + " IN $1";
+                        assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), "Too many bracket groups (max 8)");
+                    }
+                    final String monoSql = "SELECT count() FROM t_limits WHERE dateadd('h', 1, ts) IN '" + deepExpr + "'";
+                    assertExceptionNoLeakCheck(monoSql, monoSql.indexOf("IN '") + 3, "Too many bracket groups (max 8)");
+                    final String colSql = "SELECT count() FROM t_limits WHERE ts IN deep_s";
+                    assertExceptionNoLeakCheck(colSql, colSql.indexOf("deep_s"), "Too many bracket groups (max 8)");
+                }
+
+                // 2. Lowered cairo.sql.interval.max.expanded.leaves (2,000) bounds static, dynamic,
+                // bind, row-filter (JIT on/off), column, and monotonic inversion paths.
+                setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES, 2_000);
+                final String expectedLeafErr = "Interval expansion exceeds maximum leaf count (max 2000)";
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (String expr : new String[]{overLeavesStatic, overLeavesDynamic}) {
+                        for (String col : new String[]{"ts", "ts2"}) {
+                            final String litSql = "SELECT count() FROM t_limits WHERE " + col + " IN '" + expr + "'";
+                            assertExceptionNoLeakCheck(litSql, litSql.indexOf('\''), expectedLeafErr);
+
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, expr);
+                            final String bindSql = "SELECT count() FROM t_limits WHERE " + col + " IN $1";
+                            assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), expectedLeafErr);
+                        }
+                        final String monoSql = "SELECT count() FROM t_limits WHERE dateadd('h', 1, ts) IN '" + expr + "'";
+                        assertExceptionNoLeakCheck(monoSql, monoSql.indexOf("IN '") + 3, expectedLeafErr);
+                    }
+                    final String colSql = "SELECT count() FROM t_limits WHERE ts IN leaves_s";
+                    assertExceptionNoLeakCheck(colSql, colSql.indexOf("leaves_s"), expectedLeafErr);
+                }
+
+                // Exact boundary (2,000 days: $today..$today+1999d) succeeds after all failures.
+                bindVariableService.clear();
+                assertQuery("SELECT count() FROM t_limits WHERE ts IN '$today..$today+1999d'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n24\n");
+
+                // Lenient evaluation (compile probe / background job) returns empty instead of throwing
+                // when a date-variable range exceeds maxExpandedLeaves.
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                        ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO),
+                        configuration, overLeavesDynamic, 0, overLeavesDynamic.length(), 0);
+                     SqlExecutionContextImpl lenientCtx = new SqlExecutionContextImpl(engine, 0)) {
+                    lenientCtx.with(sqlExecutionContext.getSecurityContext(), null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                    lenientCtx.setCompileProbe(true);
+                    compiled.init(null, lenientCtx);
+                    final LongList lenientOut = new LongList();
+                    lenientOut.add(5L, 6L);
+                    compiled.evaluate(lenientOut);
+                    Assert.assertEquals(2, lenientOut.size());
+                    Assert.assertEquals(5L, lenientOut.getQuick(0));
+                    Assert.assertEquals(6L, lenientOut.getQuick(1));
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
+    public void testTickExprCircuitBreakerInterruptionSql() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            final long nowMicros = MicrosFormatUtils.parseTimestamp("2024-01-01T12:00:00.000000Z");
+            setCurrentMicros(nowMicros);
+            final String staticExpr = "2024-01-01T[00..23]:[00..59]";
+            final String dynamicExpr = "$today..$today+1500d";
+            final String boundOnlyExpr = "$todayT[09:00@+05:00]:[00..59].[00..24]";
+            execute("""
+                    CREATE TABLE t_cb AS (
+                        SELECT
+                            timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts,
+                            timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts2,
+                            '%s'::STRING expr_s
+                        FROM long_sequence(24)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """.formatted(staticExpr));
+
+            final AtomicLong clockMillis = new AtomicLong(0);
+            final DefaultSqlExecutionCircuitBreakerConfiguration cbConfig = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                @Override
+                public int getCircuitBreakerThrottle() {
+                    // Use the high server default to prove statefulThrowExceptionIfTrippedTimeThrottled()
+                    // trips at 1,024 work units instead of waiting 2,000,000 calls.
+                    return 2_000_000;
+                }
+
+                @Override
+                public MillisecondClock getClock() {
+                    return clockMillis::get;
+                }
+
+                @Override
+                public long getQueryTimeout() {
+                    return 60_000;
+                }
+            };
+
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 0)) {
+                for (boolean isCancel : new boolean[]{true, false}) {
+                    try (NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig)) {
+                        ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, breaker);
+                        // Arm breaker in either cancelled or timed-out state
+                        final Runnable armBreaker = () -> {
+                            breaker.clear();
+                            breaker.clearCancelSentinel();
+                            clockMillis.set(0);
+                            breaker.resetTimer();
+                            if (isCancel) {
+                                breaker.cancel();
+                            } else {
+                                clockMillis.set(120_000);
+                            }
+                        };
+
+                        // 1. Direct CompiledTickExpression.validate(ctx) and init(ctx)+evaluate()+close()
+                        for (String expr : new String[]{dynamicExpr, boundOnlyExpr}) {
+                            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO),
+                                    configuration, expr, 0, expr.length(), 0)) {
+                                armBreaker.run();
+                                try {
+                                    compiled.validate(ctx);
+                                    Assert.fail("Expected interruption from validate(ctx) for " + expr);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(expr, e.isInterruption());
+                                    Assert.assertEquals(expr, isCancel, e.isCancellation());
+                                }
+
+                                armBreaker.run();
+                                compiled.init(null, ctx);
+                                final LongList evalOut = new LongList();
+                                evalOut.add(3L, 4L);
+                                try {
+                                    compiled.evaluate(evalOut);
+                                    Assert.fail("Expected interruption from evaluate() for " + expr);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(expr, e.isInterruption());
+                                    Assert.assertEquals(expr, isCancel, e.isCancellation());
+                                }
+                                Assert.assertEquals(expr + " must unwind out", 2, evalOut.size());
+                                Assert.assertEquals(3L, evalOut.getQuick(0));
+                                Assert.assertEquals(4L, evalOut.getQuick(1));
+
+                                // close() must reset circuitBreaker to NOOP so direct evaluate(out, now) works
+                                compiled.close();
+                                evalOut.clear();
+                                compiled.evaluate(evalOut, nowMicros);
+                                Assert.assertTrue(expr, evalOut.size() >= 2);
+                            }
+                        }
+
+                        // 2. End-to-end SQL paths: static literal, NOT IN, OR IN, dynamic literal,
+                        // bind var, row filter (JIT on/off), string column, and monotonic inversion.
+                        for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                            ctx.setJitMode(jitMode);
+                            for (String sql : new String[]{
+                                    "SELECT count() FROM t_cb WHERE ts IN '" + staticExpr + "'",
+                                    "SELECT count() FROM t_cb WHERE ts NOT IN '" + staticExpr + "'",
+                                    "SELECT count() FROM t_cb WHERE ts = '2024-01-02' OR ts IN '" + staticExpr + "'",
+                                    "SELECT count() FROM t_cb WHERE ts IN '" + dynamicExpr + "'",
+                                    "SELECT count() FROM t_cb WHERE ts2 IN '" + staticExpr + "'",
+                                    "SELECT count() FROM t_cb WHERE ts2 IN '" + dynamicExpr + "'",
+                                    "SELECT count() FROM t_cb WHERE ts IN expr_s",
+                                    "SELECT count() FROM t_cb WHERE dateadd('h', 1, ts) IN '" + staticExpr + "'",
+                                    "SELECT count() FROM t_cb WHERE dateadd('h', 1, ts) IN '" + dynamicExpr + "'"
+                            }) {
+                                bindVariableService.clear();
+                                assertQueryInterrupted(sql, ctx, armBreaker, isCancel);
+                            }
+
+                            // Bind variable path
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, staticExpr);
+                            assertQueryInterrupted("SELECT count() FROM t_cb WHERE ts IN $1", ctx, armBreaker, isCancel);
+                            assertQueryInterrupted("SELECT count() FROM t_cb WHERE ts2 IN $1", ctx, armBreaker, isCancel);
+                        }
+                    }
+
+                    // Worker-clone lazy compilation path (EqTimestampCompiledTickExprFunction.init)
+                    try (NetworkSqlExecutionCircuitBreaker workerBreaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig)) {
+                        ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, workerBreaker);
+                        bindVariableService.clear();
+                        clockMillis.set(0);
+                        workerBreaker.resetTimer();
+                        ctx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                        ctx.setCompilingWorkerClone(true);
+                        try {
+                            final String workerSql = "SELECT count() FROM t_cb WHERE ts2 IN '[$today," + staticExpr + "]'";
+                            try (RecordCursorFactory factory = select(workerSql, ctx)) {
+                                if (isCancel) {
+                                    workerBreaker.cancel();
+                                } else {
+                                    clockMillis.set(120_000);
+                                }
+                                try (RecordCursor ignored = factory.getCursor(ctx)) {
+                                    Assert.fail("Expected worker-clone interruption");
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isInterruption());
+                                    Assert.assertEquals(isCancel, e.isCancellation());
+                                }
+                            }
+                        } finally {
+                            ctx.setCompilingWorkerClone(false);
+                        }
+                    }
+                }
+
+                // Fresh disarmed breaker: verify subsequent SQL execution succeeds cleanly across
+                // interval scan and JIT/scalar row filters.
+                try (NetworkSqlExecutionCircuitBreaker cleanBreaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig)) {
+                    bindVariableService.clear();
+                    clockMillis.set(0);
+                    cleanBreaker.resetTimer();
+                    ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, cleanBreaker);
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        ctx.setJitMode(jitMode);
+                        for (String col : new String[]{"ts", "ts2"}) {
+                            assertQuery("SELECT count() FROM t_cb WHERE " + col + " IN '" + staticExpr + "'")
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .withContext(ctx)
+                                    .returns("count\n24\n");
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
     public void testTickExprOrWithEmptyFirstBranch() throws Exception {
         // A union starts from its first branch. When that branch selects nothing, the union is
         // the rest of the branches. 2024-01-02 is a Tuesday, not a Monday.
@@ -7471,6 +7746,26 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
             }
         } finally {
             sqlExecutionContext.setJitMode(jitMode);
+        }
+    }
+
+    private void assertQueryInterrupted(
+            String sql,
+            SqlExecutionContextImpl ctx,
+            Runnable armBreaker,
+            boolean isCancel
+    ) throws Exception {
+        armBreaker.run();
+        try (RecordCursorFactory factory = select(sql, ctx)) {
+            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                while (cursor.hasNext()) {
+                    // consume until interrupted
+                }
+            }
+            Assert.fail("Expected CairoException interruption for: " + sql + " [isCancel=" + isCancel + ']');
+        } catch (CairoException e) {
+            Assert.assertTrue(sql + ": expected interruption, got: " + e.getFlyweightMessage(), e.isInterruption());
+            Assert.assertEquals(sql + ": isCancellation mismatch", isCancel, e.isCancellation());
         }
     }
 

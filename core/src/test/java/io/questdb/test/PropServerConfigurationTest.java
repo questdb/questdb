@@ -3341,6 +3341,58 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testSqlIntervalMaxExpandedLeavesValidation() throws Exception {
+        // Default value when unset
+        PropServerConfiguration defaults = newPropServerConfiguration(new Properties());
+        Assert.assertEquals(4_194_304, defaults.getCairoConfiguration().getSqlIntervalMaxExpandedLeaves());
+
+        // Values below maxIntervalsAfterMerge (including 0, negative, and MIN_VALUE) fail
+        for (int leaves : new int[]{0, -1, Integer.MIN_VALUE, 1023}) {
+            Properties properties = new Properties();
+            properties.setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES.getPropertyPath(), String.valueOf(leaves));
+            ServerConfigurationException e = Assert.assertThrows(
+                    ServerConfigurationException.class,
+                    () -> newPropServerConfiguration(properties)
+            );
+            Assert.assertEquals(
+                    "cairo.sql.interval.max.expanded.leaves (" + leaves
+                            + ") must be at least cairo.sql.interval.max.intervals.after.merge (1024)",
+                    e.getMessage()
+            );
+        }
+
+        // Custom maxIntervalsAfterMerge rejects a smaller maxExpandedLeaves
+        Properties belowCustomCap = new Properties();
+        belowCustomCap.setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE.getPropertyPath(), "500");
+        belowCustomCap.setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES.getPropertyPath(), "499");
+        ServerConfigurationException customErr = Assert.assertThrows(
+                ServerConfigurationException.class,
+                () -> newPropServerConfiguration(belowCustomCap)
+        );
+        Assert.assertEquals(
+                "cairo.sql.interval.max.expanded.leaves (499) must be at least cairo.sql.interval.max.intervals.after.merge (500)",
+                customErr.getMessage()
+        );
+
+        // When unset, default scales up to maxIntervalsAfterMerge if that exceeds 4_194_304
+        Properties highCap = new Properties();
+        highCap.setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE.getPropertyPath(), "5000000");
+        PropServerConfiguration highCapConfig = newPropServerConfiguration(highCap);
+        Assert.assertEquals(5_000_000, highCapConfig.getCairoConfiguration().getSqlIntervalMaxExpandedLeaves());
+
+        // Exact boundary (equal to maxIntervalsAfterMerge) and higher explicit value succeed
+        Properties boundary = new Properties();
+        boundary.setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES.getPropertyPath(), "1024");
+        Assert.assertEquals(1024, newPropServerConfiguration(boundary).getCairoConfiguration().getSqlIntervalMaxExpandedLeaves());
+
+        Properties customValid = new Properties();
+        customValid.setProperty(PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD.getPropertyPath(), "1");
+        customValid.setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE.getPropertyPath(), "2");
+        customValid.setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_EXPANDED_LEAVES.getPropertyPath(), "2");
+        Assert.assertEquals(2, newPropServerConfiguration(customValid).getCairoConfiguration().getSqlIntervalMaxExpandedLeaves());
+    }
+
+    @Test
     public void testSqlJitMode() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("cairo.sql.jit.mode", "");

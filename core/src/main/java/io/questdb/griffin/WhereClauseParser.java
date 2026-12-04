@@ -1928,7 +1928,8 @@ public final class WhereClauseParser implements Mutable {
                             inArg.token,
                             1,
                             inArg.token.length() - 1,
-                            inArg.position
+                            inArg.position,
+                            executionContext.getCircuitBreaker()
                     );
                     tickExpr.setExpiryPolicy(inArg.isExpiryPolicy);
                     if (foldInvertProbe(head) == MonotonicTimestampFunction.NONE) {
@@ -1951,6 +1952,9 @@ public final class WhereClauseParser implements Mutable {
                     // can narrow the scan to, so the predicate stays a residual filter
                     return false;
                 } catch (SqlException | CairoException e) {
+                    if (e instanceof CairoException ce && ce.isInterruption()) {
+                        throw ce;
+                    }
                     // Never fall back to compile-time static parsing for a date-variable literal:
                     // leaving the predicate as a residual filter reports the same compile error
                     // as plain ts IN instead of freezing the query plan to the compile-time clock.
@@ -1971,9 +1975,13 @@ public final class WhereClauseParser implements Mutable {
                         tempInIntervals,
                         intervalSink,
                         outDriver.getTicks(),
-                        IntervalUtils.TICK_CHECK_ALL
+                        IntervalUtils.TICK_CHECK_ALL,
+                        executionContext.getCircuitBreaker()
                 );
             } catch (SqlException | CairoException e) {
+                if (e instanceof CairoException ce && ce.isInterruption()) {
+                    throw ce;
+                }
                 return false;
             }
             // only a single resolved interval is inverted; lists/day-filters fall back to a row filter
@@ -1997,6 +2005,9 @@ public final class WhereClauseParser implements Mutable {
             }
             return false;
         } catch (CairoException e) {
+            if (e.isInterruption()) {
+                throw e;
+            }
             return false;
         } finally {
             Misc.free(head);

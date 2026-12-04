@@ -580,7 +580,8 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     functionPosition,
                     sink,
                     now,
-                    (isFunctionLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL) | disallowDateVars
+                    (isFunctionLenient ? IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : IntervalUtils.TICK_CHECK_ALL) | disallowDateVars,
+                    sqlExecutionContext.getCircuitBreaker()
             );
             return true;
         } catch (SqlException e) {

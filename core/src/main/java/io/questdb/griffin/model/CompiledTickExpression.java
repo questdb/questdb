@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -201,9 +202,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private long calendarUnionIntervalCount;
     // the checks that evaluate() runs, see IntervalUtils.TICK_CHECK_ALL
     private int checks = IntervalUtils.TICK_CHECK_ALL;
+    private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
     // Per-evaluation scratch reset at the start of evaluate(): first full-day fallback timestamp
     // recorded by an empty day-level range, and whether the last emitRange() emitted an active day.
     private long emptyRangeFallbackDay = Numbers.LONG_NULL;
+    private int evaluatedWorkUnits;
     // Assertion-gated observability: cumulative intervals sorted, merged, moved, or compared by the
     // final unionAndCheckLimit() across evaluations of this expression.
     private long finalUnionIntervalCount;
@@ -718,6 +721,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return true;
     }
 
+    @Override
+    public void close() {
+        circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+    }
+
     /**
      * Evaluates the tick expression with the given "now" timestamp and appends
      * the resulting [lo, hi] interval pairs to outIntervals. For callers that
@@ -725,6 +733,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      */
     public void evaluate(LongList outIntervals, long now) {
         this.now = now;
+        this.circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
         evaluate(outIntervals);
     }
 
@@ -746,6 +755,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      */
     public void evaluate(LongList outIntervals) {
         assert recordEvaluateCallForTesting();
+        evaluatedWorkUnits = 0;
         if (ir == null || isBoundOnly || isProbeOnly) {
             parse(outIntervals);
             return;
@@ -1134,6 +1144,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
         now = executionContext.getNow(timestampDriver.getTimestampType());
+        circuitBreaker = executionContext.getCircuitBreaker();
         isLenient = IntervalUtils.isTickEvaluationLenient(executionContext);
         if (isLenient) {
             checks = 0;
@@ -1188,7 +1199,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * is null).
      */
     public void validate(@Nullable SqlExecutionContext executionContext) throws SqlException {
-        validate(validationNow(executionContext));
+        validate(executionContext, new LongList());
     }
 
     /**
@@ -1197,7 +1208,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * is null), and appends the resulting intervals to {@code outIntervals}.
      */
     public void validate(@Nullable SqlExecutionContext executionContext, LongList outIntervals) throws SqlException {
-        validate(validationNow(executionContext), outIntervals);
+        final SqlExecutionCircuitBreaker previous = this.circuitBreaker;
+        this.circuitBreaker = executionContext != null
+                ? executionContext.getCircuitBreaker()
+                : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        try {
+            validate0(validationNow(executionContext), outIntervals);
+        } finally {
+            this.circuitBreaker = previous;
+        }
     }
 
     /**
@@ -1219,17 +1238,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * evaluates to at the given "now" to outIntervals.
      */
     public void validate(long now, LongList outIntervals) throws SqlException {
-        assert recordValidateCallForTesting();
-        this.now = now;
-        isLenient = false;
-        checks = IntervalUtils.TICK_CHECK_INTERVAL_LIMIT;
-        try {
-            evaluate(outIntervals);
-        } catch (CairoException e) {
-            throw SqlException.$(e.getPosition(), e.getFlyweightMessage());
-        } finally {
-            checks = IntervalUtils.TICK_CHECK_ALL;
-        }
+        this.circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        validate0(now, outIntervals);
     }
 
     private static boolean isSortedAndDisjoint(LongList out, int startIndex) {
@@ -1719,6 +1729,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final long clipHi = isEndDay ? Long.MAX_VALUE : end;
         final int mergeThreshold = IntervalUtils.incrementalMergeThreshold(configuration);
         final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
+        final int maxExpandedLeaves = IntervalUtils.maxExpandedLeaves(configuration, maxIntervals);
         final boolean isLimitChecked = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0;
         // below the threshold, the days only append their intervals
         final long mergeThresholdSize = outStart + 2L * mergeThreshold;
@@ -1738,6 +1749,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     mergeThresholdSize,
                     mergeSize,
                     maxIntervals,
+                    maxExpandedLeaves,
                     dropTarget
             );
             if (currentDay == Numbers.LONG_NULL) {
@@ -1792,10 +1804,28 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             long mergeThresholdSize,
             long mergeSize,
             int maxIntervals,
+            int maxExpandedLeaves,
             @Nullable IntervalUtils.MergeRange dropTarget
     ) {
         assert DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay);
         while (currentDay <= endDay) {
+            if (evaluatedWorkUnits >= maxExpandedLeaves) {
+                out.setPos(outStart);
+                if (isLenient) {
+                    return Numbers.LONG_NULL;
+                }
+                throw CairoException.nonCritical().position(position)
+                        .put(IntervalUtils.MAX_EXPANDED_LEAVES_ERROR_PREFIX)
+                        .put(" (max ").put(maxExpandedLeaves).put(')');
+            }
+            if ((++evaluatedWorkUnits & 0x3FF) == 0) {
+                try {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                } catch (CairoException e) {
+                    out.setPos(outStart);
+                    throw e;
+                }
+            }
             if (isBusinessDay) {
                 int dow = timestampDriver.getDayOfWeek(currentDay);
                 if (dow == SATURDAY || dow == SUNDAY) {
@@ -2167,7 +2197,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     outIntervals,
                     parseSink,
                     now,
-                    isLenient ? checks | IntervalUtils.TICK_CHECK_LENIENT_INTERVAL_LIMIT : checks
+                    isLenient ? checks | IntervalUtils.TICK_CHECK_LENIENT_INTERVAL_LIMIT : checks,
+                    circuitBreaker
             );
         } catch (SqlException e) {
             outIntervals.setPos(outStart);
@@ -2199,7 +2230,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     parseSink,
                     now,
                     isLenient ? checks | IntervalUtils.TICK_CHECK_INTERVAL_LIMIT : checks,
-                    true
+                    true,
+                    circuitBreaker
             );
             return true;
         } catch (SqlException e) {
@@ -2252,6 +2284,23 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     .put(expansion).put(" produces too many intervals (max ").put(maxIntervals).put(')');
         }
         return mergeCount;
+    }
+
+    private void validate0(long now, LongList outIntervals) throws SqlException {
+        assert recordValidateCallForTesting();
+        this.now = now;
+        isLenient = false;
+        checks = IntervalUtils.TICK_CHECK_INTERVAL_LIMIT;
+        try {
+            evaluate(outIntervals);
+        } catch (CairoException e) {
+            if (e.isInterruption()) {
+                throw e;
+            }
+            throw SqlException.$(e.getPosition(), e.getFlyweightMessage());
+        } finally {
+            checks = IntervalUtils.TICK_CHECK_ALL;
+        }
     }
 
     /**

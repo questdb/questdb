@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
@@ -274,7 +275,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         final int size = staticIntervals.size();
         try {
             parsedIntervals.clear();
-            parseStaticTickExpr(seq, lo, lim, position);
+            parseStaticTickExpr(seq, lo, lim, position, executionContext);
             if (dynamicRangeList.size() == 0) {
                 staticIntervals.add(parsedIntervals);
                 if (intervalApplied) {
@@ -692,7 +693,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         final int size = staticIntervals.size();
         try {
             parsedIntervals.clear();
-            parseStaticTickExpr(seq, lo, lim, position);
+            parseStaticTickExpr(seq, lo, lim, position, executionContext);
             if (dynamicRangeList.size() == 0) {
                 staticIntervals.add(parsedIntervals);
                 IntervalUtils.invert(staticIntervals, size);
@@ -782,7 +783,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         final int size = staticIntervals.size();
         try {
             parsedIntervals.clear();
-            parseStaticTickExpr(seq, lo, lim, position);
+            parseStaticTickExpr(seq, lo, lim, position, executionContext);
             if (dynamicRangeList.size() == 0) {
                 staticIntervals.add(parsedIntervals);
                 if (intervalApplied) {
@@ -1008,7 +1009,15 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             boolean isExpiryPolicy,
             @Nullable SqlExecutionContext executionContext
     ) throws SqlException {
-        final CompiledTickExpression compiled = IntervalUtils.compileTickExpr(timestampDriver, configuration, seq, lo, lim, position);
+        final CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver,
+                configuration,
+                seq,
+                lo,
+                lim,
+                position,
+                executionContext != null ? executionContext.getCircuitBreaker() : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+        );
         compiled.setExpiryPolicy(isExpiryPolicy);
         if (isTickExprValidated) {
             try {
@@ -1132,8 +1141,26 @@ public class RuntimeIntervalModelBuilder implements Mutable {
      * preceding expression in one step, so the result does not depend on the order of the AND or
      * OR operands.
      */
-    private void parseStaticTickExpr(CharSequence seq, int lo, int lim, int position) throws SqlException {
-        IntervalUtils.parseTickExpr(timestampDriver, configuration, seq, lo, lim, position, parsedIntervals, sink);
+    private void parseStaticTickExpr(
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            @Nullable SqlExecutionContext executionContext
+    ) throws SqlException {
+        IntervalUtils.parseTickExpr(
+                timestampDriver,
+                configuration,
+                seq,
+                lo,
+                lim,
+                position,
+                parsedIntervals,
+                sink,
+                timestampDriver.getTicks(),
+                IntervalUtils.TICK_CHECK_ALL,
+                executionContext != null ? executionContext.getCircuitBreaker() : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+        );
     }
 
     private void rejectDisallowedDateVariable(
