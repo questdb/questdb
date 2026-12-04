@@ -5368,10 +5368,9 @@ public final class IntervalUtils {
         final long rangeHi = isEndDay ? timestampDriver.endOfDay(endDay) : endTimestamp;
         final boolean isPointInTimeRange = !isStartDay && !isEndDay;
         if (rangeLo > rangeHi && (checks & TICK_CHECK_RANGE_ORDER) != 0) {
-            final int pos = errorPos + rangeOpPos - elementStart;
             throw ((checks & TICK_CHECK_WAL_RECOVERABLE_RANGE_ORDER) != 0
-                    ? SqlException.walRecoverable(pos)
-                    : SqlException.position(pos))
+                    ? SqlException.walRecoverable(errorPos)
+                    : SqlException.position(errorPos))
                     .put("Invalid date range: start is after end");
         }
         boolean suffixTimeHandled = false;

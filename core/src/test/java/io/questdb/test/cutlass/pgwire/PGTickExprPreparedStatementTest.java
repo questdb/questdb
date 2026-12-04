@@ -912,6 +912,60 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
     }
 
     @Test
+    public void testRangeOrderErrorPositionConsistentAcrossLiteralFormsAndBind() throws Exception {
+        // PGWire reports 1-based error positions. Reversed date-variable ranges in IR literals,
+        // parse-first literals, bound-only slot-timezone literals, and parse-on-evaluation
+        // per-element-timezone literals (first or later element) all report the opening quote,
+        // constant-folded concat() reports concat, and bind parameters report '?'.
+        final long mondayNoon = MicrosFormatUtils.parseTimestamp("2025-01-27T12:00:00.000000Z");
+        final String rangeError = "Invalid date range: start is after end";
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            setCurrentMicros(mondayNoon);
+            try (Statement st = connection.createStatement()) {
+                st.execute("CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                st.execute("INSERT INTO t VALUES ('2025-01-27T12:00:00.000000Z', '2025-01-27T12:00:00.000000Z')");
+            }
+            drainWalQueue();
+
+            final String[] literalExprs = {
+                    "$today..$now-13h#XNYS;1m",
+                    "[$today..$now-13h, $today, 2025-01-24]#XNYS;1h",
+                    "[$today..$now-13h, $today, 2025-01-27T[00..23]:[00..59]:00]#XNYS;1m",
+                    "[$today..$now-13h, $today]T[15:00@UTC]#XNYS;1m",
+                    "[$today, $today..$now-13h@UTC]"
+            };
+            for (String col : new String[]{"ts", "ts2"}) {
+                for (String expr : literalExprs) {
+                    final String sql = "SELECT * FROM t WHERE " + col + " IN '" + expr + "'";
+                    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                        assertFails(ps, rangeError, sql.indexOf('\'') + 1);
+                    }
+                }
+                final String foldSql = "SELECT * FROM t WHERE " + col + " IN concat('[$today+', lpad('1d', 52, '00'), '..$today@UTC]')";
+                try (PreparedStatement ps = connection.prepareStatement(foldSql)) {
+                    assertFails(ps, rangeError, foldSql.indexOf("concat") + 1);
+                }
+                final String bindSql = "SELECT * FROM t WHERE " + col + " IN ?";
+                try (PreparedStatement ps = connection.prepareStatement(bindSql)) {
+                    for (String val : new String[]{
+                            "[$today..$now-13h, $today, 2025-01-24]#XNYS;1h",
+                            "[$today..$now-13h, $today]T[15:00@UTC]#XNYS;1m",
+                            "[$today+10000d..$today]"
+                    }) {
+                        ps.setString(1, val);
+                        assertFails(ps, rangeError, bindSql.indexOf('?') + 1);
+                    }
+                }
+            }
+        }, () -> factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> TestTickCalendarService.INSTANCE;
+            }
+        });
+    }
+
+    @Test
     public void testStatementPreparedBeforeRangeStartRunsAfterIt() throws Exception {
         // At 03:00 the range from 09:30 to "now" starts after it ends, and from "now" to 1024 days
         // after today, 09:00 comes 1025 times, one more than the limit. Parsing and describing the

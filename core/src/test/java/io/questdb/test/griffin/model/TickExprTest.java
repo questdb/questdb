@@ -9137,8 +9137,7 @@ public class TickExprTest {
                 "[$today..$now - 6h, $tomorrow..$today];" + ovf,
                 "[$today..$now - 6h]T[17:00,09:00];" + ovf
         }) {
-            final int rangePos = 7 + expr.indexOf("..") - 1;
-            assertParseFails(expr, earlyMonday, IntervalUtils.TICK_CHECK_ALL, rangePos, RANGE_ORDER_ERROR);
+            assertParseFails(expr, earlyMonday, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
             assertParseFails(expr, earlyMonday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, overflowError);
             assertParseFails(expr, earlyMonday, 0, 7, overflowError);
             assertCompiledIrValidateFails(timestampDriver, expr, earlyMonday, overflowError);
@@ -9293,15 +9292,14 @@ public class TickExprTest {
                 {"[$tomorrow..$today@UTC] foo", "Invalid date: 2024-01-03 foo"}
         };
         for (String[] c : reversedSyntaxFailures) {
-            final int rangePos = 7 + c[0].indexOf("..") - (c[0].charAt(0) == '[' ? 1 : 0);
-            assertParseFails(c[0], earlyMorning, IntervalUtils.TICK_CHECK_ALL, rangePos, RANGE_ORDER_ERROR);
+            assertParseFails(c[0], earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
             assertParseFails(c[0], earlyMorning, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, c[1]);
             assertParseFails(c[0], earlyMorning, 0, 7, c[1]);
             assertValidateFailsWith(c[0], earlyMorning, c[1]);
         }
 
         final String reversedNumericCap = "$today..$now - 6hT[00..23]:[00..59]:00";
-        assertParseFails(reversedNumericCap, earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7 + reversedNumericCap.indexOf(".."), RANGE_ORDER_ERROR);
+        assertParseFails(reversedNumericCap, earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
         assertParseFails(reversedNumericCap, earlyMorning, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
         assertValidateFailsWith(reversedNumericCap, earlyMorning, limitError);
         assertValidateFailsWith(reversedNumericCap, lateEvening, limitError);
@@ -9313,7 +9311,7 @@ public class TickExprTest {
         Assert.assertTrue(IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
 
         for (String expr : new String[]{"$today..$now - 6h" + slotsDisjoint, "$today..$now - 6h" + slotsDisjoint + ";1s"}) {
-            assertParseFails(expr, earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7 + expr.indexOf(".."), RANGE_ORDER_ERROR);
+            assertParseFails(expr, earlyMorning, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
             assertParseFails(expr, earlyMorning, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, limitError);
             assertCompileError(expr, limitError);
             Assert.assertTrue(expr, IntervalUtils.getTimeSuffixIntervalsCapacityForTesting() <= 4_096);
@@ -9375,8 +9373,8 @@ public class TickExprTest {
     public void testDateVariablePointInTimeRangeSuffixErrorOrder() throws SqlException {
         // The parser checks the text after the first ';' of a range between two points in time
         // before the timezone, as it does on a day, and after the order of the range: a range that
-        // starts after it ends fails on its order under the range order check, at its '..', and on
-        // the text without that check, whatever "now" makes it start after it ends.
+        // starts after it ends fails on its order under the range order check, at the expression
+        // position, and on the text without that check, whatever "now" makes it start after it ends.
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long ten = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
         final long three = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
@@ -9391,14 +9389,14 @@ public class TickExprTest {
         assertFailsLikeBindVariable("[$now - 1h..$now@Bogus/Zone];1x", ten, "Invalid duration unit: x");
 
         // a range that starts after it ends at every "now"
-        assertParseFails("[$now..$now - 1h];1x", ten, IntervalUtils.TICK_CHECK_ALL, 11, rangeOrderError);
+        assertParseFails("[$now..$now - 1h];1x", ten, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
         assertParseFails("[$now..$now - 1h];1x", ten, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, "Invalid duration unit: x");
         assertParseFails("[$now..$now - 1h];1x", ten, 0, 7, "Invalid duration unit: x");
         assertValidateFailsWith("[$now..$now - 1h];1x", ten, "Invalid duration unit: x");
 
         // one that starts after it ends at 03:00, and not at 10:00: SQL validates a literal against
         // the time it compiles at, and runs it at another
-        assertParseFails("[$today + 570m..$now];1x", three, IntervalUtils.TICK_CHECK_ALL, 20, rangeOrderError);
+        assertParseFails("[$today + 570m..$now];1x", three, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
         assertParseFails("[$today + 570m..$now];1x", three, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, "Invalid duration unit: x");
         assertParseFails("[$today + 570m..$now];1x", three, 0, 7, "Invalid duration unit: x");
         assertValidateFailsWith("[$today + 570m..$now];1x", three, "Invalid duration unit: x");
@@ -9407,7 +9405,7 @@ public class TickExprTest {
 
         // without the range order check, a range of days that starts after it ends adds no
         // interval, and the next element checks the text that the list shares
-        assertParseFails("[$tomorrow..$today, $now - 1h..$now];1x", ten, IntervalUtils.TICK_CHECK_ALL, 16, rangeOrderError);
+        assertParseFails("[$tomorrow..$today, $now - 1h..$now];1x", ten, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
         assertParseFails("[$tomorrow..$today, $now - 1h..$now];1x", ten, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, "Invalid duration unit: x");
         assertParseFails("[$tomorrow..$today, $now - 1h..$now];1x", ten, 0, 7, "Invalid duration unit: x");
 
@@ -9571,10 +9569,10 @@ public class TickExprTest {
         final String rangeOrderError = "Invalid date range: start is after end";
         for (String[] suffixes : new String[][]{durations, repeatingSuffixes}) {
             for (String suffix : suffixes) {
-                assertParseFails("[$now..$now - 1h];" + suffix, now, IntervalUtils.TICK_CHECK_ALL, 11, rangeOrderError);
+                assertParseFails("[$now..$now - 1h];" + suffix, now, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
                 assertParsed("[]", "[$now..$now - 1h];" + suffix, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
                 assertParsed("[]", "[$now..$now - 1h];" + suffix, now, 0);
-                assertParseFails("[$today + 570m..$now];" + suffix, three, IntervalUtils.TICK_CHECK_ALL, 20, rangeOrderError);
+                assertParseFails("[$today + 570m..$now];" + suffix, three, IntervalUtils.TICK_CHECK_ALL, 7, rangeOrderError);
                 assertParsed("[]", "[$today + 570m..$now];" + suffix, three, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
                 assertParsed("[]", "[$today + 570m..$now];" + suffix, three, 0);
             }
@@ -9625,14 +9623,15 @@ public class TickExprTest {
             assertParseFailsAtEveryCheckLevel(c[0], now, c[2]);
         }
         // a range that starts after it ends fails on its order first under the range order check,
-        // at its '..', and on the time part without that check, whatever "now" makes it start after
-        // it ends: SQL validates a literal against the time it compiles at, and runs it at another
-        assertParseFails("[$now..$now - 1h]T25:00", now, IntervalUtils.TICK_CHECK_ALL, 11, RANGE_ORDER_ERROR);
+        // at the expression position, and on the time part without that check, whatever "now" makes
+        // it start after it ends: SQL validates a literal against the time it compiles at, and runs
+        // it at another
+        assertParseFails("[$now..$now - 1h]T25:00", now, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
         assertParseFails("[$now..$now - 1h]T25:00", now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, timeError);
         assertParseFails("[$now..$now - 1h]T25:00", now, 0, 7, timeError);
         assertValidateFailsWith("[$now..$now - 1h@+00:00]T[25:00]", now, timeError);
         final long three = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
-        assertParseFails("[$today + 570m..$now]T25:00", three, IntervalUtils.TICK_CHECK_ALL, 20, RANGE_ORDER_ERROR);
+        assertParseFails("[$today + 570m..$now]T25:00", three, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
         assertParseFails("[$today + 570m..$now]T25:00", three, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 7, timeError);
         assertParseFails("[$today + 570m..$now]T25:00", three, 0, 7, timeError);
         assertValidateFailsWith("[$today + 570m..$now@+00:00]T[25:00]", three, timeError);
@@ -10406,21 +10405,21 @@ public class TickExprTest {
     @Test
     public void testDateVariableRangeAddingNoIntervalElementSuffixErrorOrder() throws SqlException {
         // A date variable range that adds no interval fails on the order of its ends first under
-        // the range order check, at its '..', and a range between two points in time checks the
-        // text after the first ';' of the list before the suffix of its element, as when it adds
-        // an interval. In a list, the first element that fails decides the error.
+        // the range order check, at the expression position, and a range between two points in time
+        // checks the text after the first ';' of the list before the suffix of its element, as when
+        // it adds an interval. In a list, the first element that fails decides the error.
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long ten = timestampDriver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
         final long three = timestampDriver.parseFloorLiteral("2024-01-02T03:00:00.000000Z");
         final int[] withoutRangeOrderCheck = {IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 0};
 
-        assertParseFails("[$now..$now - 1h@Invalid/Zone];1x", ten, IntervalUtils.TICK_CHECK_ALL, 11, RANGE_ORDER_ERROR);
+        assertParseFails("[$now..$now - 1h@Invalid/Zone];1x", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
         for (int checks : withoutRangeOrderCheck) {
             assertParseFails("[$now..$now - 1h@Invalid/Zone];1x", ten, checks, 7, "Invalid duration unit: x");
         }
         assertParseFailsAtEveryCheckLevel("[$now - 1h..$now@Invalid/Zone];1x", ten, "Invalid duration unit: x");
         assertValidateFailsWith("[$now..$now - 1h@Invalid/Zone];1x", ten, "Invalid duration unit: x");
-        assertParseFails("[$today + 570m..$now@Invalid/Zone];1x", three, IntervalUtils.TICK_CHECK_ALL, 20, RANGE_ORDER_ERROR);
+        assertParseFails("[$today + 570m..$now@Invalid/Zone];1x", three, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
         for (int checks : withoutRangeOrderCheck) {
             assertParseFails("[$today + 570m..$now@Invalid/Zone];1x", three, checks, 7, "Invalid duration unit: x");
             assertParseFails("[$today + 570m..$now@Invalid/Zone]", three, checks, 7, "invalid timezone: Invalid/Zone");
@@ -10429,7 +10428,7 @@ public class TickExprTest {
         // a range of days that adds no interval fails on the suffix of its element, where a range
         // of days that adds intervals fails on the time part and the text after the first ';' of
         // the list first
-        assertParseFails("[$tomorrow..$today@Invalid/Zone]", ten, IntervalUtils.TICK_CHECK_ALL, 16, RANGE_ORDER_ERROR);
+        assertParseFails("[$tomorrow..$today@Invalid/Zone]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
         for (int checks : withoutRangeOrderCheck) {
             assertParseFails("[$tomorrow..$today@Invalid/Zone]", ten, checks, 7, "invalid timezone: Invalid/Zone");
             assertParseFails("[$tomorrow..$today@Invalid/Zone];1x", ten, checks, 7, "invalid timezone: Invalid/Zone");
@@ -10440,19 +10439,19 @@ public class TickExprTest {
         assertValidateFailsWith("[$tomorrow..$today@Invalid/Zone];1x", ten, "invalid timezone: Invalid/Zone");
 
         // the first element that fails decides
-        assertParseFails("[$tomorrow..$today@Invalid/Zone, $today@Bogus/Zone]", ten, IntervalUtils.TICK_CHECK_ALL, 16, RANGE_ORDER_ERROR);
+        assertParseFails("[$tomorrow..$today@Invalid/Zone, $today@Bogus/Zone]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
         for (int checks : withoutRangeOrderCheck) {
             assertParseFails("[$tomorrow..$today@Invalid/Zone, $today@Bogus/Zone]", ten, checks, 7, "invalid timezone: Invalid/Zone");
         }
         assertParseFailsAtEveryCheckLevel("[$today@Bogus/Zone, $tomorrow..$today@Invalid/Zone]", ten, "invalid timezone: Bogus/Zone");
-        assertParseFails("[$today, $tomorrow..$today#Xyz, $today#Qqq]", ten, IntervalUtils.TICK_CHECK_ALL, 16, RANGE_ORDER_ERROR);
+        assertParseFails("[$today, $tomorrow..$today#Xyz, $today#Qqq]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
         for (int checks : withoutRangeOrderCheck) {
             assertParseFails("[$today, $tomorrow..$today#Xyz, $today#Qqq]", ten, checks, 7, "Invalid day name: Xyz");
         }
         assertValidateFailsWith("[$tomorrow..$today@Invalid/Zone, $today@Bogus/Zone]", ten, "invalid timezone: Invalid/Zone");
 
         // a time list whose every slot has a timezone of its own
-        assertParseFails("[$tomorrow..$today@Invalid/Zone]T[09:00@UTC]", ten, IntervalUtils.TICK_CHECK_ALL, 16, RANGE_ORDER_ERROR);
+        assertParseFails("[$tomorrow..$today@Invalid/Zone]T[09:00@UTC]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
         for (int checks : withoutRangeOrderCheck) {
             assertParseFails("[$tomorrow..$today@Invalid/Zone]T[09:00@UTC]", ten, checks, 7, "invalid timezone: Invalid/Zone");
         }
@@ -10464,7 +10463,7 @@ public class TickExprTest {
             assertParseFails("[$TOMORROW..$Today#XYZ]", ten, checks, 7, "Invalid day name: XYZ");
             assertParseFails("[ $tomorrow .. $today @Invalid/Zone ]", ten, checks, 7, "invalid timezone: Invalid/Zone");
         }
-        assertParseFails("[ $tomorrow .. $today @Invalid/Zone ]", ten, IntervalUtils.TICK_CHECK_ALL, 17, RANGE_ORDER_ERROR);
+        assertParseFails("[ $tomorrow .. $today @Invalid/Zone ]", ten, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
     }
 
     @Test
@@ -10601,7 +10600,7 @@ public class TickExprTest {
                 for (String[] listSuffix : listSuffixes) {
                     for (String range : new String[]{"$tomorrow..$today", "$now..$now - 1h"}) {
                         final String expression = "[" + range + suffix + ", $today]" + listSuffix[0];
-                        assertParseFails(expression, tuesday, IntervalUtils.TICK_CHECK_ALL, 7 + expression.indexOf("..") - 1, RANGE_ORDER_ERROR);
+                        assertParseFails(expression, tuesday, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
                         for (int checks : new int[]{IntervalUtils.TICK_CHECK_INTERVAL_LIMIT, 0}) {
                             assertParsed(forTimestampType(listSuffix[1]), expression, tuesday, checks);
                         }
@@ -14818,9 +14817,9 @@ public class TickExprTest {
     public void testPointInTimeRangeElementSuffixErrorOrder() throws SqlException {
         // A range between two points in time fails on the time part and on the text after the
         // first ';' of the list before the day filter of its element, under the range order check
-        // on its order first, at its '..', and on the day filter of its element before its
-        // timezone, as a range of days does. A timezone after the day filter is part of the day
-        // filter, as for a single element.
+        // on its order first, at the expression position, and on the day filter of its element
+        // before its timezone, as a range of days does. A timezone after the day filter is part of
+        // the day filter, as for a single element.
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long sunday = timestampDriver.parseFloorLiteral("2025-01-19T12:00:00.000000Z");
         final String[][] cases = {
@@ -14835,7 +14834,7 @@ public class TickExprTest {
             assertParseFailsAtEveryCheckLevel(c[0], sunday, c[1]);
             assertFailsLikeBindVariable(c[0], sunday, c[1]);
         }
-        assertParseFails("[$now..$now - 1h#Xyz]", sunday, IntervalUtils.TICK_CHECK_ALL, 11, RANGE_ORDER_ERROR);
+        assertParseFails("[$now..$now - 1h#Xyz]", sunday, IntervalUtils.TICK_CHECK_ALL, 7, RANGE_ORDER_ERROR);
     }
 
     @Test
@@ -19753,16 +19752,15 @@ public class TickExprTest {
     /**
      * Asserts that the expression, a date list with the range as its first element, adds no
      * interval at the "now" of the range, at every check level that lets the range through: one
-     * that starts after it ends fails on its order under the range order check, at its '..'. The
-     * compiled form validates it, and evaluates it to the same.
+     * that starts after it ends fails on its order under the range order check, at the expression
+     * position. The compiled form validates it, and evaluates it to the same.
      */
     private void assertNoIntervalRangeAddsNoInterval(NoIntervalRange range, String expression) throws SqlException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long now = timestampDriver.parseFloorLiteral(range.now());
-        final int rangeOrderPosition = 7 + expression.indexOf("..") - 1;
         for (int checks : TICK_CHECK_LEVELS) {
             if (range.isReversed() && (checks & IntervalUtils.TICK_CHECK_RANGE_ORDER) != 0) {
-                assertParseFails(expression, now, checks, rangeOrderPosition, RANGE_ORDER_ERROR);
+                assertParseFails(expression, now, checks, 7, RANGE_ORDER_ERROR);
             } else {
                 assertParsed("[]", expression, now, checks);
             }
@@ -19779,6 +19777,7 @@ public class TickExprTest {
             } catch (CairoException e) {
                 Assert.assertTrue(context, range.isReversed());
                 TestUtils.assertEquals(context, RANGE_ORDER_ERROR, e.getFlyweightMessage());
+                Assert.assertEquals(context, 7, e.getPosition());
             }
         }
     }
@@ -19787,17 +19786,16 @@ public class TickExprTest {
      * Asserts that the parser and the compiled form fail on the expression, a date list with the
      * range as its first element, at the "now" of the range, with exactly the error, at the
      * position of the expression, at every check level that lets the range through: one that
-     * starts after it ends fails on its order under the range order check, at its '..'. The
-     * compiled form parses the expression on every evaluation, fails as the SQL that holds it is
-     * validated, and when it evaluates, where it keeps what the caller appended before.
+     * starts after it ends fails on its order under the range order check, at the expression
+     * position. The compiled form parses the expression on every evaluation, fails as the SQL that
+     * holds it is validated, and when it evaluates, where it keeps what the caller appended before.
      */
     private void assertNoIntervalRangeFails(NoIntervalRange range, String expression, String expectedError) throws SqlException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final long now = timestampDriver.parseFloorLiteral(range.now());
-        final int rangeOrderPosition = 7 + expression.indexOf("..") - 1;
         for (int checks : TICK_CHECK_LEVELS) {
             if (range.isReversed() && (checks & IntervalUtils.TICK_CHECK_RANGE_ORDER) != 0) {
-                assertParseFails(expression, now, checks, rangeOrderPosition, RANGE_ORDER_ERROR);
+                assertParseFails(expression, now, checks, 7, RANGE_ORDER_ERROR);
             } else {
                 assertParseFails(expression, now, checks, 7, expectedError);
             }
@@ -19820,7 +19818,7 @@ public class TickExprTest {
                 Assert.fail("evaluation should fail: " + context);
             } catch (CairoException e) {
                 TestUtils.assertEquals(context, range.isReversed() ? RANGE_ORDER_ERROR : expectedError, e.getFlyweightMessage());
-                Assert.assertEquals(context, range.isReversed() ? rangeOrderPosition : 7, e.getPosition());
+                Assert.assertEquals(context, 7, e.getPosition());
             }
             Assert.assertEquals(context, 2, out.size());
             Assert.assertEquals(context, 1, out.getQuick(0));

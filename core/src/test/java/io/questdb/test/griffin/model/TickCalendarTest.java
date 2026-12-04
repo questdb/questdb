@@ -342,15 +342,15 @@ public class TickCalendarTest {
                     "error: Bracket expansion produces too many intervals (max 1024)",
                     parseTickExpr(driver, "$today..$today+0bdT[00..23]:[00..59]:00#XNYS;1h", saturday)
             );
-            // a range that starts after it ends fails at its '..', or, without the range order check,
-            // still validates its duration suffix
+            // a range that starts after it ends fails at the expression position, or, without the
+            // range order check, still validates its duration suffix
             final String inverted = "$tomorrow..$today#XNYS;1x";
             try {
                 IntervalUtils.parseTickExpr(driver, configuration, inverted, 0, inverted.length(), 0, new LongList(), sink, friday, IntervalUtils.TICK_CHECK_ALL);
                 Assert.fail("the range should fail: " + inverted);
             } catch (SqlException e) {
                 Assert.assertEquals("Invalid date range: start is after end", e.getFlyweightMessage().toString());
-                Assert.assertEquals(inverted.indexOf(".."), e.getPosition());
+                Assert.assertEquals(0, e.getPosition());
             }
             Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, inverted, friday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT));
             Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(driver, inverted, friday, 0));
@@ -2023,33 +2023,51 @@ public class TickCalendarTest {
 
     @Test
     public void testCompiledStaticDateOverflowRangeOrderErrorIsBindVariableError() throws SqlException {
-        // The list parses as its bind variable on each evaluation, so a range that starts after it ends
-        // fails with the error of the bind variable at the position of the bind variable: the literal at
-        // position 100, and the '..' 6 characters into the first element. At 14:00Z on Monday 2025-01-27
-        // the range from today to 13 hours ago ends at 01:00Z, and validates, today holding the 1,440
-        // seconds of the fixed date; at 12:00Z it ends on the Sunday before.
-        final String expression = "[$today..$now-13h, $today, 2025-01-27T[00..23]:[00..59]:00]#XNYS;1m";
+        // Every form of a reversed date-variable range -- IR, parse-first (static overflow),
+        // bound-only (per-slot time zone), probe-only (repeating duration), parse-on-evaluation
+        // (per-element time zone, first or later element), and direct parseTickExpr() -- reports
+        // the range order error at the expression position (100). At 14:00Z on Monday 2025-01-27
+        // the $today..$now-13h range ends at 01:00Z and validates; at 12:00Z it ends on Sunday.
+        final String[][] cases = {
+                // { expression, expectedParsedOnEval, validateAt1400 }
+                {"[$today..$now-13h, $today, 2025-01-24]#XNYS;1h", "false", "true"},
+                {"[$today..$now-13h, $today, 2025-01-27T[00..23]:[00..59]:00]#XNYS;1m", "true", "true"},
+                {"$today..$now-13h#XNYS;1m", "false", "true"},
+                {"[$today..$now-13h, $today]T[15:00@UTC]#XNYS;1m", "true", "true"},
+                {"[$today..$now-13h@UTC, $today]", "true", "true"},
+                {"[$today, $today..$now-13h@UTC]", "true", "true"},
+                {"[$today, $today+1d..$today]", "false", "false"},
+                {"$today..$now-13h;1h;1d;2", "true", "true"}
+        };
         for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-            final String context = expression + " [" + ColumnType.nameOf(timestampType) + ']';
             final long noon = driver.parseFloorLiteral(MONDAY_NOON);
-            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expression, 0, expression.length(), 100)) {
-                Assert.assertTrue(context, compiled.isParsedOnEvaluation());
-                compiled.validate(driver.parseFloorLiteral("2025-01-27T14:00:00.000000Z"));
-                try {
-                    compiled.evaluate(new LongList(), noon);
-                    Assert.fail(context);
-                } catch (CairoException e) {
-                    Assert.assertEquals(context, "Invalid date range: start is after end", e.getFlyweightMessage().toString());
-                    Assert.assertEquals(context, 106, e.getPosition());
+            final long twoPm = driver.parseFloorLiteral("2025-01-27T14:00:00.000000Z");
+            for (String[] tc : cases) {
+                final String expression = tc[0];
+                final boolean expectedParsedOnEval = Boolean.parseBoolean(tc[1]);
+                final boolean shouldValidateAtTwoPm = Boolean.parseBoolean(tc[2]);
+                final String context = expression + " [" + ColumnType.nameOf(timestampType) + ']';
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expression, 0, expression.length(), 100)) {
+                    Assert.assertEquals(context, expectedParsedOnEval, compiled.isParsedOnEvaluation());
+                    if (shouldValidateAtTwoPm) {
+                        compiled.validate(twoPm);
+                    }
+                    try {
+                        compiled.evaluate(new LongList(), noon);
+                        Assert.fail(context);
+                    } catch (CairoException e) {
+                        Assert.assertEquals(context, "Invalid date range: start is after end", e.getFlyweightMessage().toString());
+                        Assert.assertEquals(context, 100, e.getPosition());
+                    }
                 }
-            }
-            try {
-                IntervalUtils.parseTickExpr(driver, configuration, expression, 0, expression.length(), 100, new LongList(), sink, noon, IntervalUtils.TICK_CHECK_ALL);
-                Assert.fail(context);
-            } catch (SqlException e) {
-                Assert.assertEquals(context, "Invalid date range: start is after end", e.getFlyweightMessage().toString());
-                Assert.assertEquals(context, 106, e.getPosition());
+                try {
+                    IntervalUtils.parseTickExpr(driver, configuration, expression, 0, expression.length(), 100, new LongList(), sink, noon, IntervalUtils.TICK_CHECK_ALL);
+                    Assert.fail(context);
+                } catch (SqlException e) {
+                    Assert.assertEquals(context, "Invalid date range: start is after end", e.getFlyweightMessage().toString());
+                    Assert.assertEquals(context, 100, e.getPosition());
+                }
             }
         }
     }

@@ -5088,29 +5088,79 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
 
     @Test
     public void testStaticDateTickCalendarOverflowRangeOrderFailsAsBindVariable() throws Exception {
-        // A literal whose fixed date alone has more own extents than the interval limit parses as its
-        // bind variable on each run, so a range that starts after it ends fails it with the error of the
-        // parser, at the position of the parser: the literal, its quote, plus the 6 characters to the
-        // '..' in the expression, see bug-range-order-error-position-by-form. A bind variable fails at
-        // the bind variable, as the position of the parser points into its value. Compiled at 14:00Z on
-        // Monday 2025-01-27, the range from today to 13 hours before now ends at 01:00Z, and today holds
-        // the 1,440 seconds of the fixed date; at 12:00Z the range ends on the Sunday before.
+        // Every form of a reversed date-variable range fails at its SQL token position: literals
+        // (IR, parse-first on static overflow, bound-only per-slot time zone, probe-only repeating
+        // duration, and parse-on-evaluation per-element time zone as first or later element) report
+        // the opening quote, constant-folded concat() reports concat (never overshooting sql.length()),
+        // and bind variables report $1. Compiled at 14:00Z on Monday 2025-01-27, $today..$now-13h
+        // ends at 01:00Z and validates; at 12:00Z it ends on the Sunday before.
         useTickCalendar();
         assertMemoryLeak(() -> {
             createHalfHourTables();
-            final String tickExpr = "[$today..$now-13h, $today, 2025-01-27T[00..23]:[00..59]:00]#XNYS;1m";
-            final String literalSql = "SELECT count() FROM t WHERE ts IN '" + tickExpr + "'";
-            final String bindSql = "SELECT count() FROM t WHERE ts IN $1";
+            final String[] tickExprs = {
+                    "$today..$now-13h#XNYS;1m",
+                    "[$today..$now-13h, $today, 2025-01-24]#XNYS;1h",
+                    "[$today..$now-13h, $today, 2025-01-27T[00..23]:[00..59]:00]#XNYS;1m",
+                    "[$today..$now-13h, $today]T[15:00@UTC]#XNYS;1m",
+                    "[$today..$now-13h@UTC, $today]",
+                    "[$today, $today..$now-13h@UTC]",
+                    "$today..$now-13h;1h;1d;2"
+            };
+            final long twoPm = MicrosFormatUtils.parseTimestamp("2025-01-27T14:00:00.000000Z");
+            final int savedJit = sqlExecutionContext.getJitMode();
             try {
-                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-27T14:00:00.000000Z"));
-                try (RecordCursorFactory factory = select(literalSql)) {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (String tickExpr : tickExprs) {
+                        for (String sql : new String[]{
+                                "SELECT count() FROM t WHERE ts IN '" + tickExpr + "'",
+                                "SELECT count() FROM t WHERE ts NOT IN '" + tickExpr + "'",
+                                "SELECT count() FROM t WHERE ts2 IN '" + tickExpr + "'",
+                                "SELECT count() FROM t WHERE ts2 NOT IN '" + tickExpr + "'",
+                                "SELECT ts IN '" + tickExpr + "' FROM t",
+                                "SELECT count() FROM t WHERE dateadd('h', 1, ts) IN '" + tickExpr + "'",
+                                "SELECT count() FROM tn WHERE ts IN '" + tickExpr + "'"
+                        }) {
+                            setCurrentMicros(twoPm);
+                            try (RecordCursorFactory factory = select(sql)) {
+                                setCurrentMicros(MONDAY_NOON);
+                                assertRunFails(factory, sql, sql.indexOf('\'', sql.indexOf("IN ")), RANGE_ORDER_ERROR);
+                            }
+                        }
+                    }
+
+                    // Constant-folded expression whose folded start exceeds sql.length() must
+                    // report concat, never an out-of-bounds offset into the folded string.
                     setCurrentMicros(MONDAY_NOON);
-                    assertRunFails(factory, literalSql, literalSql.indexOf('\'') + 6, RANGE_ORDER_ERROR);
+                    for (String foldSql : new String[]{
+                            "SELECT count() FROM t WHERE ts IN concat('[$today+', lpad('1d', 52, '00'), '..$today@UTC]')",
+                            "SELECT count() FROM t WHERE ts2 IN concat('[$today+', lpad('1d', 52, '00'), '..$today@UTC]')",
+                            "SELECT count() FROM tn WHERE ts IN concat('[$today+', lpad('1d', 52, '00'), '..$today@UTC]')"
+                    }) {
+                        assertExceptionNoLeakCheck(foldSql, foldSql.indexOf("concat"), RANGE_ORDER_ERROR);
+                    }
                 }
-                bindVariableService.clear();
-                bindVariableService.setStr(0, tickExpr);
-                assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), RANGE_ORDER_ERROR);
+
+                setCurrentMicros(MONDAY_NOON);
+                for (String bindVal : new String[]{
+                        "[$today..$now-13h, $today, 2025-01-27T[00..23]:[00..59]:00]#XNYS;1m",
+                        "[$today..$now-13h, $today]T[15:00@UTC]#XNYS;1m",
+                        "[$today+10000d..$today]"
+                }) {
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, bindVal);
+                    for (String bindSql : new String[]{
+                            "SELECT count() FROM t WHERE ts IN $1",
+                            "SELECT count() FROM t WHERE ts NOT IN $1",
+                            "SELECT count() FROM t WHERE ts2 IN $1",
+                            "SELECT count() FROM t WHERE ts2 NOT IN $1",
+                            "SELECT count() FROM tn WHERE ts IN $1"
+                    }) {
+                        assertExceptionNoLeakCheck(bindSql, bindSql.indexOf("$1"), RANGE_ORDER_ERROR);
+                    }
+                }
             } finally {
+                sqlExecutionContext.setJitMode(savedJit);
                 bindVariableService.clear();
                 setCurrentMicros(-1);
             }
