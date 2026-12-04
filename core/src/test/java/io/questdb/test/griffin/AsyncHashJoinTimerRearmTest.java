@@ -121,6 +121,10 @@ public class AsyncHashJoinTimerRearmTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 500);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, 64);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO, 0);
+        // A window of 32 frames, the reduce queue's capacity in tests, on every machine: the default
+        // follows the CPU count, and the first window of the LIMIT that assertEveryPosition() reads
+        // holds 16 frames, which a narrower window sends out uncapped.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 32);
         super.setUp();
         CLOCK_OFFSET.set(0);
         circuitBreakerConfiguration = newBreakerConfiguration(QUERY_TIMEOUT_MILLIS);
