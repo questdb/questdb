@@ -88,7 +88,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * view's state file, once. A lead flush opens that file first to persist the consumed watermark
  * its apply earned, and again to persist the rest of its state when that fails, so the fault
  * fails the first of the two and lets the second through. A turn of a view over a deduplicating
- * base opens it in the same order.
+ * base opens it in the same order. {@link #armViewStateOpens} fails as many opens as it names:
+ * armed with two, it fails both of a flush's, which then throws after it committed its block.
  * <p>
  * {@link #armViewSymbolKeyOpen} fails nothing mid-drain either: it fails the next open of the
  * {@code account_id} symbol's key file in a view's own table, outside its WAL, once. A pooled
@@ -138,7 +139,6 @@ final class LiveViewMidDrainFault {
     private final AtomicBoolean isTimelineOpenErrnoPending = new AtomicBoolean();
     // Set by armTimelineOpenUntilDisarmed: an armed timeline open fault fails every open, not one.
     private final AtomicBoolean isTimelineOpenPersistent = new AtomicBoolean();
-    private final AtomicBoolean isViewStateOpenArmed = new AtomicBoolean();
     private final AtomicBoolean isViewSymbolKeyOpenArmed = new AtomicBoolean();
     private final AtomicBoolean isViewWalOpenArmed = new AtomicBoolean();
     // Run once by the check for the view's timeline that a running recovery's restore opens with;
@@ -147,6 +147,8 @@ final class LiveViewMidDrainFault {
     private final AtomicBoolean timelineOpenArmed = new AtomicBoolean();
     // The timeline opens the armed fault failed.
     private final AtomicInteger timelineOpenFailures = new AtomicInteger();
+    // The opens of a live view's state file the armed fault has yet to fail; 0 is disarmed.
+    private final AtomicInteger viewStateOpenFailuresLeft = new AtomicInteger();
     // Run by the WAL read runAtWalRead names; null when nothing is armed.
     private final AtomicReference<Runnable> walReadAction = new AtomicReference<>();
     // -1 disarmed; otherwise the number of reads still to let through before the one that runs walReadAction.
@@ -289,8 +291,16 @@ final class LiveViewMidDrainFault {
     }
 
     void armViewStateOpen() {
+        armViewStateOpens(1);
+    }
+
+    /**
+     * Arms the failure of the next {@code count} opens for writing of a live view's state file. A
+     * lead flush whose two opens both fail throws past the commit of its block.
+     */
+    void armViewStateOpens(int count) {
         hasViewStateOpenFired.set(false);
-        isViewStateOpenArmed.set(true);
+        viewStateOpenFailuresLeft.set(count);
     }
 
     /**
@@ -333,7 +343,7 @@ final class LiveViewMidDrainFault {
         walReadActionCountdown.set(-1);
         walReadAction.set(null);
         appliedScanArmed.set(false);
-        isViewStateOpenArmed.set(false);
+        viewStateOpenFailuresLeft.set(0);
         isViewSymbolKeyOpenArmed.set(false);
         isViewWalOpenArmed.set(false);
         runtimeRestoreAction.set(null);
@@ -447,9 +457,9 @@ final class LiveViewMidDrainFault {
                     isTimelineOpenErrnoPending.set(true);
                     return -1;
                 }
-                if (isViewStateOpenArmed.get()
+                if (viewStateOpenFailuresLeft.get() > 0
                         && Utf8s.endsWithAscii(name, LiveViewState.LIVE_VIEW_STATE_FILE_NAME)
-                        && isViewStateOpenArmed.compareAndSet(true, false)) {
+                        && viewStateOpenFailuresLeft.getAndUpdate(left -> Math.max(0, left - 1)) > 0) {
                     hasViewStateOpenFired.set(true);
                     isMissingFileErrnoPending.set(true);
                     return -1;

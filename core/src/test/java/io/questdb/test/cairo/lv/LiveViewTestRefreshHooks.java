@@ -68,6 +68,7 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
     private Runnable keyedTransplantStartObserver;
     private Runnable noRowHeadCheckpointStart;
     private Runnable peerTurnBeforeRefreshLatch;
+    private Runnable recoveryBaseReadStart;
     private Consumer<Throwable> refreshFaultObserver;
     // The calls of refreshInstance that passed every hold ahead of the refresh latch: see getRefreshLatchAttempts.
     private final AtomicInteger refreshLatchAttempts = new AtomicInteger();
@@ -175,6 +176,15 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
         final Runnable action = noRowHeadCheckpointStart;
         if (action != null) {
             noRowHeadCheckpointStart = null;
+            action.run();
+        }
+    }
+
+    @Override
+    public void beforeRecoveryBaseRead() {
+        final Runnable action = recoveryBaseReadStart;
+        if (action != null) {
+            recoveryBaseReadStart = null;
             action.run();
         }
     }
@@ -530,6 +540,14 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
      */
     public void setSimulatePeerTurnBeforeRefreshLatch(Runnable action) {
         peerTurnBeforeRefreshLatch = action;
+    }
+
+    /**
+     * One-shot. The action runs with the refresh latch held, while the derivation holds the base
+     * snapshot its replay reads.
+     */
+    public void setSimulateRecoveryBaseReadStart(Runnable action) {
+        recoveryBaseReadStart = action;
     }
 
     public void setSimulateRepairApplyFailure(boolean simulate) {
