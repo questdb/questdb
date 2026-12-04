@@ -156,7 +156,7 @@ public class WriterPoolTest extends AbstractCairoTest {
             final SOCountDownLatch releaseSerialize = new SOCountDownLatch(1);
             final AtomicReference<Throwable> error = new AtomicReference<>();
             final TableWriter ownerWriter = pool.get(zTableToken, "owner");
-            final DistressingCommand command = new DistressingCommand(zTableToken, publisherInSerialize, releaseSerialize);
+            final DistressingCommand command = new DistressingCommand(zTableToken, publisherInSerialize, releaseSerialize, null);
             final Thread publisher = new Thread(() -> {
                 try {
                     Assert.assertNull(pool.getWriterOrPublishCommand(zTableToken, "publisher", command));
@@ -195,7 +195,7 @@ public class WriterPoolTest extends AbstractCairoTest {
         assertWithPool(pool -> {
             final AtomicReference<Throwable> error = new AtomicReference<>();
             final TableWriter ownerWriter = pool.get(zTableToken, "owner");
-            final DistressingCommand command = new DistressingCommand(zTableToken, null, null);
+            final DistressingCommand command = new DistressingCommand(zTableToken, null, null, null);
             final Thread publisher = new Thread(() -> {
                 try {
                     Assert.assertNull(pool.getWriterOrPublishCommand(zTableToken, "publisher", command));
@@ -214,6 +214,52 @@ public class WriterPoolTest extends AbstractCairoTest {
 
             ownerWriter.close();
             Assert.assertTrue("the return's tick must run the command", command.isApplied);
+            Assert.assertEquals("the distressed writer must leave the pool", 0, pool.size());
+            try (TableWriter writer = pool.get(zTableToken, "next")) {
+                Assert.assertNotSame("the pool must not hand out the distressed writer", ownerWriter, writer);
+                Assert.assertFalse(writer.isDistressed());
+            }
+        });
+    }
+
+    @Test
+    public void testAsyncCommandDistressingWriterInReturnTickReleasesWaitingPublisher() throws Exception {
+        // A publisher that queued its command while the owner held the writer waits for the entry to leave the
+        // queue-processing owner that the return sets for its tick. When the tick distresses the writer, the pool
+        // closes the writer and evicts the entry rather than hand it back, so the returning thread has to take the
+        // entry back, or the publisher waits forever. The first command the tick runs lets the publisher finish its
+        // serialize(), so the publisher always reaches that wait after the return has set the owner.
+        assertWithPool(pool -> {
+            final SOCountDownLatch publisherInSerialize = new SOCountDownLatch(1);
+            final SOCountDownLatch releaseSerialize = new SOCountDownLatch(1);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final TableWriter ownerWriter = pool.get(zTableToken, "owner");
+            final DistressingCommand first = new DistressingCommand(zTableToken, null, null, releaseSerialize);
+            Assert.assertNull("the busy writer must queue the command", pool.getWriterOrPublishCommand(zTableToken, "first", first));
+            final DistressingCommand second = new DistressingCommand(zTableToken, publisherInSerialize, releaseSerialize, null);
+            final Thread publisher = new Thread(() -> {
+                try {
+                    Assert.assertNull(pool.getWriterOrPublishCommand(zTableToken, "publisher", second));
+                } catch (Throwable t) {
+                    error.compareAndSet(null, t);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            });
+            // A publisher left waiting must not keep the JVM alive.
+            publisher.setDaemon(true);
+            publisher.start();
+            if (!publisherInSerialize.await(TimeUnit.SECONDS.toNanos(30))) {
+                throw new AssertionError("publisher never reached serialize()", error.get());
+            }
+
+            ownerWriter.close();
+            Assert.assertTrue("the return's tick must run the first command", first.isApplied);
+            publisher.join(TimeUnit.SECONDS.toMillis(30));
+            Assert.assertFalse("the publisher must not wait on the entry of the closed writer", publisher.isAlive());
+            if (error.get() != null) {
+                throw new AssertionError("publisher failed", error.get());
+            }
             Assert.assertEquals("the distressed writer must leave the pool", 0, pool.size());
             try (TableWriter writer = pool.get(zTableToken, "next")) {
                 Assert.assertNotSame("the pool must not hand out the distressed writer", ownerWriter, writer);
@@ -2491,23 +2537,29 @@ public class WriterPoolTest extends AbstractCairoTest {
     }
 
     // An async command whose apply distresses the writer, as a storage-policy cold switch of the active partition does
-    // when it fails after closing the partition's append columns. With latches it parks inside serialize().
+    // when it fails after closing the partition's append columns. With latches it parks inside serialize(), and counts
+    // down a latch once it has applied.
     private static class DistressingCommand implements AsyncWriterCommand {
+        private final SOCountDownLatch applied;
         private final SOCountDownLatch inSerialize;
         private final SOCountDownLatch release;
         private final TableToken tableToken;
         volatile boolean isApplied;
 
-        DistressingCommand(TableToken tableToken, SOCountDownLatch inSerialize, SOCountDownLatch release) {
+        DistressingCommand(TableToken tableToken, SOCountDownLatch inSerialize, SOCountDownLatch release, SOCountDownLatch applied) {
             this.tableToken = tableToken;
             this.inSerialize = inSerialize;
             this.release = release;
+            this.applied = applied;
         }
 
         @Override
         public long apply(MetadataService svc, boolean contextAllowsAnyStructureChanges) {
             ((TableWriter) svc).markDistressed();
             isApplied = true;
+            if (applied != null) {
+                applied.countDown();
+            }
             return 0;
         }
 
