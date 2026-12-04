@@ -117,19 +117,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             while (rowsProducedSinceSkip < maxRowsAfterSkip && (frame = frameCursor.next()) != null) {
                 this.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
                 frameAddressCache.add(frameCount, frame);
-                final long rowCount;
-                if (!frame.isExactRowCount() && frame.getResolvedRowCount() == -1) {
-                    final long remaining = maxRowsAfterSkip - rowsProducedSinceSkip;
-                    final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
-                    if (remaining < frameSize) {
-                        assert remaining <= Integer.MAX_VALUE;
-                        rowCount = frameMemoryPool.navigateToLeadingRows(frameCount, (int) remaining).getRowCount();
-                    } else {
-                        rowCount = frameRowCount(frame, frameCount);
-                    }
-                } else {
-                    rowCount = frameRowCount(frame, frameCount);
-                }
+                final long rowCount = frameRowCount(frame, frameCount, maxRowsAfterSkip - rowsProducedSinceSkip);
                 frameCount++;
                 final long counted = Math.min(rowCount, maxRowsAfterSkip - rowsProducedSinceSkip);
                 counter.add(counted);
@@ -274,14 +262,22 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         }
         prepareRowCursorFactory();
 
-        // The clamp decodes only the leading rows of a frame, so it is sound only for a
-        // scan that yields the frame's rows 1:1 in ascending order. isEntity() is that
-        // guarantee; a scattered/index row cursor reports false.
-        // Pushdown pruning does not forfeit the clamp: a page frame never spans more than
-        // one row group, so pruning drops whole frames rather than rows inside a frame,
-        // and every frame the scan does yield stays 1:1.
-        final boolean canClamp = filter == null && rowCursorFactory.isEntity() && rowCursorFactory.isForwardScan();
-        final long postSkipMaxRows = canClamp ? Math.max(0, requestedMaxRowsAfterSkip) : RecordCursor.UNBOUNDED_ROW_COUNT;
+        // Zero-read counting / early exhaustion (requestedMaxRowsAfterSkip <= 0) is sound for
+        // any entity scan regardless of direction because no frame rows are read after skip.
+        // Leading-row decode clamping additionally requires ascending in-frame row order
+        // (isForwardScan()), because PageFrameBwdRowCursor reads from rowCount - 1 down to 0.
+        // Pushdown pruning does not forfeit either: a page frame never spans more than one row
+        // group, so pruning drops whole frames rather than rows inside a frame.
+        final boolean isEntity = filter == null && rowCursorFactory.isEntity();
+        final boolean canClamp = isEntity && rowCursorFactory.isForwardScan();
+        final long postSkipMaxRows;
+        if (isEntity && requestedMaxRowsAfterSkip <= 0) {
+            postSkipMaxRows = 0;
+        } else if (canClamp) {
+            postSkipMaxRows = requestedMaxRowsAfterSkip;
+        } else {
+            postSkipMaxRows = RecordCursor.UNBOUNDED_ROW_COUNT;
+        }
         rowsProducedSinceSkip = 0;
 
         // The fast path below cuts frames at the skip target, so it must not run over frames a walk that
@@ -347,7 +343,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             }
             if (rowCount.get() == 0) {
                 if (maxRowsAfterSkip == 0) {
-                    assert canClamp;
+                    assert isEntity;
                     rowCursor = Misc.free(rowCursor);
                     isExhausted = true;
                 }
@@ -359,7 +355,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         long skipTarget = rowCount.get();
         if (skipTarget <= 0) {
             if (maxRowsAfterSkip == 0) {
-                assert canClamp;
+                assert isEntity;
                 isExhausted = true;
             }
             return;
@@ -387,13 +383,19 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                         + ", skipTarget=" + skipTarget + ']';
             }
 
-            // Only inexact frames whose row count no reader resolved before need materialization
+            // Only inexact frames whose row count no reader resolved before need decode
             // to determine how many rows the skip consumes.
             if (!pageFrame.isExactRowCount()) {
                 final long resolved = pageFrame.getResolvedRowCount();
                 if (resolved > -1) {
                     frameSize = resolved;
-                } else if (canClamp && skipTarget < frameSize && maxRowsAfterSkip < frameSize - skipTarget) {
+                } else if (skipTarget >= frameSize) {
+                    frameSize = frameMemoryPool.countRows(frameCount - 1);
+                } else if (maxRowsAfterSkip == 0) {
+                    assert isEntity;
+                    assert skipTarget <= Integer.MAX_VALUE;
+                    frameSize = frameMemoryPool.countRows(frameCount - 1, (int) skipTarget);
+                } else if (canClamp && maxRowsAfterSkip < frameSize - skipTarget) {
                     final long needed = skipTarget + maxRowsAfterSkip;
                     assert needed <= Integer.MAX_VALUE;
                     landingMemory = frameMemoryPool.navigateToLeadingRows(frameCount - 1, (int) needed);
@@ -411,7 +413,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             rowCount.dec(frameSize);
             skipTarget -= frameSize;
             if (skipTarget == 0 && maxRowsAfterSkip == 0) {
-                assert canClamp;
+                assert isEntity;
                 rowCursor = Misc.free(rowCursor);
                 isExhausted = true;
                 return;
@@ -421,7 +423,7 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         // page frame is null when table has no partitions so there's nothing to skip
         if (pageFrame != null) {
             if (maxRowsAfterSkip == 0) {
-                assert canClamp;
+                assert isEntity;
                 rowCursor = Misc.free(rowCursor);
                 isExhausted = true;
                 return;
@@ -480,14 +482,23 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         cachedSkipWalkTarget = NO_SKIP_WALK;
     }
 
-    // The rows frame {@code frameIndex} yields: its span when exact, the count a reader resolved
-    // before when known, otherwise the row count of its decode.
-    private long frameRowCount(PageFrame frame, int frameIndex) {
+    // The rows frame {@code frameIndex} yields (capped at {@code maxRows} when counting an
+    // unresolved inexact frame): its span when exact, the count a reader resolved before when
+    // known, otherwise a keys-only count through the pool.
+    private long frameRowCount(PageFrame frame, int frameIndex, long maxRows) {
+        final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
         if (frame.isExactRowCount()) {
-            return frame.getPartitionHi() - frame.getPartitionLo();
+            return frameSize;
         }
         final long resolved = frame.getResolvedRowCount();
-        return resolved > -1 ? resolved : frameMemoryPool.navigateTo(frameIndex).getRowCount();
+        if (resolved > -1) {
+            return resolved;
+        }
+        if (maxRows < frameSize) {
+            assert maxRows <= Integer.MAX_VALUE;
+            return frameMemoryPool.countRows(frameIndex, (int) maxRows);
+        }
+        return frameMemoryPool.countRows(frameIndex);
     }
 
     private void prepareRowCursorFactory() {

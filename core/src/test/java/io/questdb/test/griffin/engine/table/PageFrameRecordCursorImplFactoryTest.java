@@ -56,6 +56,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.table.BwdTableReaderPageFrameCursor;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
@@ -2302,6 +2303,278 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testInexactKeysOnlyCountRowsAndBackwardZeroReadSkip() throws Exception {
+        assertMemoryLeak(() -> {
+            final int frameRows = 100;
+            final long inexactState = allocInexactFrameState(frameRows);
+            final long baseBuf = Unsafe.malloc((long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int i = 0; i < frameRows; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 1_000L + i);
+                }
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                final RecordCursor.Counter sizeCounter = new RecordCursor.Counter();
+
+                // Case 1: calculateSize() on unresolved inexact frame uses keys-only countRows (0 full-projection decodes).
+                {
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 90}, new long[]{1_000, 20_000})) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final SyntheticInexactFrame[] frames = {
+                                new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 0),
+                                new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 1)
+                        };
+                        try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                cfg, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                            cursor.of(new SyntheticInexactFrameCursor(frames), sqlExecutionContext);
+
+                            // Bounded calculateSize() after skipRows(0, 10): keys-only bounded countRows(0, 10).
+                            counter.set(0);
+                            cursor.skipRows(counter, 10);
+                            sizeCounter.clear();
+                            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), sizeCounter);
+                            Assert.assertEquals(10, sizeCounter.get());
+                            Assert.assertEquals(1, decoder.emptyProjectionLeadingCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionLeadingCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionFullCalls);
+
+                            // Unbounded calculateSize(): keys-only unbounded countRows on both frames.
+                            cursor.toTop();
+                            sizeCounter.clear();
+                            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), sizeCounter);
+                            Assert.assertEquals(120, sizeCounter.get());
+                            Assert.assertEquals(2, decoder.emptyProjectionFullCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionLeadingCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionFullCalls);
+
+                            // Forward skipRows(105, 5): frame 0 has skipTarget (105) >= frameSize (100) ->
+                            // keys-only countRows(0) (30 survivors, skipTarget=75), then frame 1 decodes leading 80.
+                            cursor.toTop();
+                            decoder.resetCounts();
+                            counter.set(105);
+                            cursor.skipRows(counter, 5);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertEquals(1, decoder.emptyProjectionFullCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionFullCalls);
+                            Assert.assertEquals(1, decoder.fullProjectionLeadingCalls);
+                            Assert.assertEquals(80, decoder.lastMaxRows);
+                            final Record rec = cursor.getRecord();
+                            for (int i = 0; i < 5; i++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(20_075L + i, rec.getTimestamp(0));
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                    }
+                }
+
+                // Case 2: Backward scan (ORDER_DESC) keys-only skipRows(skipTarget >= frameSize) and
+                // zero-read skipRows(k, 0) / skipRows(k, -5) across unresolved, resolved, exact, mid-frame, and 0-skip.
+                {
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 90}, new long[]{1_000, 20_000})) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final SyntheticInexactFrame[] frames = {
+                                new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 0),
+                                new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 1)
+                        };
+                        try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                cfg, metadata, new PageFrameRowCursorFactory(ORDER_DESC), true, null)) {
+                            cursor.of(new SyntheticInexactFrameCursor(frames), sqlExecutionContext);
+
+                            // Backward skipRows(10, 0) on unresolved inexact frame:
+                            // skipTarget (10) < frameSize (100) && maxRowsAfterSkip == 0 ->
+                            // bounded keys-only countRows(0, 10), 0 full-projection decodes, exhausted!
+                            counter.set(10);
+                            cursor.skipRows(counter, 0);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertEquals(1, decoder.emptyProjectionLeadingCalls);
+                            Assert.assertEquals(10, decoder.lastMaxRows);
+                            Assert.assertEquals(0, decoder.fullProjectionLeadingCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionFullCalls);
+                            Assert.assertFalse(cursor.hasNext());
+                            sizeCounter.clear();
+                            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), sizeCounter);
+                            Assert.assertEquals(0, sizeCounter.get());
+                            // Repeat skipRows after exhaustion is a no-op.
+                            counter.set(5);
+                            cursor.skipRows(counter, 0);
+                            Assert.assertEquals(5, counter.get());
+
+                            // Backward skipRows(40, -5): frame 0 has 30 < 40 survivors (40 < frameSize=100),
+                            // keys-only countRows(0, 40) returns 30, then frame 1 countRows(1, 10) returns 10 -> exhausted!
+                            cursor.toTop();
+                            decoder.resetCounts();
+                            counter.set(40);
+                            cursor.skipRows(counter, -5);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertEquals(2, decoder.emptyProjectionLeadingCalls);
+                            Assert.assertEquals(10, decoder.lastMaxRows);
+                            Assert.assertEquals(0, decoder.fullProjectionLeadingCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionFullCalls);
+                            Assert.assertFalse(cursor.hasNext());
+
+                            // Backward skipRows(105, 5): frame 0 has skipTarget=105 >= 100 -> keys-only countRows(0),
+                            // then frame 1 (landing, ORDER_DESC) uses full-projection navigateTo(1) and reads descending!
+                            cursor.toTop();
+                            decoder.resetCounts();
+                            counter.set(105);
+                            cursor.skipRows(counter, 5);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertEquals(1, decoder.emptyProjectionFullCalls);
+                            Assert.assertEquals(0, decoder.emptyProjectionLeadingCalls);
+                            Assert.assertEquals(1, decoder.fullProjectionFullCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionLeadingCalls);
+                            final Record rec = cursor.getRecord();
+                            // 90 survivors [20_000..20_089], descending skips 75 rows -> starts at 20_089 - 75 = 20_014!
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(20_014L, rec.getTimestamp(0));
+
+                            // Backward skipRows(0, 0) exhausts immediately with 0 decodes.
+                            cursor.toTop();
+                            decoder.resetCounts();
+                            counter.set(0);
+                            cursor.skipRows(counter, 0);
+                            Assert.assertEquals(0, decoder.emptyProjectionFullCalls);
+                            Assert.assertEquals(0, decoder.emptyProjectionLeadingCalls);
+                            Assert.assertEquals(0, decoder.fullProjectionFullCalls);
+                            Assert.assertFalse(cursor.hasNext());
+
+                            // Backward mid-frame drain with maxRowsAfterSkip == 0:
+                            // read 2 descending rows from frame 0, then skipRows(1, 0) -> drains 1 and exhausts.
+                            cursor.toTop();
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(1_029L, rec.getTimestamp(0));
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(1_028L, rec.getTimestamp(0));
+                            counter.set(1);
+                            cursor.skipRows(counter, 0);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertFalse(cursor.hasNext());
+
+                            // toTop() restores full descending iteration (30 + 90 = 120 rows).
+                            cursor.toTop();
+                            int total = 0;
+                            while (cursor.hasNext()) {
+                                total++;
+                            }
+                            Assert.assertEquals(120, total);
+                        }
+                    }
+                }
+
+                // Case 3: Backward scan (ORDER_DESC) with exact + resolved inexact frames under skipRows(k, 0):
+                // exits immediately with 0 decodes on exact/resolved landing frame!
+                {
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{5, 50}, new long[]{0, 20_000})) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final SyntheticInexactFrame[] frames = {
+                                new SyntheticInexactFrame(0, 0, 5, 5, -1, baseBuf, 5L * Long.BYTES, 0),
+                                new SyntheticInexactFrame(inexactState, 0, frameRows, 0, 50, baseBuf, (long) frameRows * Long.BYTES, 1)
+                        };
+                        try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                cfg, metadata, new PageFrameRowCursorFactory(ORDER_DESC), true, null)) {
+                            cursor.of(new SyntheticInexactFrameCursor(frames), sqlExecutionContext);
+
+                            // Lands inside exact frame 0 (skip=3 < 5) with maxRows=0 -> 0 decodes, exhausted.
+                            counter.set(3);
+                            cursor.skipRows(counter, 0);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertEquals(0, decoder.fullCalls);
+                            Assert.assertEquals(0, decoder.leadingCalls);
+                            Assert.assertFalse(cursor.hasNext());
+
+                            // Skips exact frame 0 (5) and lands inside resolved frame 1 (50) with maxRows=0 -> 0 decodes, exhausted.
+                            cursor.toTop();
+                            counter.set(10);
+                            cursor.skipRows(counter, 0);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertEquals(0, decoder.fullCalls);
+                            Assert.assertEquals(0, decoder.leadingCalls);
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                    }
+                }
+
+                // Case 4: Non-entity cursors (filter != null OR !rowCursorFactory.isEntity()) under ORDER_DESC
+                // with skipRows(k, 0): postSkipMaxRows stays UNBOUNDED_ROW_COUNT so remaining rows remain readable.
+                {
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{10}, new long[]{5_000})) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final SyntheticInexactFrame[] frames = {
+                                new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 0)
+                        };
+                        // 4a: filter != null
+                        try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                cfg, metadata, new PageFrameRowCursorFactory(ORDER_DESC), false, BooleanConstant.TRUE)) {
+                            cursor.of(new SyntheticInexactFrameCursor(frames), sqlExecutionContext);
+                            counter.set(3);
+                            cursor.skipRows(counter, 0);
+                            Assert.assertEquals(0, counter.get());
+                            int remaining = 0;
+                            while (cursor.hasNext()) {
+                                remaining++;
+                            }
+                            Assert.assertEquals(7, remaining);
+                        }
+                        // 4b: filter == null && !rowCursorFactory.isEntity()
+                        try (TrackingInexactDecoder decoder4b = new TrackingInexactDecoder(new int[]{10}, new long[]{5_000})) {
+                            final CairoConfiguration cfg4b = new DefaultTestCairoConfiguration(root) {
+                                @Override
+                                public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                    return decoder4b;
+                                }
+                            };
+                            final RowCursorFactory nonEntityFactory = new PageFrameRowCursorFactory(ORDER_DESC) {
+                                @Override
+                                public boolean isEntity() {
+                                    return false;
+                                }
+                            };
+                            try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                    cfg4b, metadata, nonEntityFactory, false, null)) {
+                                cursor.of(new SyntheticInexactFrameCursor(frames), sqlExecutionContext);
+                                counter.set(3);
+                                cursor.skipRows(counter, 0);
+                                Assert.assertEquals(0, counter.get());
+                                int remaining = 0;
+                                while (cursor.hasNext()) {
+                                    remaining++;
+                                }
+                                Assert.assertEquals(7, remaining);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                Unsafe.free(baseBuf, (long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(inexactState, inexactFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
     private static final int INEXACT_HEADER_LONGS = 13;
 
     private static long allocInexactFrameState(long rows) {
@@ -2532,8 +2805,13 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         private final long[] dataAddrs;
         private final int[] survivors;
         private final DirectLongList viewBuf = new DirectLongList(4, MemoryTag.NATIVE_DEFAULT);
+        int emptyProjectionFullCalls;
+        int emptyProjectionLeadingCalls;
         int fullCalls;
+        int fullProjectionFullCalls;
+        int fullProjectionLeadingCalls;
         int lastMaxRows;
+        int lastProjectionPairCount = -1;
         int leadingCalls;
         private int activeWindow;
         private int lastConsumedInput = -1;
@@ -2583,6 +2861,11 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         @Override
         public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi) {
             fullCalls++;
+            if (lastProjectionPairCount == 0) {
+                emptyProjectionFullCalls++;
+            } else {
+                fullProjectionFullCalls++;
+            }
             lastDecodedRows = survivors[activeWindow];
             lastConsumedInput = -1;
             return install(buffers, lastDecodedRows);
@@ -2591,6 +2874,11 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         @Override
         public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
             leadingCalls++;
+            if (lastProjectionPairCount == 0) {
+                emptyProjectionLeadingCalls++;
+            } else {
+                fullProjectionLeadingCalls++;
+            }
             lastMaxRows = maxRows;
             final int requested = rowHi - rowLo;
             final int total = survivors[activeWindow];
@@ -2634,6 +2922,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 long memoryTrackerAddress
         ) {
             this.activeWindow = windowIndex;
+            this.lastProjectionPairCount = (int) (projectionPairs.size() / 2);
         }
 
         @Override
@@ -2644,13 +2933,24 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         public void releaseWindow() {
         }
 
+        void resetCounts() {
+            fullCalls = 0;
+            leadingCalls = 0;
+            emptyProjectionFullCalls = 0;
+            emptyProjectionLeadingCalls = 0;
+            fullProjectionFullCalls = 0;
+            fullProjectionLeadingCalls = 0;
+        }
+
         private long install(RowGroupBuffers buffers, int rows) {
-            viewBuf.clear();
-            viewBuf.add(rows > 0 ? dataAddrs[activeWindow] : 0);
-            viewBuf.add((long) rows * Long.BYTES);
-            viewBuf.add(0);
-            viewBuf.add(0);
-            buffers.installExternalColumnViews(0, viewBuf.getAddress(), 1);
+            if (lastProjectionPairCount != 0) {
+                viewBuf.clear();
+                viewBuf.add(rows > 0 ? dataAddrs[activeWindow] : 0);
+                viewBuf.add((long) rows * Long.BYTES);
+                viewBuf.add(0);
+                viewBuf.add(0);
+                buffers.installExternalColumnViews(0, viewBuf.getAddress(), 1);
+            }
             return nextResource++;
         }
     }

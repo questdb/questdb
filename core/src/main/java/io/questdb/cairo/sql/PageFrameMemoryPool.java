@@ -158,6 +158,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private DecodedFrameBuffers boundForRecordB;
     private long cachedBytes;
     private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+    // Lazily allocated shell for keys-only inexact frame counting; never cached in byFrameIndex.
+    private RowGroupBuffers countRowGroupBuffers;
     // Live native bytes held by retained CoveringBuffers (covered decode buffers).
     // Unlike parquet's cachedBytes this is NOT an eviction budget: covered buffers are
     // query-lifetime and cannot be LRU-evicted mid-query (zero-copy first()/last()
@@ -235,6 +237,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         partitionFrameWindowContext = Misc.free(partitionFrameWindowContext);
         Misc.free(legacyDecoder);
         activeDecoder = null;
+        countRowGroupBuffers = Misc.free(countRowGroupBuffers);
         Misc.free(decodeColumns);
         nullColumnAddresses = Misc.free(nullColumnAddresses);
         recordAtRows = Misc.free(recordAtRows);
@@ -251,6 +254,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         partitionFrameWindowContext = Misc.free(partitionFrameWindowContext);
         Misc.free(legacyDecoder);
         activeDecoder = null;
+        countRowGroupBuffers = Misc.free(countRowGroupBuffers);
         Misc.free(decodeColumns);
         nullColumnAddresses = Misc.free(nullColumnAddresses);
         recordAtRows = Misc.free(recordAtRows);
@@ -260,6 +264,82 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         addressCache = null;
         memoryTracker = null;
         projection = null;
+    }
+
+    /**
+     * Returns the surviving row count of {@code frameIndex}. For an uncached inexact frame,
+     * runs a keys-only custom decode without mutating the LRU cache or bound records.
+     * <p>
+     * Callers must not invoke this method between {@link #navigateTo(int, IntHashSet)} and
+     * {@link PageFrameMemory#populateRemainingColumns} because switching to the empty
+     * projection replaces the prepared window's projection plan.
+     */
+    public long countRows(int frameIndex) {
+        return countRows(frameIndex, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Returns the surviving row count of {@code frameIndex}, capped at {@code maxRows}.
+     * For an uncached inexact frame, runs a keys-only custom decode (stopping early once
+     * {@code maxRows} survivors are found when {@code maxRows} is smaller than the frame span)
+     * without mutating the LRU cache or bound records.
+     * <p>
+     * Callers must not invoke this method between {@link #navigateTo(int, IntHashSet)} and
+     * {@link PageFrameMemory#populateRemainingColumns} because switching to the empty
+     * projection replaces the prepared window's projection plan.
+     */
+    public long countRows(int frameIndex, int maxRows) {
+        if (maxRows <= 0) {
+            return 0;
+        }
+        if (addressCache.isFrameRowCountExact(frameIndex)) {
+            return Math.min(addressCache.getFrameSize(frameIndex), maxRows);
+        }
+        // PageFrameAddressCache rejects inexact frames without a custom decode.
+        assert usesCustomDecode(frameIndex);
+        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
+        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final int requestedRows = rowGroupHi - rowGroupLo;
+        // PageFrameAddressCache requires 0 <= rowCountLo < frameSize for every inexact frame.
+        assert requestedRows > 0;
+        final DecodedFrameBuffers cached = byFrameIndex.get(frameIndex);
+        if (cached != null) {
+            assert !cached.isRowFiltered && cached.decodedRowLo <= rowGroupLo;
+            if (cached.decodedRowHi >= rowGroupHi) {
+                return Math.min(cached.rowCount, maxRows);
+            }
+            if (cached.rowCount >= maxRows) {
+                return maxRows;
+            }
+        }
+        if (countRowGroupBuffers == null) {
+            countRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        countRowGroupBuffers.setMemoryTracker(memoryTracker);
+        countRowGroupBuffers.reopen();
+        try {
+            prepareCountDecode(frameIndex);
+            partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, countRowGroupBuffers);
+            final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
+            final boolean isBounded = maxRows < requestedRows;
+            final long resource = isBounded
+                    ? decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi, maxRows)
+                    : decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi);
+            try {
+                final long reported = validateInexactRowCount(frameIndex, requestedRows, decoder.decodedRowCount(resource));
+                if (isBounded) {
+                    validateLeadingInputRowCount(frameIndex, requestedRows, maxRows, reported, decoder.decodedInputRowCount(resource));
+                }
+                return Math.min(reported, maxRows);
+            } finally {
+                if (resource != 0) {
+                    decoder.releaseDecodeResource(resource);
+                }
+            }
+        } catch (Throwable th) {
+            releasePartitionFrameWindow();
+            throw th;
+        }
     }
 
     public long getBindGeneration() {
@@ -778,6 +858,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         partitionFrameWindowContext = Misc.free(partitionFrameWindowContext);
         Misc.free(legacyDecoder);
         activeDecoder = null;
+        countRowGroupBuffers = Misc.free(countRowGroupBuffers);
         hasFullProjectionMap = false;
         recordAtSlices.clear();
         Misc.clear(recordAtRows);
@@ -866,6 +947,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         partitionFrameWindowContext = Misc.free(partitionFrameWindowContext);
         Misc.free(legacyDecoder);
         activeDecoder = null;
+        countRowGroupBuffers = Misc.free(countRowGroupBuffers);
         addressCache = null;
         memoryTracker = null;
         projection = null;
@@ -895,6 +977,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     public void setMemoryTracker(MemoryTracker memoryTracker) {
+        if (this.memoryTracker != memoryTracker && countRowGroupBuffers != null) {
+            countRowGroupBuffers.close();
+        }
         this.memoryTracker = memoryTracker;
     }
 
@@ -1508,6 +1593,19 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         frameMemory.columnOffset = 0;
     }
 
+    private void prepareCountDecode(int frameIndex) {
+        activateDecoder(frameIndex);
+        hasFullProjectionMap = false;
+        decodeColumns.reopen();
+        decodeColumns.clear();
+        partitionFrameWindowContext.updateProjection(
+                decodeColumns,
+                null,
+                addressCache.getColumnMapping(),
+                addressCache.getColumnTypes()
+        );
+    }
+
     private void prepareDecode(int frameIndex) {
         activateDecoder(frameIndex);
         if (hasFullProjectionMap) {
@@ -1785,6 +1883,46 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             lruMoveToTail(hit);
         }
         return hit;
+    }
+
+    private static long validateInexactRowCount(int frameIndex, int requestedRows, long reported) {
+        if (reported < 0) {
+            throw CairoException.critical(0)
+                    .put("decoder did not report a row count for an inexact frame [frameIndex=").put(frameIndex)
+                    .put(']');
+        }
+        if (reported > requestedRows) {
+            throw CairoException.critical(0)
+                    .put("decoder produced more rows than the frame declares [frameIndex=").put(frameIndex)
+                    .put(", requested=").put(requestedRows)
+                    .put(", decoded=").put(reported)
+                    .put(']');
+        }
+        return reported;
+    }
+
+    private static int validateLeadingInputRowCount(int frameIndex, int requestedRows, int maxRows, long reported, long reportedInput) {
+        if (reportedInput < 0) {
+            return requestedRows;
+        }
+        if (reportedInput < reported || reportedInput > requestedRows) {
+            throw CairoException.critical(0)
+                    .put("decoder consumed input row count is out of bounds [frameIndex=").put(frameIndex)
+                    .put(", requested=").put(requestedRows)
+                    .put(", decoded=").put(reported)
+                    .put(", consumedInput=").put(reportedInput)
+                    .put(']');
+        }
+        if (reported < maxRows && reportedInput < requestedRows) {
+            throw CairoException.critical(0)
+                    .put("decoder stopped before reaching requested output rows or frame end [frameIndex=").put(frameIndex)
+                    .put(", requested=").put(requestedRows)
+                    .put(", maxRows=").put(maxRows)
+                    .put(", decoded=").put(reported)
+                    .put(", consumedInput=").put(reportedInput)
+                    .put(']');
+        }
+        return (int) reportedInput;
     }
 
     private void unbind(byte usageBit) {
@@ -2413,30 +2551,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             retainDecodeResource(decoder, resource);
             final int requestedRows = rowHi - rowLo;
             final long reported = decodedRowCount(decoder, resource, requestedRows, 0);
-            final long reportedInput = decoder.decodedInputRowCount(resource);
-            final int consumedInputRows;
-            if (reportedInput < 0) {
-                consumedInputRows = requestedRows;
-            } else {
-                if (reportedInput < reported || reportedInput > requestedRows) {
-                    throw CairoException.critical(0)
-                            .put("decoder consumed input row count is out of bounds [frameIndex=").put(frameIndex)
-                            .put(", requested=").put(requestedRows)
-                            .put(", decoded=").put(reported)
-                            .put(", consumedInput=").put(reportedInput)
-                            .put(']');
-                }
-                if (reported < maxRows && reportedInput < requestedRows) {
-                    throw CairoException.critical(0)
-                            .put("decoder stopped before reaching requested output rows or frame end [frameIndex=").put(frameIndex)
-                            .put(", requested=").put(requestedRows)
-                            .put(", maxRows=").put(maxRows)
-                            .put(", decoded=").put(reported)
-                            .put(", consumedInput=").put(reportedInput)
-                            .put(']');
-                }
-                consumedInputRows = (int) reportedInput;
-            }
+            final int consumedInputRows = validateLeadingInputRowCount(
+                    frameIndex, requestedRows, maxRows, reported, decoder.decodedInputRowCount(resource)
+            );
             rowCount = reported;
             sourceRowRefsAddress = decoder.sourceRowRefsAddress(resource);
             sourceRowRefsRowCount = (int) rowCount;
@@ -2763,25 +2880,14 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 }
                 return addressCache.getFrameSize(frameIndex);
             }
-            if (reported < 0) {
-                throw CairoException.critical(0)
-                        .put("decoder did not report a row count for an inexact frame [frameIndex=").put(frameIndex)
-                        .put(']');
-            }
+            final long validated = validateInexactRowCount(frameIndex, requestedRows, reported);
             if (frameRowLo > 0) {
                 throw CairoException.critical(0)
                         .put("partial window decode is not supported for an inexact frame [frameIndex=").put(frameIndex)
                         .put(", frameRowLo=").put(frameRowLo)
                         .put(']');
             }
-            if (reported > requestedRows) {
-                throw CairoException.critical(0)
-                        .put("decoder produced more rows than the frame declares [frameIndex=").put(frameIndex)
-                        .put(", requested=").put(requestedRows)
-                        .put(", decoded=").put(reported)
-                        .put(']');
-            }
-            return reported;
+            return validated;
         }
 
         private void ensureCapacityAndZero(DirectLongList list, int size) {
