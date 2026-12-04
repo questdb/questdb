@@ -39,10 +39,13 @@ import org.junit.Assert;
 import org.junit.Test;
 import org.postgresql.util.PSQLException;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Properties;
 
 /**
  * The extended protocol compiles a statement at Parse using the "now" of Parse, and sets "now"
@@ -53,6 +56,83 @@ import java.sql.Statement;
 public class PGTickExprPreparedStatementTest extends BasePGTest {
     private static final long NOW_0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
     private static final long NOW_1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+
+    @Test
+    public void testPivotInSubqueryDateVarTickRangesRefreshNow() throws Exception {
+        // Reused and pooled connections whose prior statement or connect-time SET ran at 03:00
+        // refresh "now" at Parse so dynamic PIVOT IN subqueries with time-of-day-reversible
+        // ('$today + 570m..$now') and 1024-vs-1025 ('[$now..$today + 1024d]T09:00') TICK ranges
+        // evaluate against 12:00 instead of failing on stale 03:00 or leaking wrong columns.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            setCurrentMicros(NOW_1200);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE t_pivot (ts TIMESTAMP, sym SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                statement.execute("""
+                        INSERT INTO t_pivot VALUES
+                        ('2024-01-02T08:00:00.000000Z', 'early', 10),
+                        ('2024-01-02T09:00:00.000000Z', 'd0_09', 15),
+                        ('2024-01-02T10:00:00.000000Z', 'midday', 25),
+                        ('2024-01-02T13:00:00.000000Z', 'late', 20),
+                        ('2024-01-03T09:00:00.000000Z', 'd1_09', 30)
+                        """);
+            }
+            drainWalQueue();
+
+            final String notInSubSql = "SELECT * FROM (SELECT ts, sym, v FROM t_pivot) PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts NOT IN '$today + 570m..$now'))";
+            final String notInDirectSql = "SELECT * FROM t_pivot PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts NOT IN '$today + 570m..$now'))";
+            final String bareInSql = "SELECT * FROM (SELECT ts, sym, v FROM t_pivot) PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts IN '$today + 570m..$now'))";
+            final String limitRangeSql = "SELECT * FROM (SELECT ts, sym, v FROM t_pivot) PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts IN '[$now..$today + 1024d]T09:00'))";
+
+            final String expectedNotIn = "early[BIGINT],d0_09[BIGINT],late[BIGINT],d1_09[BIGINT]\n10,15,20,30\n";
+            final String expectedBareIn = "midday[BIGINT]\n25\n";
+            final String expectedLimit = "d1_09[BIGINT]\n30\n";
+
+            // Default pgjdbc connection opened before 09:30 (no user query at 03:00), running
+            // Statement.executeQuery() at 12:00.
+            currentMicros = NOW_0300;
+            Properties defaultProps = new Properties();
+            defaultProps.setProperty("user", "admin");
+            defaultProps.setProperty("password", "quest");
+            defaultProps.setProperty("sslmode", "disable");
+            try (Connection pooled = DriverManager.getConnection("jdbc:postgresql://127.0.0.1:" + port + "/qdb", defaultProps)) {
+                currentMicros = NOW_1200;
+                try (Statement st = pooled.createStatement(); ResultSet rs = st.executeQuery(notInDirectSql)) {
+                    sink.clear();
+                    assertResultSet(expectedNotIn, sink, rs);
+                }
+            }
+
+            // Reused connection last used at 03:00 across Statement and PreparedStatement.
+            runSelect1At0300(connection);
+            try (Statement st = connection.createStatement(); ResultSet rs = st.executeQuery(notInSubSql)) {
+                sink.clear();
+                assertResultSet(expectedNotIn, sink, rs);
+            }
+
+            runSelect1At0300(connection);
+            try (PreparedStatement ps = connection.prepareStatement(bareInSql)) {
+                assertRows(ps, expectedBareIn);
+            }
+
+            runSelect1At0300(connection);
+            try (PreparedStatement ps = connection.prepareStatement(limitRangeSql)) {
+                assertRows(ps, expectedLimit);
+            }
+
+            // At wall clock 03:00, both PIVOT queries genuinely fail and the connection keeps answering.
+            currentMicros = NOW_0300;
+            try (PreparedStatement ps = connection.prepareStatement(notInSubSql)) {
+                assertFails(ps, "Invalid date range: start is after end", notInSubSql.indexOf('\'') + 1);
+            }
+            try (PreparedStatement ps = connection.prepareStatement(limitRangeSql)) {
+                assertFails(ps, "Date range expansion produces too many intervals (max 1024)", limitRangeSql.indexOf('\'') + 1);
+            }
+            currentMicros = NOW_1200;
+            try (PreparedStatement ps = connection.prepareStatement(notInSubSql)) {
+                assertRows(ps, expectedNotIn);
+            }
+        });
+    }
 
     @Test
     public void testPreparedAndCachedOverflowingShiftAcrossEmptyCompileDay() throws Exception {
@@ -581,6 +661,14 @@ public class PGTickExprPreparedStatementTest extends BasePGTest {
     private static void describeAt0300ThenAdvanceTo1200(PreparedStatement statement) throws SQLException {
         currentMicros = NOW_0300;
         Assert.assertNotNull(statement.getMetaData());
+        currentMicros = NOW_1200;
+    }
+
+    private static void runSelect1At0300(Connection connection) throws SQLException {
+        currentMicros = NOW_0300;
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("SELECT 1");
+        }
         currentMicros = NOW_1200;
     }
 }

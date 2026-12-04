@@ -385,6 +385,82 @@ public class SqlValidationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testValidationPivotInSubqueryDateVarTickRanges() throws Exception {
+        final long now0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
+        final long now1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+        setCurrentMicros(now1200);
+        execute("CREATE TABLE t_pivot (ts TIMESTAMP, sym SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("""
+                INSERT INTO t_pivot VALUES
+                ('2024-01-02T08:00:00.000000Z', 'early', 10),
+                ('2024-01-02T09:00:00.000000Z', 'd0_09', 15),
+                ('2024-01-02T10:00:00.000000Z', 'midday', 25),
+                ('2024-01-02T13:00:00.000000Z', 'late', 20),
+                ('2024-01-03T09:00:00.000000Z', 'd1_09', 30)
+                """);
+        drainWalQueue();
+
+        final String notInSql = "SELECT * FROM t_pivot PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts NOT IN '$today + 570m..$now'))";
+        final String bareInSql = "SELECT * FROM t_pivot PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts IN '$today + 570m..$now'))";
+        final String limitSql = "SELECT * FROM t_pivot PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts IN '[$now..$today + 1024d]T09:00'))";
+        final String nonPivotSql = "SELECT ts, v FROM t_pivot WHERE ts IN '$today + 570m..$now' AND v > 0";
+
+        final String expectedNotIn = "{\"query\":\"" + notInSql + "\","
+                + "\"columns\":[{\"name\":\"early\",\"type\":\"LONG\"},{\"name\":\"d0_09\",\"type\":\"LONG\"},"
+                + "{\"name\":\"late\",\"type\":\"LONG\"},{\"name\":\"d1_09\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedBareIn = "{\"query\":\"" + bareInSql + "\","
+                + "\"columns\":[{\"name\":\"midday\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedLimit = "{\"query\":\"" + limitSql + "\","
+                + "\"columns\":[{\"name\":\"d1_09\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedNonPivot = "{\"query\":\"" + nonPivotSql + "\","
+                + "\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\"},{\"name\":\"v\",\"type\":\"INT\"}],\"timestamp\":0}";
+
+        getSimpleTester()
+                .withMicrosecondClock(testMicrosClock)
+                .run((_, _) -> {
+                    // Fresh HTTP connections at 12:00 (nowMicros == 0 before validate)
+                    currentMicros = now1200;
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        client.assertGet("/api/v1/sql/validate", expectedNotIn, notInSql);
+                        client.assertGet("/api/v1/sql/validate", expectedBareIn, bareInSql);
+                        client.assertGet("/api/v1/sql/validate", expectedLimit, limitSql);
+                    }
+
+                    // Keep-alive HTTP connection after /exec at 03:00 -> /validate at 12:00
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        client.setKeepConnection(true);
+                        currentMicros = now0300;
+                        client.assertGet(
+                                "/exec",
+                                "{\"query\":\"SELECT 1\",\"columns\":[{\"name\":\"1\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}",
+                                "SELECT 1"
+                        );
+                        currentMicros = now1200;
+                        client.assertGet("/api/v1/sql/validate", expectedNotIn, notInSql);
+                        client.assertGet("/api/v1/sql/validate", expectedLimit, limitSql);
+
+                        // At wall clock 03:00, PIVOT ranges genuinely fail while non-PIVOT validation still succeeds
+                        currentMicros = now0300;
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + notInSql + "\",\"error\":\"Invalid date range: start is after end\",\"position\":" + notInSql.indexOf('\'') + "}",
+                                notInSql
+                        );
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + limitSql + "\",\"error\":\"Date range expansion produces too many intervals (max 1024)\",\"position\":" + limitSql.indexOf('\'') + "}",
+                                limitSql
+                        );
+                        client.assertGet("/api/v1/sql/validate", expectedNonPivot, nonPivotSql);
+
+                        // Connection keeps answering cleanly after validation errors
+                        currentMicros = now1200;
+                        client.assertGet("/api/v1/sql/validate", expectedNotIn, notInSql);
+                    }
+                });
+    }
+
+    @Test
     public void testValidationSyntaxError() throws Exception {
         execute("create table xyz as (select rnd_int() a from long_sequence(1000))");
         Rnd rnd = TestUtils.generateRandom(LOG);
