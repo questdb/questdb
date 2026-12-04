@@ -28,6 +28,7 @@ import io.questdb.MessageBus;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -40,6 +41,7 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
@@ -797,8 +799,8 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
     @Test
     public void testReduceQueueKeepsNoCoveredFrameAfterQueriesOnSeveralThreads() throws Exception {
         // Covered queries that run on several threads at once share the reduce queue's slots. Each
-        // equals its non-indexed twin, with the freed covered buffers poisoned, and once all are
-        // done no slot holds a covered frame.
+        // equals its non-indexed twin, with the freed covered buffers poisoned, and once its cursor
+        // closes, the result slots of its Async Filter hold no covered frame.
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, FRAME_ROWS);
         setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
         final int threadCount = 3;
@@ -821,8 +823,8 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                                     barrier.await(30, TimeUnit.SECONDS);
                                     for (int i = 0; i < 3; i++) {
                                         final String query = VALUE_KEEPING_QUERIES[(threadIndex + i) % VALUE_KEEPING_QUERIES.length];
-                                        TestUtils.assertSqlCursors(threadCompiler, threadContext, String.format(query, "ref"), String.format(query, "cov"), LOG);
-                                        TestUtils.assertSqlCursors(threadCompiler, threadContext, REF_FILTER, COVERED_FILTER, LOG);
+                                        assertCoveredEqualsRef(threadCompiler, threadContext, String.format(query, "ref"), String.format(query, "cov"));
+                                        assertTrue(COVERED_FILTER, assertCoveredEqualsRef(threadCompiler, threadContext, REF_FILTER, COVERED_FILTER));
                                     }
                                 } catch (Throwable th) {
                                     failure.compareAndSet(null, th);
@@ -839,8 +841,6 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                     } finally {
                         PageFrameMemoryPool.setPoisoningFreedCoveredBuffers(false);
                     }
-                    assertEquals(0, reduceQueueCoveredBytes(engine));
-                    assertEquals(0, reduceQueueCoveredFrames(engine));
                 },
                 configuration,
                 LOG
@@ -855,7 +855,8 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
         // once, whatever the cache budget: here a budget far smaller than a frame. The sort declares
         // the rows it reads, few enough per frame for the pool to decode them alone, and to count
         // the decodes. A pool that freed covered frames under its budget would decode a frame again
-        // at every return to it.
+        // at every return to it. Once the cursor closes, the filter's result slots, which its tasks
+        // decode into, keep no covered frame.
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, FRAME_ROWS);
         setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 1024);
         assertMemoryLeak(() -> TestUtils.execute(
@@ -875,14 +876,23 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                         for (int pass = 0; pass < 2; pass++) {
                             final long decodesBefore = PageFrameMemoryPool.getCoveredRowDecodeCount();
                             sink.clear();
-                            TestUtils.printSql(compiler, sqlExecutionContext, String.format(query, "cov"), sink);
+                            try (RecordCursorFactory factory = compiler.compile(String.format(query, "cov"), sqlExecutionContext).getRecordCursorFactory()) {
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    CursorPrinter.println(factory.getMetadata(), sink);
+                                    final Record record = cursor.getRecord();
+                                    while (cursor.hasNext()) {
+                                        TestUtils.println(record, factory.getMetadata(), sink);
+                                    }
+                                }
+                                assertEquals("pass " + pass, 0, resultSlotsCoveredBytes(factory));
+                                assertEquals("pass " + pass, 0, resultSlotsCoveredFrames(factory));
+                            }
                             TestUtils.assertEquals(expected, sink);
                             assertEquals("pass " + pass, framesWithPxAbove(900), PageFrameMemoryPool.getCoveredRowDecodeCount() - decodesBefore);
                         }
                     } finally {
                         PageFrameMemoryPool.setPoisoningFreedCoveredBuffers(false);
                     }
-                    assertEquals(0, reduceQueueCoveredBytes(engine));
                 },
                 configuration,
                 LOG
@@ -891,12 +901,14 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
 
     @Test
     public void testValueKeepingReadersCopyCoveredValues() throws Exception {
-        // A covered frame of a reduce queue task is freed once the cursor has collected it, and its
-        // buffers are poisoned as they are freed: a reader above the Async Filter that kept a pointer
-        // into a covered VARCHAR past its frame would read the poison, and its query would not equal
-        // the non-indexed twin's. The workers of a covered GROUP BY, and a cursor that reads rows
-        // back, keep their covered frames until the query ends, and their readers keep pointers into
-        // them, which stay valid. With JIT filters and without.
+        // A covered frame of an Async Filter's result slot, which the filter's tasks decode into, is
+        // freed once the cursor has collected it, and its buffers are poisoned as they are freed: a
+        // reader above the Async Filter that kept a pointer into a covered VARCHAR past its frame
+        // would read the poison, and its query would not equal the non-indexed twin's. The workers
+        // of a covered GROUP BY, and a cursor that reads rows back, keep their covered frames until
+        // the query ends, and their readers keep pointers into them, which stay valid. Once the
+        // cursor of a query whose plan reaches an Async Filter closes, the filter's result slots
+        // keep no covered frame. With JIT filters and without.
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, FRAME_ROWS);
         assertMemoryLeak(() -> {
             for (WorkerPoolMode mode : WorkerPoolMode.values()) {
@@ -905,18 +917,22 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                         (engine, compiler, sqlExecutionContext) -> {
                             createCoveredTables(engine, sqlExecutionContext);
                             PageFrameMemoryPool.setPoisoningFreedCoveredBuffers(true);
+                            int filterQueries = 0;
                             try {
                                 for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                                     sqlExecutionContext.setJitMode(jitMode);
                                     for (String query : VALUE_KEEPING_QUERIES) {
-                                        TestUtils.assertSqlCursors(compiler, sqlExecutionContext, String.format(query, "ref"), String.format(query, "cov"), LOG);
+                                        if (assertCoveredEqualsRef(compiler, sqlExecutionContext, String.format(query, "ref"), String.format(query, "cov"))) {
+                                            filterQueries++;
+                                        }
                                     }
                                 }
                             } finally {
                                 PageFrameMemoryPool.setPoisoningFreedCoveredBuffers(false);
                                 sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                             }
-                            assertEquals(mode.toString(), 0, reduceQueueCoveredBytes(engine));
+                            // not vacuous: result slots were checked
+                            assertTrue(mode.toString(), filterQueries > 0);
                             dropCoveredTables(engine, sqlExecutionContext);
                         },
                         configuration,
@@ -924,6 +940,34 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
                 );
             }
         });
+    }
+
+    // TestUtils.assertSqlCursors() over factories compiled here: the covered query must equal its reference, and,
+    // when its plan reaches an Async Filter, the filter's result slots keep no covered frame once the covered
+    // cursor closes. Returns whether the plan reached an Async Filter.
+    private static boolean assertCoveredEqualsRef(
+            SqlCompiler compiler,
+            SqlExecutionContext sqlExecutionContext,
+            String refQuery,
+            String coveredQuery
+    ) throws SqlException {
+        try (
+                RecordCursorFactory refFactory = compiler.compile(refQuery, sqlExecutionContext).getRecordCursorFactory();
+                RecordCursorFactory coveredFactory = compiler.compile(coveredQuery, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            try (
+                    RecordCursor refCursor = refFactory.getCursor(sqlExecutionContext);
+                    RecordCursor coveredCursor = coveredFactory.getCursor(sqlExecutionContext)
+            ) {
+                TestUtils.assertEquals(refCursor, refFactory.getMetadata(), coveredCursor, coveredFactory.getMetadata(), false);
+            }
+            if (findResultSlots(coveredFactory) == null) {
+                return false;
+            }
+            assertEquals(coveredQuery, 0, resultSlotsCoveredBytes(coveredFactory));
+            assertEquals(coveredQuery, 0, resultSlotsCoveredFrames(coveredFactory));
+            return true;
+        }
     }
 
     // createPoolTable(): the rows of frame 1, x = 24 + 2 * r + 1
@@ -1078,6 +1122,21 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
         engine.execute("DROP TABLE ref", sqlExecutionContext);
     }
 
+    // The result slots of the Async Filter that factory runs, which the filter's tasks decode into, or null when the
+    // chain of base factories reaches no Async Filter: a filter's sequence tracks completions, so the slots of the
+    // shared reduce queues carry no frame.
+    private static ObjList<PageFrameReduceTask> findResultSlots(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
+                return jitFilter.getFrameSequence().getResultTasks();
+            }
+            if (f instanceof AsyncFilteredRecordCursorFactory filter) {
+                return filter.getFrameSequence().getResultTasks();
+            }
+        }
+        return null;
+    }
+
     // createCoveredTables(): the covered frames of the 'S0' rows, x odd, that hold a row whose px,
     // x % 997, is above pxLo. A partition holds x = 2,000 p + 1 .. 2,000 p + 2,000, whose 1,000 odd
     // x the scan cuts into five 200-row frames.
@@ -1132,18 +1191,13 @@ public class CoveringIndexDecodeLifetimeTest extends AbstractCairoTest {
         return frames;
     }
 
-    // The result slots of the Async Filter that factory runs, which the filter's tasks decode into: a filter's
-    // sequence tracks completions, so the slots of the shared reduce queues carry no frame.
+    // findResultSlots(), for a plan that must reach an Async Filter
     private static ObjList<PageFrameReduceTask> resultSlots(RecordCursorFactory factory) {
-        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-            if (f instanceof AsyncJitFilteredRecordCursorFactory jitFilter) {
-                return jitFilter.getFrameSequence().getResultTasks();
-            }
-            if (f instanceof AsyncFilteredRecordCursorFactory filter) {
-                return filter.getFrameSequence().getResultTasks();
-            }
+        final ObjList<PageFrameReduceTask> slots = findResultSlots(factory);
+        if (slots == null) {
+            throw new AssertionError("no Async Filter in the plan");
         }
-        throw new AssertionError("no Async Filter in the plan");
+        return slots;
     }
 
     private static long resultSlotsCoveredBytes(RecordCursorFactory factory) {

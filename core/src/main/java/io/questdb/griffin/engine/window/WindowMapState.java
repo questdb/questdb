@@ -185,7 +185,6 @@ public final class WindowMapState implements QuietCloseable, Reopenable {
     private int lastKey;
     // the value handle of lastKey, or null when there is none to reuse
     private MapValue lastValue;
-    private long lookupCount;
     private long probeCount;
 
     private WindowMapState(
@@ -406,18 +405,6 @@ public final class WindowMapState implements QuietCloseable, Reopenable {
                 plan.getProjectionFunction(p).projectWindowState(record, value);
             }
         }
-        lookupCount++;
-    }
-
-    /**
-     * The number of rows this group took a value for: one per row of pass 1 that it does not
-     * skip (see {@link #isPass1SkipEnabled()}), however many outputs read the value back, and,
-     * for a two-pass group, one per row of pass 2. A row whose value is the previous row's
-     * counts here but makes no hash lookup, see {@link #getProbeCount()}.
-     */
-    @TestOnly
-    public long getLookupCount() {
-        return lookupCount;
     }
 
     /**
@@ -443,8 +430,8 @@ public final class WindowMapState implements QuietCloseable, Reopenable {
     }
 
     /**
-     * The number of hash lookups the group made in pass 1. Below {@link #getLookupCount()} when
-     * rows repeated the previous row's key and reused its value.
+     * The number of hash lookups the group made in pass 1: one per row it takes a value for,
+     * except a row that repeats the previous row's key, which reuses that row's value.
      */
     @TestOnly
     public long getProbeCount() {
@@ -532,7 +519,6 @@ public final class WindowMapState implements QuietCloseable, Reopenable {
         for (int p = 0; p < projectionCount; p++) {
             plan.getProjectionFunction(p).projectWindowState(record, value);
         }
-        lookupCount++;
     }
 
     /**
@@ -671,7 +657,6 @@ public final class WindowMapState implements QuietCloseable, Reopenable {
     }
 
     private void resetStructuralCounters() {
-        lookupCount = 0;
         probeCount = 0;
     }
 }

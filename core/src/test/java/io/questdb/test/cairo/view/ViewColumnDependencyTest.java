@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.view;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
@@ -467,6 +468,30 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     drainWalAndViewQueues();
                 });
             }
+        });
+    }
+
+    @Test
+    public void testDistinctOverGroupByKeepsEveryKey() throws Exception {
+        // A DISTINCT that reads one key of a GROUP BY sub-query groups the sub-query by that key alone, see
+        // cairo.sql.distinct.groupby.key.pruning.enabled. The compile that records the dependencies of a view keeps
+        // its sub-queries whole, and there the GROUP BY computes every key, as the column checks of the view assume.
+        // So a view whose SELECT prunes records the columns of every key, those its pruned plan does not scan marked
+        // as another read's, and a principal with no permission on the columns of x reads the view with the pruning
+        // on and off.
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("INSERT INTO x VALUES (7_200_000_000, 'k2', 5, 6), (7_300_000_000, 'k2', 7, 8), (7_400_000_000, NULL, 9, 10)");
+            drainWalQueue();
+            final String groupBy = "SELECT timestamp_floor('1h', ts) h, k, avg(a) v FROM x";
+            setProperty(PropertyKey.CAIRO_SQL_DISTINCT_GROUPBY_KEY_PRUNING_ENABLED, "false");
+            final String expected = print(sqlExecutionContext, "SELECT DISTINCT k FROM (" + groupBy + ") ORDER BY k");
+            setProperty(PropertyKey.CAIRO_SQL_DISTINCT_GROUPBY_KEY_PRUNING_ENABLED, "true");
+            // A view of the GROUP BY, which a read prunes: the view records the columns of every output.
+            assertDistinctReads(groupBy, "{x=[a, k, ts]}", "SELECT DISTINCT k FROM v ORDER BY k", expected);
+            // A view whose SELECT prunes: its plan scans k, and the hour key, which a read scans with the pruning
+            // off, reads ts.
+            assertDistinctReads("WITH g AS (" + groupBy + ") SELECT DISTINCT k FROM g", "{x=[?ts, k]}", "SELECT * FROM v ORDER BY k", expected);
         });
     }
 
@@ -3694,6 +3719,27 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             }
         }
         Assert.assertEquals(viewSql, expectedScans, securityContext.toString());
+    }
+
+    // Asserts the dependencies CREATE VIEW, ALTER VIEW and CREATE OR REPLACE VIEW give the SELECT of a view, and that
+    // the read returns the expected rows, for a principal with every permission and for one with no permission on the
+    // columns of the base tables, with the DISTINCT key pruning on and off. Leaves the pruning on.
+    private void assertDistinctReads(String viewSql, String expectedDependencies, String readSql, String expected) throws Exception {
+        forEachViewStatement(viewSql, statement -> {
+            Assert.assertEquals(statement + ": " + viewSql, expectedDependencies, dependenciesOf("v"));
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                for (String pruning : new String[]{"false", "true"}) {
+                    setProperty(PropertyKey.CAIRO_SQL_DISTINCT_GROUPBY_KEY_PRUNING_ENABLED, pruning);
+                    final String msg = statement + ", pruning " + pruning + ": " + viewSql;
+                    try {
+                        assertQuery(readSql).noLeakCheck().inferRandomAccess().sizeMayVary().returns(expected);
+                        assertQuery(readSql).withContext(context).noLeakCheck().inferRandomAccess().sizeMayVary().returns(expected);
+                    } catch (AssertionError e) {
+                        throw new AssertionError(msg, e);
+                    }
+                }
+            }
+        });
     }
 
     private void assertIndependentWildcardHolders(boolean isSameTable) throws Exception {

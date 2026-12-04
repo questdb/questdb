@@ -1257,7 +1257,9 @@ public class WindowMapStateTest extends AbstractCairoTest {
                     " case when x % 7 = 0 then null else x::double end x," +
                     " case when x % 5 = 0 then null else (x * 2)::double end y" +
                     " from long_sequence(3022)) timestamp(ts) partition by day");
-            // a(6) null(3) b(3) a(3) 3000 singles null(3) a(4)
+            // a(6) null(3) b(3) a(3) 3000 singles null(3) a(4): 3,022 rows in 3,006 runs, so 16 rows
+            // repeat the previous row's key
+            final long rows = 3022;
             final long runs = 3006;
             for (String key : new String[]{"k", "i"}) {
                 final String window = "window w as (partition by " + key + " order by ts rows between 3 preceding and current row)";
@@ -1272,11 +1274,10 @@ public class WindowMapStateTest extends AbstractCairoTest {
                     // twice, so that toTop() and a reopened cursor start without a reusable value
                     for (int i = 0; i < 2; i++) {
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.assertEquals(3022, drain(cursor));
-                            Assert.assertEquals(3022, state.getLookupCount());
+                            Assert.assertEquals(rows, drain(cursor));
                             Assert.assertEquals(key, runs, state.getProbeCount());
                             cursor.toTop();
-                            Assert.assertEquals(3022, drain(cursor));
+                            Assert.assertEquals(rows, drain(cursor));
                             Assert.assertEquals(key, runs, state.getProbeCount());
                         }
                     }
@@ -1287,8 +1288,8 @@ public class WindowMapStateTest extends AbstractCairoTest {
                  RecordCursorFactory factory = select(compiler, "select ts, sum(x) over w, count(y) over w from r window w as (partition by k, i order by ts rows between 3 preceding and current row)", sqlExecutionContext)) {
                 final WindowMapState state = windowFactory(factory).getWindowMapStates().getQuick(0);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertEquals(3022, drain(cursor));
-                    Assert.assertEquals(3022, state.getProbeCount());
+                    Assert.assertEquals(rows, drain(cursor));
+                    Assert.assertEquals(rows, state.getProbeCount());
                 }
             }
         });

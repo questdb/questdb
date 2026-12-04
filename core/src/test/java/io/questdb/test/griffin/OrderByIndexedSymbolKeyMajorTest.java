@@ -820,6 +820,7 @@ public class OrderByIndexedSymbolKeyMajorTest extends AbstractCairoTest {
                     long runs = 0;
                     String prev = null;
                     final String[] lines = expected.split("\n");
+                    final long rows = lines.length - 1;
                     for (int i = 1; i < lines.length; i++) {
                         final String sym = lines[i].substring(0, lines[i].indexOf('\t'));
                         if (!sym.equals(prev)) {
@@ -828,9 +829,12 @@ public class OrderByIndexedSymbolKeyMajorTest extends AbstractCairoTest {
                         }
                     }
                     Assert.assertTrue(runs > 1);
-                    Assert.assertEquals(query, runs, drainAndCountProbes(query));
+                    Assert.assertTrue(rows > runs);
+                    Assert.assertEquals(query, runs, drainAndCountProbes(query, rows));
                     // the general path's table-order input changes key more often than once per key
-                    Assert.assertTrue(drainAndCountProbes("select " + columns + " from u_twin where " + c[1]) > runs);
+                    final String twinQuery = "select " + columns + " from u_twin where " + c[1];
+                    final long twinProbes = drainAndCountProbes(twinQuery, rows);
+                    Assert.assertTrue(twinQuery, twinProbes > runs && twinProbes <= rows);
                 }
             }
         });
@@ -919,7 +923,8 @@ public class OrderByIndexedSymbolKeyMajorTest extends AbstractCairoTest {
         });
     }
 
-    private long drainAndCountProbes(String query) throws Exception {
+    // Drains query, which must return expectedRows rows, and returns the probes of its window's map group.
+    private long drainAndCountProbes(String query, long expectedRows) throws Exception {
         // the probes of the serial window: the parallel one keeps a map group per worker
         sqlExecutionContext.setParallelWindowEnabled(false);
         try (RecordCursorFactory factory = select(query)) {
@@ -936,7 +941,7 @@ public class OrderByIndexedSymbolKeyMajorTest extends AbstractCairoTest {
                 while (cursor.hasNext()) {
                     rows++;
                 }
-                Assert.assertEquals(rows, states.getQuick(0).getLookupCount());
+                Assert.assertEquals(query, expectedRows, rows);
                 return states.getQuick(0).getProbeCount();
             }
         } finally {

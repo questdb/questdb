@@ -60,6 +60,8 @@ import io.questdb.griffin.engine.table.IndexScanChoiceRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Chars;
 import io.questdb.std.FlyweightMessageContainer;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
 import io.questdb.std.datetime.microtime.MicrosecondClockImpl;
 import io.questdb.std.datetime.millitime.MillisecondClock;
@@ -1418,12 +1420,13 @@ public class IndexGatherGroupByTest extends AbstractCairoTest {
 
     @Test
     public void testSymbolInAboveChoiceSurvivesReaderSwap() throws Exception {
-        // A symbol IN filter above an index-or-scan choice reads the keys of its list through the
-        // choice's static symbol table, one object that each execution points at the symbol table
-        // of the arm that runs. The cached statement runs again after a commit that adds symbols,
-        // 'B' among them, which the first execution resolved to no key: the pooled reader reloads,
-        // and the filter must resolve its keys again and build its bitset from the new keys, or
-        // it drops the rows of 'B'.
+        // A symbol IN filter above an index-or-scan choice resolves the keys of its list in the
+        // symbol table of the arm that runs and tests rows by a bitset of them. With no memory
+        // limit, the choice returns its arm's cursor as it is, so the filter reads the reader's own
+        // symbol table. The cached statement runs again after a commit that adds symbols, 'B' among
+        // them, which the first execution resolved to no key: the pooled reader reloads, and the
+        // filter must resolve its keys again and build its bitset from the new keys, or it drops
+        // the rows of 'B'.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (sym SYMBOL, sym2 SYMBOL INDEX TYPE POSTING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             // sym 'C' is key 0 and 'A' key 1; no 'B' yet
@@ -1462,12 +1465,16 @@ public class IndexGatherGroupByTest extends AbstractCairoTest {
                 TestUtils.assertEquals("count\n2\n", actual);
                 Assert.assertTrue(InSymbolFunctionFactory.isBitSetInUse(filter));
 
-                // The next execution runs on another reader, whose symbol table has the generation and
-                // the size of the last one but other keys: TRUNCATE rewrites the symbol table, which the
-                // same five symbols fill in another order, and the reader the statement used stays busy,
-                // so the statement opens a new one. The choice's static symbol table is the same object
-                // for both readers, so its keys must not be trusted by generation and size: 'A' keeps
-                // key 1, 'B' moves from key 4 to key 0, and key 4 is now 'E', which has no row of sym2 'K'.
+                // TRUNCATE rewrites the symbol table, which the same five symbols fill in another
+                // order: 'A' keeps key 1, 'B' moves from key 4 to key 0, and key 4 is now 'E', which
+                // has no row of sym2 'K'. The test holds a reader of its own meanwhile, so the
+                // statement runs on another one. The cached statement must resolve its keys again and
+                // build its bitset for them, and so return what a fresh compile returns. The symbol
+                // table the filter reads here is another object than before, or one with a new
+                // generation, so this phase does not check keys kept by a table's identity,
+                // generation and size: testSymbolInAboveChoiceSurvivesTruncateOnFreshReaders does,
+                // with the choice's own symbol table, which serves every execution under a memory
+                // limit.
                 execute("TRUNCATE TABLE t");
                 execute("""
                         INSERT INTO t VALUES
@@ -1483,6 +1490,77 @@ public class IndexGatherGroupByTest extends AbstractCairoTest {
                     TestUtils.assertEquals(runToString(engine, sqlExecutionContext, sql), afterTruncate);
                     TestUtils.assertEquals("count\n2\n", afterTruncate);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testSymbolInAboveChoiceSurvivesTruncateOnFreshReaders() throws Exception {
+        // Under a per-query memory limit, the index-or-scan choice hands out symbol tables of its
+        // own while its scan plan may still fall back to the index plan. A symbol IN filter above
+        // the choice reads the keys of its list through the choice's static symbol table, one
+        // object that each execution points at the symbol table of the reader it runs on. A
+        // reader's symbol table counts its generation from its first opening, so two freshly
+        // opened readers of the table report the same generation. Here they also report the same
+        // number of symbols, while TRUNCATE gave the keys to other values between them. The filter
+        // must not trust its keys by that object, generation and size: it must resolve them
+        // again, or it filters by the keys of the symbols the table had before.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL, sym2 SYMBOL INDEX TYPE POSTING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            // sym 'C' is key 0 and 'A' key 1, both with rows of sym2 'K'; no 'B'
+            execute("""
+                    INSERT INTO t SELECT
+                        CASE WHEN x % 2 = 0 THEN 'A' ELSE 'C' END,
+                        CASE WHEN x % 4 < 2 THEN 'K' ELSE 'L' END,
+                        (x * 1_000_000_000L)::TIMESTAMP
+                    FROM long_sequence(400)
+                    """);
+            setFeatures(false, true);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 48L << 20);
+            // the LIMIT keeps the IN list above the choice, see testSymbolInAboveChoiceSurvivesReaderSwap
+            final String sql = "SELECT count() FROM (SELECT sym, count() c FROM t WHERE sym2 = 'K' GROUP BY sym LIMIT 100) WHERE sym IN ('A','B')";
+            // the query registry gives a compiled query its memory tracker; this factory is not
+            // registered, so it gets one by hand
+            final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
+                    sqlExecutionContext.getSecurityContext(),
+                    Long.MAX_VALUE,
+                    MemoryTrackerWorkload.QUERY
+            );
+            final MemoryTracker prevTracker = sqlExecutionContext.getMemoryTracker();
+            try (RecordCursorFactory factory = select(sql)) {
+                sqlExecutionContext.setMemoryTracker(tracker);
+                Assert.assertTrue(tracker.getLimit() > 0);
+                final IndexScanChoiceRecordCursorFactory chooser = findChoice(factory);
+                Assert.assertNotNull(chooser);
+                // the first execution runs on a reader that it opens; sym2 'K' selects half of the
+                // rows, so the choice opens its scan plan
+                engine.releaseAllReaders();
+                long scanOpens = chooser.getScanPlanOpens();
+                TestUtils.assertEquals("count\n1\n", print(factory));
+                Assert.assertEquals(scanOpens + 1, chooser.getScanPlanOpens());
+                final Function filter = findFilter(factory);
+                Assert.assertTrue(InSymbolFunctionFactory.isBitSetInUse(filter));
+
+                // 'A' takes key 0 and 'C' key 1: two symbols, as before, but only 'A' has a row of
+                // sym2 'K', and key 1, the key 'A' had, is now 'C'
+                execute("TRUNCATE TABLE t");
+                execute("""
+                        INSERT INTO t VALUES
+                            ('A', 'K', '1970-01-01T00:00:01.000000Z'),
+                            ('C', 'L', '1970-01-01T00:00:02.000000Z')
+                        """);
+                // the next execution runs on a reader that it opens too, and on the scan plan again
+                engine.releaseAllReaders();
+                scanOpens = chooser.getScanPlanOpens();
+                final String actual = print(factory);
+                Assert.assertEquals(scanOpens + 1, chooser.getScanPlanOpens());
+                TestUtils.assertEquals(runToString(engine, sqlExecutionContext, sql), actual);
+                TestUtils.assertEquals("count\n1\n", actual);
+                Assert.assertTrue(InSymbolFunctionFactory.isBitSetInUse(filter));
+            } finally {
+                sqlExecutionContext.setMemoryTracker(prevTracker);
+                tracker.close();
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
         });
     }
