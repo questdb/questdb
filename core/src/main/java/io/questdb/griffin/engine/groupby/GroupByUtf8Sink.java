@@ -84,6 +84,11 @@ public final class GroupByUtf8Sink implements Utf8Sink, Utf8Sequence {
         }
     }
 
+    /**
+     * Returns the address of the sink's allocation, which starts with the header, or 0 if
+     * nothing is allocated. Store it to keep the sink's state and pass it to {@link #of(long)}
+     * to view the same sequence again.
+     */
     public long headerPtr() {
         return ptr;
     }
@@ -103,11 +108,15 @@ public final class GroupByUtf8Sink implements Utf8Sink, Utf8Sequence {
         return Unsafe.getLong(ptr + HEADER_SIZE + offset);
     }
 
-    public GroupByUtf8Sink of(long ptr) {
-        this.ptr = ptr;
+    public GroupByUtf8Sink of(long headerPtr) {
+        this.ptr = headerPtr;
         return this;
     }
 
+    /**
+     * Returns the address of the first byte of the sequence, or -1 if nothing is allocated.
+     * The value to store to keep the sink's state is {@link #headerPtr()}.
+     */
     @Override
     public long ptr() {
         return ptr != 0 ? ptr + HEADER_SIZE : -1;

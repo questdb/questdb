@@ -361,13 +361,16 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                 for (int i = 0, n = functions.size(); i < n; i++) {
                     final GroupByFunction function = functions.getQuick(i);
                     final int column = batchColumns[i];
-                    final long pageAddress = isBatch && column >= 0 ? record.getPageAddress(column) : 0;
-                    if (isBatch && isContiguous && column != AsyncGroupByNotKeyedAtom.BATCH_NOT_ELIGIBLE
-                            && (column < 0 || pageAddress != 0)) {
-                        final long address = column < 0 ? 0 : pageAddress
-                                                              + firstRow * ColumnType.sizeOf(function.getComputeBatchArgType());
-                        function.computeBatch(value, address, (int) (end - start), baseRowId + firstRow);
-                    } else if (isBatch && rows != null) {
+                    if (isContiguous && column != AsyncGroupByNotKeyedAtom.BATCH_NOT_ELIGIBLE) {
+                        final long address = column < 0
+                                ? 0
+                                : record.getBatchPageAddress(column, firstRow, start, ColumnType.sizeOf(function.getComputeBatchArgType()));
+                        if (column < 0 || address != 0) {
+                            function.computeBatch(value, address, (int) (end - start), baseRowId + firstRow);
+                            continue;
+                        }
+                    }
+                    if (isBatch && rows != null) {
                         if (!isEncoded) {
                             encodeBatch(rows, start, end);
                             isEncoded = true;

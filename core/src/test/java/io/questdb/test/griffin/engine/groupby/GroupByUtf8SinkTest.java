@@ -58,14 +58,41 @@ public class GroupByUtf8SinkTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPtr() throws Exception {
+    public void testPtrAddressesFirstByte() throws Exception {
         assertMemoryLeak(() -> {
             try (GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB)) {
                 GroupByUtf8Sink sink = new GroupByUtf8Sink();
                 sink.setAllocator(allocator);
-                sink.put("żółć-żółć");
-                TestUtils.assertEquals("żółć-żółć", new DirectUtf8String().of(sink.ptr(), sink.ptr() + sink.size()));
-                Assert.assertEquals(-1, sink.of(0).ptr());
+                DirectUtf8String view = new DirectUtf8String();
+
+                // Utf8Sequence.ptr() returns -1 for a sequence without a native buffer.
+                sink.of(0);
+                Assert.assertEquals(-1, sink.ptr());
+                Assert.assertEquals(0, sink.size());
+
+                // A short value fits the initial allocation.
+                sink.put("foo");
+                TestUtils.assertEquals("foo", view.of(sink.ptr(), sink.ptr() + sink.size()));
+
+                // Growing the buffer reallocates it; ptr() follows the new allocation.
+                final String tail = Chars.repeat("0123456789", 20).toString();
+                sink.put(tail);
+                TestUtils.assertEquals("foo" + tail, view.of(sink.ptr(), sink.ptr() + sink.size()));
+
+                // headerPtr() is the handle that of() accepts.
+                GroupByUtf8Sink other = new GroupByUtf8Sink();
+                other.of(sink.headerPtr());
+                Assert.assertEquals(sink.ptr(), other.ptr());
+                TestUtils.assertEquals("foo" + tail, other);
+
+                // A cleared sink keeps its buffer: ptr() stays a valid address of an empty value.
+                sink.clear();
+                Assert.assertEquals(0, sink.size());
+                Assert.assertTrue(sink.ptr() > 0);
+
+                final String multiByte = "prívet мир 😀";
+                sink.put(multiByte);
+                TestUtils.assertEquals(multiByte, view.of(sink.ptr(), sink.ptr() + sink.size()));
             }
         });
     }

@@ -280,72 +280,83 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
             private void loadCounts() {
                 loadTxn();
                 if ((loaded & LOADED_COUNTS) == 0) {
-                    loaded |= LOADED_COUNTS;
                     if (txReader.hasAnyDelta()) {
                         // Both values must describe the snapshot whose Delta catalogs we read.
                         try (TableReader reader = executionContext.getReader(token)) {
                             rowCount = reader.getLogicalRowCount();
                             partitionCount = reader.getPartitionCount();
+                            loaded |= LOADED_COUNTS;
                         } catch (CairoException | TableReferenceOutOfDateException e) {
                             if (!hasTableVanished()) {
                                 throw e;
                             }
-                            setTableGone(LOADED_COUNTS);
+                            setTableGone();
                         }
+                    } else {
+                        loaded |= LOADED_COUNTS;
                     }
                 }
             }
 
             private void loadDiskSize() {
-                loadTxn();
                 if ((loaded & LOADED_DISK_SIZE) == 0) {
-                    loaded |= LOADED_DISK_SIZE;
-                    if (diskSizeScratch == null) {
-                        diskSizeScratch = new TableDiskSizeCache.DiskSizeScratch();
+                    boolean isMeasuring = false;
+                    // Hold a TableMetadata lease across _txn reads and directory walks so non-WAL RENAME/DROP
+                    // and WAL purge cannot race with open handles inside the table directory on Windows.
+                    try (TableMetadata metadata = engine.getTableMetadata(token)) {
+                        readMetadata(metadata);
+                        if ((loaded & LOADED_TXN) == 0) {
+                            readTxn();
+                            loaded |= LOADED_TXN;
+                        }
+                        isMeasuring = true;
+                        if (diskSizeScratch == null) {
+                            diskSizeScratch = new TableDiskSizeCache.DiskSizeScratch();
+                        }
+                        diskSize = engine.getTableDiskSizeCache().getDiskSize(
+                                token,
+                                txReader,
+                                timestampType,
+                                partitionBy,
+                                path,
+                                nameSink,
+                                diskSizeScratch,
+                                circuitBreaker
+                        );
+                        loaded |= LOADED_DISK_SIZE;
+                    } catch (CairoException | TableReferenceOutOfDateException e) {
+                        if (isMeasuring || !hasTableVanished()) {
+                            throw e;
+                        }
+                        setTableGone();
                     }
-                    diskSize = engine.getTableDiskSizeCache().getDiskSize(
-                            token,
-                            txReader,
-                            timestampType,
-                            partitionBy,
-                            path,
-                            nameSink,
-                            diskSizeScratch,
-                            circuitBreaker
-                    );
                 }
             }
 
             private void loadMetadata() {
                 if ((loaded & LOADED_METADATA) == 0) {
-                    loaded |= LOADED_METADATA;
                     try (TableMetadata metadata = engine.getTableMetadata(token)) {
-                        partitionBy = metadata.getPartitionBy();
-                        timestampType = metadata.getTimestampType();
+                        readMetadata(metadata);
                     } catch (CairoException | TableReferenceOutOfDateException e) {
                         if (!hasTableVanished()) {
                             throw e;
                         }
-                        setTableGone(LOADED_METADATA);
+                        setTableGone();
                     }
                 }
             }
 
             private void loadTxn() {
-                loadMetadata();
                 if ((loaded & LOADED_TXN) == 0) {
-                    loaded |= LOADED_TXN;
-                    try {
-                        path.of(configuration.getDbRoot()).concat(token.getDirName());
-                        TableUtils.setTxReaderPath(txReader, path, timestampType, partitionBy);
-                        TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
-                        rowCount = txReader.getRowCount();
-                        partitionCount = txReader.getPartitionCount();
+                    try (TableMetadata metadata = engine.getTableMetadata(token)) {
+                        readMetadata(metadata);
+                        readTxn();
+                        loaded |= LOADED_TXN;
                     } catch (CairoException | TableReferenceOutOfDateException e) {
                         if (!hasTableVanished()) {
                             throw e;
                         }
-                        setTableGone(LOADED_TXN);
+                        setTableGone();
                     }
                 }
             }
@@ -356,11 +367,36 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                 this.isPartitionByNull = false;
             }
 
+            private void readMetadata(TableMetadata metadata) {
+                if ((loaded & LOADED_METADATA) == 0) {
+                    partitionBy = metadata.getPartitionBy();
+                    timestampType = metadata.getTimestampType();
+                    loaded |= LOADED_METADATA;
+                }
+            }
+
+            private void readTxn() {
+                path.of(configuration.getDbRoot()).concat(token.getDirName());
+                try {
+                    TableUtils.setTxReaderPath(txReader, path, timestampType, partitionBy);
+                    TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+                    rowCount = txReader.getRowCount();
+                    partitionCount = txReader.getPartitionCount();
+                } finally {
+                    // Unmap and close _txn before releasing TableMetadata so Windows DDL never meets a lingering handle.
+                    txReader.closeTxnFile();
+                }
+            }
+
             // keeps the values of the completed loads: the query may have read them already, in its filter for one
-            private void setTableGone(int failedLoad) {
-                isPartitionByNull = failedLoad == LOADED_METADATA;
-                partitionCount = Numbers.LONG_NULL;
-                rowCount = Numbers.LONG_NULL;
+            private void setTableGone() {
+                if ((loaded & LOADED_METADATA) == 0) {
+                    isPartitionByNull = true;
+                }
+                if ((loaded & LOADED_COUNTS) == 0) {
+                    partitionCount = Numbers.LONG_NULL;
+                    rowCount = Numbers.LONG_NULL;
+                }
                 if ((loaded & LOADED_DISK_SIZE) == 0) {
                     diskSize = Numbers.LONG_NULL;
                 }
