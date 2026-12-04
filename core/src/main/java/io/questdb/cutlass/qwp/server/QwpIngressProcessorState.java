@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.DurabilityTier;
 import io.questdb.cairo.wal.DurableAckRegistry;
@@ -2308,20 +2309,25 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (!schemaEnabled || failure.isAuthorizationError()) {
             return;
         }
-        String requestedName = tableBlock.getTableName().toString();
-        final String feedbackName;
+        schemaControlTableName.clear();
+        if (!Utf8s.utf8ToUtf16(tableBlock.getTableNameUtf8(), schemaControlTableName)
+                || !TableUtils.isValidTableName(schemaControlTableName, QwpSchemaControl.MAX_NAME_CHARS)) {
+            return;
+        }
         final TableToken token;
         try {
-            token = engine.getTableTokenIfExists(requestedName);
+            token = engine.getTableTokenIfExists(schemaControlTableName);
         } catch (CairoException e) {
             // Preserve the original ingestion failure. The response-time
             // snapshot will either authorize and resolve this name or turn
             // the whole feedback set into INVALIDATE_ALL.
+            String requestedName = schemaControlTableName.toString();
             messageSchemaFeedback.put(requestedName, requestedName);
             return;
         }
+        final String feedbackName;
         if (token == null) {
-            feedbackName = requestedName;
+            feedbackName = schemaControlTableName.toString();
         } else {
             try {
                 securityContext.authorizeInsert(token);

@@ -144,6 +144,32 @@ public class QwpSchemaControlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFeedbackDegradesToInvalidationForInvalidTableNames() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable("valid_feedback");
+            long address = Unsafe.malloc(BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (String invalidName : new String[]{"", "bad/name", "..", "a".repeat(128)}) {
+                    LowerCaseCharSequenceObjHashMap<String> tables = new LowerCaseCharSequenceObjHashMap<>();
+                    tables.put("valid_feedback", "valid_feedback");
+                    tables.put(invalidName, invalidName);
+                    int length = QwpSchemaControl.encodeFeedback(
+                            engine,
+                            AllowAllSecurityContext.INSTANCE,
+                            tables,
+                            address,
+                            BUFFER_SIZE,
+                            BUFFER_SIZE
+                    );
+                    Assert.assertEquals(invalidName, -1, length);
+                }
+            } finally {
+                Unsafe.free(address, BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testFeedbackDuringDropRecreate() throws Exception {
         assertFeedbackDuringReplacement(false);
     }

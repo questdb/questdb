@@ -3001,6 +3001,50 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testMaxTablesNackSkipsInvalidAndMalformedTableNameFeedback() throws Exception {
+        for (String kind : new String[]{"invalid_chars", "dot_dot", "malformed_utf8"}) {
+            assertMemoryLeak(() -> {
+                final HttpFullFatServerConfiguration customConfig = httpConfigWithMaxTables(1);
+                final String validTable = "valid_" + kind;
+                execute("CREATE TABLE " + validTable + " (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final byte[] secondMessage = switch (kind) {
+                    case "invalid_chars" -> oneRowMessage("bad/name", 200L, 2_000_000L);
+                    case "dot_dot" -> oneRowMessage("..", 200L, 2_000_000L);
+                    case "malformed_utf8" -> {
+                        byte[] msg = oneRowMessage("bad_utf8", 200L, 2_000_000L);
+                        // Header (12 bytes) + 1-byte varint name length -> table name starts at byte 13.
+                        Assert.assertEquals('b', msg[13]);
+                        msg[13] = (byte) 0xff;
+                        yield msg;
+                    }
+                    default -> throw new AssertionError("unexpected kind: " + kind);
+                };
+                final ObjList<WebSocketResponse> responses;
+                try (Connection connection = new Connection(
+                        engine,
+                        customConfig,
+                        AllowAllSecurityContext.INSTANCE,
+                        false,
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(validTable, 100L, 1_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, secondMessage)
+                )) {
+                    connection.getState().setSchemaEnabled(true);
+                    connection.deliverFrames(1);
+                    connection.deliverFrames(1);
+                    responses = readResponses(connection.sentFrames());
+                }
+                Assert.assertEquals(kind, 2, responses.size());
+                final WebSocketResponse nack = responses.getQuick(1);
+                Assert.assertFalse(kind, nack.isSuccess());
+                Assert.assertEquals(kind, WebSocketResponse.STATUS_WRITE_ERROR, nack.getStatus());
+                TestUtils.assertContains(nack.getErrorMessage(), "too many distinct tables");
+                Assert.assertFalse(kind, nack.isSchemaInvalidation());
+                Assert.assertEquals(kind, 0, nack.getSchemaUpdateCount());
+            });
+        }
+    }
+
     /**
      * Cap 4: three frames of a, then [b, a], whose block of a would reach the cap: b's row goes back out.
      */

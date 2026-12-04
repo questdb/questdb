@@ -55,6 +55,7 @@ public final class QwpSchemaControl {
     static final int KIND_DESCRIBE = 1;
     static final int KIND_SCHEMA = 2;
     static final int MAX_MESSAGE_SIZE = 1024 * 1024;
+    static final int MAX_NAME_CHARS = 127;
     static final int RESULT_DENIED = 2;
     static final int RESULT_KNOWN = 0;
     static final int RESULT_MISSING = 1;
@@ -72,7 +73,6 @@ public final class QwpSchemaControl {
     private static final int FEEDBACK_ENTRY_OVERHEAD = Short.BYTES + Integer.BYTES;
     // tableId, metadataVersion, timestampIndex and columnCount follow the result
     private static final int KNOWN_PAYLOAD_PREFIX = RESULT_PAYLOAD_SIZE + Integer.BYTES + Long.BYTES + Short.BYTES + Short.BYTES;
-    private static final int MAX_NAME_CHARS = 127;
     // a 127-char UTF-16 name encodes to at most three bytes per char
     private static final int MAX_NAME_BYTES = MAX_NAME_CHARS * 3;
     // Internal marker only: the wire carries UNAVAILABLE for shared-frame exhaustion.
@@ -172,7 +172,12 @@ public final class QwpSchemaControl {
         ObjList<CharSequence> names = tableNames.keys();
         int reserved = Short.BYTES;
         for (int i = 0; i < count; i++) {
-            int nameBytes = Utf8s.utf8Bytes(names.getQuick(i));
+            CharSequence tableName = names.getQuick(i);
+            if (!TableUtils.isValidTableName(tableName, MAX_NAME_CHARS)) {
+                return -1;
+            }
+            int nameBytes = Utf8s.utf8Bytes(tableName);
+            assert nameBytes > 0 && nameBytes <= MAX_NAME_BYTES;
             if (nameBytes > limit - reserved - FEEDBACK_ENTRY_OVERHEAD - RESULT_PAYLOAD_SIZE) {
                 return -1;
             }
