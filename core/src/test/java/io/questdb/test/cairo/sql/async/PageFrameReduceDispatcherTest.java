@@ -615,6 +615,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertSame(supplementalSignalB, observedSupplementalSignals[1]);
                 Assert.assertEquals(-1, frameSequenceA.getDoneLatch().getCount());
                 Assert.assertEquals(-2, frameSequenceB.getDoneLatch().getCount());
+                ownerA.assertSucceeded();
+                ownerB.assertSucceeded();
             } finally {
                 ownerA.close();
                 ownerB.close();
@@ -705,6 +707,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertEquals(-2, frameSequence.getDoneLatch().getCount());
                 Assert.assertFalse(frameSequence.isActive());
                 TestUtils.assertContains(frameSequence.buildError().getMessage(), injected.getMessage());
+                owner.assertFailed(injected.getMessage());
             } finally {
                 owner.close();
                 close(runtime);
@@ -766,6 +769,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 ));
                 Assert.assertEquals(-2, frameSequence.getDoneLatch().getCount());
                 Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+                owner.assertFailed("row count failure");
             } finally {
                 owner.close();
                 close(runtime);
@@ -4157,6 +4161,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertEquals(0, dispatcherRuntime.getOutstandingTaskCount());
                 Assert.assertEquals(1, dispatcherRuntime.getCreatedFiberCount());
                 Assert.assertEquals(1, dispatcher.getCreatedTaskCount());
+                failedOwner.assertFailed("fiber ring is full");
 
                 dispatcherRuntime.setRunQueueDepthForTesting(0);
                 replacementFrameSequence.of(replacementFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
@@ -4167,6 +4172,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertEquals(1, dispatcherRuntime.getCreatedFiberCount());
                 Assert.assertEquals(1, dispatcher.getCreatedTaskCount());
                 Assert.assertEquals(-1, replacementFrameSequence.getDoneLatch().getCount());
+                replacementOwner.assertSucceeded();
             } finally {
                 dispatcherRuntime.setRunQueueDepthForTesting(0);
                 failedOwner.close();
@@ -4710,6 +4716,185 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnorderedOwnerReducesOnlyOwnFramesWhileWaiting() throws Exception {
+        // A fast query's owner reduces frame 0 and waits in awaitClaimedFrames() for its worker on
+        // frame 1 while a slow query has unclaimed frames and queued tickets. The waiting owner
+        // must leave the slow query's tickets alone.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE slow_wait_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(4)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    CREATE TABLE fast_wait_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final CountDownLatch fastOwnerFrameStarted = new CountDownLatch(1);
+            final CountDownLatch fastOwnerFrameRelease = new CountDownLatch(1);
+            final CountDownLatch fastWorkerFrameStarted = new CountDownLatch(1);
+            final CountDownLatch fastWorkerFrameRelease = new CountDownLatch(1);
+            final CountDownLatch fastOwnerWaiting = new CountDownLatch(1);
+            final AtomicInteger fastReduceCount = new AtomicInteger();
+            final AtomicInteger fastOwnerWaitSteps = new AtomicInteger();
+            final AtomicInteger stolenSlowReduceCount = new AtomicInteger();
+            final AtomicReference<Throwable> fastOwnerError = new AtomicReference<>();
+            final AtomicReference<Throwable> fastWorkerError = new AtomicReference<>();
+            final WorkStealingStrategy fastStrategy = new WorkStealingStrategy() {
+                @Override
+                public WorkStealingStrategy of(AtomicInteger startedCounter) {
+                    return this;
+                }
+
+                @Override
+                public void onBeforeOwnerStep() {
+                    // After frame 0, step 1 is the final reduceOwnFrame() claim that finds no
+                    // unclaimed frame, and steps 2+ run inside awaitClaimedFrames(). Waiting for
+                    // step 3 guarantees at least one full wait-loop iteration completed.
+                    if (fastOwnerFrameStarted.getCount() == 0 && fastOwnerWaitSteps.incrementAndGet() >= 3) {
+                        fastOwnerWaiting.countDown();
+                    }
+                }
+
+                @Override
+                public boolean shouldSteal(int finishedCount) {
+                    return true;
+                }
+            };
+            final FactoryProvider fastFactoryProvider = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                        @NotNull CairoConfiguration configuration,
+                        int workerCount,
+                        @NotNull StatefulAtom atom
+                ) {
+                    return fastStrategy;
+                }
+            };
+            final CairoConfiguration fastConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FactoryProvider getFactoryProvider() {
+                    return fastFactoryProvider;
+                }
+            };
+            final BlockedOwner slowOwner = new BlockedOwner();
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(fastConfiguration);
+                    RecordCursorFactory slowFactory = select("SELECT * FROM slow_wait_tab");
+                    RecordCursorFactory fastFactory = select("SELECT * FROM fast_wait_tab");
+                    SqlExecutionContextImpl slowContext = TestUtils.createSqlExecutionCtx(engine, 1);
+                    PageFrameMemoryRecord workerRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper workerCircuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> slowSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            slowOwner.wrap((_, _, _, _, _, _) -> stolenSlowReduceCount.incrementAndGet()),
+                            2
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> fastSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            fastConfiguration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, frameIndex, _, _, _) -> {
+                                fastReduceCount.incrementAndGet();
+                                if (frameIndex == 0) {
+                                    fastOwnerFrameStarted.countDown();
+                                    TestUtils.await(fastOwnerFrameRelease);
+                                } else {
+                                    fastWorkerFrameStarted.countDown();
+                                    TestUtils.await(fastWorkerFrameRelease);
+                                }
+                            },
+                            1
+                    )
+            ) {
+                fastSequence.of(fastFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                fastSequence.prepareForDispatch();
+                Assert.assertEquals(2, fastSequence.getFrameCount());
+
+                slowSequence.of(slowFactory, slowContext, PartitionFrameCursorFactory.ORDER_ASC);
+                slowSequence.prepareForDispatch();
+                Assert.assertEquals(4, slowSequence.getFrameCount());
+
+                final Thread fastOwner = new Thread(() -> {
+                    try {
+                        fastSequence.dispatchAndAwait();
+                    } catch (Throwable th) {
+                        fastOwnerError.set(th);
+                    } finally {
+                        fastOwnerFrameStarted.countDown();
+                        fastOwnerWaiting.countDown();
+                    }
+                });
+                final RingQueue<UnorderedPageFrameReduceTask> queue = bus.getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = bus.getUnorderedPageFrameReduceSubSeq();
+                final Thread fastWorker = new Thread(() -> {
+                    try {
+                        Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, workerRecord, workerCircuitBreaker));
+                    } catch (Throwable th) {
+                        fastWorkerError.set(th);
+                    } finally {
+                        fastWorkerFrameStarted.countDown();
+                    }
+                });
+
+                fastOwner.start();
+                try {
+                    // Hold fastOwner in frame 0 so fastWorker pops fast's ticket before slow queues its own.
+                    TestUtils.await(fastOwnerFrameStarted);
+                    fastWorker.start();
+                    TestUtils.await(fastWorkerFrameStarted);
+                    Assert.assertEquals(0, queuedTicketCount(bus));
+
+                    slowOwner.start(slowSequence);
+                    Assert.assertEquals(2, queuedTicketCount(bus));
+
+                    fastOwnerFrameRelease.countDown();
+                    TestUtils.await(fastOwnerWaiting);
+
+                    Assert.assertEquals(0, stolenSlowReduceCount.get());
+                    Assert.assertEquals(2, queuedTicketCount(bus));
+                } finally {
+                    fastOwnerFrameRelease.countDown();
+                    fastWorkerFrameRelease.countDown();
+                    fastWorker.join(5_000);
+                    fastOwner.join(5_000);
+                    slowOwner.close();
+                }
+
+                Assert.assertFalse(fastWorker.isAlive());
+                Assert.assertFalse(fastOwner.isAlive());
+                if (fastWorkerError.get() != null) {
+                    throw new AssertionError(fastWorkerError.get());
+                }
+                if (fastOwnerError.get() != null) {
+                    throw new AssertionError(fastOwnerError.get());
+                }
+                slowOwner.assertSucceeded();
+                Assert.assertEquals(2, fastReduceCount.get());
+
+                int leftoverTicketCount = 0;
+                while (!UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, workerRecord, workerCircuitBreaker)) {
+                    leftoverTicketCount++;
+                }
+                Assert.assertEquals(2, leftoverTicketCount);
+                Assert.assertEquals(0, stolenSlowReduceCount.get());
+            }
+        });
+    }
+
+    @Test
     public void testUnorderedOwnerRetriesTicketsAfterFullQueue() throws Exception {
         // A foreign ticket fills a one-slot queue, so the owner publishes no ticket when the dispatch
         // starts. Once the slot is free, the owner publishes its ticket before its next frame, and a
@@ -5055,6 +5240,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 final Fiber fiber = runtime.tryReserveFiber();
                 Assert.assertNotNull(fiber);
                 runtime.releaseReservedFiber(fiber, fiber.getReservationEpoch());
+                failedOwner.assertFailed(injected.getMessage());
 
                 replacementFrameSequence.of(replacementFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                 replacementFrameSequence.prepareForDispatch();
@@ -5062,6 +5248,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 runUnordered(dispatcher, queue, subSeq);
                 Assert.assertEquals(1, dispatcher.getCreatedTaskCount());
                 Assert.assertEquals(-1, replacementFrameSequence.getDoneLatch().getCount());
+                replacementOwner.assertSucceeded();
             } finally {
                 circuitBreakerConfiguration = null;
                 failedOwner.close();
@@ -5133,6 +5320,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     Assert.assertEquals(1, runtime.drain(1));
                     Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
                     Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+                    owner.assertSucceeded();
                 } finally {
                     owner.close();
                     close(runtime);
@@ -5910,7 +6098,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             } finally {
                 owner.close();
             }
-            Assert.assertNull(owner.getError());
+            owner.assertSucceeded();
             // Released, the owner found no unclaimed frame, so it published nothing more.
             Assert.assertEquals(0, queuedTicketCount(bus));
         }
@@ -6582,22 +6770,49 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
      * leaves the other frames, and the owner's ticket in the sequence's queue, to the test's workers.
      */
     private static final class BlockedOwner implements QuietCloseable {
+        private static final long JOIN_TIMEOUT_MS = 5_000L;
         private final CountDownLatch blocked = new CountDownLatch(1);
         private final AtomicReference<Throwable> error = new AtomicReference<>();
         private final AtomicBoolean isFirstFrame = new AtomicBoolean(true);
         private final CountDownLatch release = new CountDownLatch(1);
         private volatile Thread thread;
+        private boolean timedOut;
 
         @Override
         public void close() {
             release.countDown();
             final Thread ownerThread = thread;
-            if (ownerThread != null) {
+            if (ownerThread == null) {
+                return;
+            }
+            if (!timedOut) {
                 try {
-                    ownerThread.join();
+                    ownerThread.join(JOIN_TIMEOUT_MS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
                 }
+            }
+            if (ownerThread.isAlive()) {
+                timedOut = true;
+                ownerThread.interrupt();
+                Assert.fail("blocked owner did not finish within " + JOIN_TIMEOUT_MS + " ms");
+            }
+            thread = null;
+        }
+
+        void assertFailed(String expectedMessage) {
+            close();
+            final Throwable th = error.get();
+            Assert.assertNotNull(th);
+            TestUtils.assertContains(th.getMessage(), expectedMessage);
+        }
+
+        void assertSucceeded() {
+            close();
+            final Throwable th = error.get();
+            if (th != null) {
+                throw new AssertionError(th);
             }
         }
 
