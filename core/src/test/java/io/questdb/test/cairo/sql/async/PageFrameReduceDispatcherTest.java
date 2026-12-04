@@ -62,6 +62,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
+import io.questdb.mp.Job;
 import io.questdb.mp.MCSequence;
 import io.questdb.mp.MPSequence;
 import io.questdb.mp.RingQueue;
@@ -86,6 +87,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.QuietCloseable;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -99,6 +101,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
@@ -486,6 +489,18 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testBatchSwitchesUnorderedCancellationScopeBetweenOwners() throws Exception {
         assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE batch_a AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    CREATE TABLE batch_b AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
             final AtomicLong dispatchOwnerId = new AtomicLong(1);
             final FiberDispatchContext context = new FiberDispatchContext() {
                 @Override
@@ -502,29 +517,27 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             final RecordingFiberDispatchController controller = new RecordingFiberDispatchController();
             controller.setCooperativePollAction(() -> Assert.assertTrue(Fiber.yieldForDispatch()));
             final FiberRuntime runtime = controller.createRuntime(1);
-            final RingQueue<UnorderedPageFrameReduceTask> queue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    4
-            );
-            final MPSequence pubSeq = new MPSequence(queue.getCycle());
-            final MCSequence subSeq = new MCSequence(queue.getCycle());
-            pubSeq.then(subSeq).then(pubSeq);
+            final RingQueue<UnorderedPageFrameReduceTask> queue = engine.getMessageBus().getUnorderedPageFrameReduceQueue();
+            final MCSequence subSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
             final AtomicInteger callbackCount = new AtomicInteger();
             final AtomicReference<UnorderedPageFrameSequence<?>> frameSequenceARef = new AtomicReference<>();
             final FiberCancellationSignal[] observedPrimarySignals = new FiberCancellationSignal[2];
             final FiberCancellationSignal[] observedSupplementalSignals = new FiberCancellationSignal[2];
+            final UnorderedPageFrameReducer reducer = (_, _, _, _, frameSequence, _) -> {
+                final int index = frameSequence == frameSequenceARef.get() ? 0 : 1;
+                observedPrimarySignals[index] = SuspensionScope.getCancellationSignal();
+                observedSupplementalSignals[index] = SuspensionScope.getSupplementalCancellationSignal();
+                callbackCount.incrementAndGet();
+            };
+            final BlockedOwner ownerA = new BlockedOwner();
+            final BlockedOwner ownerB = new BlockedOwner();
             final UnorderedPageFrameSequence<StatefulAtom> frameSequenceA = new UnorderedPageFrameSequence<>(
                     engine,
                     configuration,
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
-                    (_, _, _, _, frameSequence, _) -> {
-                        final int index = frameSequence == frameSequenceARef.get() ? 0 : 1;
-                        observedPrimarySignals[index] = SuspensionScope.getCancellationSignal();
-                        observedSupplementalSignals[index] = SuspensionScope.getSupplementalCancellationSignal();
-                        callbackCount.incrementAndGet();
-                    },
+                    ownerA.wrap(reducer),
                     1
             ) {
                 @Override
@@ -548,12 +561,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
-                    (_, _, _, _, frameSequence, _) -> {
-                        final int index = frameSequence == frameSequenceARef.get() ? 0 : 1;
-                        observedPrimarySignals[index] = SuspensionScope.getCancellationSignal();
-                        observedSupplementalSignals[index] = SuspensionScope.getSupplementalCancellationSignal();
-                        callbackCount.incrementAndGet();
-                    },
+                    ownerB.wrap(reducer),
                     1
             ) {
                 @Override
@@ -573,22 +581,20 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     runtime
             );
             dispatcher.setBatchCheckRowsForTesting(0);
-            try {
+            try (
+                    RecordCursorFactory factoryA = select("SELECT * FROM batch_a");
+                    RecordCursorFactory factoryB = select("SELECT * FROM batch_b")
+            ) {
                 frameSequenceARef.set(frameSequenceA);
-                long cursor = pubSeq.next();
-                Assert.assertTrue(cursor > -1);
-                queue.get(cursor).of(frameSequenceA, 0);
-                pubSeq.done(cursor);
-                cursor = pubSeq.next();
-                Assert.assertTrue(cursor > -1);
-                queue.get(cursor).of(frameSequenceB, 0);
-                pubSeq.done(cursor);
-                cursor = pubSeq.next();
-                Assert.assertTrue(cursor > -1);
-                queue.get(cursor).of(frameSequenceB, 0);
-                pubSeq.done(cursor);
+                frameSequenceA.of(factoryA, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequenceA.prepareForDispatch();
+                ownerA.start(frameSequenceA);
+                frameSequenceB.of(factoryB, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequenceB.prepareForDispatch();
+                ownerB.start(frameSequenceB);
 
-                Assert.assertFalse(dispatcher.consumeUnordered(-1, queue, subSeq, null));
+                // A's ticket claims A's last frame; B's ticket claims frame 1 and, handed back, frame 2.
+                Assert.assertFalse(dispatcher.consumeUnordered(-1, queue, subSeq));
                 final long deadline = System.nanoTime() + 5_000_000_000L;
                 while (runtime.getOutstandingTaskCount() > 0 && System.nanoTime() < deadline) {
                     runtime.drain(1);
@@ -613,12 +619,15 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertSame(supplementalSignalB, observedSupplementalSignals[1]);
                 Assert.assertEquals(-1, frameSequenceA.getDoneLatch().getCount());
                 Assert.assertEquals(-2, frameSequenceB.getDoneLatch().getCount());
+                ownerA.assertSucceeded();
+                ownerB.assertSucceeded();
             } finally {
+                ownerA.close();
+                ownerB.close();
                 close(runtime);
                 Misc.free(dispatcher);
                 Misc.free(frameSequenceA);
                 Misc.free(frameSequenceB);
-                Misc.free(queue);
             }
         });
     }
@@ -626,6 +635,12 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testBatchUnorderedBoundaryPollFailureCompletesOwnership() throws Exception {
         assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE boundary_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
             final RuntimeException injected = new RuntimeException("injected unordered boundary poll failure");
             final FiberDispatchContext context = new FiberDispatchContext() {
             };
@@ -634,21 +649,17 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             circuitBreaker.setCancelledFlag(supplementalSignal);
             final RecordingFiberDispatchController controller = new RecordingFiberDispatchController();
             final FiberRuntime runtime = controller.createRuntime(1);
-            final RingQueue<UnorderedPageFrameReduceTask> queue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    2
-            );
-            final MPSequence pubSeq = new MPSequence(queue.getCycle());
-            final MCSequence subSeq = new MCSequence(queue.getCycle());
-            pubSeq.then(subSeq).then(pubSeq);
+            final RingQueue<UnorderedPageFrameReduceTask> queue = engine.getMessageBus().getUnorderedPageFrameReduceQueue();
+            final MCSequence subSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
             final AtomicInteger callbackCount = new AtomicInteger();
+            final BlockedOwner owner = new BlockedOwner();
             final UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
                     engine,
                     configuration,
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
-                    (_, _, _, _, _, _) -> callbackCount.incrementAndGet(),
+                    owner.wrap((_, _, _, _, _, _) -> callbackCount.incrementAndGet()),
                     1
             ) {
                 @Override
@@ -677,15 +688,14 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     runtime
             );
             dispatcher.setBatchCheckRowsForTesting(0);
-            try {
-                for (int i = 0; i < 2; i++) {
-                    final long cursor = pubSeq.next();
-                    Assert.assertTrue(cursor > -1);
-                    queue.get(cursor).of(frameSequence, i);
-                    pubSeq.done(cursor);
-                }
+            try (RecordCursorFactory factory = select("SELECT * FROM boundary_tab")) {
+                frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                owner.start(frameSequence);
+                final long subSeqStart = subSeq.current();
 
-                Assert.assertFalse(dispatcher.consumeUnordered(-1, queue, subSeq, null));
+                // The ticket claims frame 1; handed back, it claims frame 2, whose boundary poll fails.
+                Assert.assertFalse(dispatcher.consumeUnordered(-1, queue, subSeq));
                 final long deadline = System.nanoTime() + 5_000_000_000L;
                 while (runtime.getOutstandingTaskCount() > 0 && System.nanoTime() < deadline) {
                     runtime.drain(1);
@@ -697,15 +707,16 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertEquals(1, controller.getMountCount());
                 Assert.assertEquals(1, controller.getUnmountCount());
                 Assert.assertEquals(1, callbackCount.get());
-                Assert.assertEquals(1, subSeq.current());
+                Assert.assertEquals(subSeqStart + 2, subSeq.current());
                 Assert.assertEquals(-2, frameSequence.getDoneLatch().getCount());
                 Assert.assertFalse(frameSequence.isActive());
                 TestUtils.assertContains(frameSequence.buildError().getMessage(), injected.getMessage());
+                owner.assertFailed(injected.getMessage());
             } finally {
+                owner.close();
                 close(runtime);
                 Misc.free(dispatcher);
                 Misc.free(frameSequence);
-                Misc.free(queue);
             }
         });
     }
@@ -713,22 +724,22 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testBatchUnorderedRowCountFailureCompletesOwnership() throws Exception {
         assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE row_count_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
             final FiberRuntime runtime = new FiberRuntime(1);
-            final RingQueue<UnorderedPageFrameReduceTask> queue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    2
-            );
-            final MPSequence pubSeq = new MPSequence(queue.getCycle());
-            final MCSequence subSeq = new MCSequence(queue.getCycle());
-            pubSeq.then(subSeq).then(pubSeq);
+            final BlockedOwner owner = new BlockedOwner();
             final UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
                     engine,
                     configuration,
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
-                    (_, _, _, _, _, _) -> {
-                    },
+                    owner.wrap((_, _, _, _, _, _) -> {
+                    }),
                     1
             ) {
                 @Override
@@ -738,7 +749,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
                 @Override
                 public long getFrameRowCount(int frameIndex) {
-                    if (frameIndex == 1) {
+                    if (frameIndex == 2) {
                         throw new IllegalStateException("row count failure");
                     }
                     return 1;
@@ -749,22 +760,25 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     engine.getMessageBus(),
                     runtime
             );
-            try {
-                for (int i = 0; i < 2; i++) {
-                    final long cursor = pubSeq.next();
-                    Assert.assertTrue(cursor > -1);
-                    queue.get(cursor).of(frameSequence, i);
-                    pubSeq.done(cursor);
-                }
+            try (RecordCursorFactory factory = select("SELECT * FROM row_count_tab")) {
+                frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                owner.start(frameSequence);
 
-                Assert.assertFalse(dispatcher.consumeUnordered(0, queue, subSeq, null));
+                // The ticket claims frame 1; handed back, it claims frame 2, whose row count fails.
+                Assert.assertFalse(dispatcher.consumeUnordered(
+                        0,
+                        engine.getMessageBus().getUnorderedPageFrameReduceQueue(),
+                        engine.getMessageBus().getUnorderedPageFrameReduceSubSeq()
+                ));
                 Assert.assertEquals(-2, frameSequence.getDoneLatch().getCount());
                 Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+                owner.assertFailed("row count failure");
             } finally {
+                owner.close();
                 close(runtime);
                 Misc.free(dispatcher);
                 Misc.free(frameSequence);
-                Misc.free(queue);
             }
         });
     }
@@ -936,6 +950,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testBrokenConnectionFromReducerPreservesReason() throws Exception {
         assertMemoryLeak(() -> {
+            execute("CREATE TABLE broken_tab AS (SELECT x FROM long_sequence(1))");
             final FiberRuntime runtime = new FiberRuntime(1);
             final RingQueue<PageFrameReduceTask> orderedQueue = new RingQueue<>(
                     () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
@@ -962,13 +977,6 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
                 }
             };
-            final RingQueue<UnorderedPageFrameReduceTask> unorderedQueue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    1
-            );
-            final MPSequence unorderedPubSeq = new MPSequence(unorderedQueue.getCycle());
-            final MCSequence unorderedSubSeq = new MCSequence(unorderedQueue.getCycle());
-            unorderedPubSeq.then(unorderedSubSeq).then(unorderedPubSeq);
             final UnorderedPageFrameSequence<StatefulAtom> unorderedFrameSequence = new UnorderedPageFrameSequence<>(
                     engine,
                     configuration,
@@ -990,7 +998,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     engine.getMessageBus(),
                     runtime
             );
-            try {
+            try (RecordCursorFactory factory = select("SELECT * FROM broken_tab")) {
                 long cursor = orderedPubSeq.next();
                 Assert.assertTrue(cursor > -1);
                 orderedQueue.get(cursor).of(orderedFrameSequence, 0, false);
@@ -1002,11 +1010,14 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 );
                 assertBrokenConnection(orderedFrameSequence.buildInterruptionException());
 
-                cursor = unorderedPubSeq.next();
-                Assert.assertTrue(cursor > -1);
-                unorderedQueue.get(cursor).of(unorderedFrameSequence, 0);
-                unorderedPubSeq.done(cursor);
-                Assert.assertFalse(dispatcher.consumeUnordered(0, unorderedQueue, unorderedSubSeq, null));
+                unorderedFrameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                unorderedFrameSequence.prepareForDispatch();
+                try {
+                    unorderedFrameSequence.dispatchAndAwait();
+                    Assert.fail("expected the reducer's broken connection");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isInterruption());
+                }
                 Assert.assertEquals(
                         SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION,
                         unorderedFrameSequence.getCancelReason()
@@ -1018,7 +1029,6 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Misc.free(orderedFrameSequence);
                 Misc.free(unorderedFrameSequence);
                 Misc.free(orderedQueue);
-                Misc.free(unorderedQueue);
             }
         });
     }
@@ -3358,6 +3368,12 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testQuiesceDrainsPublishedTasksWithoutRunningReducers() throws Exception {
         assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE quiesce_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
             final FiberRuntime runtime = new FiberRuntime(1);
             final PageFrameSequence<StatefulAtom> orderedFrameSequence = new SyntheticPageFrameSequence<>(
                     engine,
@@ -3370,13 +3386,14 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     1,
                     PageFrameReduceTask.TYPE_FILTER
             );
+            final BlockedOwner owner = new BlockedOwner();
             final UnorderedPageFrameSequence<StatefulAtom> unorderedFrameSequence = new UnorderedPageFrameSequence<>(
                     engine,
                     configuration,
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
-                    (_, _, _, _, _, _) -> Assert.fail("unordered reducer must not run during shutdown drain"),
+                    owner.wrap((_, _, _, _, _, _) -> Assert.fail("unordered reducer must not run during shutdown drain")),
                     1
             );
             final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
@@ -3384,7 +3401,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     engine.getMessageBus(),
                     runtime
             );
-            try {
+            try (RecordCursorFactory factory = select("SELECT * FROM quiesce_tab")) {
                 engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
 
                 final int shard = 0;
@@ -3396,13 +3413,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         .of(orderedFrameSequence, 0, false);
                 engine.getMessageBus().getPageFrameReducePubSeq(shard).done(orderedCursor);
 
-                final long unorderedCursor = engine.getMessageBus().getUnorderedPageFrameReducePubSeq().next();
-                Assert.assertTrue(unorderedCursor > -1);
-                engine.getMessageBus()
-                        .getUnorderedPageFrameReduceQueue()
-                        .get(unorderedCursor)
-                        .of(unorderedFrameSequence, 0);
-                engine.getMessageBus().getUnorderedPageFrameReducePubSeq().done(unorderedCursor);
+                // The owner holds frame 0 and leaves frame 1 to the ticket it queued.
+                unorderedFrameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                unorderedFrameSequence.prepareForDispatch();
+                owner.start(unorderedFrameSequence);
 
                 runtime.beginQuiesce();
 
@@ -3418,8 +3432,12 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         SqlExecutionCircuitBreaker.STATE_CANCELLED,
                         unorderedFrameSequence.getCancelReason()
                 );
-                Assert.assertEquals(-1, unorderedFrameSequence.getDoneLatch().getCount());
+                // The drained ticket claimed nothing, and the owner is still inside frame 0.
+                Assert.assertEquals(0, unorderedFrameSequence.getDoneLatch().getCount());
+                owner.close();
+                Assert.assertTrue(owner.getError() instanceof CairoException e && e.isCancellation());
             } finally {
+                owner.close();
                 close(runtime);
                 Misc.free(dispatcher);
                 Misc.free(orderedFrameSequence);
@@ -3480,14 +3498,21 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testQuiescePreservesSuccessfulUnorderedSequence() throws Exception {
         assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE finished_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
             final FiberRuntime runtime = new FiberRuntime(1);
+            final AtomicInteger reduceCount = new AtomicInteger();
             final UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
                     engine,
                     configuration,
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
-                    (_, _, _, _, _, _) -> Assert.fail("unordered reducer must not run during shutdown drain"),
+                    (_, _, _, _, _, _) -> reduceCount.incrementAndGet(),
                     1
             );
             final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
@@ -3495,26 +3520,25 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     engine.getMessageBus(),
                     runtime
             );
-            try {
+            try (RecordCursorFactory factory = select("SELECT * FROM finished_tab")) {
                 engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
-                frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
-                Assert.assertFalse(frameSequence.isActive());
-
-                final RingQueue<UnorderedPageFrameReduceTask> queue = engine.getMessageBus()
-                        .getUnorderedPageFrameReduceQueue();
-                final MCSequence subSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
-                final long cursor = engine.getMessageBus().getUnorderedPageFrameReducePubSeq().next();
-                Assert.assertTrue(cursor > -1);
-                queue.get(cursor).of(frameSequence, 0);
-                engine.getMessageBus().getUnorderedPageFrameReducePubSeq().done(cursor);
+                // No worker runs: the owner reduces both frames itself and leaves its ticket queued.
+                frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                final long queuedBefore = queuedTicketCount(engine.getMessageBus());
+                frameSequence.dispatchAndAwait();
+                Assert.assertEquals(2, reduceCount.get());
+                Assert.assertEquals(-2, frameSequence.getDoneLatch().getCount());
+                Assert.assertEquals(queuedBefore + 1, queuedTicketCount(engine.getMessageBus()));
 
                 runtime.beginQuiesce();
 
                 Assert.assertTrue(dispatcher.isQuiesced());
+                Assert.assertTrue(frameSequence.isActive());
                 Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, frameSequence.getCancelReason());
-                Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
-                Assert.assertEquals(cursor, subSeq.current());
-                Assert.assertNull(queue.get(cursor).getFrameSequence());
+                Assert.assertEquals(2, reduceCount.get());
+                Assert.assertEquals(-2, frameSequence.getDoneLatch().getCount());
+                Assert.assertEquals(-1, engine.getMessageBus().getUnorderedPageFrameReduceSubSeq().next());
             } finally {
                 close(runtime);
                 Misc.free(dispatcher);
@@ -3621,6 +3645,18 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testReduceScopeHandsCircuitBreakerOnlyToOwner() throws Exception {
         assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE scope_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    CREATE TABLE scope_worker_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
             final FiberRuntime runtime = new FiberRuntime(1);
             final AtomicBooleanCircuitBreaker ownerCircuitBreaker = new AtomicBooleanCircuitBreaker(engine);
             final AtomicBooleanCircuitBreaker foreignCircuitBreaker = new AtomicBooleanCircuitBreaker(engine);
@@ -3637,10 +3673,12 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     newScopeProbeSequence(reducer, foreignCircuitBreaker, false);
             final PageFrameSequence<StatefulAtom> uninterruptibleSequence =
                     newScopeProbeSequence(reducer, ownerCircuitBreaker, true);
-            final UnorderedPageFrameSequence<StatefulAtom> unorderedOwnerSequence =
-                    newUnorderedScopeProbeSequence(unorderedReducer, ownerCircuitBreaker);
-            final UnorderedPageFrameSequence<StatefulAtom> unorderedForeignSequence =
-                    newUnorderedScopeProbeSequence(unorderedReducer, foreignCircuitBreaker);
+            final BlockedOwner unorderedBatchOwner = new BlockedOwner();
+            final BlockedOwner unorderedWorkerOwner = new BlockedOwner();
+            final UnorderedPageFrameSequence<StatefulAtom> unorderedBatchSequence =
+                    newUnorderedScopeProbeSequence(unorderedBatchOwner.wrap(unorderedReducer), ownerCircuitBreaker);
+            final UnorderedPageFrameSequence<StatefulAtom> unorderedWorkerSequence =
+                    newUnorderedScopeProbeSequence(unorderedWorkerOwner.wrap(unorderedReducer), foreignCircuitBreaker);
             final RingQueue<PageFrameReduceTask> queue = new RingQueue<>(
                     () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
                     4
@@ -3648,13 +3686,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             final MPSequence pubSeq = new MPSequence(queue.getCycle());
             final MCSequence subSeq = new MCSequence(queue.getCycle());
             pubSeq.then(subSeq).then(pubSeq);
-            final RingQueue<UnorderedPageFrameReduceTask> unorderedQueue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    4
-            );
-            final MPSequence unorderedPubSeq = new MPSequence(unorderedQueue.getCycle());
-            final MCSequence unorderedSubSeq = new MCSequence(unorderedQueue.getCycle());
-            unorderedPubSeq.then(unorderedSubSeq).then(unorderedPubSeq);
+            final RingQueue<UnorderedPageFrameReduceTask> unorderedQueue = engine.getMessageBus().getUnorderedPageFrameReduceQueue();
+            final MCSequence unorderedSubSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
             final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
                     engine,
                     engine.getMessageBus(),
@@ -3694,29 +3727,33 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                             uninterruptibleSequence
                     ));
                     ownerSources.add(SuspensionScope.getCancellationSource());
-                    for (int i = 0; i < 2; i++) {
-                        Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(
-                                unorderedQueue,
-                                unorderedSubSeq,
-                                record,
-                                circuitBreaker,
-                                unorderedOwnerSequence
-                        ));
-                        ownerSources.add(SuspensionScope.getCancellationSource());
-                    }
+                    // Unordered consumeQueue is worker-only, so it installs no circuit breaker.
+                    Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(
+                            unorderedQueue,
+                            unorderedSubSeq,
+                            record,
+                            circuitBreaker
+                    ));
+                    ownerSources.add(SuspensionScope.getCancellationSource());
                     return true;
                 }
             };
-            try {
+            try (
+                    RecordCursorFactory batchFactory = select("SELECT * FROM scope_tab");
+                    RecordCursorFactory workerFactory = select("SELECT * FROM scope_worker_tab")
+            ) {
                 // A reduce fiber takes two tasks in one batch, from each queue.
                 publish(pubSeq, queue, ownerSequence, 0);
                 publish(pubSeq, queue, ownerSequence, 1);
                 Assert.assertFalse(dispatcher.consumeOrdered(0, queue, subSeq, null));
                 Assert.assertEquals(2, ownerSequence.getReduceFinishedCounter().get());
-                publishUnordered(unorderedPubSeq, unorderedQueue, unorderedOwnerSequence, 0);
-                publishUnordered(unorderedPubSeq, unorderedQueue, unorderedOwnerSequence, 1);
-                Assert.assertFalse(dispatcher.consumeUnordered(0, unorderedQueue, unorderedSubSeq, null));
-                Assert.assertEquals(-2, unorderedOwnerSequence.getDoneLatch().getCount());
+
+                unorderedBatchSequence.of(batchFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                unorderedBatchSequence.prepareForDispatch();
+                unorderedBatchOwner.start(unorderedBatchSequence);
+                Assert.assertFalse(dispatcher.consumeUnordered(0, unorderedQueue, unorderedSubSeq));
+                Assert.assertEquals(-2, unorderedBatchSequence.getDoneLatch().getCount());
+                unorderedBatchOwner.assertSucceeded();
                 Assert.assertEquals(0, runtime.getOutstandingTaskCount());
                 Assert.assertEquals(4, reducerSources.size());
                 for (int i = 0; i < 4; i++) {
@@ -3727,23 +3764,26 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 publish(pubSeq, queue, ownerSequence, 2);
                 publish(pubSeq, queue, foreignSequence, 0);
                 publish(pubSeq, queue, uninterruptibleSequence, 0);
-                publishUnordered(unorderedPubSeq, unorderedQueue, unorderedOwnerSequence, 2);
-                publishUnordered(unorderedPubSeq, unorderedQueue, unorderedForeignSequence, 0);
+                unorderedWorkerSequence.of(workerFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                unorderedWorkerSequence.prepareForDispatch();
+                unorderedWorkerOwner.start(unorderedWorkerSequence);
                 Assert.assertSame(LaunchResult.LAUNCHED, runtime.launch(ownerTask));
                 Assert.assertEquals(1, runtime.drain(1));
                 Assert.assertTrue(ownerTask.isDone());
                 Assert.assertNull(failure.get());
-                Assert.assertEquals(5, reducerSources.size());
+                unorderedWorkerOwner.assertSucceeded();
+                Assert.assertEquals(4, reducerSources.size());
                 Assert.assertSame(ownerCircuitBreaker, reducerSources.getQuick(0));
                 Assert.assertNull(reducerSources.getQuick(1));
                 Assert.assertNull(reducerSources.getQuick(2));
-                Assert.assertSame(ownerCircuitBreaker, reducerSources.getQuick(3));
-                Assert.assertNull(reducerSources.getQuick(4));
-                Assert.assertEquals(5, ownerSources.size());
-                for (int i = 0; i < 5; i++) {
+                Assert.assertNull(reducerSources.getQuick(3));
+                Assert.assertEquals(4, ownerSources.size());
+                for (int i = 0; i < 4; i++) {
                     Assert.assertSame(connectionSource, ownerSources.getQuick(i));
                 }
             } finally {
+                unorderedBatchOwner.close();
+                unorderedWorkerOwner.close();
                 close(runtime);
                 Misc.free(dispatcher);
                 Misc.free(circuitBreaker);
@@ -3751,10 +3791,9 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Misc.free(ownerSequence);
                 Misc.free(foreignSequence);
                 Misc.free(uninterruptibleSequence);
-                Misc.free(unorderedOwnerSequence);
-                Misc.free(unorderedForeignSequence);
+                Misc.free(unorderedBatchSequence);
+                Misc.free(unorderedWorkerSequence);
                 Misc.free(queue);
-                Misc.free(unorderedQueue);
             }
         });
     }
@@ -4285,90 +4324,65 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUnorderedDirectStealRebindsWorkStealBreakerToOwnQuery() throws Exception {
+    public void testUnorderedClosedClaimsRejectLeftoverTicket() throws Exception {
+        // A leftover ticket still carries this sequence's id after dispatch fails: if claims were
+        // not closed, it would skip the reducer (cancelled) yet still count down the done latch.
         assertMemoryLeak(() -> {
             execute("""
-                    CREATE TABLE unordered_steal_rebind AS (
+                    CREATE TABLE closed_claims_tab AS (
                         SELECT x, timestamp_sequence(0, 86_400_000_000) ts
-                        FROM long_sequence(2)
+                        FROM long_sequence(3)
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
-            final FiberRuntime runtime = new FiberRuntime(1);
-            final AtomicBooleanCircuitBreaker foreignBreaker = new AtomicBooleanCircuitBreaker(engine);
-            foreignBreaker.cancel();
-            final UnorderedPageFrameSequence<StatefulAtom> foreignSequence = new UnorderedPageFrameSequence<>(
-                    engine,
-                    configuration,
-                    engine.getMessageBus(),
-                    new StatefulAtom() {
-                    },
-                    (_, _, _, _, _, _) -> {
-                    },
-                    1
+            final AtomicInteger reduceCount = new AtomicInteger();
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(configuration);
+                    RecordCursorFactory factory = select("SELECT * FROM closed_claims_tab");
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                                reduceCount.incrementAndGet();
+                                throw CairoException.nonCritical().put("stop after first frame");
+                            },
+                            4
+                    )
             ) {
-                @Override
-                public SqlExecutionCircuitBreaker getCircuitBreaker() {
-                    return foreignBreaker;
-                }
-            };
-            final AtomicInteger localReduceCount = new AtomicInteger();
-            final UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
-                    engine,
-                    configuration,
-                    engine.getMessageBus(),
-                    new StatefulAtom() {
-                    },
-                    (_, _, _, _, _, _) -> localReduceCount.incrementAndGet(),
-                    1
-            );
-            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
-                    engine,
-                    engine.getMessageBus(),
-                    runtime
-            );
-            engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
-            final RingQueue<UnorderedPageFrameReduceTask> queue = engine.getMessageBus().getUnorderedPageFrameReduceQueue();
-            final MPSequence pubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
-            final MCSequence subSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
-            final LongList claimedCursors = new LongList();
-            try (RecordCursorFactory factory = select("SELECT * FROM unordered_steal_rebind")) {
-                // Saturate the global queue with foreign tasks so the owner's publish attempt
-                // fails, then leave exactly one task available: the owner's first direct steal
-                // succeeds (rebinding the work-steal breaker), the second finds nothing and
-                // consults the breaker before falling back to a local reduce.
-                final int capacity = queue.getCycle();
-                for (int i = 0; i < capacity; i++) {
-                    final long cursor = pubSeq.next();
-                    Assert.assertTrue(cursor > -1);
-                    queue.get(cursor).of(foreignSequence, 0);
-                    pubSeq.done(cursor);
-                }
-                for (int i = 0; i < capacity - 1; i++) {
-                    final long cursor = subSeq.next();
-                    Assert.assertTrue(cursor > -1);
-                    claimedCursors.add(cursor);
-                }
-
                 frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
                 frameSequence.prepareForDispatch();
-                Assert.assertEquals(2, frameSequence.getFrameCount());
-                frameSequence.dispatchAndAwait();
-
-                Assert.assertTrue(frameSequence.isActive());
-                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, frameSequence.getCancelReason());
-                Assert.assertEquals(2, localReduceCount.get());
-                Assert.assertFalse(foreignSequence.isActive());
-                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, foreignSequence.getCancelReason());
-            } finally {
-                for (int i = 0, n = claimedCursors.size(); i < n; i++) {
-                    final long cursor = claimedCursors.getQuick(i);
-                    queue.get(cursor).clear();
-                    subSeq.done(cursor);
+                Assert.assertEquals(3, frameSequence.getFrameCount());
+                try {
+                    frameSequence.dispatchAndAwait();
+                    Assert.fail("expected reducer error");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "stop after first frame");
                 }
-                close(runtime);
-                Misc.free(dispatcher);
-                Misc.free(frameSequence);
-                Misc.free(foreignSequence);
+
+                Assert.assertEquals(1, reduceCount.get());
+                Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
+                Assert.assertEquals(2, queuedTicketCount(bus));
+
+                final RingQueue<UnorderedPageFrameReduceTask> queue = bus.getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = bus.getUnorderedPageFrameReduceSubSeq();
+
+                Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                Assert.assertEquals(1, reduceCount.get());
+                Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
+                Assert.assertEquals(1, queuedTicketCount(bus));
+
+                frameSequence.reset();
+                Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                Assert.assertEquals(1, reduceCount.get());
+                Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
+                Assert.assertEquals(0, queuedTicketCount(bus));
             }
         });
     }
@@ -4376,23 +4390,26 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testUnorderedLaunchFailureTransfersFiberAndTaskOwnership() throws Exception {
         assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE launch_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
             final FiberRuntime dispatcherRuntime = new FiberRuntime(1);
             final FiberRuntime ownerRuntime = new FiberRuntime(1);
-            final RingQueue<UnorderedPageFrameReduceTask> queue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    1
-            );
-            final MPSequence pubSeq = new MPSequence(queue.getCycle());
-            final MCSequence subSeq = new MCSequence(queue.getCycle());
-            pubSeq.then(subSeq).then(pubSeq);
+            final RingQueue<UnorderedPageFrameReduceTask> queue = engine.getMessageBus().getUnorderedPageFrameReduceQueue();
+            final MCSequence subSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
+            final BlockedOwner failedOwner = new BlockedOwner();
+            final BlockedOwner replacementOwner = new BlockedOwner();
             final UnorderedPageFrameSequence<StatefulAtom> failedFrameSequence = new UnorderedPageFrameSequence<>(
                     engine,
                     configuration,
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
-                    (_, _, _, _, _, _) -> {
-                    },
+                    failedOwner.wrap((_, _, _, _, _, _) -> {
+                    }),
                     1
             ) {
                 @Override
@@ -4406,8 +4423,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
-                    (_, _, _, _, _, _) -> {
-                    },
+                    replacementOwner.wrap((_, _, _, _, _, _) -> {
+                    }),
                     1
             ) {
                 @Override
@@ -4429,11 +4446,17 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
                 @Override
                 protected boolean runStep() {
-                    runUnordered(dispatcher, failedFrameSequence, pubSeq, queue, subSeq);
+                    runUnordered(dispatcher, queue, subSeq);
                     return true;
                 }
             };
-            try {
+            try (
+                    RecordCursorFactory failedFactory = select("SELECT * FROM launch_tab");
+                    RecordCursorFactory replacementFactory = select("SELECT * FROM launch_tab")
+            ) {
+                failedFrameSequence.of(failedFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                failedFrameSequence.prepareForDispatch();
+                failedOwner.start(failedFrameSequence);
                 dispatcherRuntime.setRunQueueDepthForTesting(dispatcherRuntime.getRunQueueCapacity());
                 Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask));
                 Assert.assertEquals(1, ownerRuntime.drain(1));
@@ -4447,21 +4470,27 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertEquals(0, dispatcherRuntime.getOutstandingTaskCount());
                 Assert.assertEquals(1, dispatcherRuntime.getCreatedFiberCount());
                 Assert.assertEquals(1, dispatcher.getCreatedTaskCount());
+                failedOwner.assertFailed("fiber ring is full");
 
                 dispatcherRuntime.setRunQueueDepthForTesting(0);
-                runUnordered(dispatcher, replacementFrameSequence, pubSeq, queue, subSeq);
+                replacementFrameSequence.of(replacementFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                replacementFrameSequence.prepareForDispatch();
+                replacementOwner.start(replacementFrameSequence);
+                runUnordered(dispatcher, queue, subSeq);
                 Assert.assertEquals(0, dispatcherRuntime.getOutstandingTaskCount());
                 Assert.assertEquals(1, dispatcherRuntime.getCreatedFiberCount());
                 Assert.assertEquals(1, dispatcher.getCreatedTaskCount());
                 Assert.assertEquals(-1, replacementFrameSequence.getDoneLatch().getCount());
+                replacementOwner.assertSucceeded();
             } finally {
                 dispatcherRuntime.setRunQueueDepthForTesting(0);
+                failedOwner.close();
+                replacementOwner.close();
                 close(ownerRuntime);
                 close(dispatcherRuntime);
                 Misc.free(dispatcher);
                 Misc.free(failedFrameSequence);
                 Misc.free(replacementFrameSequence);
-                Misc.free(queue);
             }
         });
     }
@@ -4483,79 +4512,6 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         assertUnorderedTailCompletion(TailCompletionScenario.MANAGED_PRIMARY_CANCEL);
         assertUnorderedTailCompletion(TailCompletionScenario.MANAGED_SUPPLEMENTAL_CANCEL);
         assertUnorderedTailCompletion(TailCompletionScenario.MANAGED_TIMER_SHUTDOWN);
-    }
-
-    @Test
-    public void testUnorderedOwnerHelpDoesNotBorrowOwnerState() throws Exception {
-        assertMemoryLeak(() -> {
-            final FiberRuntime ownerRuntime = new FiberRuntime(1);
-            final FiberRuntime dispatcherRuntime = new FiberRuntime(1);
-            final RingQueue<UnorderedPageFrameReduceTask> queue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    2
-            );
-            final MPSequence pubSeq = new MPSequence(queue.getCycle());
-            final MCSequence subSeq = new MCSequence(queue.getCycle());
-            pubSeq.then(subSeq).then(pubSeq);
-            final AtomicReference<UnorderedPageFrameSequence<?>> observedStealingSequence = new AtomicReference<>();
-            final UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
-                    engine,
-                    configuration,
-                    engine.getMessageBus(),
-                    new StatefulAtom() {
-                    },
-                    (_, _, _, _, _, stealingFrameSequence) -> observedStealingSequence.set(stealingFrameSequence),
-                    1
-            ) {
-                @Override
-                public SqlExecutionCircuitBreaker getCircuitBreaker() {
-                    return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
-                }
-            };
-            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
-                    engine,
-                    engine.getMessageBus(),
-                    dispatcherRuntime
-            );
-            final AtomicReference<Throwable> ownerTaskError = new AtomicReference<>();
-            final FiberTask ownerTask = new FiberTask() {
-                @Override
-                protected void onError(Throwable th) {
-                    ownerTaskError.set(th);
-                }
-
-                @Override
-                protected boolean runStep() {
-                    Assert.assertFalse(dispatcher.consumeUnordered(-1, queue, subSeq, frameSequence));
-                    return true;
-                }
-            };
-            try {
-                final long cursor = pubSeq.next();
-                Assert.assertTrue(cursor > -1);
-                queue.get(cursor).of(frameSequence, 0);
-                pubSeq.done(cursor);
-
-                Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask));
-                Assert.assertEquals(1, ownerRuntime.drain(1));
-                if (ownerTaskError.get() != null) {
-                    throw new AssertionError(ownerTaskError.get());
-                }
-                Assert.assertEquals(0, frameSequence.getDoneLatch().getCount());
-                Assert.assertEquals(1, dispatcherRuntime.getOutstandingTaskCount());
-
-                Assert.assertEquals(1, dispatcherRuntime.drain(1));
-                Assert.assertNull(observedStealingSequence.get());
-                Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
-                Assert.assertEquals(0, dispatcherRuntime.getOutstandingTaskCount());
-            } finally {
-                close(ownerRuntime);
-                close(dispatcherRuntime);
-                Misc.free(dispatcher);
-                Misc.free(frameSequence);
-                Misc.free(queue);
-            }
-        });
     }
 
     @Test
@@ -4632,7 +4588,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             final FiberRuntime ownerRuntime = new FiberRuntime(1);
             final FiberWalWaitQueue dispatcherWaitQueue = new FiberWalWaitQueue();
             final FiberWalWaitQueue reducerWaitQueue = new FiberWalWaitQueue();
-            final AtomicInteger directStealCount = new AtomicInteger();
+            final AtomicInteger ownerStepCount = new AtomicInteger();
             final WorkStealingStrategy countingStrategy = new WorkStealingStrategy() {
                 @Override
                 public WorkStealingStrategy of(AtomicInteger startedCounter) {
@@ -4640,8 +4596,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 }
 
                 @Override
-                public void onBeforeDirectSteal() {
-                    directStealCount.incrementAndGet();
+                public void onBeforeOwnerStep() {
+                    ownerStepCount.incrementAndGet();
                 }
 
                 @Override
@@ -4714,7 +4670,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertEquals(1, ownerRuntime.getParkedFiberCount());
                 Assert.assertEquals(0, dispatcher.getCreatedTaskCount());
                 Assert.assertEquals(0, frameSequence.getDoneLatch().getCount());
-                Assert.assertEquals(1, directStealCount.get());
+                Assert.assertEquals(1, ownerStepCount.get());
 
                 Assert.assertTrue(dispatcher.tryAcquirePublication());
                 dispatcher.releasePublication();
@@ -4724,7 +4680,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 Assert.assertFalse(ownerTask.isDone());
                 Assert.assertEquals(1, ownerRuntime.getParkedFiberCount());
                 Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
-                Assert.assertEquals(2, directStealCount.get());
+                Assert.assertEquals(2, ownerStepCount.get());
 
                 reducerWaitQueue.fire(1, false);
                 Assert.assertEquals(1, ownerRuntime.drain(1));
@@ -4748,118 +4704,756 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUnorderedOwnerInlineStealsForeignTaskAcrossSuspend() throws Exception {
+    public void testUnorderedOwnerObservesCancellationWhileQueueIsFull() throws Exception {
+        // A leftover ticket keeps a one-slot queue full, so the owner reduces every frame itself on
+        // the queue-full path. Cancelling during the first frame must stop it before the second.
         assertMemoryLeak(() -> {
-            final FiberRuntime runtime = new FiberRuntime(1);
-            final FiberWalWaitQueue waitQueue = new FiberWalWaitQueue();
-            final RingQueue<UnorderedPageFrameReduceTask> queue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    1
-            );
-            final MPSequence pubSeq = new MPSequence(queue.getCycle());
-            final MCSequence subSeq = new MCSequence(queue.getCycle());
-            pubSeq.then(subSeq).then(pubSeq);
-            final AtomicReference<Fiber> ownerFiber = new AtomicReference<>();
-            final AtomicReference<Fiber> reducerFiber = new AtomicReference<>();
-            final AtomicReference<UnorderedPageFrameSequence<?>> stealingSequence = new AtomicReference<>();
-            final UnorderedPageFrameSequence<StatefulAtom> ownerSequence = new UnorderedPageFrameSequence<>(
-                    engine,
-                    configuration,
-                    engine.getMessageBus(),
-                    new StatefulAtom() {
-                    },
-                    (_, _, _, _, _, _) -> {
-                    },
-                    1
+            execute("""
+                    CREATE TABLE warm AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    CREATE TABLE scan AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(16)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final CairoConfiguration queueConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public int getUnorderedPageFrameReduceQueueCapacity() {
+                    return 1;
+                }
+            };
+            final AtomicInteger reduceCount = new AtomicInteger();
+            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(queueConfiguration);
+                    RecordCursorFactory warmFactory = select("SELECT * FROM warm");
+                    RecordCursorFactory scanFactory = select("SELECT * FROM scan");
+                    SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 1)
             ) {
-                @Override
-                public SqlExecutionCircuitBreaker getCircuitBreaker() {
-                    return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                // No worker runs, so the warm query's ticket stays in the queue after it finishes.
+                try (UnorderedPageFrameSequence<StatefulAtom> warm = new UnorderedPageFrameSequence<>(
+                        engine,
+                        queueConfiguration,
+                        bus,
+                        new StatefulAtom() {
+                        },
+                        (_, _, _, _, _, _) -> {
+                        },
+                        1
+                )) {
+                    warm.of(warmFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                    warm.prepareForDispatch();
+                    warm.dispatchAndAwait();
                 }
-            };
-            final UnorderedPageFrameSequence<StatefulAtom> foreignSequence = new UnorderedPageFrameSequence<>(
-                    engine,
-                    configuration,
-                    engine.getMessageBus(),
-                    new StatefulAtom() {
-                    },
-                    (_, _, _, _, _, stealingFrameSequence) -> {
-                        reducerFiber.set(Fiber.current());
-                        stealingSequence.set(stealingFrameSequence);
-                        park(waitQueue);
-                    },
-                    1
-            ) {
-                @Override
-                public SqlExecutionCircuitBreaker getCircuitBreaker() {
-                    return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                Assert.assertEquals(1, queuedTicketCount(bus));
+                context.with(breaker);
+                try (UnorderedPageFrameSequence<StatefulAtom> scan = new UnorderedPageFrameSequence<>(
+                        engine,
+                        queueConfiguration,
+                        bus,
+                        new StatefulAtom() {
+                        },
+                        (_, _, _, _, _, _) -> {
+                            if (reduceCount.incrementAndGet() == 1) {
+                                breaker.cancel();
+                            }
+                        },
+                        1
+                )) {
+                    scan.of(scanFactory, context, PartitionFrameCursorFactory.ORDER_ASC);
+                    scan.prepareForDispatch();
+                    Assert.assertEquals(16, scan.getFrameCount());
+                    try {
+                        scan.dispatchAndAwait();
+                        Assert.fail("expected cancellation");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isCancellation());
+                    } finally {
+                        scan.await();
+                    }
+                    Assert.assertEquals(1, reduceCount.get());
                 }
-            };
-            final PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
-            final SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
-                    engine,
-                    configuration.getCircuitBreakerConfiguration()
-            );
-            final AtomicReference<Throwable> failure = new AtomicReference<>();
-            final FiberTask ownerTask = new FiberTask() {
-                @Override
-                protected void onError(Throwable th) {
-                    failure.set(th);
-                }
-
-                @Override
-                protected boolean runStep() {
-                    ownerFiber.set(Fiber.current());
-                    Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(
-                            queue,
-                            subSeq,
-                            record,
-                            circuitBreaker,
-                            ownerSequence
-                    ));
-                    return true;
-                }
-            };
-            try {
-                final long cursor = pubSeq.next();
-                Assert.assertTrue(cursor > -1);
-                queue.get(cursor).of(foreignSequence, 0);
-                pubSeq.done(cursor);
-
-                Assert.assertSame(LaunchResult.LAUNCHED, runtime.launch(ownerTask));
-                Assert.assertEquals(1, runtime.drain(1));
-                Assert.assertFalse(ownerTask.isDone());
-                Assert.assertEquals(1, runtime.getParkedFiberCount());
-                Assert.assertEquals(0, subSeq.current());
-                Assert.assertEquals(0, foreignSequence.getDoneLatch().getCount());
-
-                waitQueue.fire(1, false);
-                Assert.assertEquals(1, runtime.drain(1));
-                Assert.assertTrue(ownerTask.isDone());
-                Assert.assertNull(failure.get());
-                Assert.assertSame(ownerFiber.get(), reducerFiber.get());
-                Assert.assertSame(ownerSequence, stealingSequence.get());
-                Assert.assertEquals(-1, foreignSequence.getDoneLatch().getCount());
-            } finally {
-                waitQueue.fire(1, false);
-                close(runtime);
-                Misc.free(circuitBreaker);
-                Misc.free(record);
-                Misc.free(foreignSequence);
-                Misc.free(ownerSequence);
-                Misc.free(queue);
             }
         });
     }
 
     @Test
-    public void testUnorderedOwnerParksOnFullQueueUntilSlotFrees() throws Exception {
-        assertUnorderedOwnerReleasesCarrier(true);
+    public void testUnorderedOwnerObservesCancellationWhileWaitingForWorkers() throws Exception {
+        // The owner reduces one frame and a worker claims the other, and the query is cancelled while
+        // the worker reduces it. The owner runs on a plain thread, so it cannot park: its wait for the
+        // worker's frame must still notice the cancellation, otherwise the query completes as if it
+        // never happened.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tail_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final Thread ownerThread = Thread.currentThread();
+            final AtomicBoolean hasOwnerReduced = new AtomicBoolean();
+            final CountDownLatch workerFrameStarted = new CountDownLatch(1);
+            final CountDownLatch cancelled = new CountDownLatch(1);
+            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+            final AtomicReference<Throwable> workerError = new AtomicReference<>();
+            final WorkStealingStrategy strategy = new WorkStealingStrategy() {
+                @Override
+                public void onBeforeOwnerStep() {
+                    // The owner checks the breaker before each claim, so cancel only after its frame:
+                    // its next claim then finds no frame, and only the wait can notice.
+                    if (hasOwnerReduced.get()) {
+                        TestUtils.await(workerFrameStarted);
+                        breaker.cancel();
+                        cancelled.countDown();
+                    }
+                }
+
+                @Override
+                public WorkStealingStrategy of(AtomicInteger startedCounter) {
+                    return this;
+                }
+
+                @Override
+                public boolean shouldSteal(int finishedCount) {
+                    return true;
+                }
+            };
+            final FactoryProvider factoryProvider = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                        @NotNull CairoConfiguration configuration,
+                        int workerCount,
+                        @NotNull StatefulAtom atom
+                ) {
+                    return strategy;
+                }
+            };
+            final CairoConfiguration sequenceConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FactoryProvider getFactoryProvider() {
+                    return factoryProvider;
+                }
+            };
+            try (
+                    RecordCursorFactory factory = select("SELECT * FROM tail_tab");
+                    SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 1);
+                    UnorderedPageFrameReduceJob job = new UnorderedPageFrameReduceJob(engine, engine.getMessageBus());
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            sequenceConfiguration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, sequence, _) -> {
+                                if (Thread.currentThread() == ownerThread) {
+                                    hasOwnerReduced.set(true);
+                                    return;
+                                }
+                                workerFrameStarted.countDown();
+                                TestUtils.await(cancelled);
+                                // Only an owner that observed the cancellation cancels the sequence.
+                                final long deadline = System.nanoTime() + 500_000_000L;
+                                while (sequence.isActive() && System.nanoTime() < deadline) {
+                                    LockSupport.parkNanos(100_000);
+                                }
+                            },
+                            1
+                    )
+            ) {
+                context.with(breaker);
+                frameSequence.of(factory, context, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                Assert.assertEquals(2, frameSequence.getFrameCount());
+                final Thread worker = new Thread(() -> {
+                    try {
+                        final long deadline = System.nanoTime() + 5_000_000_000L;
+                        while (!job.run(Job.RUNNING_STATUS) && System.nanoTime() < deadline) {
+                            Thread.onSpinWait();
+                        }
+                    } catch (Throwable th) {
+                        workerError.set(th);
+                        workerFrameStarted.countDown();
+                    }
+                });
+                worker.start();
+                boolean isCancellationObserved = false;
+                try {
+                    frameSequence.dispatchAndAwait();
+                } catch (CairoException e) {
+                    isCancellationObserved = e.isCancellation();
+                } finally {
+                    cancelled.countDown();
+                    worker.join(5_000);
+                    frameSequence.await();
+                }
+                Assert.assertFalse(worker.isAlive());
+                if (workerError.get() != null) {
+                    throw new AssertionError(workerError.get());
+                }
+                Assert.assertTrue(isCancellationObserved);
+            }
+        });
     }
 
     @Test
-    public void testUnorderedOwnerYieldsOnFullQueueWithoutDispatcher() throws Exception {
-        assertUnorderedOwnerReleasesCarrier(false);
+    public void testUnorderedOwnerPublishesTicketsUpFront() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE up_front_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(8)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            // Fewer workers than frames the owner leaves: one ticket per worker.
+            assertOwnerPublishesTicketsUpFront(4, 4, 10);
+            // More workers than frames the owner leaves: one ticket per such frame.
+            assertOwnerPublishesTicketsUpFront(16, 7, 13);
+        });
+    }
+
+    @Test
+    public void testUnorderedOwnerReducesOnlyOwnFrames() throws Exception {
+        // A slow query's owner blocks inside its first frame, leaving its other frames unclaimed
+        // and its tickets queued. A fast query must finish without running any of those frames.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE slow_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(4)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    CREATE TABLE fast_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final Thread testThread = Thread.currentThread();
+            final CountDownLatch slowFrameStarted = new CountDownLatch(1);
+            final CountDownLatch slowFrameRelease = new CountDownLatch(1);
+            final AtomicInteger slowReduceCount = new AtomicInteger();
+            final AtomicInteger stolenSlowReduceCount = new AtomicInteger();
+            final AtomicInteger fastReduceCount = new AtomicInteger();
+            final AtomicReference<Throwable> slowOwnerError = new AtomicReference<>();
+            try (
+                    RecordCursorFactory slowFactory = select("SELECT * FROM slow_tab");
+                    RecordCursorFactory fastFactory = select("SELECT * FROM fast_tab");
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> slowSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                                if (Thread.currentThread() == testThread) {
+                                    stolenSlowReduceCount.incrementAndGet();
+                                    return;
+                                }
+                                if (slowReduceCount.getAndIncrement() == 0) {
+                                    slowFrameStarted.countDown();
+                                    TestUtils.await(slowFrameRelease);
+                                }
+                            },
+                            1
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> fastSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> fastReduceCount.incrementAndGet(),
+                            1
+                    )
+            ) {
+                slowSequence.of(slowFactory, TestUtils.createSqlExecutionCtx(engine), PartitionFrameCursorFactory.ORDER_ASC);
+                slowSequence.prepareForDispatch();
+                Assert.assertEquals(4, slowSequence.getFrameCount());
+                final Thread slowOwner = new Thread(() -> {
+                    try {
+                        slowSequence.dispatchAndAwait();
+                    } catch (Throwable th) {
+                        slowOwnerError.set(th);
+                    } finally {
+                        slowFrameStarted.countDown();
+                    }
+                });
+                slowOwner.start();
+                try {
+                    TestUtils.await(slowFrameStarted);
+
+                    fastSequence.of(fastFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                    fastSequence.prepareForDispatch();
+                    Assert.assertEquals(2, fastSequence.getFrameCount());
+                    fastSequence.dispatchAndAwait();
+
+                    Assert.assertEquals(2, fastReduceCount.get());
+                    Assert.assertEquals(0, stolenSlowReduceCount.get());
+                    Assert.assertEquals(1, slowReduceCount.get());
+                } finally {
+                    slowFrameRelease.countDown();
+                    slowOwner.join();
+                }
+                if (slowOwnerError.get() != null) {
+                    throw new AssertionError(slowOwnerError.get());
+                }
+                Assert.assertEquals(4, slowReduceCount.get());
+
+                // Each owner published one ticket (one worker) and claimed every frame itself, so both
+                // leftover tickets claim nothing.
+                final RingQueue<UnorderedPageFrameReduceTask> queue = engine.getMessageBus().getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
+                int leftoverTicketCount = 0;
+                while (!UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker)) {
+                    leftoverTicketCount++;
+                }
+                Assert.assertEquals(2, leftoverTicketCount);
+                Assert.assertEquals(2, fastReduceCount.get());
+                Assert.assertEquals(4, slowReduceCount.get());
+                Assert.assertEquals(0, stolenSlowReduceCount.get());
+            }
+        });
+    }
+
+    @Test
+    public void testUnorderedOwnerReducesOnlyOwnFramesWhileWaiting() throws Exception {
+        // A fast query's owner reduces frame 0 and waits in awaitClaimedFrames() for its worker on
+        // frame 1 while a slow query has unclaimed frames and queued tickets. The waiting owner
+        // must leave the slow query's tickets alone.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE slow_wait_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(4)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    CREATE TABLE fast_wait_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final CountDownLatch fastOwnerFrameStarted = new CountDownLatch(1);
+            final CountDownLatch fastOwnerFrameRelease = new CountDownLatch(1);
+            final CountDownLatch fastWorkerFrameStarted = new CountDownLatch(1);
+            final CountDownLatch fastWorkerFrameRelease = new CountDownLatch(1);
+            final CountDownLatch fastOwnerWaiting = new CountDownLatch(1);
+            final AtomicInteger fastReduceCount = new AtomicInteger();
+            final AtomicInteger fastOwnerWaitSteps = new AtomicInteger();
+            final AtomicInteger stolenSlowReduceCount = new AtomicInteger();
+            final AtomicReference<Throwable> fastOwnerError = new AtomicReference<>();
+            final AtomicReference<Throwable> fastWorkerError = new AtomicReference<>();
+            final WorkStealingStrategy fastStrategy = new WorkStealingStrategy() {
+                @Override
+                public WorkStealingStrategy of(AtomicInteger startedCounter) {
+                    return this;
+                }
+
+                @Override
+                public void onBeforeOwnerStep() {
+                    // After frame 0, step 1 is the final reduceOwnFrame() claim that finds no
+                    // unclaimed frame, and steps 2+ run inside awaitClaimedFrames(). Waiting for
+                    // step 3 guarantees at least one full wait-loop iteration completed.
+                    if (fastOwnerFrameStarted.getCount() == 0 && fastOwnerWaitSteps.incrementAndGet() >= 3) {
+                        fastOwnerWaiting.countDown();
+                    }
+                }
+
+                @Override
+                public boolean shouldSteal(int finishedCount) {
+                    return true;
+                }
+            };
+            final FactoryProvider fastFactoryProvider = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                        @NotNull CairoConfiguration configuration,
+                        int workerCount,
+                        @NotNull StatefulAtom atom
+                ) {
+                    return fastStrategy;
+                }
+            };
+            final CairoConfiguration fastConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FactoryProvider getFactoryProvider() {
+                    return fastFactoryProvider;
+                }
+            };
+            final BlockedOwner slowOwner = new BlockedOwner();
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(fastConfiguration);
+                    RecordCursorFactory slowFactory = select("SELECT * FROM slow_wait_tab");
+                    RecordCursorFactory fastFactory = select("SELECT * FROM fast_wait_tab");
+                    SqlExecutionContextImpl slowContext = TestUtils.createSqlExecutionCtx(engine, 1);
+                    PageFrameMemoryRecord workerRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper workerCircuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> slowSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            slowOwner.wrap((_, _, _, _, _, _) -> stolenSlowReduceCount.incrementAndGet()),
+                            2
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> fastSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            fastConfiguration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, frameIndex, _, _, _) -> {
+                                fastReduceCount.incrementAndGet();
+                                if (frameIndex == 0) {
+                                    fastOwnerFrameStarted.countDown();
+                                    TestUtils.await(fastOwnerFrameRelease);
+                                } else {
+                                    fastWorkerFrameStarted.countDown();
+                                    TestUtils.await(fastWorkerFrameRelease);
+                                }
+                            },
+                            1
+                    )
+            ) {
+                fastSequence.of(fastFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                fastSequence.prepareForDispatch();
+                Assert.assertEquals(2, fastSequence.getFrameCount());
+
+                slowSequence.of(slowFactory, slowContext, PartitionFrameCursorFactory.ORDER_ASC);
+                slowSequence.prepareForDispatch();
+                Assert.assertEquals(4, slowSequence.getFrameCount());
+
+                final Thread fastOwner = new Thread(() -> {
+                    try {
+                        fastSequence.dispatchAndAwait();
+                    } catch (Throwable th) {
+                        fastOwnerError.set(th);
+                    } finally {
+                        fastOwnerFrameStarted.countDown();
+                        fastOwnerWaiting.countDown();
+                    }
+                });
+                final RingQueue<UnorderedPageFrameReduceTask> queue = bus.getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = bus.getUnorderedPageFrameReduceSubSeq();
+                final Thread fastWorker = new Thread(() -> {
+                    try {
+                        Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, workerRecord, workerCircuitBreaker));
+                    } catch (Throwable th) {
+                        fastWorkerError.set(th);
+                    } finally {
+                        fastWorkerFrameStarted.countDown();
+                    }
+                });
+
+                fastOwner.start();
+                try {
+                    // Hold fastOwner in frame 0 so fastWorker pops fast's ticket before slow queues its own.
+                    TestUtils.await(fastOwnerFrameStarted);
+                    fastWorker.start();
+                    TestUtils.await(fastWorkerFrameStarted);
+                    Assert.assertEquals(0, queuedTicketCount(bus));
+
+                    slowOwner.start(slowSequence);
+                    Assert.assertEquals(2, queuedTicketCount(bus));
+
+                    fastOwnerFrameRelease.countDown();
+                    TestUtils.await(fastOwnerWaiting);
+
+                    Assert.assertEquals(0, stolenSlowReduceCount.get());
+                    Assert.assertEquals(2, queuedTicketCount(bus));
+                } finally {
+                    fastOwnerFrameRelease.countDown();
+                    fastWorkerFrameRelease.countDown();
+                    fastWorker.join(5_000);
+                    fastOwner.join(5_000);
+                    slowOwner.close();
+                }
+
+                Assert.assertFalse(fastWorker.isAlive());
+                Assert.assertFalse(fastOwner.isAlive());
+                if (fastWorkerError.get() != null) {
+                    throw new AssertionError(fastWorkerError.get());
+                }
+                if (fastOwnerError.get() != null) {
+                    throw new AssertionError(fastOwnerError.get());
+                }
+                slowOwner.assertSucceeded();
+                Assert.assertEquals(2, fastReduceCount.get());
+
+                int leftoverTicketCount = 0;
+                while (!UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, workerRecord, workerCircuitBreaker)) {
+                    leftoverTicketCount++;
+                }
+                Assert.assertEquals(2, leftoverTicketCount);
+                Assert.assertEquals(0, stolenSlowReduceCount.get());
+            }
+        });
+    }
+
+    @Test
+    public void testUnorderedOwnerRetriesTicketsAfterFullQueue() throws Exception {
+        // A foreign ticket fills a one-slot queue, so the owner publishes no ticket when the dispatch
+        // starts. Once the slot is free, the owner publishes its ticket before its next frame, and a
+        // worker takes the last frame with it while the owner reduces the second.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE retry_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final CairoConfiguration queueConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public int getUnorderedPageFrameReduceQueueCapacity() {
+                    return 1;
+                }
+            };
+            final Thread testThread = Thread.currentThread();
+            final CountDownLatch firstFrameStarted = new CountDownLatch(1);
+            final CountDownLatch firstFrameRelease = new CountDownLatch(1);
+            final CountDownLatch secondFrameStarted = new CountDownLatch(1);
+            final CountDownLatch secondFrameRelease = new CountDownLatch(1);
+            final AtomicInteger ownerReduceCount = new AtomicInteger();
+            final AtomicInteger workerReduceCount = new AtomicInteger();
+            final AtomicReference<Throwable> ownerError = new AtomicReference<>();
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(queueConfiguration);
+                    RecordCursorFactory factory = select("SELECT * FROM retry_tab");
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> foreignSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            queueConfiguration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                            },
+                            1
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            queueConfiguration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                                if (Thread.currentThread() == testThread) {
+                                    workerReduceCount.incrementAndGet();
+                                } else if (ownerReduceCount.getAndIncrement() == 0) {
+                                    firstFrameStarted.countDown();
+                                    TestUtils.await(firstFrameRelease);
+                                } else {
+                                    secondFrameStarted.countDown();
+                                    TestUtils.await(secondFrameRelease);
+                                }
+                            },
+                            1
+                    )
+            ) {
+                final long cursor = bus.getUnorderedPageFrameReducePubSeq().next();
+                Assert.assertTrue(cursor > -1);
+                bus.getUnorderedPageFrameReduceQueue().get(cursor).of(foreignSequence);
+                bus.getUnorderedPageFrameReducePubSeq().done(cursor);
+
+                frameSequence.of(factory, TestUtils.createSqlExecutionCtx(engine), PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                Assert.assertEquals(3, frameSequence.getFrameCount());
+                final Thread owner = new Thread(() -> {
+                    try {
+                        frameSequence.dispatchAndAwait();
+                    } catch (Throwable th) {
+                        ownerError.set(th);
+                    } finally {
+                        firstFrameStarted.countDown();
+                        secondFrameStarted.countDown();
+                    }
+                });
+                owner.start();
+                final RingQueue<UnorderedPageFrameReduceTask> queue = bus.getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = bus.getUnorderedPageFrameReduceSubSeq();
+                try {
+                    TestUtils.await(firstFrameStarted);
+                    // Only the foreign ticket is queued, and it claims nothing.
+                    Assert.assertEquals(1, queuedTicketCount(bus));
+                    Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                    Assert.assertEquals(0, workerReduceCount.get());
+                    Assert.assertEquals(0, queuedTicketCount(bus));
+
+                    firstFrameRelease.countDown();
+                    TestUtils.await(secondFrameStarted);
+                    // The owner published its ticket before its second frame; the worker takes the third.
+                    Assert.assertEquals(1, queuedTicketCount(bus));
+                    Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                    Assert.assertEquals(1, workerReduceCount.get());
+                    // No frame was left to hand the ticket back for.
+                    Assert.assertEquals(0, queuedTicketCount(bus));
+                } finally {
+                    firstFrameRelease.countDown();
+                    secondFrameRelease.countDown();
+                    owner.join();
+                }
+                if (ownerError.get() != null) {
+                    throw new AssertionError(ownerError.get());
+                }
+                Assert.assertEquals(2, ownerReduceCount.get());
+                // Released, the owner found no unclaimed frame, so it published nothing more.
+                Assert.assertEquals(0, queuedTicketCount(bus));
+            }
+        });
+    }
+
+    @Test
+    public void testUnorderedSingleFrameDispatchPublishesNoTicket() throws Exception {
+        // The owner reduces the only frame itself, so a ticket could only cost a worker a wasted claim.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE single_tab AS (SELECT x FROM long_sequence(1))");
+            final AtomicInteger reduceCount = new AtomicInteger();
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(configuration);
+                    RecordCursorFactory factory = select("SELECT * FROM single_tab");
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> reduceCount.incrementAndGet(),
+                            4
+                    )
+            ) {
+                frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                Assert.assertEquals(1, frameSequence.getFrameCount());
+                frameSequence.dispatchAndAwait();
+                Assert.assertEquals(1, reduceCount.get());
+                Assert.assertEquals(0, queuedTicketCount(bus));
+            }
+        });
+    }
+
+    @Test
+    public void testUnorderedSingleFrameDispatchPublishesTicketWhenOwnerDeferred() throws Exception {
+        // When a strategy defers the owner to workers, even a single-frame dispatch must publish a
+        // ticket so a worker can claim the only frame while the owner waits in onBeforeOwnerStep().
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE deferred_single_tab AS (SELECT x FROM long_sequence(1))");
+            final Thread testThread = Thread.currentThread();
+            final CountDownLatch ownerWaiting = new CountDownLatch(1);
+            final CountDownLatch workerReduced = new CountDownLatch(1);
+            final AtomicInteger ownerReduceCount = new AtomicInteger();
+            final AtomicInteger workerReduceCount = new AtomicInteger();
+            final AtomicReference<Throwable> ownerError = new AtomicReference<>();
+            final WorkStealingStrategy deferredStrategy = new WorkStealingStrategy() {
+                @Override
+                public boolean isOwnerDeferred() {
+                    return workerReduced.getCount() > 0;
+                }
+
+                @Override
+                public WorkStealingStrategy of(AtomicInteger startedCounter) {
+                    return this;
+                }
+
+                @Override
+                public void onBeforeOwnerStep() {
+                    ownerWaiting.countDown();
+                    TestUtils.await(workerReduced);
+                }
+
+                @Override
+                public boolean shouldSteal(int finishedCount) {
+                    return true;
+                }
+            };
+            final FactoryProvider deferredProvider = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                        @NotNull CairoConfiguration configuration,
+                        int workerCount,
+                        @NotNull StatefulAtom atom
+                ) {
+                    return deferredStrategy;
+                }
+            };
+            final CairoConfiguration deferredConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public @NotNull FactoryProvider getFactoryProvider() {
+                    return deferredProvider;
+                }
+            };
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(deferredConfiguration);
+                    RecordCursorFactory factory = select("SELECT * FROM deferred_single_tab");
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            deferredConfiguration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                                if (Thread.currentThread() == testThread) {
+                                    workerReduceCount.incrementAndGet();
+                                    workerReduced.countDown();
+                                } else {
+                                    ownerReduceCount.incrementAndGet();
+                                }
+                            },
+                            4
+                    )
+            ) {
+                frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                Assert.assertEquals(1, frameSequence.getFrameCount());
+                final Thread owner = new Thread(() -> {
+                    try {
+                        frameSequence.dispatchAndAwait();
+                    } catch (Throwable th) {
+                        ownerError.set(th);
+                    } finally {
+                        ownerWaiting.countDown();
+                    }
+                });
+                owner.start();
+                final RingQueue<UnorderedPageFrameReduceTask> queue = bus.getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = bus.getUnorderedPageFrameReduceSubSeq();
+                try {
+                    TestUtils.await(ownerWaiting);
+                    Assert.assertEquals(1, queuedTicketCount(bus));
+                    Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                } finally {
+                    workerReduced.countDown();
+                    owner.join();
+                }
+                if (ownerError.get() != null) {
+                    throw new AssertionError(ownerError.get());
+                }
+                Assert.assertEquals(1, workerReduceCount.get());
+                Assert.assertEquals(0, ownerReduceCount.get());
+                Assert.assertEquals(0, queuedTicketCount(bus));
+            }
+        });
     }
 
     @Test
@@ -4883,22 +5477,40 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testUnorderedTaskCreationFailureCompletesOwnership() throws Exception {
         assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE creation_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
             final FiberRuntime runtime = new FiberRuntime(1);
-            final RingQueue<UnorderedPageFrameReduceTask> queue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    1
-            );
-            final MPSequence pubSeq = new MPSequence(queue.getCycle());
-            final MCSequence subSeq = new MCSequence(queue.getCycle());
-            pubSeq.then(subSeq).then(pubSeq);
-            final UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+            final RingQueue<UnorderedPageFrameReduceTask> queue = engine.getMessageBus().getUnorderedPageFrameReduceQueue();
+            final MCSequence subSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
+            final BlockedOwner failedOwner = new BlockedOwner();
+            final BlockedOwner replacementOwner = new BlockedOwner();
+            final UnorderedPageFrameSequence<StatefulAtom> failedFrameSequence = new UnorderedPageFrameSequence<>(
                     engine,
                     configuration,
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
-                    (_, _, _, _, _, _) -> {
+                    failedOwner.wrap((_, _, _, _, _, _) -> {
+                    }),
+                    1
+            ) {
+                @Override
+                public SqlExecutionCircuitBreaker getCircuitBreaker() {
+                    return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                }
+            };
+            final UnorderedPageFrameSequence<StatefulAtom> replacementFrameSequence = new UnorderedPageFrameSequence<>(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    new StatefulAtom() {
                     },
+                    replacementOwner.wrap((_, _, _, _, _, _) -> {
+                    }),
                     1
             ) {
                 @Override
@@ -4912,35 +5524,48 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     runtime
             );
             final RuntimeException injected = new RuntimeException("injected page-frame task creation failure");
-            try {
-                final long doneBefore = frameSequence.getDoneLatch().getCount();
+            try (
+                    RecordCursorFactory failedFactory = select("SELECT * FROM creation_tab");
+                    RecordCursorFactory replacementFactory = select("SELECT * FROM creation_tab")
+            ) {
+                failedFrameSequence.of(failedFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                failedFrameSequence.prepareForDispatch();
+                failedOwner.start(failedFrameSequence);
+                final long subSeqStart = subSeq.current();
                 circuitBreakerConfiguration = failingCircuitBreakerConfiguration(injected);
                 try {
-                    runUnordered(dispatcher, frameSequence, pubSeq, queue, subSeq);
+                    runUnordered(dispatcher, queue, subSeq);
                     Assert.fail("expected injected task creation failure");
                 } catch (RuntimeException th) {
                     Assert.assertSame(injected, th);
                 } finally {
                     circuitBreakerConfiguration = null;
                 }
-
-                Assert.assertEquals(0, subSeq.current());
-                Assert.assertEquals(doneBefore - 1, frameSequence.getDoneLatch().getCount());
+                // The failed creation released the queue slot and completed the claimed frame.
+                Assert.assertEquals(subSeqStart + 1, subSeq.current());
+                Assert.assertEquals(-1, failedFrameSequence.getDoneLatch().getCount());
                 Assert.assertEquals(0, dispatcher.getCreatedTaskCount());
                 Assert.assertEquals(0, runtime.getOutstandingTaskCount());
                 final Fiber fiber = runtime.tryReserveFiber();
                 Assert.assertNotNull(fiber);
                 runtime.releaseReservedFiber(fiber, fiber.getReservationEpoch());
+                failedOwner.assertFailed(injected.getMessage());
 
-                runUnordered(dispatcher, frameSequence, pubSeq, queue, subSeq);
+                replacementFrameSequence.of(replacementFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                replacementFrameSequence.prepareForDispatch();
+                replacementOwner.start(replacementFrameSequence);
+                runUnordered(dispatcher, queue, subSeq);
                 Assert.assertEquals(1, dispatcher.getCreatedTaskCount());
-                Assert.assertEquals(doneBefore - 2, frameSequence.getDoneLatch().getCount());
+                Assert.assertEquals(-1, replacementFrameSequence.getDoneLatch().getCount());
+                replacementOwner.assertSucceeded();
             } finally {
                 circuitBreakerConfiguration = null;
+                failedOwner.close();
+                replacementOwner.close();
                 close(runtime);
                 Misc.free(dispatcher);
-                Misc.free(frameSequence);
-                Misc.free(queue);
+                Misc.free(failedFrameSequence);
+                Misc.free(replacementFrameSequence);
             }
         });
     }
@@ -4948,54 +5573,247 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     @Test
     public void testUnorderedTaskReleasesCursorBeforeParking() throws Exception {
         assertMemoryLeak(() -> {
-            final FiberRuntime runtime = new FiberRuntime(1);
-            final FiberWalWaitQueue waitQueue = new FiberWalWaitQueue();
-            final RingQueue<UnorderedPageFrameReduceTask> queue = new RingQueue<>(
-                    UnorderedPageFrameReduceTask::new,
-                    1
-            );
-            final MPSequence pubSeq = new MPSequence(queue.getCycle());
-            final MCSequence subSeq = new MCSequence(queue.getCycle());
-            pubSeq.then(subSeq).then(pubSeq);
-            final UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
-                    engine,
-                    configuration,
-                    engine.getMessageBus(),
-                    new StatefulAtom() {
-                    },
-                    (_, _, _, _, _, _) -> park(waitQueue),
-                    1
-            ) {
+            execute("""
+                    CREATE TABLE park_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final CairoConfiguration queueConfiguration = new CairoConfigurationWrapper(configuration) {
                 @Override
-                public SqlExecutionCircuitBreaker getCircuitBreaker() {
-                    return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                public int getUnorderedPageFrameReduceQueueCapacity() {
+                    return 1;
                 }
             };
-            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
-                    engine,
-                    engine.getMessageBus(),
-                    runtime
-            );
-            try {
-                final long cursor = pubSeq.next();
-                Assert.assertTrue(cursor > -1);
-                queue.get(cursor).of(frameSequence, 0);
-                pubSeq.done(cursor);
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final FiberWalWaitQueue waitQueue = new FiberWalWaitQueue();
+            final BlockedOwner owner = new BlockedOwner();
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(queueConfiguration);
+                    RecordCursorFactory factory = select("SELECT * FROM park_tab")
+            ) {
+                final UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                        engine,
+                        queueConfiguration,
+                        bus,
+                        new StatefulAtom() {
+                        },
+                        owner.wrap((_, _, _, _, _, _) -> park(waitQueue)),
+                        1
+                ) {
+                    @Override
+                    public SqlExecutionCircuitBreaker getCircuitBreaker() {
+                        return SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+                    }
+                };
+                final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
+                        engine,
+                        engine.getMessageBus(),
+                        runtime
+                );
+                try {
+                    frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                    frameSequence.prepareForDispatch();
+                    owner.start(frameSequence);
+                    // The owner's ticket fills the one-slot queue; the worker takes it and parks in frame 1.
+                    Assert.assertFalse(dispatcher.consumeUnordered(
+                            0,
+                            bus.getUnorderedPageFrameReduceQueue(),
+                            bus.getUnorderedPageFrameReduceSubSeq()
+                    ));
+                    Assert.assertEquals(0, frameSequence.getDoneLatch().getCount());
+                    // The parked worker released its slot, so the one-slot queue has room again.
+                    Assert.assertTrue(bus.getUnorderedPageFrameReducePubSeq().next() > -1);
+                    Assert.assertEquals(1, runtime.getParkedFiberCount());
+                    waitQueue.fire(1, false);
+                    Assert.assertEquals(1, runtime.drain(1));
+                    Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
+                    Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+                    owner.assertSucceeded();
+                } finally {
+                    owner.close();
+                    close(runtime);
+                    Misc.free(dispatcher);
+                    Misc.free(frameSequence);
+                }
+            }
+        });
+    }
 
-                Assert.assertFalse(dispatcher.consumeUnordered(0, queue, subSeq, null));
-                Assert.assertEquals(0, frameSequence.getDoneLatch().getCount());
-                Assert.assertTrue(pubSeq.next() > -1);
-                Assert.assertEquals(1, runtime.getParkedFiberCount());
+    @Test
+    public void testUnorderedWorkerHandsTicketBackWhileFramesRemain() throws Exception {
+        // The owner publishes a single ticket (one worker) and blocks in its first frame. A worker
+        // that takes the ticket reduces one frame and puts the ticket back while frames remain, so
+        // the one ticket carries the worker through every remaining frame and then dies.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE rotate_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(4)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final Thread testThread = Thread.currentThread();
+            final CountDownLatch ownerFrameStarted = new CountDownLatch(1);
+            final CountDownLatch ownerFrameRelease = new CountDownLatch(1);
+            final AtomicInteger ownerReduceCount = new AtomicInteger();
+            final AtomicInteger workerReduceCount = new AtomicInteger();
+            final AtomicReference<Throwable> ownerError = new AtomicReference<>();
+            try (
+                    RecordCursorFactory factory = select("SELECT * FROM rotate_tab");
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                                if (Thread.currentThread() == testThread) {
+                                    workerReduceCount.incrementAndGet();
+                                } else if (ownerReduceCount.getAndIncrement() == 0) {
+                                    ownerFrameStarted.countDown();
+                                    TestUtils.await(ownerFrameRelease);
+                                }
+                            },
+                            1
+                    )
+            ) {
+                frameSequence.of(factory, TestUtils.createSqlExecutionCtx(engine), PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                Assert.assertEquals(4, frameSequence.getFrameCount());
+                final Thread owner = new Thread(() -> {
+                    try {
+                        frameSequence.dispatchAndAwait();
+                    } catch (Throwable th) {
+                        ownerError.set(th);
+                    } finally {
+                        ownerFrameStarted.countDown();
+                    }
+                });
+                owner.start();
+                final RingQueue<UnorderedPageFrameReduceTask> queue = engine.getMessageBus().getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = engine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
+                int consumedTicketCount = 0;
+                try {
+                    TestUtils.await(ownerFrameStarted);
+                    while (!UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker)) {
+                        consumedTicketCount++;
+                    }
+                } finally {
+                    ownerFrameRelease.countDown();
+                    owner.join();
+                }
+                if (ownerError.get() != null) {
+                    throw new AssertionError(ownerError.get());
+                }
+                Assert.assertEquals(3, consumedTicketCount);
+                Assert.assertEquals(3, workerReduceCount.get());
+                Assert.assertEquals(1, ownerReduceCount.get());
+            }
+        });
+    }
 
-                waitQueue.fire(1, false);
-                Assert.assertEquals(1, runtime.drain(1));
-                Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
-                Assert.assertEquals(0, runtime.getOutstandingTaskCount());
-            } finally {
-                close(runtime);
-                Misc.free(dispatcher);
-                Misc.free(frameSequence);
-                Misc.free(queue);
+    @Test
+    public void testUnorderedWorkerKeepsTicketWhenQueueIsFull() throws Exception {
+        // The owner publishes its single ticket into a one-slot queue and blocks in its first frame.
+        // While the worker reduces the next frame, a foreign ticket fills the queue, so the worker
+        // cannot hand its ticket back. It must keep the ticket and reduce every remaining frame in
+        // the same call instead of dropping the query's only helper.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE keep_tab AS (
+                        SELECT x, timestamp_sequence(0, 86_400_000_000) ts
+                        FROM long_sequence(4)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final CairoConfiguration queueConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public int getUnorderedPageFrameReduceQueueCapacity() {
+                    return 1;
+                }
+            };
+            final Thread testThread = Thread.currentThread();
+            final CountDownLatch ownerFrameStarted = new CountDownLatch(1);
+            final CountDownLatch ownerFrameRelease = new CountDownLatch(1);
+            final AtomicInteger ownerReduceCount = new AtomicInteger();
+            final AtomicInteger workerReduceCount = new AtomicInteger();
+            final AtomicReference<Throwable> ownerError = new AtomicReference<>();
+            try (
+                    MessageBusImpl bus = new MessageBusImpl(queueConfiguration);
+                    RecordCursorFactory factory = select("SELECT * FROM keep_tab");
+                    PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                    SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                            engine,
+                            configuration.getCircuitBreakerConfiguration()
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> foreignSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            queueConfiguration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                            },
+                            1
+                    );
+                    UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                            engine,
+                            queueConfiguration,
+                            bus,
+                            new StatefulAtom() {
+                            },
+                            (_, _, _, _, _, _) -> {
+                                if (Thread.currentThread() == testThread) {
+                                    if (workerReduceCount.getAndIncrement() == 0) {
+                                        final long cursor = bus.getUnorderedPageFrameReducePubSeq().next();
+                                        Assert.assertTrue(cursor > -1);
+                                        bus.getUnorderedPageFrameReduceQueue().get(cursor).of(foreignSequence);
+                                        bus.getUnorderedPageFrameReducePubSeq().done(cursor);
+                                    }
+                                } else if (ownerReduceCount.getAndIncrement() == 0) {
+                                    ownerFrameStarted.countDown();
+                                    TestUtils.await(ownerFrameRelease);
+                                }
+                            },
+                            1
+                    )
+            ) {
+                frameSequence.of(factory, TestUtils.createSqlExecutionCtx(engine), PartitionFrameCursorFactory.ORDER_ASC);
+                frameSequence.prepareForDispatch();
+                Assert.assertEquals(4, frameSequence.getFrameCount());
+                final Thread owner = new Thread(() -> {
+                    try {
+                        frameSequence.dispatchAndAwait();
+                    } catch (Throwable th) {
+                        ownerError.set(th);
+                    } finally {
+                        ownerFrameStarted.countDown();
+                    }
+                });
+                owner.start();
+                final RingQueue<UnorderedPageFrameReduceTask> queue = bus.getUnorderedPageFrameReduceQueue();
+                final MCSequence subSeq = bus.getUnorderedPageFrameReduceSubSeq();
+                try {
+                    TestUtils.await(ownerFrameStarted);
+                    // One call takes the owner's ticket and, unable to hand it back, reduces frames 1-3.
+                    Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                    Assert.assertEquals(3, workerReduceCount.get());
+                    // Only the foreign ticket is left, and it claims nothing.
+                    Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                    Assert.assertTrue(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                } finally {
+                    ownerFrameRelease.countDown();
+                    owner.join();
+                }
+                if (ownerError.get() != null) {
+                    throw new AssertionError(ownerError.get());
+                }
+                Assert.assertEquals(3, workerReduceCount.get());
+                Assert.assertEquals(1, ownerReduceCount.get());
             }
         });
     }
@@ -5147,18 +5965,6 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         pubSeq.done(cursor);
     }
 
-    private static void publishUnordered(
-            MPSequence pubSeq,
-            RingQueue<UnorderedPageFrameReduceTask> queue,
-            UnorderedPageFrameSequence<?> frameSequence,
-            int frameIndex
-    ) {
-        final long cursor = pubSeq.next();
-        Assert.assertTrue(cursor > -1);
-        queue.get(cursor).of(frameSequence, frameIndex);
-        pubSeq.done(cursor);
-    }
-
     private static void runOwner(
             FiberRuntime runtime,
             Runnable owner,
@@ -5236,6 +6042,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         }
     }
 
+    private static long queuedTicketCount(MessageBus bus) {
+        return bus.getUnorderedPageFrameReducePubSeq().current() - bus.getUnorderedPageFrameReduceSubSeq().current();
+    }
+
     private static void runOrdered(
             PageFrameReduceDispatcher dispatcher,
             PageFrameSequence<?> frameSequence,
@@ -5263,25 +6073,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
 
     private static void runUnordered(
             PageFrameReduceDispatcher dispatcher,
-            UnorderedPageFrameSequence<?> frameSequence,
-            MPSequence pubSeq,
             RingQueue<UnorderedPageFrameReduceTask> queue,
             MCSequence subSeq
     ) {
-        if (!dispatcher.tryAcquirePublication()) {
-            throw new IllegalStateException("test dispatcher is unexpectedly quiescing");
-        }
-        try {
-            final long cursor = pubSeq.next();
-            if (cursor < 0) {
-                throw new IllegalStateException("test publisher is unexpectedly blocked");
-            }
-            queue.get(cursor).of(frameSequence, 0);
-            pubSeq.done(cursor);
-        } finally {
-            dispatcher.releasePublication();
-        }
-        if (dispatcher.consumeUnordered(0, queue, subSeq, null)) {
+        if (dispatcher.consumeUnordered(0, queue, subSeq)) {
             throw new IllegalStateException("test dispatcher did not consume the task");
         }
     }
@@ -6293,6 +7088,62 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         });
     }
 
+    // Holds the owner of the 8-frame up_front_tab dispatch in its first frame, which leaves frames
+    // 1-7 to a worker, and checks the tickets the owner published before it started that frame.
+    private void assertOwnerPublishesTicketsUpFront(
+            int workerCount,
+            int expectedTicketCount,
+            int expectedConsumedTicketCount
+    ) throws Exception {
+        final AtomicInteger workerReduceCount = new AtomicInteger();
+        final BlockedOwner owner = new BlockedOwner();
+        try (
+                MessageBusImpl bus = new MessageBusImpl(configuration);
+                RecordCursorFactory factory = select("SELECT * FROM up_front_tab");
+                PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                        engine,
+                        configuration.getCircuitBreakerConfiguration()
+                );
+                UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
+                        engine,
+                        configuration,
+                        bus,
+                        new StatefulAtom() {
+                        },
+                        owner.wrap((_, _, _, _, _, _) -> workerReduceCount.incrementAndGet()),
+                        workerCount
+                )
+        ) {
+            frameSequence.of(factory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+            frameSequence.prepareForDispatch();
+            Assert.assertEquals(8, frameSequence.getFrameCount());
+            final RingQueue<UnorderedPageFrameReduceTask> queue = bus.getUnorderedPageFrameReduceQueue();
+            final MCSequence subSeq = bus.getUnorderedPageFrameReduceSubSeq();
+            try {
+                owner.start(frameSequence);
+                Assert.assertEquals(expectedTicketCount, queuedTicketCount(bus));
+                // A worker's claim publishes no ticket: the worker only hands its own back.
+                Assert.assertFalse(UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker));
+                Assert.assertEquals(1, workerReduceCount.get());
+                Assert.assertEquals(expectedTicketCount, queuedTicketCount(bus));
+                // Frames 2-7 take one claim each. The last claim drops its ticket, and the others
+                // still queued claim nothing.
+                int consumedTicketCount = 1;
+                while (!UnorderedPageFrameReduceJob.consumeQueue(queue, subSeq, record, circuitBreaker)) {
+                    consumedTicketCount++;
+                }
+                Assert.assertEquals(7, workerReduceCount.get());
+                Assert.assertEquals(expectedConsumedTicketCount, consumedTicketCount);
+            } finally {
+                owner.close();
+            }
+            owner.assertSucceeded();
+            // Released, the owner found no unclaimed frame, so it published nothing more.
+            Assert.assertEquals(0, queuedTicketCount(bus));
+        }
+    }
+
     private void assertOwnerWakesBehindForeignFrame(
             CairoConfiguration waitingConfiguration,
             BlockedOwnerSetup setup
@@ -6584,109 +7435,6 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         }
     }
 
-    private void assertUnorderedOwnerReleasesCarrier(boolean hasDispatcher) throws Exception {
-        setProperty(PropertyKey.GRIFFIN_QUERY_CONTINUATION_WAKE_INTERVAL, TimeUnit.HOURS.toMillis(1));
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE unordered_slot AS (SELECT x FROM long_sequence(1))");
-            final MessageBusImpl messageBus = new MessageBusImpl(new CairoConfigurationWrapper(configuration) {
-                @Override
-                public int getUnorderedPageFrameReduceQueueCapacity() {
-                    return 1;
-                }
-            });
-            final FiberRuntime dispatcherRuntime = new FiberRuntime(1);
-            final FiberRuntime ownerRuntime = new FiberRuntime(1);
-            final PageFrameReduceDispatcher dispatcher = hasDispatcher
-                    ? new PageFrameReduceDispatcher(engine, messageBus, dispatcherRuntime)
-                    : null;
-            messageBus.setPageFrameReduceDispatcher(dispatcher);
-            final RingQueue<UnorderedPageFrameReduceTask> queue = messageBus.getUnorderedPageFrameReduceQueue();
-            final MPSequence pubSeq = messageBus.getUnorderedPageFrameReducePubSeq();
-            final MCSequence subSeq = messageBus.getUnorderedPageFrameReduceSubSeq();
-            final UnorderedPageFrameSequence<StatefulAtom> ownerSequence = new UnorderedPageFrameSequence<>(
-                    engine,
-                    configuration,
-                    messageBus,
-                    new StatefulAtom() {
-                    },
-                    (_, _, _, _, _, _) -> {
-                    },
-                    1
-            );
-            final UnorderedPageFrameSequence<StatefulAtom> foreignSequence = new UnorderedPageFrameSequence<>(
-                    engine,
-                    configuration,
-                    messageBus,
-                    new StatefulAtom() {
-                    },
-                    (_, _, _, _, _, _) -> {
-                    },
-                    1
-            );
-            final AtomicReference<Throwable> ownerFailure = new AtomicReference<>();
-            final FiberTask ownerTask = new FiberTask() {
-                @Override
-                protected void onError(Throwable th) {
-                    ownerFailure.set(th);
-                }
-
-                @Override
-                protected boolean runStep() {
-                    ownerSequence.dispatchAndAwait();
-                    return true;
-                }
-            };
-            try (
-                    RecordCursorFactory ownerFactory = select("SELECT * FROM unordered_slot");
-                    RecordCursorFactory foreignFactory = select("SELECT * FROM unordered_slot")
-            ) {
-                ownerSequence.of(ownerFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
-                ownerSequence.prepareForDispatch();
-                foreignSequence.of(foreignFactory, sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
-                foreignSequence.prepareForDispatch();
-                Assert.assertEquals(1, queue.getCycle());
-                final long heldCursor = pubSeq.next();
-                Assert.assertTrue(heldCursor > -1);
-                queue.get(heldCursor).of(foreignSequence, 0);
-                try {
-                    Assert.assertSame(LaunchResult.LAUNCHED, ownerRuntime.launch(ownerTask));
-                    final Thread carrier = new Thread(() -> ownerRuntime.drain(1), "owner-carrier");
-                    carrier.start();
-                    carrier.join(5_000);
-                    final boolean isCarrierReleased = !carrier.isAlive();
-                    pubSeq.done(heldCursor);
-                    carrier.join();
-                    Assert.assertTrue("owner held the only carrier while the unordered queue was full", isCarrierReleased);
-                    Assert.assertFalse(ownerTask.isDone());
-                    Assert.assertEquals(hasDispatcher ? 1 : 0, ownerRuntime.getParkedFiberCount());
-                    Assert.assertEquals(0, ownerSequence.getDoneLatch().getCount());
-
-                    if (hasDispatcher) {
-                        Assert.assertFalse(dispatcher.consumeUnordered(-1, queue, subSeq, null));
-                    }
-                    Assert.assertEquals(1, ownerRuntime.drain(1));
-                    Assert.assertTrue(ownerTask.isDone());
-                    Assert.assertNull(ownerFailure.get());
-                    Assert.assertEquals(-1, ownerSequence.getDoneLatch().getCount());
-                    dispatcherRuntime.drain(8);
-                    Assert.assertEquals(-1, foreignSequence.getDoneLatch().getCount());
-                } finally {
-                    if (dispatcher != null && !ownerTask.isDone()) {
-                        dispatcher.beginQuiesce();
-                        ownerRuntime.drain(8);
-                    }
-                }
-            } finally {
-                close(dispatcherRuntime);
-                close(ownerRuntime);
-                Misc.free(dispatcher);
-                Misc.free(foreignSequence);
-                Misc.free(ownerSequence);
-                Misc.free(messageBus);
-            }
-        });
-    }
-
     private void assertUnorderedTailCompletion(TailCompletionScenario scenario) throws Exception {
         assertMemoryLeak(() -> {
             final boolean hasManagedOwner = switch (scenario) {
@@ -6724,7 +7472,12 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                 .with(sqlExecutionContext.getSecurityContext())
                 ) {
                     final String tableName = "unordered_tail_" + scenario.name();
-                    testEngine.execute("CREATE TABLE " + tableName + " AS (SELECT x FROM long_sequence(1))", executionContext);
+                    testEngine.execute(
+                            "CREATE TABLE " + tableName + " AS ("
+                                    + "SELECT x, timestamp_sequence(0, 86_400_000_000) ts FROM long_sequence(2)"
+                                    + ") TIMESTAMP(ts) PARTITION BY DAY",
+                            executionContext
+                    );
                     final FiberRuntime dispatcherRuntime = new FiberRuntime(1);
                     final RecordingFiberDispatchController controller = hasManagedOwner
                             ? new RecordingFiberDispatchController()
@@ -6751,7 +7504,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     };
                     final FiberCancellationSignal primaryCancellation = new FiberCancellationSignal();
                     final FiberCancellationSignal supplementalCancellation = new FiberCancellationSignal();
-                    final AtomicInteger directStealCount = new AtomicInteger();
+                    final AtomicInteger ownerStepCount = new AtomicInteger();
+                    final AtomicReference<Thread> helperThread = new AtomicReference<>();
+                    final AtomicReference<CountDownLatch> helperClaimed = new AtomicReference<>();
+                    final AtomicReference<CountDownLatch> helperRelease = new AtomicReference<>();
                     final AtomicInteger ownerCompletionCount = new AtomicInteger();
                     final AtomicReference<Throwable> ownerFailure = new AtomicReference<>();
                     try (
@@ -6767,45 +7523,65 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         final WorkStealingStrategy strategy = new WorkStealingStrategy() {
                             @Override
                             public WorkStealingStrategy of(AtomicInteger startedCounter) {
-                                directStealCount.set(0);
                                 return this;
                             }
 
                             @Override
-                            public void onBeforeDirectSteal() {
-                                final int stealCount = directStealCount.incrementAndGet();
-                                final MCSequence subSeq = testEngine.getMessageBus().getUnorderedPageFrameReduceSubSeq();
-                                final long cursor = subSeq.next();
-                                Assert.assertTrue("the last frame must still be queued", cursor > -1);
-                                final UnorderedPageFrameReduceTask task = testEngine.getMessageBus()
-                                        .getUnorderedPageFrameReduceQueue().get(cursor);
-                                final UnorderedPageFrameSequence<?> taskSequence = task.getFrameSequence();
-                                task.clear();
-                                subSeq.done(cursor);
-                                try {
-                                    Assert.assertEquals(1, stealCount);
-                                    Assert.assertEquals(0, taskSequence.getDoneLatch().getCount());
-                                    // The owner passed its loop-top completion and circuit-breaker checks.
-                                    // Model a helper finishing before the owner's empty queue poll returns.
-                                    switch (scenario) {
-                                        case DISPATCHER_QUIESCE -> dispatcher.beginQuiesce();
-                                        case HEALTHY_REUSE -> {
+                            public void onBeforeOwnerStep() {
+                                final int step = ownerStepCount.incrementAndGet();
+                                if (step == 1) {
+                                    // Before the owner claims its own frame, a helper on the worker path takes
+                                    // the owner's ticket, claims the first frame and holds it.
+                                    final Thread helper = new Thread(() -> {
+                                        try (
+                                                PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                                                SqlExecutionCircuitBreakerWrapper circuitBreaker = new SqlExecutionCircuitBreakerWrapper(
+                                                        testEngine,
+                                                        timerConfiguration.getCircuitBreakerConfiguration()
+                                                )
+                                        ) {
+                                            UnorderedPageFrameReduceJob.consumeQueue(
+                                                    testEngine.getMessageBus().getUnorderedPageFrameReduceQueue(),
+                                                    testEngine.getMessageBus().getUnorderedPageFrameReduceSubSeq(),
+                                                    record,
+                                                    circuitBreaker
+                                            );
                                         }
-                                        case MANAGED_DISPATCHER_QUIESCE -> dispatcher.beginQuiesce();
-                                        case MANAGED_OWNER_QUIESCE -> ownerRuntime.beginQuiesce();
-                                        case MANAGED_POLL, MANAGED_POLL_FAILURE -> {
+                                    });
+                                    helperThread.set(helper);
+                                    helper.start();
+                                    TestUtils.await(helperClaimed.get());
+                                } else if (step == 3) {
+                                    // The owner reduced the second frame, found no third one (step 2), passed
+                                    // its completion check and is about to register its wait.
+                                    // Model the helper finishing before the registration.
+                                    try {
+                                        switch (scenario) {
+                                            case DISPATCHER_QUIESCE -> dispatcher.beginQuiesce();
+                                            case HEALTHY_REUSE -> {
+                                            }
+                                            case MANAGED_DISPATCHER_QUIESCE -> dispatcher.beginQuiesce();
+                                            case MANAGED_OWNER_QUIESCE -> ownerRuntime.beginQuiesce();
+                                            case MANAGED_POLL, MANAGED_POLL_FAILURE -> {
+                                            }
+                                            case MANAGED_PRIMARY_CANCEL -> primaryCancellation.cancel();
+                                            case MANAGED_SUPPLEMENTAL_CANCEL -> supplementalCancellation.cancel();
+                                            case MANAGED_TIMER_SHUTDOWN -> tailTimerShards.shutdown();
+                                            case OWNER_QUIESCE -> ownerRuntime.beginQuiesce();
+                                            case PRIMARY_CANCEL -> primaryCancellation.cancel();
+                                            case SUPPLEMENTAL_CANCEL -> supplementalCancellation.cancel();
+                                            case TIMER_SHUTDOWN -> tailTimerShards.shutdown();
                                         }
-                                        case MANAGED_PRIMARY_CANCEL -> primaryCancellation.cancel();
-                                        case MANAGED_SUPPLEMENTAL_CANCEL -> supplementalCancellation.cancel();
-                                        case MANAGED_TIMER_SHUTDOWN -> tailTimerShards.shutdown();
-                                        case OWNER_QUIESCE -> ownerRuntime.beginQuiesce();
-                                        case PRIMARY_CANCEL -> primaryCancellation.cancel();
-                                        case SUPPLEMENTAL_CANCEL -> supplementalCancellation.cancel();
-                                        case TIMER_SHUTDOWN -> tailTimerShards.shutdown();
+                                    } finally {
+                                        // The helper's worker path counts its frame down without publishing
+                                        // progress: cancellation must win at registration.
+                                        helperRelease.get().countDown();
+                                        try {
+                                            helperThread.get().join();
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                        }
                                     }
-                                } finally {
-                                    // Hold back progress publication: cancellation must win at registration.
-                                    taskSequence.getDoneLatch().countDown();
                                 }
                             }
 
@@ -6837,7 +7613,13 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                 testEngine.getMessageBus(),
                                 new StatefulAtom() {
                                 },
-                                (_, _, _, _, _, _) -> Assert.fail("the helper already claimed the last frame"),
+                                (_, _, _, _, _, _) -> {
+                                    // The helper holds its frame; the owner reduces the other one at once.
+                                    if (Thread.currentThread() == helperThread.get()) {
+                                        helperClaimed.get().countDown();
+                                        TestUtils.await(helperRelease.get());
+                                    }
+                                },
                                 1
                         ) {
                             @Override
@@ -6867,9 +7649,12 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                     if (i > 0) {
                                         frameSequence.reset();
                                     }
+                                    ownerStepCount.set(0);
+                                    helperClaimed.set(new CountDownLatch(1));
+                                    helperRelease.set(new CountDownLatch(1));
                                     frameSequence.of(factory, executionContext, PartitionFrameCursorFactory.ORDER_ASC);
                                     frameSequence.prepareForDispatch();
-                                    Assert.assertEquals(1, frameSequence.getFrameCount());
+                                    Assert.assertEquals(2, frameSequence.getFrameCount());
                                     if (hasManagedOwner) {
                                         Assert.assertSame(parallelContext, frameSequence.getDispatchContext());
                                     } else {
@@ -6941,8 +7726,8 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                                         Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, exception.getInterruptionReason());
                                         Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, frameSequence.getCancelReason());
                                     }
-                                    Assert.assertEquals(1, directStealCount.get());
-                                    Assert.assertEquals(-1, frameSequence.getDoneLatch().getCount());
+                                    Assert.assertEquals(3, ownerStepCount.get());
+                                    Assert.assertEquals(-2, frameSequence.getDoneLatch().getCount());
                                     Assert.assertEquals(0, ownerRuntime.getOutstandingTaskCount());
                                     Assert.assertEquals(0, ownerRuntime.getParkedFiberCount());
                                     Assert.assertEquals(0, dispatcher.getCreatedTaskCount());
@@ -7041,38 +7826,10 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         });
     }
 
-    // Frame 1 finds the one-slot queue full and the strategy holding the owner back, so the owner reduces it locally;
-    // then it steals frame 0 back from the queue. On its fiber both reduces carry the sequence's circuit breaker; on a
-    // plain thread they leave the thread's own source alone.
+    // With no worker running, the owner claims and reduces both frames locally. On its fiber both
+    // reduces carry the sequence's circuit breaker; on a plain thread they leave the thread's own
+    // source alone.
     private void assertUnorderedOwnerReducesLocally(boolean isOnFiber) throws Exception {
-        setProperty(PropertyKey.CAIRO_UNORDERED_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 1);
-        final WorkStealingStrategy noStealStrategy = new WorkStealingStrategy() {
-            @Override
-            public WorkStealingStrategy of(AtomicInteger startedCounter) {
-                return this;
-            }
-
-            @Override
-            public boolean shouldSteal(int finishedCount) {
-                return false;
-            }
-        };
-        final FactoryProvider noStealProvider = new DefaultFactoryProvider() {
-            @Override
-            public @NotNull WorkStealingStrategy getWorkStealingStrategy(
-                    @NotNull CairoConfiguration configuration,
-                    int workerCount,
-                    @NotNull StatefulAtom atom
-            ) {
-                return noStealStrategy;
-            }
-        };
-        final CairoConfiguration noStealConfiguration = new CairoConfigurationWrapper(configuration) {
-            @Override
-            public @NotNull FactoryProvider getFactoryProvider() {
-                return noStealProvider;
-            }
-        };
         assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, sqlExecutionContext) -> {
             execute(compiler, """
                     CREATE TABLE unordered_local_reduce AS (
@@ -7089,7 +7846,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             final AtomicReference<Throwable> failure = new AtomicReference<>();
             final UnorderedPageFrameSequence<StatefulAtom> frameSequence = new UnorderedPageFrameSequence<>(
                     engine,
-                    noStealConfiguration,
+                    configuration,
                     engine.getMessageBus(),
                     new StatefulAtom() {
                     },
@@ -7112,7 +7869,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 frameSequence.prepareForDispatch();
                 Assert.assertEquals(2, frameSequence.getFrameCount());
                 runOwner(runtime, owner, isOnFiber, failure);
-                Assert.assertEquals("[1,0]", reducedFrames.toString());
+                Assert.assertEquals("[0,1]", reducedFrames.toString());
                 final CancellationBinding.Source expectedSource =
                         isOnFiber ? frameSequence.getCircuitBreaker() : connectionSource;
                 Assert.assertNotNull(expectedSource);
@@ -7211,6 +7968,89 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         PRIMARY_CANCEL,
         SUPPLEMENTAL_CANCEL,
         TIMER_SHUTDOWN
+    }
+
+    /**
+     * Runs dispatchAndAwait() on its own thread and holds the owner inside its first frame, which
+     * leaves the other frames, and the owner's ticket in the sequence's queue, to the test's workers.
+     */
+    private static final class BlockedOwner implements QuietCloseable {
+        private static final long JOIN_TIMEOUT_MS = 5_000L;
+        private final CountDownLatch blocked = new CountDownLatch(1);
+        private final AtomicReference<Throwable> error = new AtomicReference<>();
+        private final AtomicBoolean isFirstFrame = new AtomicBoolean(true);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private volatile Thread thread;
+        private boolean timedOut;
+
+        @Override
+        public void close() {
+            release.countDown();
+            final Thread ownerThread = thread;
+            if (ownerThread == null) {
+                return;
+            }
+            if (!timedOut) {
+                try {
+                    ownerThread.join(JOIN_TIMEOUT_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }
+            if (ownerThread.isAlive()) {
+                timedOut = true;
+                ownerThread.interrupt();
+                Assert.fail("blocked owner did not finish within " + JOIN_TIMEOUT_MS + " ms");
+            }
+            thread = null;
+        }
+
+        void assertFailed(String expectedMessage) {
+            close();
+            final Throwable th = error.get();
+            Assert.assertNotNull(th);
+            TestUtils.assertContains(th.getMessage(), expectedMessage);
+        }
+
+        void assertSucceeded() {
+            close();
+            final Throwable th = error.get();
+            if (th != null) {
+                throw new AssertionError(th);
+            }
+        }
+
+        // The owner's dispatchAndAwait() failure, once close() has returned.
+        Throwable getError() {
+            return error.get();
+        }
+
+        void start(UnorderedPageFrameSequence<?> frameSequence) {
+            thread = new Thread(() -> {
+                try {
+                    frameSequence.dispatchAndAwait();
+                } catch (Throwable th) {
+                    error.set(th);
+                } finally {
+                    blocked.countDown();
+                }
+            });
+            thread.start();
+            TestUtils.await(blocked);
+        }
+
+        // The owner blocks in its first frame and skips the others; workers run the given reducer.
+        UnorderedPageFrameReducer wrap(UnorderedPageFrameReducer workerReducer) {
+            return (workerId, record, frameIndex, circuitBreaker, frameSequence, stealingFrameSequence) -> {
+                if (Thread.currentThread() != thread) {
+                    workerReducer.reduce(workerId, record, frameIndex, circuitBreaker, frameSequence, stealingFrameSequence);
+                } else if (isFirstFrame.compareAndSet(true, false)) {
+                    blocked.countDown();
+                    TestUtils.await(release);
+                }
+            };
+        }
     }
 
     private static final class BlockingDoneMCSequence extends MCSequence {
