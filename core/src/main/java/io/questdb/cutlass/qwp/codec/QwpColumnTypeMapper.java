@@ -48,7 +48,9 @@ public final class QwpColumnTypeMapper {
     /**
      * Maps a QuestDB column type to the corresponding QWP wire type code of a
      * connection that negotiated {@code version}. INTERVAL and NULL columns
-     * have a wire type from {@link QwpConstants#VERSION_3} on.
+     * have a wire type from {@link QwpConstants#VERSION_3} on, and STRING has
+     * its own, {@link QwpConstants#TYPE_STRING}, where version 1 sends it as
+     * VARCHAR.
      *
      * @throws UnsupportedOperationException if the type is not exportable over QWP
      *                                       at that version.
@@ -60,9 +62,9 @@ public final class QwpColumnTypeMapper {
                     ? QwpConstants.TYPE_TIMESTAMP_NANOS
                     : QwpConstants.TYPE_TIMESTAMP;
         }
-        if (ColumnType.isGeoHash(questdbColumnType)) {
-            return QwpConstants.TYPE_GEOHASH;
-        }
+        // Arrays go first: an array type keeps its dimension count in bits that
+        // include the flag isGeoHash() reads, so an array of 5 to 8 dimensions,
+        // among others, looks like a GEOHASH to it.
         if (ColumnType.isArray(questdbColumnType)) {
             short elementTag = ColumnType.decodeArrayElementType(questdbColumnType);
             return switch (elementTag) {
@@ -71,6 +73,9 @@ public final class QwpColumnTypeMapper {
                 default -> throw new UnsupportedOperationException(
                         "QWP egress: unsupported array element type " + ColumnType.nameOf(elementTag));
             };
+        }
+        if (ColumnType.isGeoHash(questdbColumnType)) {
+            return QwpConstants.TYPE_GEOHASH;
         }
         return switch (tag) {
             case ColumnType.BOOLEAN -> QwpConstants.TYPE_BOOLEAN;
@@ -83,9 +88,12 @@ public final class QwpColumnTypeMapper {
             case ColumnType.DATE -> QwpConstants.TYPE_DATE;
             case ColumnType.FLOAT -> QwpConstants.TYPE_FLOAT;
             case ColumnType.DOUBLE -> QwpConstants.TYPE_DOUBLE;
-            // QuestDB STRING and VARCHAR share the wire layout; egress always advertises
-            // TYPE_VARCHAR so clients see a single string type regardless of source column.
-            case ColumnType.STRING, ColumnType.VARCHAR -> QwpConstants.TYPE_VARCHAR;
+            // QuestDB STRING and VARCHAR share the wire layout. Version 1 advertises
+            // TYPE_VARCHAR for both, and from version 3 on, STRING keeps its own name.
+            case ColumnType.STRING -> version < QwpConstants.VERSION_3
+                    ? QwpConstants.TYPE_VARCHAR
+                    : QwpConstants.TYPE_STRING;
+            case ColumnType.VARCHAR -> QwpConstants.TYPE_VARCHAR;
             case ColumnType.SYMBOL -> QwpConstants.TYPE_SYMBOL;
             case ColumnType.LONG256 -> QwpConstants.TYPE_LONG256;
             case ColumnType.UUID -> QwpConstants.TYPE_UUID;

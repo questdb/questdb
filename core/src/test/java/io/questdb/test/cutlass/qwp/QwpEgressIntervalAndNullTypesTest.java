@@ -134,9 +134,10 @@ public class QwpEgressIntervalAndNullTypesTest {
         } catch (UnsupportedOperationException e) {
             Assert.assertEquals("QWP egress: unsupported column type INTERVAL", e.getMessage());
         }
-        // version 3 leaves the other types as they were, supported or not
+        // version 3 leaves the other types as they were, supported or not; it
+        // gives STRING a wire type too, see QwpEgressTypeDetailsTest
         Assert.assertEquals(QwpConstants.TYPE_LONG, QwpColumnTypeMapper.toWireType(ColumnType.LONG, QwpConstants.VERSION_3));
-        Assert.assertEquals(QwpConstants.TYPE_VARCHAR, QwpColumnTypeMapper.toWireType(ColumnType.STRING, QwpConstants.VERSION_3));
+        Assert.assertEquals(QwpConstants.TYPE_VARCHAR, QwpColumnTypeMapper.toWireType(ColumnType.VARCHAR, QwpConstants.VERSION_3));
         assertUnsupported(ColumnType.RECORD, QwpConstants.VERSION_3, "QWP egress: unsupported column type RECORD");
     }
 

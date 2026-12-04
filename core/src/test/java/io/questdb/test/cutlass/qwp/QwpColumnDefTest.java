@@ -85,17 +85,19 @@ public class QwpColumnDefTest {
     @Test
     public void testValidateRejectsEgressOnlyTypes() {
         // Query results carry INTERVAL and NULL columns, but no table can
-        // store either, so ingress refuses them.
+        // store either, so ingress refuses them. Ingress sends string values
+        // as VARCHAR, so it refuses the STRING type code too.
         assertRejected(QwpConstants.TYPE_INTERVAL, "invalid column type code: 0x19");
         assertRejected(QwpConstants.TYPE_NULL, "invalid column type code: 0x1a");
+        assertRejected(QwpConstants.TYPE_STRING, "invalid column type code: 0x1b");
     }
 
     @Test(expected = QwpParseException.class)
     public void testValidateRejectsInvalidType() throws QwpParseException {
-        // 0x1B sits just past TYPE_NULL (0x1A) and is not currently assigned
-        // to any QWP wire type. If a new type lands at 0x1B, pick another
+        // 0x1C sits just past TYPE_STRING (0x1B) and is not currently assigned
+        // to any QWP wire type. If a new type lands at 0x1C, pick another
         // unassigned byte to keep this rejection coverage meaningful.
-        QwpColumnDef col = new QwpColumnDef("bad", (byte) 0x1B);
+        QwpColumnDef col = new QwpColumnDef("bad", (byte) 0x1C);
         col.validate();
     }
 

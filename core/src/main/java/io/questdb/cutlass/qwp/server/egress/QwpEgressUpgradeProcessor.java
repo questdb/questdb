@@ -142,7 +142,9 @@ import org.jetbrains.annotations.TestOnly;
  * The QWP version negotiated at the upgrade decides the column types a result
  * can carry: version 3 adds INTERVAL and NULL columns, while a version 1
  * connection gets a {@code QUERY_ERROR} for a result with a column of either
- * type. No connection runs at version 2, see
+ * type. Version 3 also sends a STRING column as STRING rather than VARCHAR,
+ * and its schema names the precision of DECIMAL columns and the dimensions of
+ * array columns. No connection runs at version 2, see
  * {@link QwpConstants#VERSION_2_RETIRED}. Every frame the server sends carries
  * the negotiated version.
  * <p>

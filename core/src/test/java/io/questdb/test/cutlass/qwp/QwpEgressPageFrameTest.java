@@ -95,7 +95,8 @@ public class QwpEgressPageFrameTest extends AbstractQwpBootstrapTest {
                     sink.append(batch.getLongValue(col, row));
             case QwpConstants.TYPE_FLOAT -> sink.append(Float.floatToRawIntBits(batch.getFloatValue(col, row)));
             case QwpConstants.TYPE_DOUBLE -> sink.append(Double.doubleToRawLongBits(batch.getDoubleValue(col, row)));
-            case QwpConstants.TYPE_SYMBOL, QwpConstants.TYPE_VARCHAR -> sink.append(batch.getString(col, row));
+            case QwpConstants.TYPE_SYMBOL, QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_STRING ->
+                    sink.append(batch.getString(col, row));
             case QwpConstants.TYPE_BINARY -> sink.append(Arrays.toString(batch.getBinary(col, row)));
             case QwpConstants.TYPE_UUID ->
                     sink.append(batch.getUuidHi(col, row)).append('/').append(batch.getUuidLo(col, row));

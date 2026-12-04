@@ -1036,10 +1036,11 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                 // Same NaN-as-NULL convention as FLOAT (spec sec 11.5).
                 scratch.appendDoubleOrNull(record.getDouble(ci));
                 break;
+            case QwpConstants.TYPE_STRING:
             case QwpConstants.TYPE_VARCHAR: {
-                // Egress advertises TYPE_VARCHAR for both QuestDB STRING and VARCHAR source
-                // columns (identical wire layout); branch on the source type to reach the
-                // right Record getter.
+                // STRING and VARCHAR share the wire layout, and a version 1 connection
+                // advertises TYPE_VARCHAR for QuestDB STRING columns too; branch on the
+                // source type to reach the right Record getter.
                 if (ColumnType.tagOf(qt) == ColumnType.STRING) {
                     CharSequence cs = record.getStrA(ci);
                     if (cs == null) scratch.appendNull();
@@ -1241,8 +1242,8 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             if (!dryRun) bitMemcpyShifted(p, scratch.valuesAddr, nonNullsBefore, sliceNonNull);
             return p + bytes;
         }
-        if (wire == QwpConstants.TYPE_VARCHAR || wire == QwpConstants.TYPE_BINARY) {
-            // Both share the same wire layout: (N+1) x uint32 offsets + concatenated bytes.
+        if (wire == QwpConstants.TYPE_VARCHAR || wire == QwpConstants.TYPE_STRING || wire == QwpConstants.TYPE_BINARY) {
+            // All three share the same wire layout: (N+1) x uint32 offsets + concatenated bytes.
             // BINARY differs from VARCHAR only in that the bytes are opaque (no UTF-8 contract).
             return emitStringSlice(scratch, p, wireLimit, nonNullsBefore, sliceNonNull, dryRun);
         }
@@ -1314,7 +1315,9 @@ public class QwpResultBatchBuffer implements QuietCloseable {
      * Single source of truth for table-block emit. Writes the wire layout for
      * rows {@code [srcRowStart, srcRowStart + rowsToEmit)} at {@code wireBuf}:
      * empty-name byte + row_count varint + (first batch only) col_count varint
-     * + inline column descriptors + one column-slice per column. When {@code dryRun}
+     * + inline column descriptors (name, type code and, on a version 3
+     * connection, the type detail of DECIMAL and array columns) + one
+     * column-slice per column. When {@code dryRun}
      * is true, computes the byte count without writing -- the same code path
      * powers both {@link #emitTableBlock} / {@link #emitTableBlockPrefix} and
      * {@link #computeTableBlockSize}, eliminating drift between emit and
@@ -1388,6 +1391,10 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                         Unsafe.putByte(p++, b);
                     }
                     Unsafe.putByte(p++, col.getWireType());
+                    final int typeDetail = col.getTypeDetail();
+                    if (typeDetail != QwpEgressColumnDef.NO_TYPE_DETAIL) {
+                        Unsafe.putByte(p++, (byte) typeDetail);
+                    }
                 }
                 assert p - startP == schemaBytes : "inline schema emit drifted from cached inlineSchemaBytes";
             } else {
@@ -1457,10 +1464,10 @@ public class QwpResultBatchBuffer implements QuietCloseable {
 
     /**
      * Byte count of the inline column descriptors (per col: {@code name_len}
-     * varint + UTF-8 name + wire-type byte) for the current schema, excluding
-     * the leading {@code col_count} varint. Mirrors the per-column emit loop in
-     * {@link #emitTableBlockImpl} so dry-run sizing matches the real emit
-     * byte-for-byte.
+     * varint + UTF-8 name + wire-type byte + the type detail byte, if any) for
+     * the current schema, excluding the leading {@code col_count} varint.
+     * Mirrors the per-column emit loop in {@link #emitTableBlockImpl} so
+     * dry-run sizing matches the real emit byte-for-byte.
      */
     private int inlineColumnsSize() {
         int total = 0;
@@ -1468,6 +1475,9 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             QwpEgressColumnDef col = columns.getQuick(i);
             int nameLen = col.getNameUtf8().length;
             total += QwpVarint.encodedLength(nameLen) + nameLen + 1 /* wire type */;
+            if (col.getTypeDetail() != QwpEgressColumnDef.NO_TYPE_DETAIL) {
+                total++;
+            }
         }
         return total;
     }

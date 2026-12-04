@@ -49,9 +49,12 @@ import java.util.Arrays;
  * query whose result has an INTERVAL or NULL column, as it always did, and one
  * that negotiated version 3 streams such columns. No connection runs at
  * version 2, which QuestDB 9.4.0 to 9.4.2 negotiate for an earlier wire
- * format: a client that asks for it, as their clients do, gets version 1. The
- * Java client reading the columns is {@code QwpEgressTypesExhaustiveTest}'s;
- * this pins the server's own bytes.
+ * format: a client that asks for it, as their clients do, gets version 1. A
+ * version 3 connection also sends a STRING column as STRING, and its column
+ * descriptors carry the precision of a DECIMAL column and the dimensions of an
+ * array column, where version 1 sends VARCHAR and bare type codes. The Java
+ * client reading the columns is {@code QwpEgressTypesExhaustiveTest}'s; this
+ * pins the server's own bytes.
  */
 public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
 
@@ -163,6 +166,17 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
         });
     }
 
+    @Test
+    public void testVersionDecidesStringTypeAndTypeDetails() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain ignored = startFragmented()) {
+                assertStringDecimalAndArraySchema("?qwp_max_version=3", QwpConstants.VERSION_3);
+                // a client that names no version
+                assertStringDecimalAndArraySchema("", QwpConstants.VERSION);
+            }
+        });
+    }
+
     /**
      * Upgrades the query endpoint and asserts the version the 101 names and the
      * one the SERVER_INFO frame carries.
@@ -195,6 +209,70 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
         p += 2;
         Assert.assertEquals(message, new String(frame, p, length, StandardCharsets.UTF_8));
         Assert.assertEquals("the message ends the frame", frame.length, p + length);
+    }
+
+    /**
+     * Upgrades the query endpoint with the {@code query} carrier, which must
+     * negotiate {@code version}, and asserts the RESULT_BATCH of a STRING, a
+     * VARCHAR, a DECIMAL and an array column: version 3 names STRING and adds
+     * the precision and the dimensions to the descriptors, version 1 does not.
+     * The column data is the same.
+     */
+    private static void assertStringDecimalAndArraySchema(String query, byte version) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
+            socket.setSoTimeout(60_000);
+            QwpWireTestFixtures.performReadHandshake(socket, query, "");
+            InputStream in = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+            QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.SERVER_INFO, version);
+
+            sendQuery(out, 1, "SELECT 'ab'::STRING s, 'cd'::VARCHAR v, 12.34::DECIMAL(10, 2) d, ARRAY[[1.5]] a");
+            byte[] batch = QwpWireTestFixtures.readServerFrame(in);
+            QwpWireTestFixtures.assertQwpMessageKind(batch, QwpEgressMsgKind.RESULT_BATCH, version);
+
+            final boolean isVersion3 = version == QwpConstants.VERSION_3;
+            ByteArrayOutputStream expected = new ByteArrayOutputStream();
+            expected.write(QwpEgressMsgKind.RESULT_BATCH);
+            expected.writeBytes(littleEndian(1L)); // request_id
+            expected.write(0); // batch_seq
+            expected.write(0); // delta dictionary start
+            expected.write(0); // delta dictionary entries
+            expected.write(0); // table name length
+            expected.write(1); // row count
+            expected.write(4); // column count
+            writeColumnDef(expected, "s", isVersion3 ? QwpConstants.TYPE_STRING : QwpConstants.TYPE_VARCHAR);
+            writeColumnDef(expected, "v", QwpConstants.TYPE_VARCHAR);
+            writeColumnDef(expected, "d", QwpConstants.TYPE_DECIMAL64);
+            if (isVersion3) {
+                expected.write(10); // precision
+            }
+            writeColumnDef(expected, "a", QwpConstants.TYPE_DOUBLE_ARRAY);
+            if (isVersion3) {
+                expected.write(2); // dimensions
+            }
+            // s and v: null flag, offsets, bytes
+            for (String value : new String[]{"ab", "cd"}) {
+                expected.write(0);
+                expected.writeBytes(Arrays.copyOf(littleEndian(0L), 4));
+                expected.writeBytes(Arrays.copyOf(littleEndian(2L), 4));
+                expected.writeBytes(value.getBytes(StandardCharsets.UTF_8));
+            }
+            // d: null flag, scale, value
+            expected.write(0);
+            expected.write(2);
+            expected.writeBytes(littleEndian(1_234L));
+            // a: null flag, dimension count, dimension lengths, value
+            expected.write(0);
+            expected.write(2);
+            expected.writeBytes(Arrays.copyOf(littleEndian(1L), 4));
+            expected.writeBytes(Arrays.copyOf(littleEndian(1L), 4));
+            expected.writeBytes(littleEndian(Double.doubleToRawLongBits(1.5)));
+            Assert.assertArrayEquals(
+                    expected.toByteArray(),
+                    Arrays.copyOfRange(batch, QwpConstants.HEADER_SIZE, batch.length)
+            );
+            QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.RESULT_END, version);
+        }
     }
 
     /**
