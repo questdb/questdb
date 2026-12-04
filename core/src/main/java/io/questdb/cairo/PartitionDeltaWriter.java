@@ -33,6 +33,21 @@ import io.questdb.std.str.Path;
 public interface PartitionDeltaWriter extends QuietCloseable {
 
     /**
+     * Builds the partition catalog's index on {@code columnIndex}, as table metadata now defines it, over every row
+     * the catalog holds, and makes it visible from {@code seqTxn}. A replay of the same {@code seqTxn} finds it and
+     * returns. {@code isNewColumn} says that the column was added at {@code seqTxn}, so no row holds a value yet.
+     */
+    default void addIndex(
+            TableWriter writer,
+            int partitionIndex,
+            int columnIndex,
+            long seqTxn,
+            boolean isNewColumn
+    ) {
+        throw CairoException.critical(0).put("Delta index creation is not supported [table=").put(writer.getTableToken()).put(']');
+    }
+
+    /**
      * Stops background work on a removed partition version while old readers finish. Like {@link #purge},
      * it leaves a version alone while a replicating primary still has to upload the transactions it holds.
      */

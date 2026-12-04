@@ -1117,7 +1117,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         // Existing rows get a column top, so only delta-active partitions block a new index.
         // A Delta switch applied after WalWriter's check reaches a WAL table here through WAL apply,
         // where a throw would suspend it for good, so add the column without the index.
-        if (indexType != IndexType.NONE && txWriter.hasAnyDeltaActive()) {
+        // A Delta table's catalogs index their rows below.
+        final boolean isDeltaIndexed = indexType != IndexType.NONE && metadata.getWriteMode() == TableWriteMode.DELTA_RUNS;
+        if (indexType != IndexType.NONE && !isDeltaIndexed && txWriter.hasAnyDeltaActive()) {
             if (!tableToken.isWal()) {
                 throw CairoException.invalidMetadataRecoverable("cannot create index, table has a delta-active partition", columnName);
             }
@@ -1166,6 +1168,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         if (txWriter.getTransientRowCount() > 0 || isLastPartitionComposite() || !PartitionBy.isPartitioned(partitionBy)) {
             try {
                 openNewColumnFiles(columnName, columnType, indexType, indexValueBlockCapacity);
+            } catch (CairoException e) {
+                runFragile(RECOVER_FROM_COLUMN_OPEN_FAILURE, e);
+            }
+        }
+
+        if (isDeltaIndexed) {
+            // Every existing row is a NULL key, which the catalogs index before _meta names the column.
+            try {
+                addColdDeltaIndex(columnIndex, getSeqTxn(), true);
             } catch (CairoException e) {
                 runFragile(RECOVER_FROM_COLUMN_OPEN_FAILURE, e);
             }
@@ -1227,48 +1238,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
         TableColumnMetadata columnMetadata = metadata.getColumnMetadata(columnIndex);
 
-        checkIndexCreation(columnName);
-
-        commit();
-
-        if (columnMetadata.isIndexed()) {
-            bumpMetadataVersionOnWalIndexSkip();
-            throw CairoException.invalidMetadataRecoverable("column is already indexed", columnName);
+        // A Delta table's catalogs index their rows: no native index is built.
+        final boolean isDelta = metadata.getWriteMode() == TableWriteMode.DELTA_RUNS;
+        if (!isDelta) {
+            checkIndexCreation(columnName);
+            commit();
         }
 
+        final IntList coveringColumnIndices = resolveIndexCovers(columnName, columnIndex, coveringColumnNames);
         final int existingType = columnMetadata.getColumnType();
         LOG.info().$("adding index to '").$safe(columnName).$("' [")
                 .$(ColumnType.nameOf(existingType)).$(", path=").$substr(pathRootSize, path).I$();
-
-        if (!ColumnType.isSymbol(existingType)) {
-            LOG.error().$("cannot create index for [column='").$safe(columnName)
-                    .$(", type=").$(ColumnType.nameOf(existingType))
-                    .$(", path=").$substr(pathRootSize, path).I$();
-            throw CairoException.invalidMetadataRecoverable("cannot create index, column type is not SYMBOL", columnName);
-        }
-
-        IntList coveringColumnIndices = null;
-        if (coveringColumnNames != null && coveringColumnNames.size() > 0) {
-            coveringColumnIndices = new IntList(coveringColumnNames.size());
-            int indexedColumnWriterIdx = metadata.getColumnMetadata(columnIndex).getWriterIndex();
-            for (int i = 0, n = coveringColumnNames.size(); i < n; i++) {
-                CharSequence covName = coveringColumnNames.get(i);
-                int covDense = metadata.getColumnIndexQuiet(covName);
-                if (covDense == -1) {
-                    throw CairoException.invalidMetadataRecoverable("INCLUDE column does not exist", covName);
-                }
-                int covWriter = metadata.getColumnMetadata(covDense).getWriterIndex();
-                if (covWriter == indexedColumnWriterIdx) {
-                    throw CairoException.invalidMetadataRecoverable("INCLUDE must not contain the indexed column", covName);
-                }
-                for (int j = 0; j < i; j++) {
-                    if (coveringColumnIndices.getQuick(j) == covWriter) {
-                        throw CairoException.invalidMetadataRecoverable("duplicate column in INCLUDE", covName);
-                    }
-                }
-                coveringColumnIndices.add(covWriter);
-            }
-        }
 
         // Set covering column indices before writeIndex so that
         // configureCoveringIfNeeded can find them during index rebuild.
@@ -1276,15 +1256,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
 
         // Parquet partitions merged by QuestDB 9.3.4 - 10.0.1 carry stale column tops. Repair them in this same
         // transaction, so the new index is built over the tops the data really has.
-        prepareStaleParquetPartitionReindexes();
+        if (!isDelta) {
+            prepareStaleParquetPartitionReindexes();
+        }
 
         final SymbolColumnIndexer indexer = new SymbolColumnIndexer(configuration, indexType);
         boolean isTxnWriteStarted = false;
         try {
-            writeIndex(columnName, indexValueBlockSize, indexType, columnIndex, indexer);
-
+            if (!isDelta) {
+                writeIndex(columnName, indexValueBlockSize, indexType, columnIndex, indexer);
+            }
             columnMetadata.setIndexType(indexType);
             columnMetadata.setIndexValueBlockCapacity(indexValueBlockSize);
+            if (isDelta) {
+                // The catalogs take the definition from this metadata, and publish it before _meta names it.
+                addColdDeltaIndex(columnIndex, getSeqTxn(), false);
+            }
 
             // set the index flag in metadata and create new _meta.swp
             rewriteAndSwapMetadata(metadata);
@@ -2169,6 +2156,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
             metadataRW.hydrateTable(metadata);
         }
+    }
+
+    /**
+     * Runs the column checks of {@link #addIndex} without changing the table. A Delta table runs them before it
+     * sequences the command: every node's replay would skip a command that fails them.
+     */
+    public void checkAddIndex(@NotNull CharSequence columnName, @Nullable ObjList<CharSequence> coveringColumnNames) {
+        final int columnIndex = metadata.getColumnIndexQuiet(columnName);
+        if (columnIndex == -1) {
+            throw CairoException.invalidMetadataRecoverable("column does not exist", columnName);
+        }
+        resolveIndexCovers(columnName, columnIndex, coveringColumnNames);
     }
 
     public boolean checkScoreboardHasReadersBeforeLastCommittedTxn() {
@@ -6774,6 +6773,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
             case SqlExecutionCircuitBreaker.STATE_BROKEN_CONNECTION -> throw CairoException.queryDisconnected(fd);
             default -> {
             }
+        }
+    }
+
+    /**
+     * Builds the index of every Delta partition's catalog at {@code seqTxn}, before {@code _meta} names it, so a
+     * reader that sees the index finds it in every partition.
+     */
+    private void addColdDeltaIndex(int columnIndex, long seqTxn, boolean isNewColumn) {
+        final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
+        for (int partitionIndex = 0, n = txWriter.getPartitionCount(); partitionIndex < n; partitionIndex++) {
+            if (deltaWriter == null || !txWriter.getPartitionHasDelta(partitionIndex)) {
+                throw CairoException.critical(0).put("cannot index a Delta table partition without a catalog [table=").put(tableToken)
+                        .put(", partitionTimestamp=").ts(timestampType, txWriter.getPartitionTimestampByIndex(partitionIndex))
+                        .put(']');
+            }
+            deltaWriter.addIndex(this, partitionIndex, columnIndex, seqTxn, isNewColumn);
         }
     }
 
@@ -20865,6 +20880,54 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
         }
         o3PartitionUpdateSink.clear();
         o3PartitionUpdateSink.setBlockSize(PARTITION_SINK_SIZE_LONGS + metadata.getColumnCount());
+    }
+
+    /**
+     * Checks that ADD INDEX can index the column with these INCLUDE columns, and returns their writer indexes, or
+     * null without any. WAL apply tolerates these errors and skips the command.
+     */
+    private @Nullable IntList resolveIndexCovers(
+            CharSequence columnName,
+            int columnIndex,
+            @Nullable ObjList<CharSequence> coveringColumnNames
+    ) {
+        final TableColumnMetadata columnMetadata = metadata.getColumnMetadata(columnIndex);
+        if (columnMetadata.isIndexed()) {
+            bumpMetadataVersionOnWalIndexSkip();
+            throw CairoException.invalidMetadataRecoverable("column is already indexed", columnName);
+        }
+
+        final int existingType = columnMetadata.getColumnType();
+        if (!ColumnType.isSymbol(existingType)) {
+            LOG.error().$("cannot create index for [column='").$safe(columnName)
+                    .$(", type=").$(ColumnType.nameOf(existingType))
+                    .$(", path=").$substr(pathRootSize, path).I$();
+            throw CairoException.invalidMetadataRecoverable("cannot create index, column type is not SYMBOL", columnName);
+        }
+
+        IntList coveringColumnIndices = null;
+        if (coveringColumnNames != null && coveringColumnNames.size() > 0) {
+            coveringColumnIndices = new IntList(coveringColumnNames.size());
+            int indexedColumnWriterIdx = columnMetadata.getWriterIndex();
+            for (int i = 0, n = coveringColumnNames.size(); i < n; i++) {
+                CharSequence covName = coveringColumnNames.get(i);
+                int covDense = metadata.getColumnIndexQuiet(covName);
+                if (covDense == -1) {
+                    throw CairoException.invalidMetadataRecoverable("INCLUDE column does not exist", covName);
+                }
+                int covWriter = metadata.getColumnMetadata(covDense).getWriterIndex();
+                if (covWriter == indexedColumnWriterIdx) {
+                    throw CairoException.invalidMetadataRecoverable("INCLUDE must not contain the indexed column", covName);
+                }
+                for (int j = 0; j < i; j++) {
+                    if (coveringColumnIndices.getQuick(j) == covWriter) {
+                        throw CairoException.invalidMetadataRecoverable("duplicate column in INCLUDE", covName);
+                    }
+                }
+                coveringColumnIndices.add(covWriter);
+            }
+        }
+        return coveringColumnIndices;
     }
 
     /**

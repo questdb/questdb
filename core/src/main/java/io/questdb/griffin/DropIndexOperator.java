@@ -93,8 +93,10 @@ public class DropIndexOperator {
                     }
                     final long columnDropIndexVersion = tableWriter.getColumnNameTxn(pTimestamp, columnIndex);
 
-                    // An evicted Delta partition's base is remote: it has no native column file to link.
-                    if (tableWriter.isPartitionBaseNative(pIndex)) {
+                    // An evicted Delta partition's base is remote, and a Delta partition created by a Delta write has a
+                    // zero-row native base: neither has a native column file to link.
+                    if (tableWriter.isPartitionBaseNative(pIndex)
+                            && (!tableWriter.getTxWriter().getPartitionHasDelta(pIndex) || tableWriter.getPartitionSize(pIndex) > 0)) {
                         if (columnDropIndexVersion != columnVersion) {
                             // A rolled-back operation can leave files under the new version behind.
                             removeStaleFiles(timestampType, partitionBy, pTimestamp, pVersion, columnName, indexType, columnDropIndexVersion);

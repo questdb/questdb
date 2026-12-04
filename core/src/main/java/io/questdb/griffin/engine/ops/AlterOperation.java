@@ -330,6 +330,15 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         return activeExtraStrInfo.getStrA(index);
     }
 
+    /**
+     * The INCLUDE column count of an ADD INDEX. Their names follow the indexed column's in
+     * {@link #getColumnNameArgument}.
+     */
+    public int getIndexCoverCount() {
+        assert command == ADD_INDEX;
+        return extraInfo.size() > 2 ? (int) extraInfo.get(2) : 0;
+    }
+
     @Override
     public boolean isForceWalBypass() {
         return command == FORCE_DROP_PARTITION || command == FORCE_REINDEX;
