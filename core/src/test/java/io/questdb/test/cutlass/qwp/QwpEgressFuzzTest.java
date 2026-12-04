@@ -52,7 +52,9 @@ import org.junit.Test;
  * Each iteration:
  * <ol>
  *   <li>Builds a random schema (1-8 columns) using generators from a catalogue
- *       that covers every QWP wire type the server can ship.</li>
+ *       that covers every QWP wire type the server can ship for a table
+ *       column; the coverage caveats below name the wire types it leaves
+ *       out.</li>
  *   <li>Generates per-row random values <i>in Java</i> (via seeded {@link Rnd})
  *       so the expected value for every {@code (row, col)} cell is known bit-for-bit
  *       before the query runs.</li>
@@ -87,6 +89,11 @@ import org.junit.Test;
  *       bit-level correctness for those types.</li>
  *   <li>LONG[] is not included because QuestDB rejects {@code LONG[]} as a
  *       {@code CREATE TABLE} column type.</li>
+ *   <li>INTERVAL and NULL result columns are not included: no table stores
+ *       them, so only a computed column of a query returns them.
+ *       {@code QwpEgressTypesExhaustiveTest} and
+ *       {@code QwpEgressIntervalAndNullTypesTest} cover them, the latter at
+ *       every split point of a batch.</li>
  * </ul>
  */
 public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {

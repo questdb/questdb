@@ -26,26 +26,23 @@ package io.questdb.test.cutlass.qwp;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.arr.ArrayView;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cutlass.qwp.codec.QwpColumnTypeMapper;
 import io.questdb.cutlass.qwp.codec.QwpEgressColumnDef;
-import io.questdb.cutlass.qwp.codec.QwpEgressConnSymbolDict;
 import io.questdb.cutlass.qwp.codec.QwpResultBatchBuffer;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.std.Decimals;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
-import io.questdb.std.Unsafe;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
+import io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.RowSource;
+import io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.WireWriter;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.io.ByteArrayOutputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
+import static io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.assertSlicesMatchBatchesOfTheirRows;
+import static io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.defs;
+import static io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.emit;
 
 /**
  * The STRING result column type and the column type details of QWP version 3,
@@ -160,10 +157,8 @@ public class QwpEgressTypeDetailsTest {
     @Test
     public void testSlicesMatchBatchesOfTheirRows() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            // The server splits a batch that does not fit its send buffer, and
-            // ships each slice as a batch of its own rows: the first one with
-            // the schema and its type details, the rest without. NULLs make
-            // each slice start at a different value.
+            // the first slice carries the schema with its type details; NULLs
+            // make each slice start at a different value
             final int rowCount = 29;
             String[] strings = new String[rowCount];
             long[] decimals = new long[rowCount];
@@ -177,22 +172,7 @@ public class QwpEgressTypeDetailsTest {
                     "d", DECIMAL_10_2,
                     "a", DOUBLE_2D
             );
-            RowSource rows = new RowSource(strings, decimals, null);
-            for (int split = 0; split <= rowCount; split++) {
-                try (
-                        QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
-                        QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()
-                ) {
-                    batch.beginBatch(cols, null, dict, false);
-                    appendRows(batch, rows, 0, rowCount);
-
-                    byte[] head = emitPrefix(batch, split, true);
-                    Assert.assertArrayEquals("first " + split + " rows", emit(cols, rows, 0, split, true), head);
-                    batch.advanceStartRow(split);
-                    byte[] tail = emitPrefix(batch, rowCount - split, false);
-                    Assert.assertArrayEquals("rows from " + split, emit(cols, rows, split, rowCount, false), tail);
-                }
-            }
+            assertSlicesMatchBatchesOfTheirRows(cols, new StringDecimalRows(strings, decimals, null), rowCount);
         });
     }
 
@@ -227,7 +207,7 @@ public class QwpEgressTypeDetailsTest {
             expected.columnDef("a", QwpConstants.TYPE_DOUBLE_ARRAY);
             expected.columnDef("w", QwpConstants.TYPE_DOUBLE_ARRAY);
             expected.columnDef("l", QwpConstants.TYPE_LONG);
-            expected.schemaColumnData();
+            schemaColumnData(expected);
             Assert.assertArrayEquals(expected.toByteArray(), actual);
         });
     }
@@ -249,23 +229,16 @@ public class QwpEgressTypeDetailsTest {
             expected.columnDef("w", QwpConstants.TYPE_DOUBLE_ARRAY).u8(0);
             expected.columnDef("l", QwpConstants.TYPE_LONG);
             // the column data is the same as on a version 1 connection
-            expected.schemaColumnData();
+            schemaColumnData(expected);
             Assert.assertArrayEquals(expected.toByteArray(), actual);
 
             // a continuation batch carries no schema, so no type details
             actual = emit(cols, schemaRows(), 0, STRINGS.length, false);
             expected = new WireWriter();
             expected.tableHeader(STRINGS.length);
-            expected.schemaColumnData();
+            schemaColumnData(expected);
             Assert.assertArrayEquals(expected.toByteArray(), actual);
         });
-    }
-
-    private static void appendRows(QwpResultBatchBuffer batch, RowSource rows, int lo, int hi) {
-        for (int r = lo; r < hi; r++) {
-            rows.row = r;
-            batch.appendRow(rows);
-        }
     }
 
     private static void assertTypeDetail(int columnType, byte expectedWireType, int expectedTypeDetail) {
@@ -277,49 +250,25 @@ public class QwpEgressTypeDetailsTest {
     }
 
     /**
-     * Column definitions of a connection that negotiated {@code version}, from
-     * name and QuestDB type pairs.
+     * Writes the data of the schema tests' columns, which row 1 has NULL but in
+     * LONG, and the arrays in every row.
      */
-    private static ObjList<QwpEgressColumnDef> defs(byte version, Object... nameTypePairs) {
-        ObjList<QwpEgressColumnDef> cols = new ObjList<>();
-        for (int i = 0; i < nameTypePairs.length; i += 2) {
-            QwpEgressColumnDef def = new QwpEgressColumnDef();
-            def.of((String) nameTypePairs[i], ((Number) nameTypePairs[i + 1]).intValue(), version);
-            cols.add(def);
+    private static void schemaColumnData(WireWriter expected) {
+        // s and v: null flag, bitmap, offsets, then the bytes of "" and "héllo"
+        for (int i = 0; i < 2; i++) {
+            expected.u8(1).u8(0b010);
+            expected.u32(0).u32(0).u32(6);
+            expected.utf8("h\u00e9llo");
         }
-        return cols;
-    }
-
-    /**
-     * The table block of a batch of rows {@code [lo, hi)}, built fresh.
-     */
-    private static byte[] emit(ObjList<QwpEgressColumnDef> cols, RowSource rows, int lo, int hi, boolean isFirstBatch) {
-        try (
-                QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
-                QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()
-        ) {
-            batch.beginBatch(cols, null, dict, false);
-            appendRows(batch, rows, lo, hi);
-            return emitPrefix(batch, hi - lo, isFirstBatch);
-        }
-    }
-
-    private static byte[] emitPrefix(QwpResultBatchBuffer batch, int rowCount, boolean isFirstBatch) {
-        int size = batch.computeTableBlockSize(rowCount, isFirstBatch);
-        long buf = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT);
-        try {
-            int written = batch.emitTableBlockPrefix(buf, buf + size, rowCount, isFirstBatch);
-            Assert.assertEquals("the emit writes the size computed for it", size, written);
-            // one byte less does not fit
-            Assert.assertEquals(-1, batch.emitTableBlockPrefix(buf, buf + size - 1, rowCount, isFirstBatch));
-            byte[] bytes = new byte[written];
-            for (int i = 0; i < written; i++) {
-                bytes[i] = Unsafe.getByte(buf + i);
-            }
-            return bytes;
-        } finally {
-            Unsafe.free(buf, size, MemoryTag.NATIVE_DEFAULT);
-        }
+        // d: null flag, bitmap, scale, values
+        expected.u8(1).u8(0b010).u8(2).i64(12_345).i64(-1);
+        // e: DECIMAL8 widened to DECIMAL64
+        expected.u8(1).u8(0b010).u8(1).i64(15).i64(-99);
+        // a and w: every row NULL, no values
+        expected.u8(1).u8(0b111);
+        expected.u8(1).u8(0b111);
+        // l: no NULLs
+        expected.u8(0).i64(1).i64(2).i64(3);
     }
 
     /**
@@ -327,21 +276,20 @@ public class QwpEgressTypeDetailsTest {
      * {@link #STRINGS}; DECIMAL(10, 2) 123.45, NULL, -0.01; DECIMAL(2, 1)
      * 1.5, NULL, -9.9; the arrays NULL; LONG 1, 2, 3.
      */
-    private static RowSource schemaRows() {
-        return new RowSource(
+    private static StringDecimalRows schemaRows() {
+        return new StringDecimalRows(
                 STRINGS,
                 new long[]{12_345, Decimals.DECIMAL64_NULL, -1},
                 new byte[]{15, Decimals.DECIMAL8_NULL, -99}
         );
     }
 
-    private static class RowSource implements Record {
+    private static class StringDecimalRows extends RowSource {
         private final byte[] decimal8s;
         private final long[] decimals;
         private final String[] strings;
-        int row;
 
-        RowSource(String[] strings, long[] decimals, byte[] decimal8s) {
+        StringDecimalRows(String[] strings, long[] decimals, byte[] decimal8s) {
             this.strings = strings;
             this.decimals = decimals;
             this.decimal8s = decimal8s;
@@ -376,80 +324,6 @@ public class QwpEgressTypeDetailsTest {
         public Utf8Sequence getVarcharA(int col) {
             String value = strings[row];
             return value == null ? null : new Utf8String(value);
-        }
-    }
-
-    /**
-     * Writes the expected table block bytes, little-endian.
-     */
-    private static class WireWriter {
-        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        /**
-         * A column descriptor up to its type code, without a type detail.
-         */
-        WireWriter columnDef(String name, byte wireType) {
-            byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
-            varint(bytes.length);
-            out.writeBytes(bytes);
-            return u8(wireType);
-        }
-
-        WireWriter i64(long value) {
-            out.writeBytes(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array());
-            return this;
-        }
-
-        /**
-         * The data of the schema tests' columns, which row 1 has NULL but in
-         * LONG, and the arrays in every row.
-         */
-        void schemaColumnData() {
-            // s and v: null flag, bitmap, offsets, then the bytes of "" and "héllo"
-            for (int i = 0; i < 2; i++) {
-                u8(1).u8(0b010);
-                u32(0).u32(0).u32(6);
-                out.writeBytes("h\u00e9llo".getBytes(StandardCharsets.UTF_8));
-            }
-            // d: null flag, bitmap, scale, values
-            u8(1).u8(0b010).u8(2).i64(12_345).i64(-1);
-            // e: DECIMAL8 widened to DECIMAL64
-            u8(1).u8(0b010).u8(1).i64(15).i64(-99);
-            // a and w: every row NULL, no values
-            u8(1).u8(0b111);
-            u8(1).u8(0b111);
-            // l: no NULLs
-            u8(0).i64(1).i64(2).i64(3);
-        }
-
-        /**
-         * The empty table name, then the row count.
-         */
-        void tableHeader(int rowCount) {
-            varint(0);
-            varint(rowCount);
-        }
-
-        byte[] toByteArray() {
-            return out.toByteArray();
-        }
-
-        WireWriter u32(int value) {
-            out.writeBytes(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array());
-            return this;
-        }
-
-        WireWriter u8(int value) {
-            out.write(value);
-            return this;
-        }
-
-        void varint(long value) {
-            while ((value & ~0x7FL) != 0) {
-                out.write((int) ((value & 0x7F) | 0x80));
-                value >>>= 7;
-            }
-            out.write((int) value);
         }
     }
 }

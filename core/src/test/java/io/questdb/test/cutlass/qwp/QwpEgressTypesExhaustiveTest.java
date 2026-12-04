@@ -2314,6 +2314,58 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     }
 
     /**
+     * Runs {@code sql} and asserts every column arrives as DECIMAL64 with the given scales,
+     * and each row's unscaled values match {@code expected} (a {@code null} row means
+     * every cell in it is NULL).
+     */
+    private static void assertSmallDecimals(String sql, long[][] expected, int[] expectedScales) {
+        final int columnCount = expectedScales.length;
+        final List<long[]> rows = new ArrayList<>();
+        final byte[] wireTypes = new byte[columnCount];
+        final int[] scales = new int[columnCount];
+        try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+            client.connect();
+            client.execute(sql, new QwpColumnBatchHandler() {
+                @Override
+                public void onBatch(QwpColumnBatch batch) {
+                    for (int c = 0; c < columnCount; c++) {
+                        wireTypes[c] = batch.getColumnWireType(c);
+                        scales[c] = batch.getDecimalScale(c);
+                    }
+                    for (int r = 0; r < batch.getRowCount(); r++) {
+                        boolean isNullRow = batch.isNull(0, r);
+                        long[] row = isNullRow ? null : new long[columnCount];
+                        for (int c = 0; c < columnCount; c++) {
+                            Assert.assertEquals("row " + rows.size() + " col " + c, isNullRow, batch.isNull(c, r));
+                            if (!isNullRow) {
+                                row[c] = batch.getLongValue(c, r);
+                            }
+                        }
+                        rows.add(row);
+                    }
+                }
+
+                @Override
+                public void onEnd(long totalRows) {
+                }
+
+                @Override
+                public void onError(byte status, String message) {
+                    Assert.fail(message);
+                }
+            });
+        }
+        for (int c = 0; c < columnCount; c++) {
+            Assert.assertEquals("wire type col " + c, QwpConstants.TYPE_DECIMAL64, wireTypes[c]);
+        }
+        Assert.assertArrayEquals(expectedScales, scales);
+        Assert.assertEquals(expected.length, rows.size());
+        for (int r = 0; r < expected.length; r++) {
+            Assert.assertArrayEquals("row " + r, expected[r], rows.get(r));
+        }
+    }
+
+    /**
      * Runs {@code sql} and returns its cells as text: first the schema, the wire
      * type of each column and, for an INTERVAL, its unit; then each row, a LONG
      * as its value, an INTERVAL as {@code [lo, hi]}, and a NULL as {@code NULL}.
@@ -2452,58 +2504,6 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     private static long nanos(String instant) {
         Instant parsed = Instant.parse(instant);
         return parsed.getEpochSecond() * 1_000_000_000L + parsed.getNano();
-    }
-
-    /**
-     * Runs {@code sql} and asserts every column arrives as DECIMAL64 with the given scales,
-     * and each row's unscaled values match {@code expected} (a {@code null} row means
-     * every cell in it is NULL).
-     */
-    private static void assertSmallDecimals(String sql, long[][] expected, int[] expectedScales) {
-        final int columnCount = expectedScales.length;
-        final List<long[]> rows = new ArrayList<>();
-        final byte[] wireTypes = new byte[columnCount];
-        final int[] scales = new int[columnCount];
-        try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
-            client.connect();
-            client.execute(sql, new QwpColumnBatchHandler() {
-                @Override
-                public void onBatch(QwpColumnBatch batch) {
-                    for (int c = 0; c < columnCount; c++) {
-                        wireTypes[c] = batch.getColumnWireType(c);
-                        scales[c] = batch.getDecimalScale(c);
-                    }
-                    for (int r = 0; r < batch.getRowCount(); r++) {
-                        boolean isNullRow = batch.isNull(0, r);
-                        long[] row = isNullRow ? null : new long[columnCount];
-                        for (int c = 0; c < columnCount; c++) {
-                            Assert.assertEquals("row " + rows.size() + " col " + c, isNullRow, batch.isNull(c, r));
-                            if (!isNullRow) {
-                                row[c] = batch.getLongValue(c, r);
-                            }
-                        }
-                        rows.add(row);
-                    }
-                }
-
-                @Override
-                public void onEnd(long totalRows) {
-                }
-
-                @Override
-                public void onError(byte status, String message) {
-                    Assert.fail(message);
-                }
-            });
-        }
-        for (int c = 0; c < columnCount; c++) {
-            Assert.assertEquals("wire type col " + c, QwpConstants.TYPE_DECIMAL64, wireTypes[c]);
-        }
-        Assert.assertArrayEquals(expectedScales, scales);
-        Assert.assertEquals(expected.length, rows.size());
-        for (int r = 0; r < expected.length; r++) {
-            Assert.assertArrayEquals("row " + r, expected[r], rows.get(r));
-        }
     }
 
     /**

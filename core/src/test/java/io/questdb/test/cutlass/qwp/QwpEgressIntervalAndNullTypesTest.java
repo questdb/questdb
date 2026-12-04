@@ -25,27 +25,24 @@
 package io.questdb.test.cutlass.qwp;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cutlass.qwp.codec.QwpColumnTypeMapper;
 import io.questdb.cutlass.qwp.codec.QwpEgressColumnDef;
-import io.questdb.cutlass.qwp.codec.QwpEgressConnSymbolDict;
 import io.questdb.cutlass.qwp.codec.QwpResultBatchBuffer;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
 import io.questdb.std.Interval;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.Unsafe;
 import io.questdb.std.str.Utf8String;
+import io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.RowSource;
+import io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.WireWriter;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.io.ByteArrayOutputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
+import static io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.assertSlicesMatchBatchesOfTheirRows;
+import static io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.defs;
+import static io.questdb.test.cutlass.qwp.QwpTableBlockTestFixtures.emit;
 
 /**
  * The INTERVAL and NULL result column types of QWP version 3, below the
@@ -146,7 +143,7 @@ public class QwpEgressIntervalAndNullTypesTest {
         TestUtils.assertMemoryLeak(() -> {
             // rows 1 and 3 are NULL intervals
             long[][] intervals = {{-5, 5}, null, {Long.MIN_VALUE + 1, Long.MAX_VALUE}, null, {7, 7}};
-            ObjList<QwpEgressColumnDef> cols = defs("i", ColumnType.INTERVAL_TIMESTAMP_MICRO);
+            ObjList<QwpEgressColumnDef> cols = defs(QwpConstants.VERSION_3, "i", ColumnType.INTERVAL_TIMESTAMP_MICRO);
             byte[] actual = emit(cols, rows(intervals, null), 0, intervals.length, true);
 
             WireWriter expected = new WireWriter();
@@ -161,7 +158,7 @@ public class QwpEgressIntervalAndNullTypesTest {
 
             // without NULLs the column has no bitmap
             long[][] noNulls = {{1, 2}};
-            cols = defs("i", ColumnType.INTERVAL_TIMESTAMP_NANO);
+            cols = defs(QwpConstants.VERSION_3, "i", ColumnType.INTERVAL_TIMESTAMP_NANO);
             actual = emit(cols, rows(noNulls, null), 0, 1, false);
             expected = new WireWriter();
             expected.tableHeader(1);
@@ -169,7 +166,7 @@ public class QwpEgressIntervalAndNullTypesTest {
             Assert.assertArrayEquals(expected.toByteArray(), actual);
 
             // an empty batch still names the unit
-            cols = defs("i", ColumnType.INTERVAL_RAW);
+            cols = defs(QwpConstants.VERSION_3, "i", ColumnType.INTERVAL_RAW);
             actual = emit(cols, rows(new long[0][], null), 0, 0, false);
             expected = new WireWriter();
             expected.tableHeader(0);
@@ -196,6 +193,7 @@ public class QwpEgressIntervalAndNullTypesTest {
             // LONG, NULL, LONG, NULL: the NULL columns add nothing past the schema
             long[] longs = {11, Numbers.LONG_NULL, 13};
             ObjList<QwpEgressColumnDef> cols = defs(
+                    QwpConstants.VERSION_3,
                     "a", ColumnType.LONG,
                     "n", ColumnType.NULL,
                     "b", ColumnType.LONG,
@@ -216,7 +214,7 @@ public class QwpEgressIntervalAndNullTypesTest {
             Assert.assertArrayEquals(expected.toByteArray(), actual);
 
             // a result of nothing but NULL columns carries its row count alone
-            cols = defs("n", ColumnType.NULL);
+            cols = defs(QwpConstants.VERSION_3, "n", ColumnType.NULL);
             actual = emit(cols, rows(null, longs), 0, longs.length, false);
             expected = new WireWriter();
             expected.tableHeader(longs.length);
@@ -227,9 +225,7 @@ public class QwpEgressIntervalAndNullTypesTest {
     @Test
     public void testSlicesMatchBatchesOfTheirRows() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            // The server splits a batch that does not fit its send buffer, and
-            // ships each slice as a batch of its own rows. NULLs in the
-            // INTERVAL column make each slice start at a different value.
+            // NULLs in the INTERVAL column make each slice start at a different value
             final int rowCount = 37;
             long[][] intervals = new long[rowCount][];
             long[] longs = new long[rowCount];
@@ -238,33 +234,12 @@ public class QwpEgressIntervalAndNullTypesTest {
                 longs[r] = r % 5 == 2 ? Numbers.LONG_NULL : r;
             }
             ObjList<QwpEgressColumnDef> cols = defs(
+                    QwpConstants.VERSION_3,
                     "i", ColumnType.INTERVAL_TIMESTAMP_MICRO,
                     "n", ColumnType.NULL,
                     "l", ColumnType.LONG
             );
-            for (int split = 0; split <= rowCount; split++) {
-                try (
-                        QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
-                        QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()
-                ) {
-                    batch.beginBatch(cols, null, dict, false);
-                    appendRows(batch, rows(intervals, longs), 0, rowCount);
-
-                    byte[] head = emitPrefix(batch, split, true);
-                    Assert.assertArrayEquals(
-                            "first " + split + " rows",
-                            emit(cols, rows(intervals, longs), 0, split, true),
-                            head
-                    );
-                    batch.advanceStartRow(split);
-                    byte[] tail = emitPrefix(batch, rowCount - split, false);
-                    Assert.assertArrayEquals(
-                            "rows from " + split,
-                            emit(cols, rows(intervals, longs), split, rowCount, false),
-                            tail
-                    );
-                }
-            }
+            assertSlicesMatchBatchesOfTheirRows(cols, rows(intervals, longs), rowCount);
         });
     }
 
@@ -280,13 +255,6 @@ public class QwpEgressIntervalAndNullTypesTest {
         }
     }
 
-    private static void appendRows(QwpResultBatchBuffer batch, RowSource rows, int lo, int hi) {
-        for (int r = lo; r < hi; r++) {
-            rows.row = r;
-            batch.appendRow(rows);
-        }
-    }
-
     private static void assertUnsupported(int columnType, byte version, String message) {
         try {
             QwpColumnTypeMapper.toWireType(columnType, version);
@@ -297,69 +265,23 @@ public class QwpEgressIntervalAndNullTypesTest {
     }
 
     /**
-     * Column definitions of a version 3 connection, from name and QuestDB type pairs.
-     */
-    private static ObjList<QwpEgressColumnDef> defs(Object... nameTypePairs) {
-        ObjList<QwpEgressColumnDef> cols = new ObjList<>();
-        for (int i = 0; i < nameTypePairs.length; i += 2) {
-            QwpEgressColumnDef def = new QwpEgressColumnDef();
-            def.of((String) nameTypePairs[i], ((Number) nameTypePairs[i + 1]).intValue(), QwpConstants.VERSION_3);
-            cols.add(def);
-        }
-        return cols;
-    }
-
-    /**
-     * The table block of a batch of rows {@code [lo, hi)}, built fresh.
-     */
-    private static byte[] emit(ObjList<QwpEgressColumnDef> cols, RowSource rows, int lo, int hi, boolean isFirstBatch) {
-        try (
-                QwpResultBatchBuffer batch = new QwpResultBatchBuffer();
-                QwpEgressConnSymbolDict dict = new QwpEgressConnSymbolDict()
-        ) {
-            batch.beginBatch(cols, null, dict, false);
-            appendRows(batch, rows, lo, hi);
-            return emitPrefix(batch, hi - lo, isFirstBatch);
-        }
-    }
-
-    private static byte[] emitPrefix(QwpResultBatchBuffer batch, int rowCount, boolean isFirstBatch) {
-        int size = batch.computeTableBlockSize(rowCount, isFirstBatch);
-        long buf = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT);
-        try {
-            int written = batch.emitTableBlockPrefix(buf, buf + size, rowCount, isFirstBatch);
-            Assert.assertEquals("the emit writes the size computed for it", size, written);
-            // one byte less does not fit
-            Assert.assertEquals(-1, batch.emitTableBlockPrefix(buf, buf + size - 1, rowCount, isFirstBatch));
-            byte[] bytes = new byte[written];
-            for (int i = 0; i < written; i++) {
-                bytes[i] = Unsafe.getByte(buf + i);
-            }
-            return bytes;
-        } finally {
-            Unsafe.free(buf, size, MemoryTag.NATIVE_DEFAULT);
-        }
-    }
-
-    /**
      * Rows whose INTERVAL columns read {@code intervals} (a null entry is a NULL
      * interval) and whose LONG columns read {@code longs}.
      */
-    private static RowSource rows(long[][] intervals, long[] longs) {
-        return new RowSource(intervals, longs);
+    private static IntervalRows rows(long[][] intervals, long[] longs) {
+        return new IntervalRows(intervals, longs);
     }
 
     private static Utf8String utf8(String value) {
         return new Utf8String(value);
     }
 
-    private static class RowSource implements Record {
+    private static class IntervalRows extends RowSource {
         private final Interval interval = new Interval();
         private final long[][] intervals;
         private final long[] longs;
-        int row;
 
-        RowSource(long[][] intervals, long[] longs) {
+        IntervalRows(long[][] intervals, long[] longs) {
             this.intervals = intervals;
             this.longs = longs;
         }
@@ -373,57 +295,6 @@ public class QwpEgressIntervalAndNullTypesTest {
         @Override
         public long getLong(int col) {
             return longs[row];
-        }
-    }
-
-    /**
-     * Writes the expected table block bytes, little-endian.
-     */
-    private static class WireWriter {
-        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        WireWriter i64(long value) {
-            out.writeBytes(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array());
-            return this;
-        }
-
-        /**
-         * The column count and one name and type code per column, which the first
-         * batch of a query carries.
-         */
-        void schema(String[] names, byte[] wireTypes) {
-            varint(names.length);
-            for (int i = 0; i < names.length; i++) {
-                byte[] name = names[i].getBytes(StandardCharsets.UTF_8);
-                varint(name.length);
-                out.writeBytes(name);
-                u8(wireTypes[i]);
-            }
-        }
-
-        /**
-         * The empty table name, then the row count.
-         */
-        void tableHeader(int rowCount) {
-            varint(0);
-            varint(rowCount);
-        }
-
-        byte[] toByteArray() {
-            return out.toByteArray();
-        }
-
-        WireWriter u8(int value) {
-            out.write(value);
-            return this;
-        }
-
-        private void varint(long value) {
-            while ((value & ~0x7FL) != 0) {
-                out.write((int) ((value & 0x7F) | 0x80));
-                value >>>= 7;
-            }
-            out.write((int) value);
         }
     }
 }

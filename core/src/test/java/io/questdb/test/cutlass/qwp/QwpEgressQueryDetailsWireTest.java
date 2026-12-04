@@ -1690,17 +1690,6 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
         }
     }
 
-    /**
-     * Runs {@code sql} with {@code QUERY_FLAG_DESIGNATED_TIMESTAMP} alone and
-     * returns the designated timestamp its RESULT_END reports.
-     */
-    private static int designatedTimestamp(WireConnection conn, long requestId, String sql) throws Exception {
-        final ResultEnd end = conn.query(requestId, sql, DESIGNATED_TIMESTAMP, 0, 0).resultEnd();
-        final int index = end.readDesignatedTimestamp();
-        end.assertEnd();
-        return index;
-    }
-
     private static byte[] cancelFrame(long requestId) {
         byte[] p = new byte[9];
         p[0] = QwpEgressMsgKind.CANCEL;
@@ -1743,6 +1732,17 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                     (2, from_base64(''), NULL, 2::TIMESTAMP),
                     (3, from_base64('/w=='), 'd', 3::TIMESTAMP)""");
         serverMain.awaitTable("qd_bin");
+    }
+
+    /**
+     * Runs {@code sql} with {@code QUERY_FLAG_DESIGNATED_TIMESTAMP} alone and
+     * returns the designated timestamp its RESULT_END reports.
+     */
+    private static int designatedTimestamp(WireConnection conn, long requestId, String sql) throws Exception {
+        final ResultEnd end = conn.query(requestId, sql, DESIGNATED_TIMESTAMP, 0, 0).resultEnd();
+        final int index = end.readDesignatedTimestamp();
+        end.assertEnd();
+        return index;
     }
 
     private static String maxBatchRows(int rows) {

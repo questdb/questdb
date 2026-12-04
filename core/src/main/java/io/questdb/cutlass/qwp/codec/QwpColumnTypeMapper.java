@@ -36,6 +36,23 @@ public final class QwpColumnTypeMapper {
     }
 
     /**
+     * Returns the {@link QwpConstants#TYPE_INTERVAL} unit of an INTERVAL column
+     * type: the unit of its bounds.
+     *
+     * @throws UnsupportedOperationException for an INTERVAL whose bounds have
+     *                                       no unit on the wire.
+     */
+    public static byte toIntervalUnit(int intervalColumnType) {
+        return switch (intervalColumnType) {
+            case ColumnType.INTERVAL_TIMESTAMP_MICRO -> QwpConstants.INTERVAL_UNIT_MICROS;
+            case ColumnType.INTERVAL_TIMESTAMP_NANO -> QwpConstants.INTERVAL_UNIT_NANOS;
+            // The lo:hi integer range that slices arrays.
+            case ColumnType.INTERVAL_RAW -> QwpConstants.INTERVAL_UNIT_RAW;
+            default -> throw unsupported(intervalColumnType);
+        };
+    }
+
+    /**
      * Maps a QuestDB column type to the corresponding QWP wire type code of a
      * version 1 connection.
      *
@@ -118,23 +135,6 @@ public final class QwpColumnTypeMapper {
                 yield QwpConstants.TYPE_NULL;
             }
             default -> throw unsupported(questdbColumnType);
-        };
-    }
-
-    /**
-     * Returns the {@link QwpConstants#TYPE_INTERVAL} unit of an INTERVAL column
-     * type: the unit of its bounds.
-     *
-     * @throws UnsupportedOperationException for an INTERVAL whose bounds have
-     *                                       no unit on the wire.
-     */
-    public static byte toIntervalUnit(int intervalColumnType) {
-        return switch (intervalColumnType) {
-            case ColumnType.INTERVAL_TIMESTAMP_MICRO -> QwpConstants.INTERVAL_UNIT_MICROS;
-            case ColumnType.INTERVAL_TIMESTAMP_NANO -> QwpConstants.INTERVAL_UNIT_NANOS;
-            // The lo:hi integer range that slices arrays.
-            case ColumnType.INTERVAL_RAW -> QwpConstants.INTERVAL_UNIT_RAW;
-            default -> throw unsupported(intervalColumnType);
         };
     }
 

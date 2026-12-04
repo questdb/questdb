@@ -74,14 +74,6 @@ public class QwpColumnDefTest {
         Assert.assertEquals(QwpConstants.TYPE_CHAR, col.getTypeCode());
     }
 
-    @Test(expected = QwpParseException.class)
-    public void testValidateRejectsHighBit() throws QwpParseException {
-        // The high bit is not a valid part of the type code
-        byte badType = (byte) (QwpConstants.TYPE_CHAR | 0x80);
-        QwpColumnDef col = new QwpColumnDef("ch", badType);
-        col.validate();
-    }
-
     @Test
     public void testValidateRejectsEgressOnlyTypes() {
         // Query results carry INTERVAL and NULL columns, but no table can
@@ -90,6 +82,14 @@ public class QwpColumnDefTest {
         assertRejected(QwpConstants.TYPE_INTERVAL, "invalid column type code: 0x19");
         assertRejected(QwpConstants.TYPE_NULL, "invalid column type code: 0x1a");
         assertRejected(QwpConstants.TYPE_STRING, "invalid column type code: 0x1b");
+    }
+
+    @Test(expected = QwpParseException.class)
+    public void testValidateRejectsHighBit() throws QwpParseException {
+        // The high bit is not a valid part of the type code
+        byte badType = (byte) (QwpConstants.TYPE_CHAR | 0x80);
+        QwpColumnDef col = new QwpColumnDef("ch", badType);
+        col.validate();
     }
 
     @Test(expected = QwpParseException.class)
