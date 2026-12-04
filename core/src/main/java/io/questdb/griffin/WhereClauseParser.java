@@ -3365,14 +3365,11 @@ public final class WhereClauseParser implements Mutable {
                  INTRINSIC_OP_GREATER,
                  INTRINSIC_OP_GREATER_EQ,
                  INTRINSIC_OP_LESS,
-                 INTRINSIC_OP_LESS_EQ ->
-                    isNonLiteralTimestampExpr(inner.lhs) || isNonLiteralTimestampExpr(inner.rhs);
-            case INTRINSIC_OP_BETWEEN ->
-                    isNonLiteralTimestampExpr(inner.args.getLast());
-            case INTRINSIC_OP_IN ->
-                    inner.paramCount == 2
-                            && inner.rhs.type == ExpressionNode.CONSTANT
-                            && isNonLiteralTimestampExpr(inner.lhs);
+                 INTRINSIC_OP_LESS_EQ -> isNonLiteralTimestampExpr(inner.lhs) || isNonLiteralTimestampExpr(inner.rhs);
+            case INTRINSIC_OP_BETWEEN -> isNonLiteralTimestampExpr(inner.args.getLast());
+            case INTRINSIC_OP_IN -> inner.paramCount == 2
+                    && inner.rhs.type == ExpressionNode.CONSTANT
+                    && isNonLiteralTimestampExpr(inner.lhs);
             default -> false;
         };
     }
