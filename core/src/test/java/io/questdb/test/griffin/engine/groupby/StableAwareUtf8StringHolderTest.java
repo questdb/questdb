@@ -34,6 +34,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.Utf8Sequence;
@@ -79,7 +80,7 @@ public class StableAwareUtf8StringHolderTest extends AbstractCairoTest {
                 holder.of(0).clearAndSet(new Utf8String("foobar"));
                 Assert.assertTrue(holder.isAscii());
                 TestUtils.assertEquals("foobar", holder);
-                assertPointerColorIsNotLeaking(holder);
+                assertPtrAddressesContent(holder);
                 long foobarPtr = holder.colouredPtr();
 
                 // store a direct sequence into a new location
@@ -87,31 +88,31 @@ public class StableAwareUtf8StringHolderTest extends AbstractCairoTest {
                 // direct string doesn't copy ascii flag
                 Assert.assertFalse(holder.isAscii());
                 TestUtils.assertEquals("barbaz", holder);
-                assertPointerColorIsNotLeaking(holder);
+                assertPtrAddressesContent(holder);
                 long barbazPtr = holder.colouredPtr();
 
                 // store a direct sequence into the original location of the non-direct string
                 holder.of(foobarPtr).clearAndSet(stableDirectString);
                 Assert.assertFalse(holder.isAscii());
-                assertPointerColorIsNotLeaking(holder);
+                assertPtrAddressesContent(holder);
                 TestUtils.assertEquals("barbaz", holder);
 
                 // now add a non-direct string without changing the address
                 holder.clearAndSet(new Utf8String("something_else"));
                 Assert.assertTrue(holder.isAscii());
-                assertPointerColorIsNotLeaking(holder);
+                assertPtrAddressesContent(holder);
                 TestUtils.assertEquals("something_else", holder);
 
                 // and re-add the direct string. again, without changing the address
                 holder.clearAndSet(stableDirectString);
                 Assert.assertFalse(holder.isAscii());
-                assertPointerColorIsNotLeaking(holder);
+                assertPtrAddressesContent(holder);
                 TestUtils.assertEquals("barbaz", holder);
 
                 // store a non-direct long char sequence into the original location of the direct string
                 holder.of(barbazPtr).clearAndSet(new Utf8String("foobarfoobarfoobarfoobarfoobarfoobarfoobarfoobarfoobar"));
                 Assert.assertTrue(holder.isAscii());
-                assertPointerColorIsNotLeaking(holder);
+                assertPtrAddressesContent(holder);
                 TestUtils.assertEquals("foobarfoobarfoobarfoobarfoobarfoobarfoobarfoobarfoobar", holder);
             }
         });
@@ -134,22 +135,24 @@ public class StableAwareUtf8StringHolderTest extends AbstractCairoTest {
                     int size = rnd.nextPositiveInt() % 100;
                     if (size == 99) {
                         holder.clearAndSet(null);
-                        assertPointerColorIsNotLeaking(holder);
+                        assertPtrAddressesContent(holder);
                         Assert.assertTrue(holder.isAscii());
                         Assert.assertEquals(0, holder.size());
                     } else if (useDirect) {
                         directSink.clear();
                         rnd.nextUtf8Str(size, directSink);
                         stableDirectString.of(directSink.lo(), directSink.hi());
-                        assertPointerColorIsNotLeaking(holder);
                         holder.clearAndSet(stableDirectString);
+                        // Direct mode: ptr() is the address of the stable source.
+                        Assert.assertEquals(directSink.lo(), holder.ptr());
+                        assertPtrAddressesContent(holder);
                         Assert.assertFalse(holder.isAscii());
                         TestUtils.assertEquals(stableDirectString, holder);
                     } else {
                         sink.clear();
                         rnd.nextUtf8Str(size, sink);
                         holder.clearAndSet(sink);
-                        assertPointerColorIsNotLeaking(holder);
+                        assertPtrAddressesContent(holder);
                         Assert.assertEquals(sink.isAscii(), holder.isAscii());
                         TestUtils.assertEquals(sink, holder);
                     }
@@ -159,24 +162,48 @@ public class StableAwareUtf8StringHolderTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testPtr() throws Exception {
+    public void testPtrAddressesFirstByte() throws Exception {
         assertMemoryLeak(() -> {
             try (
                     GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1GB);
                     DirectUtf8Sink directSink = new DirectUtf8Sink(16)
             ) {
-                StableAwareUtf8StringHolder holder = new StableAwareUtf8StringHolder();
-                holder.setAllocator(allocator);
-                holder.clearAndSet(new Utf8String("żółć-żółć"));
-                TestUtils.assertEquals("żółć-żółć", new DirectUtf8String().of(holder.ptr(), holder.ptr() + holder.size()));
-
-                directSink.put("barbaz");
+                final String directValue = "STATE STREET SPDR PORTFOLIO S&";
+                directSink.put(directValue);
                 TestDirectUtf8String stableDirectString = new TestDirectUtf8String(true);
                 stableDirectString.of(directSink.lo(), directSink.hi());
+                StableAwareUtf8StringHolder holder = new StableAwareUtf8StringHolder();
+                holder.setAllocator(allocator);
+                DirectUtf8String view = new DirectUtf8String();
+
+                // Utf8Sequence.ptr() returns -1 for a sequence without a native buffer.
+                holder.of(0);
+                Assert.assertEquals(-1, holder.ptr());
+
+                // Copy mode: ptr() addresses the copied bytes, past the holder's header.
+                holder.clearAndSet(new Utf8String("tiny"));
+                TestUtils.assertEquals("tiny", view.of(holder.ptr(), holder.ptr() + holder.size()));
+
+                // Direct mode at the same location: ptr() is the address of the stable source.
                 holder.clearAndSet(stableDirectString);
                 Assert.assertEquals(directSink.lo(), holder.ptr());
+                TestUtils.assertEquals(directValue, view.of(holder.ptr(), holder.ptr() + holder.size()));
 
-                Assert.assertEquals(-1, holder.of(0).ptr());
+                // colouredPtr() is the handle that of() accepts: it restores direct mode.
+                StableAwareUtf8StringHolder other = new StableAwareUtf8StringHolder();
+                other.setAllocator(allocator);
+                other.of(holder.colouredPtr());
+                Assert.assertEquals(directSink.lo(), other.ptr());
+
+                // Back to copy mode with a value that outgrows the buffer, so it reallocates.
+                final String multiByte = "prívet мир 😀 " + Chars.repeat("0123456789", 10);
+                holder.clearAndSet(new Utf8String(multiByte));
+                TestUtils.assertEquals(multiByte, view.of(holder.ptr(), holder.ptr() + holder.size()));
+
+                // An empty value keeps the buffer.
+                holder.clearAndSet(Utf8String.EMPTY);
+                Assert.assertEquals(0, holder.size());
+                Assert.assertTrue(holder.ptr() > 0);
             }
         });
     }
@@ -229,17 +256,21 @@ public class StableAwareUtf8StringHolderTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertPointerColorIsNotLeaking(StableAwareUtf8StringHolder holder) {
-        long ptr = holder.ptr();
-        if (ptr > 0) {
-            return;
-        }
-
-        int size = holder.size();
+    /**
+     * Asserts the {@link Utf8Sequence#ptr()} contract: -1 for a holder without a buffer, otherwise
+     * the address of the first byte. A positive address also shows that the colour bit of
+     * {@link StableAwareUtf8StringHolder#colouredPtr()} does not leak into it.
+     */
+    private static void assertPtrAddressesContent(StableAwareUtf8StringHolder holder) {
+        final long ptr = holder.ptr();
+        final int size = holder.size();
         if (ptr == -1) {
-            Assert.assertEquals("no pointer, but non-zero size [size=" + size + "]", 0, size);
+            Assert.assertEquals("no buffer, but non-zero size [size=" + size + "]", 0, size);
             return;
         }
-        Assert.fail("Invalid pointer received [ptr=" + ptr + ", size=" + size + "]");
+        Assert.assertTrue("invalid pointer [ptr=" + ptr + ", size=" + size + "]", ptr > 0);
+        for (int i = 0; i < size; i++) {
+            Assert.assertEquals("byte mismatch at [index=" + i + ']', holder.byteAt(i), Unsafe.getByte(ptr + i));
+        }
     }
 }

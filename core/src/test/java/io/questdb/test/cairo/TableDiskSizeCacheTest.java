@@ -818,13 +818,14 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
 
     // non-WAL DDL fails to lock a table while a concurrent query holds its metadata
     private static void executeRetryingBusy(String sql) throws SqlException {
-        for (int attempt = 0; ; attempt++) {
+        final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+        while (true) {
             try {
                 execute(sql);
                 return;
             } catch (CairoException e) {
                 final CharSequence message = e.getFlyweightMessage();
-                if (attempt > 100_000 || !(Chars.contains(message, "could not lock") || Chars.contains(message, "busy"))) {
+                if (System.nanoTime() >= deadline || !(Chars.contains(message, "could not lock") || Chars.contains(message, "busy"))) {
                     throw e;
                 }
                 Os.pause();

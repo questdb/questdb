@@ -30,16 +30,19 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
@@ -51,6 +54,7 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.millitime.MillisecondClock;
@@ -65,6 +69,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class HorizonJoinProjectionTest extends AbstractCairoTest {
@@ -348,6 +354,172 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                         """);
             }
         });
+    }
+
+    @Test
+    public void testPerFrameErrorPastLimitDoesNotFailQuery() throws Exception {
+        // A per-frame non-critical error in a prefetched later frame (frame 2) must not fail a parallel HORIZON JOIN
+        // LIMIT satisfied by frame 0, even when frame 2 fails before the owner collects frame 0. When a larger LIMIT
+        // reaches frame 1 (failing after frame 2), the query deterministically reports frame 1's error.
+        setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, Integer.MAX_VALUE);
+
+        final String expectedLimit5 = """
+                id\toffset\tbid
+                1\t0\t10.0
+                2\t0\t20.0
+                3\t0\t30.0
+                4\t0\t40.0
+                5\t0\t50.0
+                """;
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            final AtomicBoolean isFrame2Failing = new AtomicBoolean();
+            final AtomicBoolean isFrame1Failing = new AtomicBoolean();
+            final AtomicBoolean isFrame2Failed = new AtomicBoolean();
+            final AtomicBoolean isFrame1Failed = new AtomicBoolean();
+            PageFrameSequence.setPerFrameErrorHookForTesting(taskIndex -> {
+                if (taskIndex == 2) {
+                    isFrame2Failed.set(true);
+                } else if (taskIndex == 1) {
+                    isFrame1Failed.set(true);
+                }
+            });
+            PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+                if (taskIndex == 0) {
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                    while (isFrame2Failing.get() && !isFrame2Failed.get()) {
+                        if (System.nanoTime() > deadline) {
+                            throw new AssertionError(mode + ": frame 2 did not fail");
+                        }
+                        Os.pause();
+                    }
+                    while (isFrame1Failing.get() && !isFrame1Failed.get()) {
+                        if (System.nanoTime() > deadline) {
+                            throw new AssertionError(mode + ": frame 1 did not fail");
+                        }
+                        Os.pause();
+                    }
+                }
+            });
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    // The scan of hj_trades keeps the table's column order: ts, id, sym.
+                    final long id = rec.getLong(1);
+                    if (isFrame2Failing.get() && id == 21) {
+                        throw CairoException.nonCritical().put("frame 2 failed");
+                    }
+                    if (isFrame1Failing.get() && id == 11) {
+                        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                        while (!isFrame2Failed.get()) {
+                            if (System.nanoTime() > deadline) {
+                                throw new AssertionError(mode + ": frame 2 did not fail before frame 1");
+                            }
+                            Os.pause();
+                        }
+                        throw CairoException.nonCritical().put("frame 1 failed");
+                    }
+                    return true;
+                }
+            });
+            try {
+                assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4, mode), (engine, compiler, context) -> {
+                    engine.execute("DROP TABLE IF EXISTS hj_trades", context);
+                    engine.execute("DROP TABLE IF EXISTS hj_quotes", context);
+                    engine.execute(
+                            """
+                                    CREATE TABLE hj_trades AS (
+                                        SELECT timestamp_sequence('2026-01-01T00:00:00Z', 360_000_000) ts,
+                                               x id,
+                                               'A'::SYMBOL sym
+                                        FROM long_sequence(60)
+                                    ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                            context
+                    );
+                    engine.execute(
+                            """
+                                    CREATE TABLE hj_quotes AS (
+                                        SELECT timestamp_sequence('2026-01-01T00:00:00Z', 360_000_000) ts,
+                                               'A'::SYMBOL sym,
+                                               (x * 10)::DOUBLE bid
+                                        FROM long_sequence(60)
+                                    ) TIMESTAMP(ts) PARTITION BY HOUR""",
+                            context
+                    );
+
+                    final String limitSql = """
+                            SELECT t.id, h.offset, q.bid
+                            FROM hj_trades t
+                            HORIZON JOIN hj_quotes q ON (sym) LIST (0s) AS h
+                            WHERE test_latched_counter()
+                            LIMIT 5""";
+                    final StringSink actual = new StringSink();
+
+                    // Serial oracle check
+                    context.setParallelHorizonJoinEnabled(false);
+                    try (RecordCursorFactory factory = compiler.compile(limitSql, context).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        actual.clear();
+                        CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                        Assert.assertEquals(mode + " serial", expectedLimit5, actual.toString());
+                    }
+
+                    // Parallel LIMIT 5: frame 2 fails before frame 0 is collected; must still return the 5 rows.
+                    context.setParallelHorizonJoinEnabled(true);
+                    try (RecordCursorFactory factory = compiler.compile(limitSql, context).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        assertProjectionFactory(factory, true);
+                        isFrame2Failing.set(true);
+                        try {
+                            for (int i = 0; i < 4; i++) {
+                                isFrame2Failed.set(false);
+                                if (i > 0) {
+                                    cursor.toTop();
+                                }
+                                actual.clear();
+                                CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                                Assert.assertEquals(mode + " pass " + i, expectedLimit5, actual.toString());
+                                Assert.assertTrue(mode + " pass " + i + ": frame 2 did not fail", isFrame2Failed.get());
+                            }
+                        } finally {
+                            isFrame2Failing.set(false);
+                        }
+                    }
+
+                    // Parallel LIMIT 15: reaches frame 1 (failing after frame 2); must report frame 1's error.
+                    final String overflowSql = """
+                            SELECT t.id, h.offset, q.bid
+                            FROM hj_trades t
+                            HORIZON JOIN hj_quotes q ON (sym) LIST (0s) AS h
+                            WHERE test_latched_counter()
+                            LIMIT 15""";
+                    try (RecordCursorFactory factory = compiler.compile(overflowSql, context).getRecordCursorFactory();
+                         RecordCursor cursor = factory.getCursor(context)) {
+                        assertProjectionFactory(factory, true);
+                        isFrame2Failed.set(false);
+                        isFrame1Failed.set(false);
+                        isFrame2Failing.set(true);
+                        isFrame1Failing.set(true);
+                        try {
+                            actual.clear();
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                            Assert.fail(mode + ": expected frame 1 error");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "frame 1 failed");
+                        } finally {
+                            isFrame2Failing.set(false);
+                            isFrame1Failing.set(false);
+                        }
+                    }
+                }, configuration, LOG));
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+                PageFrameSequence.setReducedCheckHookForTesting(null);
+                PageFrameSequence.setPerFrameErrorHookForTesting(null);
+            }
+        }
     }
 
     @Test
