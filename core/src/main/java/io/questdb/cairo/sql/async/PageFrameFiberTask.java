@@ -210,7 +210,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
             final RingQueue<PageFrameReduceTask> queue = orderedQueue;
             final MCSequence subSeq = orderedSubSeq;
             final PageFrameSequence<?> firstFrameSequence = orderedFrameSequence;
-            firstFrameSequence.enterReducerCancellationScope();
+            firstFrameSequence.enterReducerCancellationScope(false);
             if (orderedCursor < 0) {
                 // A lane task, see PageFrameReduceDispatcher.tryLaunchLaneTask(): the fiber goes on along the lane and
                 // takes no frame from the queue. reduceLane() binds the task again before anything can fail or park.
@@ -239,14 +239,14 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 orderedCursor = cursor;
                 orderedReduceTask = reduceTask;
                 orderedFrameSequence = frameSequence;
-                frameSequence.enterReducerCancellationScope();
+                frameSequence.enterReducerCancellationScope(false);
                 batch.switchTo(frameSequence.getDispatchContext());
                 reduceLane(reduceOrderedFrame(subSeq, cursor, reduceTask, frameSequence), frameSequence);
             }
         } else if (unorderedFrameSequence != null) {
             final RingQueue<UnorderedPageFrameReduceTask> queue = unorderedQueue;
             final MCSequence subSeq = unorderedSubSeq;
-            unorderedFrameSequence.enterReducerCancellationScope();
+            unorderedFrameSequence.enterReducerCancellationScope(false);
             reduceUnorderedFrame(unorderedFrameIndex, unorderedFrameSequence);
             while (!hasNoPendingTasks(subSeq) && batch.shouldContinue()) {
                 final long cursor;
@@ -277,7 +277,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 }
                 unorderedFrameIndex = frameIndex;
                 unorderedFrameSequence = frameSequence;
-                frameSequence.enterReducerCancellationScope();
+                frameSequence.enterReducerCancellationScope(false);
                 batch.switchTo(frameSequence.getDispatchContext());
                 reduceUnorderedFrame(frameIndex, frameSequence);
             }
@@ -367,7 +367,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
         this.orderedFrameSequence = frameSequence;
         batch.addRows(reduceTask.getTaskRowCount());
         try {
-            if (frameSequence.isActive()) {
+            if (frameSequence.isTaskActive(reduceTask.getTaskIndex())) {
                 circuitBreaker.init(frameSequence.getCircuitBreaker());
                 PageFrameReduceJob.reduce(workerId, record, circuitBreaker, reduceTask, frameSequence, null);
             }
