@@ -1302,11 +1302,13 @@ public class ParallelHashJoinBenchmark {
             case "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_100" -> symbol10mShuffledFilteredSql(100);
             case "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_SIXTEENTH" -> symbol10mShuffledFilteredSql(125_000);
             case "SYMBOL_10M_SHUFFLED_PREFIX_D2M_WHERE_HALF" -> symbol10mShuffledFilteredSql(1_000_000);
-            case "SYMBOL_10M_SHUFFLED_PREFIX_D50K_DEAD_10" -> "SELECT f.ts, f.sym, d.v FROM fsym_shuffled f JOIN d50k_dead d ON f.sym = d.sym "
-                    + "WHERE f.ts >= '2024-01-01' AND f.ts < " + symbol10mPrefixBound(probeRows);
+            case "SYMBOL_10M_SHUFFLED_PREFIX_D50K_DEAD_10" ->
+                    "SELECT f.ts, f.sym, d.v FROM fsym_shuffled f JOIN d50k_dead d ON f.sym = d.sym "
+                            + "WHERE f.ts >= '2024-01-01' AND f.ts < " + symbol10mPrefixBound(probeRows);
             // fsym's first probeRows rows joined with d1250k's first 100 rows.
-            case "SYMBOL_10M_PREFIX_D1250K_WHERE_100" -> "SELECT f.ts, f.sym, d.v FROM fsym f JOIN d1250k d ON f.sym = d.sym WHERE f.ts < "
-                    + symbol10mPrefixBound(probeRows) + " AND d.v <= 100";
+            case "SYMBOL_10M_PREFIX_D1250K_WHERE_100" ->
+                    "SELECT f.ts, f.sym, d.v FROM fsym f JOIN d1250k d ON f.sym = d.sym WHERE f.ts < "
+                            + symbol10mPrefixBound(probeRows) + " AND d.v <= 100";
             case "FEW_KEYS_PADDED_LIMIT_25" -> FEW_KEYS_PADDED_JOIN + " LIMIT 25";
             default -> throw new IllegalArgumentException("unknown shape: " + shape);
         };
