@@ -4081,6 +4081,70 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompileScratchCapacityBoundedSql() throws Exception {
+        // End-to-end SQL compilation through designated (ts) and non-designated (ts2) columns must
+        // release oversized tlCompileTmp and tlCompileStaticIntervals buffers on both SqlException
+        // and valid parse-on-evaluation fallback exits.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH
+                    """);
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-15T00:00:00.000000Z', '2024-01-15T00:00:00.000000Z'),
+                    ('2024-01-15T00:30:00.000000Z', '2024-01-15T00:30:00.000000Z'),
+                    ('2024-01-15T23:00:00.000000Z', '2024-01-15T23:00:00.000000Z')
+                    """);
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-02-10T10:00:00.000000Z"));
+            try {
+                final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+                final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+
+                final StringBuilder disjoint = new StringBuilder("[$today, 2024-01T[");
+                for (int i = 0; i < 4_500; i++) {
+                    if (i > 0) {
+                        disjoint.append(',');
+                    }
+                    final int sec = i * 2;
+                    disjoint.append(String.format("%02d:%02d:%02d", sec / 3_600, (sec / 60) % 60, sec % 60));
+                }
+                disjoint.append("]]");
+                for (String col : new String[]{"ts", "ts2"}) {
+                    final String errSql = "SELECT count() FROM t WHERE " + col + " IN '" + disjoint + "'";
+                    assertExceptionNoLeakCheck(errSql, errSql.indexOf('\''), limitError);
+                    Assert.assertTrue(col, IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+                    Assert.assertTrue(col, IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+                }
+
+                final StringBuilder collapsingSeg = new StringBuilder("2024-01T[");
+                for (int i = 0; i < 4_500; i++) {
+                    if (i > 0) {
+                        collapsingSeg.append(',');
+                    }
+                    final int slot = i < 20 ? i : 0;
+                    collapsingSeg.append(String.format("%02d:%02d", slot / 2, (slot % 2) * 30));
+                }
+                collapsingSeg.append(']');
+                final String seg = collapsingSeg.toString();
+                final String fallbackLiteral = "[" + seg + ", $today..$today+1d, " + seg + "]";
+                for (String col : new String[]{"ts", "ts2"}) {
+                    assertQuery("SELECT count() FROM t WHERE " + col + " IN '" + fallbackLiteral + "'")
+                            .noLeakCheck()
+                            .expectSize()
+                            .noRandomAccess()
+                            .returns("count\n2\n");
+                    Assert.assertTrue(col, IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+                    Assert.assertTrue(col, IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+                }
+
+                Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testEmptyDayLevelRangeCalendarAndOverflowSql() throws Exception {
         // End-to-end SQL parity across designated timestamp (ts), non-designated timestamp (ts2),
         // literals, STRING/VARCHAR bind variables, JIT on/off, TIMESTAMP and TIMESTAMP_NS for

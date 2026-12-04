@@ -4776,14 +4776,38 @@ public class TickCalendarTest {
                 }
             }
 
-            // 7. High maxIntervalsAfterMerge (> 2,048 intervals) exercises tlCompileTmp capacity trim
-            //    while keeping exact parity across 2,500+ pre-intersected static sessions.
+            // 7. High maxIntervalsAfterMerge (> 2,048 intervals) exercises tlCompileTmp and
+            //    tlCompileStaticIntervals capacity trim while keeping exact parity across 2,500+
+            //    pre-intersected static sessions.
             final String largeHighCap = "[$today, 2020, 2021, 2022, 2023, 2024, 2025]#X5Y";
             try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, largeHighCap, 0, largeHighCap.length(), 0)) {
                 Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
                 Assert.assertTrue(compiled.getPreMergedStaticIntervalCountForTesting() > 1_500);
+                Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+                Assert.assertTrue(IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
                 final LongList parsed = new LongList();
                 IntervalUtils.parseTickExpr(driver, highCapCfg, largeHighCap, 0, largeHighCap.length(), 0, parsed, new StringSink(), monday);
+                final LongList out = new LongList();
+                compiled.evaluate(out, monday);
+                Assert.assertEquals(intervalToString(driver, parsed), intervalToString(driver, out));
+            }
+
+            // 7b. Own-extent calendar list (Phase 4 -> Phase 6 sequential compileBracketListElements)
+            //     with an oversized static time list trims both scratch buffers cleanly.
+            final StringBuilder calStatic = new StringBuilder("[$today, 2025-01T[");
+            for (int i = 0; i < 4_500; i++) {
+                if (i > 0) {
+                    calStatic.append(',');
+                }
+                calStatic.append(i == 0 ? "14:30" : "15:00");
+            }
+            calStatic.append("]]#XNYS;1m");
+            final String calOwnExtentExpr = calStatic.toString();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, calOwnExtentExpr, 0, calOwnExtentExpr.length(), 0)) {
+                Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+                Assert.assertTrue(IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+                final LongList parsed = new LongList();
+                IntervalUtils.parseTickExpr(driver, configuration, calOwnExtentExpr, 0, calOwnExtentExpr.length(), 0, parsed, new StringSink(), monday);
                 final LongList out = new LongList();
                 compiled.evaluate(out, monday);
                 Assert.assertEquals(intervalToString(driver, parsed), intervalToString(driver, out));

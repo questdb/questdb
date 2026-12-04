@@ -91,9 +91,10 @@ public final class IntervalUtils {
     private static final int DURATION_SKIP = 2;
     private static final int DURATION_VALIDATE_ONLY = 1;
     private static final int FRIDAY = 5;
-    // Cap retained capacity of tlTimeSuffixIntervals (4096 longs = 32 KiB, sufficient for the
-    // default maxIntervalsAfterMerge=1024 + mergeThreshold=256 + sort stack without reallocating)
-    private static final int MAX_RETAINED_TIME_SUFFIX_CAPACITY = 4096;
+    // Caps retained capacity of compile and time-suffix scratch LongLists (4096 longs = 32 KiB,
+    // sufficient for default maxIntervalsAfterMerge=1024 + mergeThreshold=256 + sort stack
+    // without reallocating).
+    private static final int MAX_RETAINED_SCRATCH_CAPACITY = 4096;
     // Day of week constants (Monday=1, Sunday=7, matching TimestampDriver.getDayOfWeek())
     private static final int MONDAY = 1;
     // Bitmask flags returned by expandDateVariableRange()
@@ -242,312 +243,11 @@ public final class IntervalUtils {
         sink.clear();
         LongList tmp = tlCompileTmp.get();
         tmp.clear();
-
-        // Phase 1: Strip whitespace and day filter
-        int firstNonSpace = lo;
-        while (firstNonSpace < lim && Chars.isAsciiWhitespace(seq.charAt(firstNonSpace))) {
-            firstNonSpace++;
-        }
-
-        int dayFilterMarkerPos = findDayFilterMarker(seq, firstNonSpace, lim);
-        int dayFilterMask = 0;
-        int dayFilterHi = -1;
-        LongList exchangeSchedule = null;
-
-        if (dayFilterMarkerPos >= 0) {
-            dayFilterHi = lim;
-            for (int i = dayFilterMarkerPos + 1; i < lim; i++) {
-                if (seq.charAt(i) == ';') {
-                    dayFilterHi = i;
-                    break;
-                }
-            }
-            exchangeSchedule = getExchangeSchedule(configuration, seq, dayFilterMarkerPos + 1, dayFilterHi);
-            if (exchangeSchedule == null) {
-                dayFilterMask = parseDayFilter(seq, dayFilterMarkerPos + 1, dayFilterHi, position);
-            }
-        }
-
-        CharSequence effectiveSeq;
-        int effectiveSeqLo;
-        int effectiveSeqLim;
-
-        if (dayFilterMarkerPos >= 0) {
-            sink.put(seq, firstNonSpace, dayFilterMarkerPos);
-            sink.put(seq, dayFilterHi, lim);
-            effectiveSeq = sink;
-            effectiveSeqLo = 0;
-            effectiveSeqLim = sink.length();
-        } else {
-            effectiveSeq = seq;
-            effectiveSeqLo = firstNonSpace;
-            effectiveSeqLim = lim;
-        }
-
-        if (effectiveSeqLo >= effectiveSeqLim) {
-            throw SqlException.$(position, "Empty tick expression");
-        }
-
-        // Phase 2: Detect expression structure — find element list bounds and suffix start
-        int elemListLo;
-        int elemListHi;
-        int suffixLo;
-        boolean isBareVar;
-
-        if (effectiveSeq.charAt(effectiveSeqLo) == '[') {
-            int listEnd = compileFindClosingBracket(effectiveSeq, effectiveSeqLo + 1, effectiveSeqLim, position);
-            elemListLo = effectiveSeqLo + 1;
-            elemListHi = listEnd;
-            suffixLo = listEnd + 1;
-            isBareVar = false;
-        } else {
-            isBareVar = true;
-            int exprEnd = compileFindBareVarEnd(effectiveSeq, effectiveSeqLo, effectiveSeqLim);
-            elemListLo = effectiveSeqLo;
-            elemListHi = exprEnd;
-            suffixLo = exprEnd;
-        }
-
-        // Phase 3: Parse suffix — timezone, duration, and time overrides
-        int durationHi = effectiveSeqLim;
-
-        // 3a: Timezone
-        int tzMarkerPos = findTimezoneMarker(effectiveSeq, suffixLo, durationHi);
-        long numericTzOffset = Long.MIN_VALUE;
-        TimeZoneRules tzRules = null;
-        int tzContentHi = -1;
-
-        if (tzMarkerPos >= 0) {
-            int tzContentLo = tzMarkerPos + 1;
-            tzContentHi = compileFindSemicolonOrEnd(effectiveSeq, tzContentLo, durationHi);
-            try {
-                long l = Dates.parseOffset(effectiveSeq, tzContentLo, tzContentHi);
-                if (l != Long.MIN_VALUE) {
-                    numericTzOffset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
-                } else {
-                    DateLocale dateLocale = configuration.getDefaultDateLocale();
-                    tzRules = dateLocale.getZoneRules(
-                            Numbers.decodeLowInt(dateLocale.matchZone(effectiveSeq, tzContentLo, tzContentHi)),
-                            timestampDriver.getTZRuleResolution()
-                    );
-                }
-            } catch (NumericException e) {
-                throw SqlException.$(position, "invalid timezone: ").put(effectiveSeq, tzContentLo, tzContentHi);
-            }
-        }
-
-        // 3b: Find duration semicolon
-        int durationSemicolon = compileFindCharOrNeg1(effectiveSeq, suffixLo, durationHi, ';');
-
-        // Time overrides span from the suffix start to the timezone or duration
-        int timeLo = suffixLo;
-        int timeHi = compileSuffixTimeHi(tzMarkerPos, durationSemicolon, durationHi);
-
-        final int mode = compileMode(
-                effectiveSeq,
-                elemListLo,
-                elemListHi,
-                isBareVar,
-                timeLo,
-                timeHi,
-                durationSemicolon,
-                durationHi,
-                exchangeSchedule != null
-        );
-        if (mode == COMPILE_NONE) {
-            // The expression parses when it evaluates, against the "now" of the query: whether a
-            // range starts after it ends, or expands to too many intervals, can depend on "now",
-            // which the clock at compile time does not stand for. CompiledTickExpression.validate()
-            // parses it once as user SQL compiles, without the range order check. Build a
-            // probe-only IR when the dynamic elements and duration/repeat suffix parse cleanly so
-            // computeProbeBounds() can bound monotonic inversion without guessing [now-1d, now+6d].
-            return compileProbeOnlyTickExpr(
-                    timestampDriver,
-                    configuration,
-                    seq,
-                    lo,
-                    lim,
-                    effectiveSeq,
-                    elemListLo,
-                    elemListHi,
-                    isBareVar,
-                    durationSemicolon,
-                    durationHi,
-                    dayFilterMask,
-                    exchangeSchedule,
-                    numericTzOffset,
-                    tzRules,
-                    position,
-                    tmp
-            );
-        }
-        final boolean isBoundOnlyTimeList = mode == COMPILE_BOUND_ONLY;
-
-        // Build IR using LongList — no manual capacity management, no shift hack.
-        // Layout: [header, numericTz, elemCount, timeOverrideCount, durationPartCount,
-        //          durationParts..., timeOverrides..., elements...]
-        LongList irList = new LongList(64);
-        irList.add(0L);               // [0] header placeholder
-        irList.add(numericTzOffset);   // [1] numeric timezone offset
-        irList.add(0L);               // [2] element count placeholder
-        irList.add(0L);               // [3] time override count placeholder
-        irList.add(0L);               // [4] duration part count placeholder
-        assert irList.size() == CompiledTickExpression.IR_PREFIX_SIZE;
-
-        // A list with a tick calendar whose only ';' starts its duration keeps the own extents of its
-        // fixed dates, see Phase 6 below. The windows that the elements make of them in Phase 4 serve
-        // only where the evaluation is lenient and the parse of such a list fails, so the interval cap
-        // counts the own extents of the fixed dates, not the windows.
-        final boolean isOwnExtentCalendarList = !isBareVar
-                && exchangeSchedule != null
-                && durationSemicolon >= 0
-                && compileFindCharOrNeg1(effectiveSeq, effectiveSeqLo, effectiveSeqLim, ';') == durationSemicolon;
-
-        // Second sink for parsing (sink may be effectiveSeq)
-        StringSink parseSink = (effectiveSeq == sink) ? tlCompileSink2.get() : sink;
-
-        int durationPartCount = 0;
-        boolean hasDurationWithExchange;
-        int timeOverrideCount = 0;
-        final int irElementsLo;
-        int elemCount;
-        // A time list whose slots name their own timezone builds the IR only to bound its intervals
-        // for the JIT filter; evaluate() parses the expression like a bind variable. Any compile
-        // error falls back to parse-on-evaluation without IR so validate() and lenient engine jobs
-        // see the parser's exact error and leniency.
         try {
-            // 3c: Duration parts
-            if (durationSemicolon >= 0) {
-                durationPartCount = compileDurationParts(timestampDriver, effectiveSeq, durationSemicolon + 1, durationHi, position, irList);
-            }
-            hasDurationWithExchange = exchangeSchedule != null && durationPartCount > 0;
-
-            // 3d: Time overrides
-            parseSink.clear();
-            final int irTimeOverridesLo = irList.size();
-            if (timeLo < timeHi) {
-                final boolean hasDurationForTime = durationSemicolon >= 0 && (isBareVar || exchangeSchedule == null);
-                timeOverrideCount = compileTimeOverrides(
-                        timestampDriver, configuration, effectiveSeq,
-                        timeLo, timeHi, hasDurationForTime, position, irList, parseSink, tmp
-                );
-                if (timeOverrideCount < 0) {
-                    // A time override that parseInterval() rejects but parseFloor()/parseAnyFormat()
-                    // accepts (e.g. an ISO 'Z' or numeric offset suffix such as T15:00:00Z or
-                    // T15:00:00+01:00): parse it on every evaluation like a bind variable, keeping
-                    // a probe-only IR when the dynamic elements and duration parse cleanly.
-                    return compileProbeOnlyTickExpr(
-                            timestampDriver,
-                            configuration,
-                            seq,
-                            lo,
-                            lim,
-                            effectiveSeq,
-                            elemListLo,
-                            elemListHi,
-                            isBareVar,
-                            durationSemicolon,
-                            durationHi,
-                            dayFilterMask,
-                            exchangeSchedule,
-                            numericTzOffset,
-                            tzRules,
-                            position,
-                            tmp
-                    );
-                }
-            }
-
-            // Phase 4: Append elements to IR
-            irElementsLo = irList.size();
-            elemCount = compileElements(
-                    timestampDriver, configuration, effectiveSeq,
-                    elemListLo, elemListHi, isBareVar, isBoundOnlyTimeList,
-                    timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationPartCount,
-                    tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
-                    dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                    position, irList, parseSink, tmp, !isOwnExtentCalendarList
-            );
-        } catch (SqlException e) {
-            if (isBoundOnlyTimeList) {
-                return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
-            }
-            throw e;
+            return compileTickExpr0(timestampDriver, configuration, seq, lo, lim, position, sink, tmp);
+        } finally {
+            releaseOversizedScratch(tlCompileTmp, tmp);
         }
-
-        if (durationPartCount < 0 || elemCount < 0) {
-            // Fall back to parse-on-evaluation when an offset/duration unit is unknown to the
-            // timestamp driver or static segments split by date variable ranges exceed the
-            // interval cap together, once building the IR checked the rest of the expression.
-            return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
-        }
-
-        // Phase 5: Finalize header and counts
-        final long header = CompiledTickExpression.encodeHeader(hasDurationWithExchange, dayFilterMask);
-        irList.setQuick(CompiledTickExpression.IR_HEADER_INDEX, header);
-        irList.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, elemCount);
-        irList.setQuick(CompiledTickExpression.IR_TIME_OVERRIDE_COUNT_INDEX, timeOverrideCount);
-        irList.setQuick(CompiledTickExpression.IR_DURATION_COUNT_INDEX, durationPartCount);
-
-        // Phase 6: The elements above parse each fixed date with the duration of the list into a window
-        // as long as the duration, in local time, which the tick calendar cuts and the duration extends
-        // again. In a list with a tick calendar whose only ';' starts its duration, a fixed date keeps
-        // its own extent instead, converted to UTC as the parser converts it for a bind variable, see
-        // compileStaticElement(). Every other list keeps the IR above, and any error came from building
-        // it, so every text compiles or fails as it did. Only the interval limit fails the fixed dates
-        // here, where their own extents stay apart and the windows merged: such a list parses as its
-        // bind variable on each evaluation, and the IR above evaluates it where the evaluation is lenient
-        // and the parse fails, see CompiledTickExpression.evaluate(). The duration holds no ';', as
-        // compileMode() returns COMPILE_NONE for any second ';'.
-        assert durationSemicolon < 0 || compileFindCharOrNeg1(effectiveSeq, durationSemicolon + 1, effectiveSeqLim, ';') < 0;
-        if (isOwnExtentCalendarList && compileHasStaticElement(effectiveSeq, elemListLo, elemListHi)) {
-            assert durationPartCount >= 0;
-            final LongList ownExtentIr = new LongList(irList.size());
-            for (int i = 0; i < irElementsLo; i++) {
-                ownExtentIr.add(irList.getQuick(i));
-            }
-            try {
-                final int ownExtentElemCount = compileBracketListElements(
-                        timestampDriver, configuration, effectiveSeq,
-                        elemListLo, elemListHi,
-                        timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
-                        dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
-                        position, ownExtentIr, parseSink, tmp, true, true
-                );
-                // the header and the counts other than the element count stay those of the IR above
-                assert ownExtentElemCount >= 0;
-                ownExtentIr.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, ownExtentElemCount);
-                irList = ownExtentIr;
-            } catch (SqlException e) {
-                assert Chars.startsWith(e.getFlyweightMessage(), "Bracket expansion produces too many intervals") : e.getFlyweightMessage();
-                irList.setQuick(CompiledTickExpression.IR_HEADER_INDEX, header | CompiledTickExpression.HDR_PARSE_FIRST_BIT);
-            }
-        }
-
-        // Phase 7: Mark time lists with per-slot timezones so evaluate() parses them as bind
-        // variables (running per-slot DST conversion and day filtering) while the IR supplies the
-        // interval bound for the JIT filter, see CompiledTickExpression.HDR_BOUND_ONLY_BIT.
-        if (isBoundOnlyTimeList) {
-            irList.setQuick(
-                    CompiledTickExpression.IR_HEADER_INDEX,
-                    irList.getQuick(CompiledTickExpression.IR_HEADER_INDEX) | CompiledTickExpression.HDR_BOUND_ONLY_BIT
-            );
-        }
-        final CompiledTickExpression compiled = new CompiledTickExpression(
-                timestampDriver,
-                configuration,
-                irList,
-                seq.subSequence(lo, lim),
-                position,
-                tzRules,
-                configuration.getDefaultDateLocale(),
-                exchangeSchedule,
-                tmp
-        );
-        if (tmp.capacity() > MAX_RETAINED_TIME_SUFFIX_CAPACITY) {
-            tlCompileTmp.removeAndFree();
-        }
-        return compiled;
     }
 
     public static long decodeIntervalHi(LongList out, int index) {
@@ -690,6 +390,26 @@ public final class IntervalUtils {
             case ColumnType.TIMESTAMP_NANO -> ColumnType.INTERVAL_TIMESTAMP_NANO;
             default -> ColumnType.UNDEFINED;
         };
+    }
+
+    /**
+     * Returns the backing capacity (in longs) of the current thread/fiber's
+     * {@code tlCompileStaticIntervals} scratch list, for tests asserting that tick expression
+     * compilation never permanently retains oversized buffers.
+     */
+    @TestOnly
+    public static int getCompileStaticIntervalsCapacityForTesting() {
+        return tlCompileStaticIntervals.get().capacity();
+    }
+
+    /**
+     * Returns the backing capacity (in longs) of the current thread/fiber's {@code tlCompileTmp}
+     * scratch list, for tests asserting that tick expression compilation never permanently retains
+     * oversized buffers.
+     */
+    @TestOnly
+    public static int getCompileTmpCapacityForTesting() {
+        return tlCompileTmp.get().capacity();
     }
 
     /**
@@ -2550,6 +2270,44 @@ public final class IntervalUtils {
         // of them, as parseTickExpr() keeps a list within the cap.
         final LongList staticIntervals = tlCompileStaticIntervals.get();
         staticIntervals.clear();
+        try {
+            return compileBracketListElements0(
+                    timestampDriver, configuration, effectiveSeq,
+                    elemListLo, elemListHi,
+                    timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
+                    dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
+                    position, irList, parseSink, tmp, staticIntervals, isStaticOwnExtent, isStaticCapChecked
+            );
+        } finally {
+            releaseOversizedScratch(tlCompileStaticIntervals, staticIntervals);
+        }
+    }
+
+    private static int compileBracketListElements0(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence effectiveSeq,
+            int elemListLo,
+            int elemListHi,
+            int timeLo,
+            int timeHi,
+            int timeOverrideCount,
+            int tzMarkerPos,
+            int durationSemicolon,
+            int durationHi,
+            int tzContentHi,
+            int dayFilterMask,
+            LongList exchangeSchedule,
+            long numericTzOffset,
+            @Nullable TimeZoneRules tzRules,
+            int position,
+            LongList irList,
+            StringSink parseSink,
+            LongList tmp,
+            LongList staticIntervals,
+            boolean isStaticOwnExtent,
+            boolean isStaticCapChecked
+    ) throws SqlException {
         // evaluate() emits up to max(1, T) intervals for each date variable element, per day of a
         // range, on every execution, so the list keeps at most the cap of them, as parseTickExpr()
         // keeps a list within the cap. An element that repeats an earlier one emits the same
@@ -2794,28 +2552,22 @@ public final class IntervalUtils {
                     }
                 }
                 tmp.clear();
-                try {
-                    for (int j = 0; j < timeOverrideCount; j++) {
-                        final int slot = irTimeOverridesLo + j * 3;
-                        final long offset = irList.getQuick(slot);
-                        if (applyDuration) {
-                            if ((fixedDurationDelta > 0 && offset > Long.MAX_VALUE - fixedDurationDelta)
-                                    || (fixedDurationDelta < 0 && offset < Long.MIN_VALUE + 1 - fixedDurationDelta)) {
-                                return -1;
-                            }
-                            final long endExclusive = offset + fixedDurationDelta;
-                            tmp.add(resolveDurationLo(offset, endExclusive), resolveDurationHi(offset, endExclusive));
-                        } else {
-                            tmp.add(offset, offset + irList.getQuick(slot + 1));
+                for (int j = 0; j < timeOverrideCount; j++) {
+                    final int slot = irTimeOverridesLo + j * 3;
+                    final long offset = irList.getQuick(slot);
+                    if (applyDuration) {
+                        if ((fixedDurationDelta > 0 && offset > Long.MAX_VALUE - fixedDurationDelta)
+                                || (fixedDurationDelta < 0 && offset < Long.MIN_VALUE + 1 - fixedDurationDelta)) {
+                            return -1;
                         }
-                    }
-                    mergeAndValidateIntervals(configuration, TICK_CHECK_INTERVAL_LIMIT, tmp, 0, position);
-                } finally {
-                    tmp.clear();
-                    if (tmp.capacity() > MAX_RETAINED_TIME_SUFFIX_CAPACITY) {
-                        tlCompileTmp.removeAndFree();
+                        final long endExclusive = offset + fixedDurationDelta;
+                        tmp.add(resolveDurationLo(offset, endExclusive), resolveDurationHi(offset, endExclusive));
+                    } else {
+                        tmp.add(offset, offset + irList.getQuick(slot + 1));
                     }
                 }
+                mergeAndValidateIntervals(configuration, TICK_CHECK_INTERVAL_LIMIT, tmp, 0, position);
+                tmp.clear();
             }
             return 1;
         }
@@ -3294,6 +3046,319 @@ public final class IntervalUtils {
             return durationSemicolon;
         }
         return durationHi;
+    }
+
+    private static CompiledTickExpression compileTickExpr0(
+            TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
+            CharSequence seq,
+            int lo,
+            int lim,
+            int position,
+            StringSink sink,
+            LongList tmp
+    ) throws SqlException {
+        // Phase 1: Strip whitespace and day filter
+        int firstNonSpace = lo;
+        while (firstNonSpace < lim && Chars.isAsciiWhitespace(seq.charAt(firstNonSpace))) {
+            firstNonSpace++;
+        }
+
+        int dayFilterMarkerPos = findDayFilterMarker(seq, firstNonSpace, lim);
+        int dayFilterMask = 0;
+        int dayFilterHi = -1;
+        LongList exchangeSchedule = null;
+
+        if (dayFilterMarkerPos >= 0) {
+            dayFilterHi = lim;
+            for (int i = dayFilterMarkerPos + 1; i < lim; i++) {
+                if (seq.charAt(i) == ';') {
+                    dayFilterHi = i;
+                    break;
+                }
+            }
+            exchangeSchedule = getExchangeSchedule(configuration, seq, dayFilterMarkerPos + 1, dayFilterHi);
+            if (exchangeSchedule == null) {
+                dayFilterMask = parseDayFilter(seq, dayFilterMarkerPos + 1, dayFilterHi, position);
+            }
+        }
+
+        CharSequence effectiveSeq;
+        int effectiveSeqLo;
+        int effectiveSeqLim;
+
+        if (dayFilterMarkerPos >= 0) {
+            sink.put(seq, firstNonSpace, dayFilterMarkerPos);
+            sink.put(seq, dayFilterHi, lim);
+            effectiveSeq = sink;
+            effectiveSeqLo = 0;
+            effectiveSeqLim = sink.length();
+        } else {
+            effectiveSeq = seq;
+            effectiveSeqLo = firstNonSpace;
+            effectiveSeqLim = lim;
+        }
+
+        if (effectiveSeqLo >= effectiveSeqLim) {
+            throw SqlException.$(position, "Empty tick expression");
+        }
+
+        // Phase 2: Detect expression structure — find element list bounds and suffix start
+        int elemListLo;
+        int elemListHi;
+        int suffixLo;
+        boolean isBareVar;
+
+        if (effectiveSeq.charAt(effectiveSeqLo) == '[') {
+            int listEnd = compileFindClosingBracket(effectiveSeq, effectiveSeqLo + 1, effectiveSeqLim, position);
+            elemListLo = effectiveSeqLo + 1;
+            elemListHi = listEnd;
+            suffixLo = listEnd + 1;
+            isBareVar = false;
+        } else {
+            isBareVar = true;
+            int exprEnd = compileFindBareVarEnd(effectiveSeq, effectiveSeqLo, effectiveSeqLim);
+            elemListLo = effectiveSeqLo;
+            elemListHi = exprEnd;
+            suffixLo = exprEnd;
+        }
+
+        // Phase 3: Parse suffix — timezone, duration, and time overrides
+        int durationHi = effectiveSeqLim;
+
+        // 3a: Timezone
+        int tzMarkerPos = findTimezoneMarker(effectiveSeq, suffixLo, durationHi);
+        long numericTzOffset = Long.MIN_VALUE;
+        TimeZoneRules tzRules = null;
+        int tzContentHi = -1;
+
+        if (tzMarkerPos >= 0) {
+            int tzContentLo = tzMarkerPos + 1;
+            tzContentHi = compileFindSemicolonOrEnd(effectiveSeq, tzContentLo, durationHi);
+            try {
+                long l = Dates.parseOffset(effectiveSeq, tzContentLo, tzContentHi);
+                if (l != Long.MIN_VALUE) {
+                    numericTzOffset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
+                } else {
+                    DateLocale dateLocale = configuration.getDefaultDateLocale();
+                    tzRules = dateLocale.getZoneRules(
+                            Numbers.decodeLowInt(dateLocale.matchZone(effectiveSeq, tzContentLo, tzContentHi)),
+                            timestampDriver.getTZRuleResolution()
+                    );
+                }
+            } catch (NumericException e) {
+                throw SqlException.$(position, "invalid timezone: ").put(effectiveSeq, tzContentLo, tzContentHi);
+            }
+        }
+
+        // 3b: Find duration semicolon
+        int durationSemicolon = compileFindCharOrNeg1(effectiveSeq, suffixLo, durationHi, ';');
+
+        // Time overrides span from the suffix start to the timezone or duration
+        int timeLo = suffixLo;
+        int timeHi = compileSuffixTimeHi(tzMarkerPos, durationSemicolon, durationHi);
+
+        final int mode = compileMode(
+                effectiveSeq,
+                elemListLo,
+                elemListHi,
+                isBareVar,
+                timeLo,
+                timeHi,
+                durationSemicolon,
+                durationHi,
+                exchangeSchedule != null
+        );
+        if (mode == COMPILE_NONE) {
+            // The expression parses when it evaluates, against the "now" of the query: whether a
+            // range starts after it ends, or expands to too many intervals, can depend on "now",
+            // which the clock at compile time does not stand for. CompiledTickExpression.validate()
+            // parses it once as user SQL compiles, without the range order check. Build a
+            // probe-only IR when the dynamic elements and duration/repeat suffix parse cleanly so
+            // computeProbeBounds() can bound monotonic inversion without guessing [now-1d, now+6d].
+            return compileProbeOnlyTickExpr(
+                    timestampDriver,
+                    configuration,
+                    seq,
+                    lo,
+                    lim,
+                    effectiveSeq,
+                    elemListLo,
+                    elemListHi,
+                    isBareVar,
+                    durationSemicolon,
+                    durationHi,
+                    dayFilterMask,
+                    exchangeSchedule,
+                    numericTzOffset,
+                    tzRules,
+                    position,
+                    tmp
+            );
+        }
+        final boolean isBoundOnlyTimeList = mode == COMPILE_BOUND_ONLY;
+
+        // Build IR using LongList — no manual capacity management, no shift hack.
+        // Layout: [header, numericTz, elemCount, timeOverrideCount, durationPartCount,
+        //          durationParts..., timeOverrides..., elements...]
+        LongList irList = new LongList(64);
+        irList.add(0L);               // [0] header placeholder
+        irList.add(numericTzOffset);   // [1] numeric timezone offset
+        irList.add(0L);               // [2] element count placeholder
+        irList.add(0L);               // [3] time override count placeholder
+        irList.add(0L);               // [4] duration part count placeholder
+        assert irList.size() == CompiledTickExpression.IR_PREFIX_SIZE;
+
+        // A list with a tick calendar whose only ';' starts its duration keeps the own extents of its
+        // fixed dates, see Phase 6 below. The windows that the elements make of them in Phase 4 serve
+        // only where the evaluation is lenient and the parse of such a list fails, so the interval cap
+        // counts the own extents of the fixed dates, not the windows.
+        final boolean isOwnExtentCalendarList = !isBareVar
+                && exchangeSchedule != null
+                && durationSemicolon >= 0
+                && compileFindCharOrNeg1(effectiveSeq, effectiveSeqLo, effectiveSeqLim, ';') == durationSemicolon;
+
+        // Second sink for parsing (sink may be effectiveSeq)
+        StringSink parseSink = (effectiveSeq == sink) ? tlCompileSink2.get() : sink;
+
+        int durationPartCount = 0;
+        boolean hasDurationWithExchange;
+        int timeOverrideCount = 0;
+        final int irElementsLo;
+        int elemCount;
+        // A time list whose slots name their own timezone builds the IR only to bound its intervals
+        // for the JIT filter; evaluate() parses the expression like a bind variable. Any compile
+        // error falls back to parse-on-evaluation without IR so validate() and lenient engine jobs
+        // see the parser's exact error and leniency.
+        try {
+            // 3c: Duration parts
+            if (durationSemicolon >= 0) {
+                durationPartCount = compileDurationParts(timestampDriver, effectiveSeq, durationSemicolon + 1, durationHi, position, irList);
+            }
+            hasDurationWithExchange = exchangeSchedule != null && durationPartCount > 0;
+
+            // 3d: Time overrides
+            parseSink.clear();
+            final int irTimeOverridesLo = irList.size();
+            if (timeLo < timeHi) {
+                final boolean hasDurationForTime = durationSemicolon >= 0 && (isBareVar || exchangeSchedule == null);
+                timeOverrideCount = compileTimeOverrides(
+                        timestampDriver, configuration, effectiveSeq,
+                        timeLo, timeHi, hasDurationForTime, position, irList, parseSink, tmp
+                );
+                if (timeOverrideCount < 0) {
+                    // A time override that parseInterval() rejects but parseFloor()/parseAnyFormat()
+                    // accepts (e.g. an ISO 'Z' or numeric offset suffix such as T15:00:00Z or
+                    // T15:00:00+01:00): parse it on every evaluation like a bind variable, keeping
+                    // a probe-only IR when the dynamic elements and duration parse cleanly.
+                    return compileProbeOnlyTickExpr(
+                            timestampDriver,
+                            configuration,
+                            seq,
+                            lo,
+                            lim,
+                            effectiveSeq,
+                            elemListLo,
+                            elemListHi,
+                            isBareVar,
+                            durationSemicolon,
+                            durationHi,
+                            dayFilterMask,
+                            exchangeSchedule,
+                            numericTzOffset,
+                            tzRules,
+                            position,
+                            tmp
+                    );
+                }
+            }
+
+            // Phase 4: Append elements to IR
+            irElementsLo = irList.size();
+            elemCount = compileElements(
+                    timestampDriver, configuration, effectiveSeq,
+                    elemListLo, elemListHi, isBareVar, isBoundOnlyTimeList,
+                    timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationPartCount,
+                    tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
+                    dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
+                    position, irList, parseSink, tmp, !isOwnExtentCalendarList
+            );
+        } catch (SqlException e) {
+            if (isBoundOnlyTimeList) {
+                return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
+            }
+            throw e;
+        }
+
+        if (durationPartCount < 0 || elemCount < 0) {
+            // Fall back to parse-on-evaluation when an offset/duration unit is unknown to the
+            // timestamp driver or static segments split by date variable ranges exceed the
+            // interval cap together, once building the IR checked the rest of the expression.
+            return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
+        }
+
+        // Phase 5: Finalize header and counts
+        final long header = CompiledTickExpression.encodeHeader(hasDurationWithExchange, dayFilterMask);
+        irList.setQuick(CompiledTickExpression.IR_HEADER_INDEX, header);
+        irList.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, elemCount);
+        irList.setQuick(CompiledTickExpression.IR_TIME_OVERRIDE_COUNT_INDEX, timeOverrideCount);
+        irList.setQuick(CompiledTickExpression.IR_DURATION_COUNT_INDEX, durationPartCount);
+
+        // Phase 6: The elements above parse each fixed date with the duration of the list into a window
+        // as long as the duration, in local time, which the tick calendar cuts and the duration extends
+        // again. In a list with a tick calendar whose only ';' starts its duration, a fixed date keeps
+        // its own extent instead, converted to UTC as the parser converts it for a bind variable, see
+        // compileStaticElement(). Every other list keeps the IR above, and any error came from building
+        // it, so every text compiles or fails as it did. Only the interval limit fails the fixed dates
+        // here, where their own extents stay apart and the windows merged: such a list parses as its
+        // bind variable on each evaluation, and the IR above evaluates it where the evaluation is lenient
+        // and the parse fails, see CompiledTickExpression.evaluate(). The duration holds no ';', as
+        // compileMode() returns COMPILE_NONE for any second ';'.
+        assert durationSemicolon < 0 || compileFindCharOrNeg1(effectiveSeq, durationSemicolon + 1, effectiveSeqLim, ';') < 0;
+        if (isOwnExtentCalendarList && compileHasStaticElement(effectiveSeq, elemListLo, elemListHi)) {
+            assert durationPartCount >= 0;
+            final LongList ownExtentIr = new LongList(irList.size());
+            for (int i = 0; i < irElementsLo; i++) {
+                ownExtentIr.add(irList.getQuick(i));
+            }
+            try {
+                final int ownExtentElemCount = compileBracketListElements(
+                        timestampDriver, configuration, effectiveSeq,
+                        elemListLo, elemListHi,
+                        timeLo, timeHi, timeOverrideCount, tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
+                        dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
+                        position, ownExtentIr, parseSink, tmp, true, true
+                );
+                // the header and the counts other than the element count stay those of the IR above
+                assert ownExtentElemCount >= 0;
+                ownExtentIr.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, ownExtentElemCount);
+                irList = ownExtentIr;
+            } catch (SqlException e) {
+                assert Chars.startsWith(e.getFlyweightMessage(), "Bracket expansion produces too many intervals") : e.getFlyweightMessage();
+                irList.setQuick(CompiledTickExpression.IR_HEADER_INDEX, header | CompiledTickExpression.HDR_PARSE_FIRST_BIT);
+            }
+        }
+
+        // Phase 7: Mark time lists with per-slot timezones so evaluate() parses them as bind
+        // variables (running per-slot DST conversion and day filtering) while the IR supplies the
+        // interval bound for the JIT filter, see CompiledTickExpression.HDR_BOUND_ONLY_BIT.
+        if (isBoundOnlyTimeList) {
+            irList.setQuick(
+                    CompiledTickExpression.IR_HEADER_INDEX,
+                    irList.getQuick(CompiledTickExpression.IR_HEADER_INDEX) | CompiledTickExpression.HDR_BOUND_ONLY_BIT
+            );
+        }
+        return new CompiledTickExpression(
+                timestampDriver,
+                configuration,
+                irList,
+                seq.subSequence(lo, lim),
+                position,
+                tzRules,
+                configuration.getDefaultDateLocale(),
+                exchangeSchedule,
+                tmp
+        );
     }
 
     /**
@@ -7068,6 +7133,13 @@ public final class IntervalUtils {
         return true;
     }
 
+    private static void releaseOversizedScratch(FiberLocal<LongList> local, LongList list) {
+        list.clear();
+        if (list.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+            local.removeAndFree();
+        }
+    }
+
     /**
      * Appends the first expanded leaf of a numeric-bracketed date prefix {@code date[dateLo, dateHi)}
      * into an empty {@code sink}. Returns {@code true} when every bracket group is a well-formed
@@ -7444,10 +7516,7 @@ public final class IntervalUtils {
                 sinks.release(expansionSink);
             }
         } finally {
-            intervals.clear();
-            if (intervals.capacity() > MAX_RETAINED_TIME_SUFFIX_CAPACITY) {
-                tlTimeSuffixIntervals.removeAndFree();
-            }
+            releaseOversizedScratch(tlTimeSuffixIntervals, intervals);
             sinks.release(timeSink);
         }
     }

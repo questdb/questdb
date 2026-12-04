@@ -2718,6 +2718,161 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledScratchCapacityBoundedOnAllExits() throws SqlException {
+        // compileTickExpr() and compileBracketListElements() must release oversized tlCompileTmp
+        // and tlCompileStaticIntervals scratch buffers on every exit: SqlException, parse-on-eval
+        // fallback, bare-var time-override validation, and normal IR compilation.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long now = timestampDriver.parseFloorLiteral("2024-02-10T10:00:00.000000Z");
+        final String limitError = "Bracket expansion produces too many intervals (max 1024)";
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+
+        // 1. Error exits (SqlException in compileBracketListElements): 200 disjoint slots expand
+        //    across 31 days to 6,200 intervals (capacity 16,384 longs); 4,500 disjoint slots expand
+        //    to 139,500 intervals (capacity 524,288 longs = 4 MiB each).
+        for (int disjointCount : new int[]{200, 4_500}) {
+            final StringBuilder sb = new StringBuilder("[$today, 2024-01T[");
+            for (int i = 0; i < disjointCount; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                final int sec = i * 2;
+                sb.append(String.format("%02d:%02d:%02d", sec / 3_600, (sec / 60) % 60, sec % 60));
+            }
+            sb.append("]]");
+            final String expr = sb.toString();
+            try {
+                IntervalUtils.compileTickExpr(timestampDriver, configuration, expr, 0, expr.length(), 11);
+                Assert.fail("Expected interval cap error for " + disjointCount + " disjoint slots");
+            } catch (SqlException e) {
+                Assert.assertEquals(11, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), limitError);
+            }
+            Assert.assertTrue("tlCompileTmp retained after error (" + disjointCount + ")", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue("tlCompileStaticIntervals retained after error (" + disjointCount + ")", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+        }
+
+        // 2. Fallback exit (elemCount < 0) on valid succeeding SQL: each segment expands 4,500
+        //    slots across 31 days (524,288 longs) and unions to 620 intervals (20 disjoint slots *
+        //    31 days); two segments split by $today..$today+1d total 1,240 > 1,024 at compile time
+        //    and fall back to parse-on-evaluation, where they union together to 621 intervals.
+        final StringBuilder collapsingSeg = new StringBuilder("2024-01T[");
+        for (int i = 0; i < 4_500; i++) {
+            if (i > 0) {
+                collapsingSeg.append(',');
+            }
+            final int slot = i < 20 ? i : 0;
+            collapsingSeg.append(String.format("%02d:%02d", slot / 2, (slot % 2) * 30));
+        }
+        collapsingSeg.append(']');
+        final String seg = collapsingSeg.toString();
+        final String fallbackExpr = "[" + seg + ", $today..$today+1d, " + seg + "]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, fallbackExpr, 0, fallbackExpr.length(), 0
+        )) {
+            Assert.assertEquals(0, compiled.getElementCount());
+            Assert.assertTrue("tlCompileTmp retained after fallback", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue("tlCompileStaticIntervals retained after fallback", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+
+            final LongList compiledOut = new LongList();
+            final LongList parsedOut = new LongList();
+            compiled.evaluate(compiledOut, now);
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, fallbackExpr, 0, fallbackExpr.length(), 0, parsedOut, new StringSink(), now);
+            Assert.assertEquals(621, compiledOut.size() / 2);
+            Assert.assertEquals(intervalToString(timestampDriver, parsedOut), intervalToString(timestampDriver, compiledOut));
+        }
+
+        // 3. Normal IR-compiled success on an oversized collapsing static literal must trim both
+        //    tlCompileTmp and tlCompileStaticIntervals.
+        final String irSuccessExpr = "[$today, " + seg + "]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, irSuccessExpr, 0, irSuccessExpr.length(), 0
+        )) {
+            Assert.assertTrue(compiled.getElementCount() > 0);
+            Assert.assertTrue("tlCompileTmp retained after IR success", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue("tlCompileStaticIntervals retained after IR success", IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+
+            final LongList compiledOut = new LongList();
+            final LongList parsedOut = new LongList();
+            compiled.evaluate(compiledOut, now);
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, irSuccessExpr, 0, irSuccessExpr.length(), 0, parsedOut, new StringSink(), now);
+            Assert.assertEquals(intervalToString(timestampDriver, parsedOut), intervalToString(timestampDriver, compiledOut));
+        }
+
+        // 4. Bare-var oversized time-override paths (> 2,048 slots -> tmp capacity 8,192 longs):
+        //    error exit, duration-overflow fallback exit, and collapsing IR success.
+        final StringBuilder bareDisjoint = new StringBuilder("$todayT[");
+        final StringBuilder bareCollapsing = new StringBuilder("$todayT[");
+        for (int i = 0; i < 2_100; i++) {
+            if (i > 0) {
+                bareDisjoint.append(',');
+                bareCollapsing.append(',');
+            }
+            final int sec = i * 2;
+            bareDisjoint.append(String.format("%02d:%02d:%02d", sec / 3_600, (sec / 60) % 60, sec % 60));
+            bareCollapsing.append("09:00");
+        }
+        bareDisjoint.append(']');
+        bareCollapsing.append(']');
+
+        try {
+            IntervalUtils.compileTickExpr(timestampDriver, configuration, bareDisjoint, 0, bareDisjoint.length(), 5);
+            Assert.fail("Expected interval cap error for bare var with 2,100 disjoint time overrides");
+        } catch (SqlException e) {
+            Assert.assertEquals(5, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), limitError);
+        }
+        Assert.assertTrue("tlCompileTmp retained after bare-var cap error", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+
+        final StringBuilder bareOverflow = new StringBuilder("$todayT[");
+        for (int i = 0; i < 2_100; i++) {
+            if (i > 0) {
+                bareOverflow.append(',');
+            }
+            bareOverflow.append(i < 2_099 ? "00:00" : "23:00");
+        }
+        bareOverflow.append(']');
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        bareOverflow.append(isNano ? ";106751d23h" : ";106751991d");
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, bareOverflow, 0, bareOverflow.length(), 0
+        )) {
+            Assert.assertEquals(0, compiled.getElementCount());
+            Assert.assertTrue("tlCompileTmp retained after bare-var overflow fallback", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+        }
+
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, bareCollapsing, 0, bareCollapsing.length(), 0
+        )) {
+            Assert.assertEquals(1, compiled.getElementCount());
+            Assert.assertTrue("tlCompileTmp retained after bare-var collapsing IR success", IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            final LongList compiledOut = new LongList();
+            final LongList parsedOut = new LongList();
+            compiled.evaluate(compiledOut, now);
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, bareCollapsing, 0, bareCollapsing.length(), 0, parsedOut, new StringSink(), now);
+            Assert.assertEquals(1, compiledOut.size() / 2);
+            Assert.assertEquals(intervalToString(timestampDriver, parsedOut), intervalToString(timestampDriver, compiledOut));
+        }
+
+        // 5. Subsequent small compiles reuse scratch buffers cleanly without retaining oversized arrays.
+        final String smallExpr = "[$today, 2024-01-15]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, smallExpr, 0, smallExpr.length(), 0
+        )) {
+            Assert.assertTrue(compiled.getElementCount() > 0);
+            Assert.assertTrue(IntervalUtils.getCompileTmpCapacityForTesting() <= 4_096);
+            Assert.assertTrue(IntervalUtils.getCompileStaticIntervalsCapacityForTesting() <= 4_096);
+            final LongList compiledOut = new LongList();
+            final LongList parsedOut = new LongList();
+            compiled.evaluate(compiledOut, now);
+            IntervalUtils.parseTickExpr(timestampDriver, configuration, smallExpr, 0, smallExpr.length(), 0, parsedOut, new StringSink(), now);
+            Assert.assertEquals(intervalToString(timestampDriver, parsedOut), intervalToString(timestampDriver, compiledOut));
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testCompiledListStaticIntervalsAtConfiguredCap() throws SqlException {
         // The list reads the cap and the merge threshold from the configuration. 2024 holds 53
         // Mondays, the first on 2024-01-01, and 2023 holds 52. $today, the Monday 2024-01-08, is one of
