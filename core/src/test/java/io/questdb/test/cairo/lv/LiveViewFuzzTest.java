@@ -458,6 +458,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // restart the generator drew and did not run.
     private static final int SEED_RESUME_SHAPE_DECLINED_REMOVAL = 0;
     private static final int SEED_RESUME_SHAPE_DECLINED_RESTART_OVER_TIE = 1;
+    private static final int SEED_RESUME_SHAPE_FILTERED_TURN_REFILTERED = 10;
+    private static final int SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT = 11;
     private static final String[] SEED_RESUME_SHAPE_NAMES = {
             "a removal declined over rows the resume's root does not cover",
             "a restart declined after a removal and a commit that ties the newest row before CREATE",
@@ -468,7 +470,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a seeding view restarted after a removal",
             "a filtered seeding view restarted",
             "a resume that found rows below its root gone from the base",
-            "a sweep turn that skipped more than the one row it fed last where it re-opened the base"
+            "a sweep turn that skipped more than the one row it fed last where it re-opened the base",
+            "a filtered sweep turn that ran the filter again over the rows it skipped, to count them",
+            "a filtered sweep turn that skipped the rows it re-read by their count, without the filter"
     };
     private static final int SEED_RESUME_SHAPE_REBUILT = 2;
     private static final int SEED_RESUME_SHAPE_RESTART = 3;
@@ -1550,7 +1554,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // Pinned seeds whose runs, between them, restart a seeding view after a removal, a back-dated row and a
         // parquet conversion, restart a filtered one, resume on a base that lost rows below the root, rebuild
         // the view from the base, and re-open the base in a turn at a timestamp where the sweep fed or the filter
-        // rejected more rows than the one it fed last. And the removal and restart the generator declines. A generator change that stops
+        // rejected more rows than the one it fed last, under a filter both running it again over those rows and
+        // skipping them by count. And the removal and restart the generator declines. A generator change that stops
         // producing a shape fails here.
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
@@ -2766,7 +2771,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
     // Records the seed resumes the job ran that found rows below their root gone from the base, and those that
     // rebuilt the view from the base instead of resuming, as shapes of runSeedResumeFuzz.
-    private static void recordSeedResumeFuzzShapes(LiveViewRefreshJob job, IntHashSet shapes) {
+    private static void recordSeedResumeFuzzShapes(LiveViewRefreshJob job, boolean withWhere, IntHashSet shapes) {
         final LiveViewRefreshStats stats = job.getStatsForTest();
         if (stats.get(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT) > 0) {
             shapes.add(SEED_RESUME_SHAPE_SHIFTED);
@@ -2778,6 +2783,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // the turn before it fed rows tied with it, or the filter rejected rows at that timestamp ahead of it.
         if (stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) > stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT)) {
             shapes.add(SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS);
+        }
+        // A filtered turn that could not count the base rows the sweep had read at that timestamp, because the
+        // first row it fed there came after rows the filter rejected, and one that skipped them by their count.
+        if (stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS) > 0) {
+            shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_REFILTERED);
+        }
+        if (withWhere
+                && stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT) > 0
+                && stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) > stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS)) {
+            shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT);
         }
     }
 
@@ -9616,7 +9631,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                             shapes.add(SEED_RESUME_SHAPE_DECLINED_RESTART_OVER_TIE);
                         } else {
                             restartedSeedRootTs = seedRootTs(instance, restartedSeedRootTs);
-                            recordSeedResumeFuzzShapes(job, shapes);
+                            recordSeedResumeFuzzShapes(job, withWhere, shapes);
                             job = Misc.free(job);
                             engine.getLiveViewRegistry().clear();
                             engine.buildViewGraphs();
@@ -9697,7 +9712,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 drainWalQueue();
             }
             driveRefreshToQuiescence(job);
-            recordSeedResumeFuzzShapes(job, shapes);
+            recordSeedResumeFuzzShapes(job, withWhere, shapes);
         } finally {
             Misc.free(job);
         }

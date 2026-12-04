@@ -28,10 +28,15 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.std.LongList;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.util.function.LongPredicate;
 
 /**
  * A SEED live view reads base partitions through a page-frame cursor. When
@@ -44,6 +49,8 @@ import org.junit.Test;
  * that timestamp, not the whole swept prefix again. This suite pins both.
  */
 public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
+    // x is the row's number on every third row and minus it on the others.
+    private static final String ONE_IN_THREE_POSITIVE = "CASE WHEN {n} % 3 = 0 THEN {n} ELSE -{n} END";
     // The base rows of the seed turn cases, in timestamp order: day of January 2026, second of the
     // day, symbol and value. Day one holds only rows the WHERE i > 0 rejects, a row group its
     // pushdown prunes whole. Three rows tie at 2026-01-02T00:00:03, all passing, and three at
@@ -71,6 +78,16 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     };
     private static final String SEED_TURN_SELECT = "SELECT ts, sym, i, sum(i) OVER (PARTITION BY sym ORDER BY ts "
             + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base";
+
+    private static final String TIE_SELECT = "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts "
+            + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base";
+    // The timestamp of the tie groups the tie-group cases write on 2026-01-01.
+    private static final String TIE_TS = "2026-01-01T12:00:00.000000Z";
+
+    @After
+    public void clearFilterCallback() {
+        TestLatchedCounterFunctionFactory.reset(null);
+    }
 
     @Before
     public void pinClockBelowTestData() {
@@ -216,6 +233,115 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testFilteredSeedRestartInsideTieGroupWithPrunedParquetRowGroups() throws Exception {
+        // The layout above, and a restart at the tenth turn. The first turn fed x = 3 to 30 after reading x = 1
+        // and 2 and sealed the root there; the second ran the filter again over those 30 rows to count them. The
+        // resume counts the root's rows on the new snapshot the way the pruned scan yields them, so the first turn
+        // after the restart skips those 30 rows by count, and no turn runs the filter again.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createTieBaseWithPrunedRowGroups();
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + " WHERE x > 0");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LongList fedRowsPerTurn = new LongList();
+                for (int turn = 0; turn < 10; turn++) {
+                    runSeedTurn(job, "lv", fedRowsPerTurn);
+                }
+                final LiveViewRefreshStats stats = job.getStatsForTest();
+                Assert.assertEquals(30, engine.getLiveViewRegistry().getViewInstance("lv").getSeedCheckpointDataOffset());
+                Assert.assertEquals(30, stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
+                engine.getLiveViewRegistry().clear();
+                engine.buildViewGraphs();
+                final long skippedBefore = stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS);
+                runSeedTurn(job, "lv", fedRowsPerTurn);
+                Assert.assertEquals(30, stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore);
+                driveSeedTurns(job, "lv", fedRowsPerTurn);
+                Assert.assertEquals(30, stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS));
+                Assert.assertEquals(0, stats.get(LiveViewRefreshStats.SEED_RESUME_FALLBACK_COUNT));
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+            }
+            assertTieViewEquals(TIE_SELECT + " WHERE x > 0");
+        });
+    }
+
+    @Test
+    public void testFilteredSeedTieGroupInNativePartitionNextToParquet() throws Exception {
+        // 2026-01-01 is a parquet partition of 20 rows WHERE x > 0 rejects, one row group its pushdown prunes, and
+        // 2026-01-02 a native one holding 500 rows at one timestamp. The pushdown stays on over the native
+        // partition, where the turns' skips walk the rows they skip without running the filter.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createTieBase();
+            insertTieRows("2026-01-01T06:00:00.000000Z", 1, 20, "-{n}");
+            insertTieRows("2026-01-02T12:00:00.000000Z", 21, 500, ONE_IN_THREE_POSITIVE);
+            insertTieRows("2026-01-03T12:00:00.000000Z", 521, 10, "{n}");
+            drainWalQueue();
+            execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
+            drainWalQueue();
+            assertTieSeedMatchesModel(" WHERE x > 0", x -> Math.abs(x) > 20, x -> x > 0, " WHERE x > 0");
+        });
+    }
+
+    @Test
+    public void testFilteredSeedTieGroupInNativeWithoutPushdown() throws Exception {
+        assertFilteredSeedTieGroupWithoutPushdown(false);
+    }
+
+    @Test
+    public void testFilteredSeedTieGroupInParquetUnderPushdown() throws Exception {
+        // 1_000 rows at one timestamp in a parquet partition under WHERE x > 0, which the scan pushes down to the
+        // partition's row groups and prunes none of: the turns' skips walk the rows they skip without running
+        // the filter.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createTieBase();
+            insertTieRows(TIE_TS, 1, 1_000, ONE_IN_THREE_POSITIVE);
+            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            drainWalQueue();
+            execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
+            drainWalQueue();
+            assertTieSeedMatchesModel(" WHERE x > 0", x -> true, x -> x > 0, " WHERE x > 0");
+        });
+    }
+
+    @Test
+    public void testFilteredSeedTieGroupInParquetWithoutPushdown() throws Exception {
+        assertFilteredSeedTieGroupWithoutPushdown(true);
+    }
+
+    @Test
+    public void testFilteredSeedTieGroupSpansParquetRowGroups() throws Exception {
+        // Row groups of 100 rows: the turns' skips over 1_000 rows at one timestamp pass whole row groups by their
+        // metadata and land inside one.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            installSeedFilter("lv", x -> x % 3 == 0);
+            createTieBase();
+            insertTieRows(TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            drainWalQueue();
+            execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
+            drainWalQueue();
+            assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x % 3 == 0, " WHERE x % 3 = 0");
+        });
+    }
+
+    @Test
+    public void testFilteredSeedTieGroupWithPrunedParquetRowGroups() throws Exception {
+        // Ten row groups of 100 rows at one timestamp, every other one holding only rows WHERE x > 0 rejects, which
+        // the pushdown prunes: the turns' skips count only the rows the scan yields.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            createTieBaseWithPrunedRowGroups();
+            assertTieSeedMatchesModel(" WHERE x > 0", LiveViewParquetBaseTest::isInUnprunedRowGroup, x -> x > 0, " WHERE x > 0");
+        });
+    }
+
+    @Test
     public void testLimitWhereSkipOverParquetIsStable() throws Exception {
         // A plain LIMIT lo,hi with a pushdown-filterable WHERE over a parquet base
         // routes skipRows() through the filtered cursor's row-by-row path, so it was
@@ -237,6 +363,47 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
                     .returns("i\n30\n40\n50\n");
             execute("DROP TABLE base");
         });
+    }
+
+    // Whether x, which is plus or minus its row's number, comes from a row group the pushdown of WHERE x > 0 keeps
+    // over the layout createTieBaseWithPrunedRowGroups writes: the even ones of 100 rows each.
+    private static boolean isInUnprunedRowGroup(long x) {
+        return (Math.abs(x) - 1) / 100 % 2 == 0;
+    }
+
+    // The view's rows against oracleSelect's, both sorted by timestamp and x, which the tie-group cases keep unique.
+    private static void assertTieViewEquals(String oracleSelect) throws Exception {
+        TestUtils.assertSqlCursors(
+                engine,
+                sqlExecutionContext,
+                "(" + oracleSelect + ") ORDER BY 1, 3",
+                "(lv) ORDER BY 1, 3",
+                LOG,
+                true
+        );
+    }
+
+    private static void createTieBase() throws Exception {
+        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+    }
+
+    // 1_000 rows at one timestamp in a parquet partition of ten row groups: the odd ones hold only negative x,
+    // the even ones a positive x on every third row.
+    private static void createTieBaseWithPrunedRowGroups() throws Exception {
+        createTieBase();
+        insertTieRows(TIE_TS, 1, 1_000, "CASE WHEN ({n} - 1) / 100 % 2 = 0 AND {n} % 3 = 0 THEN {n} ELSE -{n} END");
+        insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+        drainWalQueue();
+        execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
+        drainWalQueue();
+    }
+
+    // Inserts count rows at ts, numbered on from firstN: x is xOfN with {n} standing for the row's number, and sym
+    // is 'a', 'b' or 'c' by the number modulo 3.
+    private static void insertTieRows(String ts, long firstN, long count, String xOfN) throws Exception {
+        final String n = "(x + " + (firstN - 1) + ")";
+        execute("INSERT INTO base SELECT '" + ts + "'::TIMESTAMP, CASE " + n + " % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END, "
+                + xOfN.replace("{n}", n) + " FROM long_sequence(" + count + ")");
     }
 
     private static long expectedSeedTurnFedRows(boolean isFiltered) {
@@ -269,6 +436,43 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             }
         }
         return skipped;
+    }
+
+    // 1_000 rows at one timestamp on 2026-01-01 and ten on 2026-01-02, with a filter WHERE x % 3 = 0 would push down
+    // to no row group, on 2026-01-01 as a native partition or as a parquet one.
+    private void assertFilteredSeedTieGroupWithoutPushdown(boolean isParquet) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 10);
+        assertMemoryLeak(() -> {
+            installSeedFilter("lv", x -> x % 3 == 0);
+            createTieBase();
+            insertTieRows(TIE_TS, 1, 1_000, "{n}");
+            insertTieRows("2026-01-02T12:00:00.000000Z", 1_001, 10, "{n}");
+            drainWalQueue();
+            if (isParquet) {
+                execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
+                drainWalQueue();
+            }
+            assertTieSeedMatchesModel(" WHERE test_latched_counter()", x -> true, x -> x % 3 == 0, " WHERE x % 3 = 0");
+        });
+    }
+
+    // Seeds the view over the base as it stands, ten rows a turn under where, and checks every turn's rows and the
+    // sweep's counters against the model over the rows the scan yields, the filter's runs too when where is a
+    // test_latched_counter() filter, and the view against its SELECT with oracleWhere.
+    private void assertTieSeedMatchesModel(String where, LongPredicate isYielded, LongPredicate isPassing, String oracleWhere) throws Exception {
+        final LiveViewSeedSweepModel model = seedSweepModel("SELECT ts, x FROM base", isYielded, isPassing, 10);
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + where);
+        final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            final LongList fedRowsPerTurn = driveSeedTurns(job, "lv", new LongList());
+            if (where.contains("test_latched_counter()")) {
+                Assert.assertEquals("filter runs", model.evaluations, TestLatchedCounterFunctionFactory.getCount() - evaluationsBefore);
+            }
+            model.assertTurns(job.getStatsForTest(), fedRowsPerTurn);
+            driveRefreshToQuiescence(job);
+            assertNoRefreshFaults("lv");
+        }
+        assertTieViewEquals(TIE_SELECT + oracleWhere);
     }
 
     private void assertSeedTurnsSkipOnlyTheRowsAtTheLastFedTimestamp(boolean isParquet, boolean isFiltered) throws Exception {

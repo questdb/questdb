@@ -861,6 +861,14 @@ public class LiveViewInstance implements QuietCloseable {
     // none and the turn opens the snapshot at the view's lower bound. Set together
     // with seedDataOffset (see setSeedPosition). Mutated under the refresh latch only.
     private long seedLastFedTs = Numbers.LONG_NULL;
+    // The base rows the pinned snapshot's cursor yields from the first row at seedLastFedTs
+    // through the last row the sweep fed, the rows the view's filter rejected among them
+    // included, which the next turn skips there without running the filter. Numbers.LONG_NULL
+    // when the sweep does not know them, 0 when seedLastFedTsRows is 0, and always equal to
+    // seedLastFedTsRows for a view without a filter. It counts rows of the pinned snapshot, and
+    // the resume setup rewrites the position before a turn reads a new pin. Not persisted.
+    // Mutated under the refresh latch only.
+    private long seedLastFedTsBaseRows;
     // The rows at seedLastFedTs the sweep has fed, all of them rows the view's filter
     // passed, which the next turn skips there. Mutated under the refresh latch only.
     private long seedLastFedTsRows;
@@ -2093,6 +2101,16 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
+     * @return the base rows the seed sweep's cursor on its pinned snapshot yields from the first
+     * row at {@link #getSeedLastFedTs()} through the last row the sweep fed, the rows the view's
+     * filter rejected among them included, or {@link Numbers#LONG_NULL} when the sweep does not
+     * know them. See {@link #setSeedPosition}
+     */
+    public long getSeedLastFedTsBaseRows() {
+        return seedLastFedTsBaseRows;
+    }
+
+    /**
      * @return the rows at {@link #getSeedLastFedTs()} the seed sweep has fed, which its next
      * turn skips there
      */
@@ -2839,7 +2857,7 @@ public class LiveViewInstance implements QuietCloseable {
      * snapshot the sweep pins next. Until it does, the sweep feeds no row.
      */
     public void clearSeedPosition() {
-        setSeedPosition(Numbers.LONG_NULL, Numbers.LONG_NULL, 0);
+        setSeedPosition(Numbers.LONG_NULL, Numbers.LONG_NULL, 0, 0);
     }
 
     /**
@@ -3618,21 +3636,29 @@ public class LiveViewInstance implements QuietCloseable {
     /**
      * Records where the seed sweep stands on its pinned snapshot: the base rows it has
      * consumed, and the last row it fed, by content. The next turn re-opens the snapshot at
-     * {@code lastFedTs} and skips the {@code lastFedTsRows} rows there that the view's filter
-     * passes, which costs it the rows at that one timestamp instead of every row the sweep has
-     * consumed. A sweep that has fed no row passes {@link Numbers#LONG_NULL} and has consumed
-     * none it would have to skip.
+     * {@code lastFedTs} and skips the {@code lastFedTsBaseRows} base rows there by their count,
+     * or, when the sweep does not know that count, the {@code lastFedTsRows} rows there that the
+     * view's filter passes, which costs it the rows at that one timestamp instead of every row
+     * the sweep has consumed. A sweep that has fed no row passes {@link Numbers#LONG_NULL} and
+     * has consumed none it would have to skip.
      *
-     * @param seedDataOffset the base rows the sweep has consumed from the view's lower bound
-     * @param lastFedTs      the designated timestamp of the last row the sweep fed, or
-     *                       {@link Numbers#LONG_NULL} when it fed none
-     * @param lastFedTsRows  the rows at {@code lastFedTs} the sweep fed
+     * @param seedDataOffset    the base rows the sweep has consumed from the view's lower bound
+     * @param lastFedTs         the designated timestamp of the last row the sweep fed, or
+     *                          {@link Numbers#LONG_NULL} when it fed none
+     * @param lastFedTsRows     the rows at {@code lastFedTs} the sweep fed
+     * @param lastFedTsBaseRows the base rows the pinned snapshot's cursor yields from the first
+     *                          row at {@code lastFedTs} through the last row the sweep fed, the
+     *                          rows the filter rejected among them included, or
+     *                          {@link Numbers#LONG_NULL} when the sweep does not know them
      */
-    public void setSeedPosition(long seedDataOffset, long lastFedTs, long lastFedTsRows) {
-        assert lastFedTsRows >= 0 && (lastFedTs != Numbers.LONG_NULL || lastFedTsRows == 0);
+    public void setSeedPosition(long seedDataOffset, long lastFedTs, long lastFedTsRows, long lastFedTsBaseRows) {
+        assert lastFedTsRows >= 0
+                && (lastFedTs != Numbers.LONG_NULL || (lastFedTsRows == 0 && lastFedTsBaseRows == 0))
+                && (lastFedTsBaseRows == Numbers.LONG_NULL || lastFedTsBaseRows >= lastFedTsRows);
         this.seedDataOffset = seedDataOffset;
         this.seedLastFedTs = lastFedTs;
         this.seedLastFedTsRows = lastFedTsRows;
+        this.seedLastFedTsBaseRows = lastFedTsBaseRows;
     }
 
     /**

@@ -12919,9 +12919,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         long dataOffset = instance.getSeedDataOffset();
         assert dataOffset >= 0 : "seed sweep has no position to resume from [dataOffset=" + dataOffset + ']';
         // Where this turn re-opens the pinned snapshot: the last row the sweep fed, by its timestamp and
-        // the rows at it the sweep fed. A sweep that has fed none opens it at the view's lower bound.
+        // the rows at it the sweep fed, and the base rows of the snapshot from the first one there
+        // through that row when the sweep knows them. A sweep that has fed none opens it at the view's
+        // lower bound.
         long lastFedTs = instance.getSeedLastFedTs();
         long lastFedTsRows = instance.getSeedLastFedTsRows();
+        long lastFedTsBaseRows = instance.getSeedLastFedTsBaseRows();
         assert lastFedTs != Numbers.LONG_NULL || dataOffset == 0 : "seed sweep consumed rows it has no fed row to resume after";
 
         long batchMaxTs = Numbers.LONG_NULL;
@@ -12940,6 +12943,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
 
             final LiveViewCompiledPlan compiledPlan = instance.getCompiledPlan();
             final Function filter = compiledPlan.getFilter();
+            // Every base row a view without a filter consumes is a row it feeds.
+            assert filter != null || lastFedTsBaseRows == lastFedTsRows : "an unfiltered seed sweep lost count of the rows it fed";
             final PageFrameRecordCursorFactory pageFrameFactory = compiledPlan.getPageFrameFactory();
             RecordMetadata outMetadata = compiledPlan.getOutputMetadata();
             final int cursorTimestampIndex = outMetadata.getTimestampIndex();
@@ -12989,27 +12994,40 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         // already-swept rows AFTER it is built, not before. The
                         // window functions already hold the state for those rows.
                         //
-                        // The rows the sweep fed at lastFedTs are the first ones there the
-                        // filter passes, so the skip counts them through the filter, below the
-                        // anchor dispatch, which would otherwise reset the partitions they open
-                        // again. The rows it rejected ahead of them were consumed too, and the
-                        // skip reads them on the way.
+                        // The skip runs below the filter and the anchor dispatch, which would
+                        // otherwise reset the partitions the rows open again. It skips the base
+                        // rows the sweep consumed at lastFedTs by their count, the rows the filter
+                        // rejected among them included, which takes the frames' metadata alone
+                        // unless a parquet pushdown filter prunes the scan. A sweep that does not
+                        // know that count finds the rows it fed there through the filter instead:
+                        // they are the first ones there the filter passes, and the base rows the
+                        // filter reads on the way are the count, which the turns after this one
+                        // skip by.
                         long skippedRows = 0;
                         if (lastFedTs != Numbers.LONG_NULL) {
                             stats.inc(SEED_TURN_RESUME_COUNT);
                             if (lastFedTsRows > 0) {
-                                seedSkipCounter.set(lastFedTsRows);
-                                if (filter != null) {
+                                if (lastFedTsBaseRows != Numbers.LONG_NULL) {
+                                    seedSkipCounter.set(lastFedTsBaseRows);
+                                    pageCursor.skipRows(seedSkipCounter, RecordCursor.UNBOUNDED_ROW_COUNT);
+                                    skippedRows = lastFedTsBaseRows - seedSkipCounter.get();
+                                } else {
+                                    assert filter != null;
+                                    seedSkipCounter.set(lastFedTsRows);
                                     filteringCursor.skipRows(seedSkipCounter, RecordCursor.UNBOUNDED_ROW_COUNT);
                                     skippedRows = filteringCursor.getBaseRowsConsumed();
-                                } else {
-                                    pageCursor.skipRows(seedSkipCounter, RecordCursor.UNBOUNDED_ROW_COUNT);
-                                    skippedRows = lastFedTsRows - seedSkipCounter.get();
+                                    lastFedTsBaseRows = skippedRows;
+                                    stats.add(SEED_TURN_REFILTERED_ROWS, skippedRows);
                                 }
                                 assert seedSkipCounter.get() == 0 : "the pinned snapshot lost rows the seed sweep fed";
                                 stats.add(SEED_TURN_SKIPPED_ROWS, skippedRows);
                             }
                         }
+                        // The base rows the filter has read through the last row the turn fed, or
+                        // through where the skip landed: none after a skip by count, which read
+                        // around the filter.
+                        long baseRowsThroughLastFed = filter != null ? filteringCursor.getBaseRowsConsumed() : 0;
+                        final long baseRowsBeforeFeed = baseRowsThroughLastFed;
                         // Bound after the skip above, not before: wrapWindowOutput does not
                         // rewind, so it neither undoes the skip nor cares that it happened.
                         RecordCursor outCursor = compiledPlan.wrapWindowOutput(windowCursor, executionContext);
@@ -13019,13 +13037,31 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             if (batchMaxTs == Numbers.LONG_NULL || ts > batchMaxTs) {
                                 batchMaxTs = ts;
                             }
+                            // The base rows the cursor yielded since the last row fed, or since
+                            // where the skip landed or the cursor opened, this row included: the
+                            // chain above the filter pulls one row from it per row it returns.
+                            final long rowBaseRows;
+                            if (filter != null) {
+                                final long baseRowsConsumed = filteringCursor.getBaseRowsConsumed();
+                                rowBaseRows = baseRowsConsumed - baseRowsThroughLastFed;
+                                baseRowsThroughLastFed = baseRowsConsumed;
+                            } else {
+                                rowBaseRows = 1;
+                            }
                             // The view's designated timestamp is the base row's, so this is where
                             // the next turn re-opens the snapshot.
                             if (ts == lastFedTs) {
                                 lastFedTsRows++;
+                                if (lastFedTsBaseRows != Numbers.LONG_NULL) {
+                                    lastFedTsBaseRows += rowBaseRows;
+                                }
                             } else {
                                 lastFedTs = ts;
                                 lastFedTsRows = 1;
+                                // The first row at ts when it follows a row the scan read below ts,
+                                // or opens the cursor. Rows the filter rejected ahead of it may sit
+                                // at the timestamp before it or at ts, which the sweep cannot tell.
+                                lastFedTsBaseRows = rowBaseRows == 1 ? 1 : Numbers.LONG_NULL;
                             }
                             instance.setLatestSeenTs(ts);
                             // hasNext() already advanced the accumulators for this row, so the window
@@ -13058,7 +13094,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         // filteringCursor.close(), which resets its
                         // base-rows-consumed counter. The rows the skip read were
                         // consumed by an earlier turn, which counted them.
-                        dataOffset += (filter != null ? filteringCursor.getBaseRowsConsumed() - skippedRows : processedThisTurn);
+                        dataOffset += (filter != null ? filteringCursor.getBaseRowsConsumed() - baseRowsBeforeFeed : processedThisTurn);
                     }
                     if (appendedThisTurn > 0) {
                         commitLiveViewBlock(instance, walWriter, sweepSeqTxn);
@@ -13072,7 +13108,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
 
         instance.setLvRowsTotal(lvRows);
-        instance.setSeedPosition(dataOffset, lastFedTs, lastFedTsRows);
+        instance.setSeedPosition(dataOffset, lastFedTs, lastFedTsRows, lastFedTsBaseRows);
         if (appendedThisTurn > 0) {
             applyLiveViewWal(instance.getLiveViewToken());
         }
@@ -13303,7 +13339,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // Owed to the position check, which counts the pinned snapshot's rows.
             instance.clearSeedPosition();
         } else {
-            instance.setSeedPosition(0, Numbers.LONG_NULL, 0);
+            instance.setSeedPosition(0, Numbers.LONG_NULL, 0, 0);
         }
         // The view's table holds the rows the resume re-reads, so rows fed below this count
         // are recomputed to advance state but not re-appended.
@@ -13492,8 +13528,15 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             }
             // The next turn re-opens the snapshot at the key's timestamp and skips the root's rows
             // there, of which the snapshot holds all or, after a removal of that timestamp's
-            // partition, none.
-            instance.setSeedPosition(dataOffset, keyTs, keyRowsRead < keyTsRows ? 0 : keyTsRows);
+            // partition, none. It skips them by the base rows counted above: this snapshot's
+            // cursor yields the rows at the key's timestamp in the order the turn's own does.
+            final boolean isKeyRowsHeld = keyRowsRead == keyTsRows;
+            instance.setSeedPosition(
+                    dataOffset,
+                    keyTs,
+                    isKeyRowsHeld ? keyTsRows : 0,
+                    isKeyRowsHeld ? keyRowsConsumed : 0
+            );
             instance.recordSeedCheckpointWritten(dataOffset, keyTs, Numbers.LONG_NULL);
             plan.settle(LiveViewSeedResumePlan.CHECK_POSITION);
         }
