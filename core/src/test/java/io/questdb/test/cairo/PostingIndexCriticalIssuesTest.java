@@ -5935,6 +5935,65 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testParquetLastTransitionPublishesPostingSealPurgesLeftInOutbox() throws Exception {
+        // the suite turns merge-append on; the writer holds the native partition and its indexers open only on the production default
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            final String tableName = "posting_parquet_transition";
+            final long partitionTimestamp = MicrosFormatUtils.parseTimestamp("2022-02-25T00:00:00.000000Z");
+            execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, sym SYMBOL, sym2 SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO " + tableName + " SELECT timestamp_sequence('2022-02-25', 1_000_000L), 'a', 'a' FROM long_sequence(500)");
+            drainWalQueue();
+            TableToken tableToken = engine.verifyTableName(tableName);
+            fillPostingSealPurgeQueue(tableToken);
+            try {
+                execute("ALTER TABLE " + tableName + " ALTER COLUMN sym ADD INDEX TYPE POSTING");
+                execute("ALTER TABLE " + tableName + " ALTER COLUMN sym2 ADD INDEX TYPE POSTING");
+                drainWalQueue();
+                ObjList<PostingSealFileNames> oldFiles = new ObjList<>();
+                ObjList<PostingSealFileNames> liveFiles = new ObjList<>();
+                for (int i = 0; i < 2; i++) {
+                    String columnName = i == 0 ? "sym" : "sym2";
+                    oldFiles.add(resolvePostingSealFileNames(tableName, columnName, null, partitionTimestamp, 0));
+                    liveFiles.add(resolvePostingSealFileNames(tableName, columnName, null, partitionTimestamp, -1));
+                    Assert.assertTrue("ADD INDEX must supersede generation zero", liveFiles.getQuick(i).sealTxn > 0);
+                    assertPostingSealFilesExist(oldFiles.getQuick(i), true);
+                }
+
+                execute("ALTER TABLE " + tableName + " SET FORMAT PARQUET");
+                drainWalQueue();
+
+                // Consume the backlog before the transition, so the queue has room when the transition close
+                // drains the outbox entries that the full queue refused earlier. The job stays open until
+                // the later commits.
+                try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
+                    runPostingSealPurgeJob(purgeJob);
+                    execute("INSERT INTO " + tableName + " VALUES ('2022-02-26T00:00:00', 'b', 'b')");
+                    drainWalQueue();
+                    Assert.assertFalse("transition must not suspend WAL", engine.getTableSequencerAPI().isSuspended(tableToken));
+                    try (TableReader reader = engine.getReader(tableToken)) {
+                        Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                        Assert.assertTrue(reader.getTxFile().isPartitionParquet(1));
+                    }
+                    execute("INSERT INTO " + tableName + " VALUES ('2022-02-26T00:00:01', 'c', 'c')");
+                    drainWalQueue();
+                    runPostingSealPurgeJob(purgeJob);
+                }
+                assertQuery("SELECT count() FROM " + tableName).noLeakCheck().noRandomAccess().expectSize().returns("count\n502\n");
+                for (int i = 0; i < 2; i++) {
+                    String columnName = i == 0 ? "sym" : "sym2";
+                    assertQuery("SELECT count() FROM " + tableName + " WHERE " + columnName + " = 'a'")
+                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n500\n");
+                    assertPostingSealFilesExist(liveFiles.getQuick(i), true);
+                    assertPostingSealFilesExist(oldFiles.getQuick(i), false);
+                }
+            } finally {
+                drainPostingSealPurgeQueue();
+            }
+        });
+    }
+
     /**
      * Concurrent-read integration test for the parquet reseal value-file reclaim
      * (deferParquetPostingSealPurges -> scoreboard-gated PostingSealPurgeJob).
