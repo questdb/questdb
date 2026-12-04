@@ -70,9 +70,31 @@ public class GroupByAggregateShapeCoverageTest {
     public void testCorpusCoversModeShapes() {
         final String corpus = corpus();
         assertCorpusMatches(corpus, "mode() over a plain argument", Pattern.compile("mode\\((?!CASE WHEN )[^\\n]*\\) IS NULL AS a0"));
-        assertCorpusMatches(corpus, "mode() over a guarded argument", Pattern.compile("mode\\(CASE WHEN [^\\n]* THEN [^\\n]* END\\) IS NULL AS a0"));
         assertCorpusMatches(corpus, "a keyed mode()", Pattern.compile("AS e0, mode\\("));
         assertCorpusMatches(corpus, "a non-keyed mode()", Pattern.compile("SELECT mode\\("));
+    }
+
+    @Test
+    public void testCorpusGuardsModeArguments() {
+        // A guarded argument spells CASE WHEN <guard> THEN <arg> END, and the generator's own
+        // searched CASE can spell the same text, so a single match does not show that the guard is
+        // drawn. The guard wraps half of the mode() arguments, while the generator spells a searched
+        // CASE for only a few percent of them, so without the guard far fewer than a quarter of the
+        // arguments start with CASE WHEN.
+        int modeCount = 0;
+        int caseWhenCount = 0;
+        for (String query : corpus().split("\n")) {
+            if (query.contains("mode(")) {
+                modeCount++;
+                if (query.contains("mode(CASE WHEN ")) {
+                    caseWhenCount++;
+                }
+            }
+        }
+        Assert.assertTrue(
+                "only " + caseWhenCount + " of " + modeCount + " mode() arguments start with CASE WHEN, where the guard wraps about half",
+                caseWhenCount * 4 > modeCount
+        );
     }
 
     private static void assertCorpusMatches(String corpus, String what, Pattern pattern) {

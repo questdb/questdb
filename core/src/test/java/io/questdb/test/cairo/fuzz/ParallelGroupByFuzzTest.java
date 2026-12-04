@@ -2414,7 +2414,7 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                         final String nulls = "\t\t\tnull\tnull\n";
                         final String some = "vx\tsx\tyx\t3\t0.0\n";
                         final String vals = "va\tsa\tya\t1\t0.0\n";
-                        assertModeQuery(
+                        assertQueriesAndPlans(
                                 engine,
                                 sqlExecutionContext,
                                 "SELECT k, " + modes + " FROM tab ORDER BY k",
@@ -2423,7 +2423,7 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                         );
                         final String[][] notKeyed = {{"nulls", nulls}, {"some", some}, {"vals", vals}};
                         for (String[] keyAndRow : notKeyed) {
-                            assertModeQuery(
+                            assertQueriesAndPlans(
                                     engine,
                                     sqlExecutionContext,
                                     "SELECT " + modes + " FROM tab WHERE k = '" + keyAndRow[0] + "'",
@@ -5035,23 +5035,6 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
      * caller's existing, hardcoded expected results still hold. {@code tableName} must be a WAL
      * table - the REPLACE RANGE commit only exists on that path. No-op otherwise.
      */
-    private static void assertModeQuery(
-            CairoEngine engine,
-            SqlExecutionContext sqlExecutionContext,
-            String query,
-            String expected,
-            String planFragment
-    ) throws Exception {
-        new QueryAssertion(engine, sqlExecutionContext, () -> {
-        }, query)
-                .noLeakCheck()
-                .withPlanContaining(planFragment)
-                .sizeMayVary()
-                .inferRandomAccess()
-                .inferTimestamp()
-                .returns(expected);
-    }
-
     private void makeComposite(
             CairoEngine engine,
             SqlCompiler compiler,
