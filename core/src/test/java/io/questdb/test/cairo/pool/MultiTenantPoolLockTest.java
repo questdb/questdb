@@ -44,6 +44,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -294,6 +295,75 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testReleaseIdleUnpoolableSparesCheckedOutTenants() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestPool pool = new TestPool(poolConfiguration(2, 2))) {
+                final CountDownLatch otherCheckedOut = new CountDownLatch(1);
+                final CountDownLatch releaseOther = new CountDownLatch(1);
+                final AtomicReference<TestTenant> heldByOtherRef = new AtomicReference<>();
+                final AtomicReference<Throwable> otherError = new AtomicReference<>();
+                final Thread otherThread = new Thread(() -> {
+                    try {
+                        final TestTenant t = pool.get(TOKEN);
+                        heldByOtherRef.set(t);
+                        otherCheckedOut.countDown();
+                        releaseOther.await();
+                        t.close();
+                    } catch (Throwable th) {
+                        otherError.set(th);
+                        otherCheckedOut.countDown();
+                    }
+                });
+                otherThread.start();
+                TestTenant heldByCaller = null;
+                try {
+                    otherCheckedOut.await();
+                    if (otherError.get() != null) {
+                        throw new AssertionError(otherError.get());
+                    }
+
+                    final TestTenant heldByOther = heldByOtherRef.get();
+                    heldByCaller = pool.get(TOKEN);
+                    final TestTenant idle = pool.get(TOKEN);
+                    final AbstractMultiTenantPool.Entry<TestTenant> idleEntry = idle.getEntry();
+                    final int idleIndex = idle.getIndex();
+                    idle.close();
+
+                    pool.setPoolable(false);
+                    Assert.assertTrue(pool.releaseIdleUnpoolable());
+
+                    Assert.assertEquals(1, idle.closeCount.get());
+                    Assert.assertNull(idleEntry.getTenant(idleIndex));
+                    Assert.assertEquals(-1L, idleEntry.getOwnerVolatile(idleIndex));
+
+                    Assert.assertEquals(0, heldByOther.closeCount.get());
+                    Assert.assertEquals(0, heldByCaller.closeCount.get());
+                    Assert.assertEquals(otherThread.threadId(), heldByOther.getEntry().getOwnerVolatile(heldByOther.getIndex()));
+                    Assert.assertEquals(Thread.currentThread().threadId(), heldByCaller.getEntry().getOwnerVolatile(heldByCaller.getIndex()));
+                } finally {
+                    if (heldByCaller != null) {
+                        heldByCaller.close();
+                    }
+                    releaseOther.countDown();
+                    otherThread.join();
+                }
+
+                if (otherError.get() != null) {
+                    throw new AssertionError(otherError.get());
+                }
+                Assert.assertEquals(1, heldByOtherRef.get().closeCount.get());
+                Assert.assertEquals(1, heldByCaller.closeCount.get());
+                assertEverySlotFree(pool);
+                for (AbstractMultiTenantPool.Entry<TestTenant> e = pool.entries().get(TOKEN.getDirName()); e != null; e = e.getNext()) {
+                    for (int i = 0, n = pool.getSegmentSize(); i < n; i++) {
+                        Assert.assertNull(e.getTenant(i));
+                    }
+                }
+            }
+        });
+    }
+
     // Takes n tenants at once, each from its own slot, and returns them
     private static void assertCapacity(TestPool pool, int n) {
         final TestTenant[] tenants = new TestTenant[n];
@@ -457,6 +527,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
     }
 
     private static class TestTenant implements PoolTenant<TestTenant> {
+        private final AtomicInteger closeCount = new AtomicInteger();
         private final int index;
         private final TestPool owner;
         private final AbstractMultiTenantPool.Entry<TestTenant> rootEntry;
@@ -488,6 +559,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
             }
             owner.tenantClosing();
             isClosed = true;
+            closeCount.incrementAndGet();
         }
 
         @Override
