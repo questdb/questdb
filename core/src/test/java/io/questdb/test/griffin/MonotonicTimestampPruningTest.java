@@ -311,6 +311,129 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCalendarDateAddMultiIntervalTickWraparound() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(parseMicros("2024-06-12T12:00:00.000000Z"));
+            try {
+                // 1. Legal TIMESTAMP rows widened via ts::TIMESTAMP_NS sit near Long.MAX_VALUE:
+                //    multi-interval date-variable TICK predicates over calendar dateadd (with or
+                //    without timezone) must not prune wrapped rows.
+                execute("CREATE TABLE t_cast (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+                execute("""
+                        INSERT INTO t_cast VALUES
+                            (1, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                            (2, '2262-04-11T23:00:00.000000Z', '2262-04-11T23:00:00.000000Z')
+                        """);
+                final String castRow2 = """
+                        id\tts
+                        2\t2262-04-11T23:00:00.000000Z
+                        """;
+                for (String predicate : new String[]{
+                        "dateadd('y', 1, {col}::TIMESTAMP_NS, 'Pacific/Kiritimati') IN '[1678-09-21, $today]'",
+                        "dateadd('y', 1, {col}::TIMESTAMP_NS, '+14:00') IN '[1678-09-20, $today]'",
+                        "dateadd('y', 300, {col}::TIMESTAMP_NS) IN '[1977-09-21;48h, $today]'",
+                        "dateadd('y', 300, {col}::TIMESTAMP_NS, 'Pacific/Kiritimati') IN '[1977-09-21;48h, $today]'",
+                        "dateadd('M', 3_600, {col}::TIMESTAMP_NS) IN '[1977-09-21;48h, $today]'",
+                        "dateadd('y', 0, {col}::TIMESTAMP_NS, 'Pacific/Kiritimati') IN '[1677-09-21T18:00;6h, $today]'",
+                        "dateadd('y', -1, {col}::TIMESTAMP_NS, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'"
+                }) {
+                    final String sql = "SELECT id, ts FROM t_cast WHERE " + predicate.replace("{col}", "ts");
+                    assertSqlCursors("SELECT id, ts FROM t_cast WHERE " + predicate.replace("{col}", "ts2"), sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("filter:")
+                            .returns(castRow2);
+                }
+
+                // 2. Ordinary TIMESTAMP_NS rows under full-cycle calendar strides and multi-interval
+                //    date-variable TICK predicates.
+                execute("CREATE TABLE t_ns (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
+                execute("""
+                        INSERT INTO t_ns VALUES
+                            (1, '1970-01-01T00:00:00.000000000Z', '1970-01-01T00:00:00.000000000Z'),
+                            (2, '2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000000000Z'),
+                            (3, '2261-12-31T23:59:59.999999999Z', '2261-12-31T23:59:59.999999999Z')
+                        """);
+                final String nsRow2 = """
+                        id\tts
+                        2\t2024-01-01T00:00:00.000000000Z
+                        """;
+                final String nsRow3 = """
+                        id\tts
+                        3\t2261-12-31T23:59:59.999999999Z
+                        """;
+                final String[][] nsCases = {
+                        {"dateadd('y', 347, {col}, 'Pacific/Kiritimati') IN '[$today, 2025-01-01]'", nsRow3},
+                        {"dateadd('y', 347, {col}, 'UTC') IN '[$today, 2025-01-01]'", nsRow3},
+                        {"dateadd('y', 347, {col}) IN '[$today, 2025-01-01]'", nsRow3},
+                        {"dateadd('M', 4_164, {col}, 'Pacific/Kiritimati') IN '[$today, $today + 2d]'", nsRow3},
+                        {"dateadd('y', 585, {col}) IN '[$today, $today + 2d]'", nsRow2},
+                };
+                for (String[] c : nsCases) {
+                    final String sql = "SELECT id, ts FROM t_ns WHERE " + c[0].replace("{col}", "ts");
+                    assertSqlCursors("SELECT id, ts FROM t_ns WHERE " + c[0].replace("{col}", "ts2"), sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("filter:")
+                            .returns(c[1]);
+                }
+                // Bounded calendar strides keep interval pruning on modern multi-interval TICK targets.
+                assertQuery("SELECT id, ts FROM t_ns WHERE dateadd('y', 1, ts, 'Pacific/Kiritimati') IN '[$today, $today + 2d]'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_ns", "filter:")
+                        .returns("id\tts\n");
+                assertQuery("SELECT id, ts FROM t_ns WHERE dateadd('y', 100, ts) IN '[$today, $today + 2d]'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_ns", "filter:")
+                        .returns("id\tts\n");
+
+                // 3. Ordinary default TIMESTAMP (micros) rows under full-cycle positive and negative
+                //    calendar strides.
+                execute("CREATE TABLE t_us (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+                execute("""
+                        INSERT INTO t_us VALUES
+                            (1, '1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z'),
+                            (2, '2023-06-30T12:00:00.000000Z', '2023-06-30T12:00:00.000000Z'),
+                            (3, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
+                        """);
+                final String usRow1 = """
+                        id\tts
+                        1\t1970-01-01T00:00:00.000000Z
+                        """;
+                final String usRow2 = """
+                        id\tts
+                        2\t2023-06-30T12:00:00.000000Z
+                        """;
+                final String[][] usCases = {
+                        {"dateadd('y', 584_555, {col}) IN '[$today, $today + 2d]'", usRow2},
+                        {"dateadd('M', 7_014_660, {col}) IN '[$today, $today + 2d]'", usRow2},
+                        {"dateadd('y', -292_300, {col}, 'Asia/Tokyo') >= '1900-01-01'", usRow1},
+                };
+                for (String[] c : usCases) {
+                    final String sql = "SELECT id, ts FROM t_us WHERE " + c[0].replace("{col}", "ts");
+                    assertSqlCursors("SELECT id, ts FROM t_us WHERE " + c[0].replace("{col}", "ts2"), sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("filter:")
+                            .returns(c[1]);
+                }
+                assertQuery("SELECT id, ts FROM t_us WHERE dateadd('y', 1, ts, 'Pacific/Kiritimati') IN '[$today, $today + 2d]'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t_us", "filter:")
+                        .returns("id\tts\n");
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testCastToLongBetween() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();

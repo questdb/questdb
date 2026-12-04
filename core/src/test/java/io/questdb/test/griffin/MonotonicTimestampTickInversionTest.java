@@ -237,6 +237,189 @@ public class MonotonicTimestampTickInversionTest extends AbstractCairoTest {
     };
 
     @Test
+    public void testCalendarDateAddInversionAgreesWithEvaluation() throws Exception {
+        // Exhaustively verify that calendar dateadd('M'|'y', stride, ts [, tz]) inversion never drops
+        // any matching input across bare columns and composed expressions (whose input spans the full
+        // signed 64-bit domain), both precisions, no-TZ and fixed/named timezones, boundary strides,
+        // and open/near-limit/ordinary [lo, hi] bounds.
+        assertMemoryLeak(() -> {
+            final TimestampRecord record = new TimestampRecord();
+            final Interval io = new Interval();
+            final LongList inputs = new LongList();
+            final String[] zones = {
+                    null,
+                    "UTC",
+                    "+14:00",
+                    "-14:00",
+                    "Pacific/Kiritimati",
+                    "Asia/Tokyo",
+                    "Asia/Manila",
+                    "America/New_York",
+                    "America/Los_Angeles",
+                    "Europe/London"
+            };
+            final int[][] modes = {
+                    // {timestampType, isComposed (0 = bare column, 1 = dateadd('M', 0, ts) identity)}
+                    {ColumnType.TIMESTAMP_MICRO, 0},
+                    {ColumnType.TIMESTAMP_MICRO, 1},
+                    {ColumnType.TIMESTAMP_NANO, 0},
+                    {ColumnType.TIMESTAMP_NANO, 1},
+            };
+            for (int[] mode : modes) {
+                final int timestampType = mode[0];
+                final boolean isComposed = mode[1] == 1;
+                final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+                final boolean isNano = ColumnType.isTimestampNano(timestampType);
+                final long minInput = isComposed ? Long.MIN_VALUE + 1 : 0L;
+                final long maxInput = isComposed ? Long.MAX_VALUE : driver.getMaxDesignatedTimestamp();
+                final long hour = driver.fromHours(1);
+                final long day = driver.fromDays(1);
+                final long y2024 = isNano
+                        ? parseMicros("2024-06-12T12:00:00.000000Z") * 1_000L
+                        : parseMicros("2024-06-12T12:00:00.000000Z");
+                final long y2023 = isNano
+                        ? parseMicros("2023-06-30T12:00:00.000000Z") * 1_000L
+                        : parseMicros("2023-06-30T12:00:00.000000Z");
+                final long[] bounds = {
+                        Numbers.LONG_NULL,
+                        Long.MIN_VALUE + 1,
+                        Long.MIN_VALUE + 12 * hour,
+                        Long.MIN_VALUE + 36 * hour,
+                        Long.MIN_VALUE + 365 * day,
+                        Long.MIN_VALUE + 369 * day,
+                        -day,
+                        0L,
+                        y2024,
+                        y2024 + 2 * day,
+                        Long.MAX_VALUE - 365 * day,
+                        Long.MAX_VALUE - 36 * hour,
+                        Long.MAX_VALUE - 12 * hour,
+                        Long.MAX_VALUE - 1,
+                        Long.MAX_VALUE
+                };
+                for (char unit : new char[]{'y', 'M'}) {
+                    final int[] strides;
+                    if (unit == 'y') {
+                        strides = isNano
+                                ? new int[]{-Integer.MAX_VALUE, -300, -293, -292, -10, -1, 0, 1, 10, 292, 293, 347, 585, Integer.MAX_VALUE}
+                                : new int[]{-Integer.MAX_VALUE, -292_333, -292_278, -292_277, -10, -1, 0, 1, 10, 292_277, 292_278, 584_555, Integer.MAX_VALUE};
+                    } else {
+                        strides = isNano
+                                ? new int[]{-Integer.MAX_VALUE, -3_508, -3_507, -12, -1, 0, 1, 12, 2_674, 3_507, 3_508, 4_164, Integer.MAX_VALUE}
+                                : new int[]{-Integer.MAX_VALUE, -3_507_325, -3_507_324, -12, -1, 0, 1, 12, 3_507_324, 3_507_325, 7_014_660, Integer.MAX_VALUE};
+                    }
+                    for (int stride : strides) {
+                        for (String zone : zones) {
+                            final Function inputArg;
+                            if (isComposed) {
+                                final ObjList<Function> innerArgs = new ObjList<>();
+                                innerArgs.add(CharConstant.newInstance('M'));
+                                innerArgs.add(IntConstant.newInstance(0));
+                                innerArgs.add(TimestampColumn.newInstance(0, timestampType));
+                                inputArg = new TimestampAddFunctionFactory().newInstance(0, innerArgs, positions(3), configuration, sqlExecutionContext);
+                            } else {
+                                inputArg = TimestampColumn.newInstance(0, timestampType);
+                            }
+                            final Function fn;
+                            if (zone == null) {
+                                final ObjList<Function> args = new ObjList<>();
+                                args.add(CharConstant.newInstance(unit));
+                                args.add(IntConstant.newInstance(stride));
+                                args.add(inputArg);
+                                fn = new TimestampAddFunctionFactory().newInstance(0, args, positions(3), configuration, sqlExecutionContext);
+                            } else {
+                                final ObjList<Function> args = new ObjList<>();
+                                args.add(CharConstant.newInstance(unit));
+                                args.add(IntConstant.newInstance(stride));
+                                args.add(inputArg);
+                                args.add(new StrConstant(zone));
+                                fn = new TimestampAddWithTimezoneFunctionFactory().newInstance(0, args, positions(4), configuration, sqlExecutionContext);
+                            }
+                            try (Function ignored = fn) {
+                                final MonotonicTimestampFunction monotonic = (MonotonicTimestampFunction) fn;
+                                for (long lo : bounds) {
+                                    for (long hi : bounds) {
+                                        if (hi < lo || hi == Numbers.LONG_NULL) {
+                                            continue;
+                                        }
+                                        io.of(lo, hi);
+                                        final int grade = monotonic.invertTimestampInterval(io);
+                                        Assert.assertNotEquals(
+                                                "calendar dateadd must never grade EXACT",
+                                                MonotonicTimestampFunction.EXACT,
+                                                grade
+                                        );
+                                        if (grade == MonotonicTimestampFunction.NONE) {
+                                            continue;
+                                        }
+                                        final long selectedLo = io.getLo();
+                                        final long selectedHi = io.getHi();
+                                        inputs.clear();
+                                        for (long v : new long[]{
+                                                minInput,
+                                                minInput + hour,
+                                                minInput + 12 * hour,
+                                                minInput + day,
+                                                0L,
+                                                y2023,
+                                                y2024,
+                                                maxInput - 366 * day,
+                                                maxInput - 2 * day,
+                                                maxInput - 12 * hour,
+                                                maxInput - hour,
+                                                maxInput - 1,
+                                                maxInput,
+                                                selectedLo,
+                                                selectedHi
+                                        }) {
+                                            if (v >= minInput && v <= maxInput) {
+                                                inputs.add(v);
+                                                if (v > minInput) {
+                                                    inputs.add(v - 1);
+                                                }
+                                                if (v < maxInput) {
+                                                    inputs.add(v + 1);
+                                                }
+                                            }
+                                        }
+                                        for (int i = 0, n = inputs.size(); i < n; i++) {
+                                            final long x = inputs.getQuick(i);
+                                            final long out = fn.getTimestamp(record.of(x));
+                                            final boolean isMatch = out != Numbers.LONG_NULL
+                                                    && (lo == Numbers.LONG_NULL || out >= lo)
+                                                    && out <= hi;
+                                            final boolean isSelected = (selectedLo == Numbers.LONG_NULL || x >= selectedLo)
+                                                    && x <= selectedHi;
+                                            if (isMatch && !isSelected) {
+                                                Assert.fail("dateadd('" + unit + "', " + stride + ", ts"
+                                                        + (zone != null ? ", '" + zone + "'" : "")
+                                                        + ") on " + ColumnType.nameOf(timestampType)
+                                                        + (isComposed ? " (composed)" : " (bare)")
+                                                        + " inverted [" + lo + ", " + hi + "] to [" + selectedLo + ", " + selectedHi
+                                                        + "], dropping input " + x + " -> " + out);
+                                            }
+                                        }
+                                    }
+                                }
+                                // Pin positive pruning for bounded small strides on ordinary modern ranges
+                                // so a trivial always-NONE implementation cannot pass the soundness sweep.
+                                if (stride == 1 || stride == -1 || stride == 0) {
+                                    io.of(y2024, y2024 + 2 * day);
+                                    Assert.assertEquals(
+                                            "bounded calendar dateadd must still prune modern intervals",
+                                            MonotonicTimestampFunction.SUPERSET,
+                                            monotonic.invertTimestampInterval(io)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testComputeProbeBoundsBoundaryOverflows() throws Exception {
         // Verify CompiledTickExpression.computeProbeBounds() bounds probe-only parse-on-evaluation
         // expressions accurately (honoring offsets, durations, repeating strides, timezone margin,

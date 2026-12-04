@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxWriter;
@@ -571,6 +572,46 @@ public class TimestampBoundsTest extends AbstractCairoTest {
                             """,
                     baseRows
             );
+        });
+    }
+
+    /**
+     * Legacy {@code TIMESTAMP_NS} rows near {@code Long.MAX_VALUE} must survive multi-interval
+     * date-variable TICK predicates over calendar {@code dateadd('M'|'y', ...)} (with or without
+     * timezone) whose wrapped output lands inside one of the TICK intervals.
+     */
+    @Test
+    public void testDesignatedNanosTimestampOutOfBoundsRowSurvivesCalendarDateaddTick() throws Exception {
+        Assume.assumeFalse(walEnabled);
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2024-06-12T12:00:00.000000Z"));
+            try {
+                seedLegacyCeilTopBucketRows();
+                final String legacyThreeRows = """
+                        x\tts
+                        2\t2262-04-11T23:46:59.999999999Z
+                        3\t2262-04-11T23:47:00.000000000Z
+                        4\t2262-04-11T23:47:16.854775806Z
+                        """;
+                for (String predicate : new String[]{
+                        "dateadd('y', 1, {col}, 'Pacific/Kiritimati') IN '[1678-09-22, $today]'",
+                        "dateadd('y', 300, {col}) IN '[1977-09-21;48h, $today]'",
+                        "dateadd('y', 300, {col}, 'Pacific/Kiritimati') IN '[1977-09-21;48h, $today]'",
+                        "dateadd('M', 3_600, {col}) IN '[1977-09-21;48h, $today]'",
+                        "dateadd('y', 0, {col}, 'Pacific/Kiritimati') IN '[1677-09-22, $today]'",
+                        "dateadd('y', -1, {col}, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'"
+                }) {
+                    final String sql = "SELECT x, ts FROM legacy_ceil WHERE " + predicate.replace("{col}", "ts");
+                    assertSqlCursors("SELECT x, ts FROM legacy_ceil WHERE " + predicate.replace("{col}", "ts2"), sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .withPlanContaining("filter:")
+                            .returns(legacyThreeRows);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
         });
     }
 

@@ -188,6 +188,80 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCalendarOffsetWrapAndUnderflowDeclinePushdown() throws Exception {
+        // Sub-query calendar dateadd() predicates pushed down via and_offset must decline when a
+        // full-cycle calendar stride wraps storable timestamps into a static single-interval or
+        // multi-interval TICK or BETWEEN range, or when shifting a finite interval bound clamps to
+        // LONG_NULL or wraps past Long.MAX_VALUE.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_us (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_us VALUES
+                        (1, '2023-06-30T12:00:00.000000Z', '2023-06-30T12:00:00.000000Z'),
+                        (2, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
+                    """);
+            final String row1 = """
+                    id
+                    1
+                    """;
+            for (String[] c : new String[][]{
+                    {"dateadd('y', 584_555, {col})", "d IN '2024-06-12'"},
+                    {"dateadd('y', 584_555, {col})", "d BETWEEN '2024-06-12' AND '2024-06-13'"},
+                    {"dateadd('y', 584_555, {col})", "d IN '[2024-06-12, 2024-06-14]'"},
+                    {"dateadd('M', 7_014_660, {col})", "d IN '2024-06-12'"}
+            }) {
+                final String sql = "SELECT id FROM (SELECT " + c[0].replace("{col}", "ts") + " d, id FROM t_us) WHERE " + c[1];
+                final String control = "SELECT id FROM (SELECT " + c[0].replace("{col}", "ts2") + " d, id FROM t_us) WHERE " + c[1];
+                assertSqlCursors(control, sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Frame forward scan on: t_us", "filter:")
+                        .returns(row1);
+            }
+            assertQuery("SELECT id FROM (SELECT dateadd('y', 1, ts) d, id FROM t_us) WHERE d IN '2024-06-30'")
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: t_us", "filter:")
+                    .returns(row1);
+
+            execute("CREATE TABLE t_ns (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO t_ns VALUES
+                        (1, '2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (2, '2261-12-31T23:59:59.999999999Z', '2261-12-31T23:59:59.999999999Z')
+                    """);
+            final String row2 = """
+                    id
+                    2
+                    """;
+            final String rows12 = """
+                    id
+                    1
+                    2
+                    """;
+            for (String[] c : new String[][]{
+                    {"dateadd('y', 347, {col})", "d IN '2024-06-12'", row2},
+                    {"dateadd('y', 585, {col})", "d IN '2024-06-12'", row1},
+                    {"dateadd('M', 4_164, {col})", "d IN '2024-06-12'", row2},
+                    {"dateadd('y', 10, {col})", "d BETWEEN '1680-01-01' AND '2035-01-01'", rows12},
+                    {"dateadd('y', 10, {col})", "d >= '1680-01-01'", rows12},
+                    {"dateadd('y', -10, {col})", "d BETWEEN '2000-01-01' AND '2260-01-01'", rows12}
+            }) {
+                final String sql = "SELECT id FROM (SELECT " + c[0].replace("{col}", "ts") + " d, id FROM t_ns) WHERE " + c[1];
+                final String control = "SELECT id FROM (SELECT " + c[0].replace("{col}", "ts2") + " d, id FROM t_ns) WHERE " + c[1];
+                assertSqlCursors(control, sql);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Frame forward scan on: t_ns", "filter:")
+                        .returns(c[2]);
+            }
+            assertQuery("SELECT id FROM (SELECT dateadd('y', 1, ts) d, id FROM t_ns) WHERE d IN '2025-01-01'")
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: t_ns", "filter:")
+                    .returns(row1);
+        });
+    }
+
+    @Test
     public void testCastWrappedDynamicBoundOffsetPredicateRemainsAsFilter() throws Exception {
         // isStaticTimestampPredicate() treats a cast as transparent so that a static bound like
         // null::timestamp still pushes down (see testNullBoundOffsetPushdownReturnsEmpty). That
