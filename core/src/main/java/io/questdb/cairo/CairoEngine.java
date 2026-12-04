@@ -1583,6 +1583,7 @@ public class CairoEngine implements Closeable, WriterSource {
         EngineMigration.migrateEngineTo(this, ColumnType.VERSION, ColumnType.MIGRATION_VERSION, false);
         tableNameRegistry = createTableNameRegistry(configuration, tableFlagResolver);
         tableNameRegistry.reload();
+        afterTableRegistryLoad();
         // Adaptive recovery runs after the table registry loads, so tables are enumerable, and before any WAL
         // apply or table open. For each WAL table with a save point it restores _txn, _cv and _meta from it, and
         // WAL apply then replays (epoch.seqTxn, frontier]. Outside adaptive it removes the save point.
@@ -4954,7 +4955,7 @@ public class CairoEngine implements Closeable, WriterSource {
         final CharSequence tableName = struct.getTableName();
         validNameOrThrow(tableName);
 
-        final int tableId = (int) tableIdGenerator.getNextId();
+        final int tableId = nextTableId(struct);
 
         while (true) {
             TableToken tableToken = lockTableName(tableName, tableId, struct.isView(), struct.isMatView(), struct.isLiveView(), struct.isWalEnabled());
@@ -5601,7 +5602,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             }
         } else {
-            newTableId = (int) tableIdGenerator.getNextId();
+            newTableId = getNextTableId();
             newDirName = TableUtils.getTableDir(configuration.mangleTableDirNames(), tableName, newTableId, true);
         }
         // Carry the kind across verbatim. The boolean form this used to take could not
@@ -6223,6 +6224,16 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Runs once, in {@link #completeInit()}, after the table name registry loads the tables on disk and before
+     * startup recovery opens any of them. {@link #completeInit()} may call it from the constructor, so an
+     * override must not read the fields of its own class. Startup restores a checkpoint before the registry
+     * loads, so the hook sees the restored tables. {@link #checkpointRecover()} reloads the registry again only
+     * when called after {@link #completeInit()}, which no server path does, and does not call the hook.
+     */
+    protected void afterTableRegistryLoad() {
+    }
+
+    /**
      * Role gate for REBASE WAL. OSS has no replica concept, so the {@code INTO} (replica) variant is
      * rejected here; the enterprise engine overrides this to require a read-only replica for the
      * {@code INTO} variant and a non-replica for the plain variant.
@@ -6325,6 +6336,15 @@ public class CairoEngine implements Closeable, WriterSource {
 
     protected TableFlagResolver newTableFlagResolver(CairoConfiguration configuration) {
         return new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString());
+    }
+
+    /**
+     * The id of the table, view, materialized view or live view that {@code struct} describes, taken when it
+     * is created. Enterprise overrides it to number the tables that never leave the node apart from the
+     * replicated ones.
+     */
+    protected int nextTableId(TableStructure struct) {
+        return getNextTableId();
     }
 
     /**

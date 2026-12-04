@@ -36,6 +36,7 @@ import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableFlagResolver;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
@@ -166,6 +167,32 @@ public class CairoEngineTest extends AbstractCairoTest {
                 CairoException.dataSyncFailureOfFd(ff, -1, 5, "fdatasync", "injected");
                 Assert.assertTrue(engineA.isDurabilityFailed());
                 Assert.assertTrue(engineB.isDurabilityFailed());
+            }
+        });
+    }
+
+    @Test
+    public void testAfterTableRegistryLoadRunsOncePerCompleteInit() throws Exception {
+        assertMemoryLeak(() -> {
+            final CairoConfiguration config = new DefaultCairoConfiguration(temp.newFolder().getAbsolutePath());
+            try (CairoEngine engine = new CairoEngine(config)) {
+                engine.execute("CREATE TABLE x(a INT)");
+            }
+
+            final AtomicInteger calls = new AtomicInteger();
+            final AtomicReference<TableToken> tokenSeenByHook = new AtomicReference<>();
+            try (CairoEngine engine = new CairoEngine(config) {
+                @Override
+                protected void afterTableRegistryLoad() {
+                    calls.incrementAndGet();
+                    tokenSeenByHook.set(getTableTokenIfExists("x"));
+                }
+            }) {
+                Assert.assertEquals(1, calls.get());
+                // the hook runs after the registry loads the tables on disk
+                Assert.assertEquals(engine.verifyTableName("x"), tokenSeenByHook.get());
+                engine.execute("CREATE TABLE y(a INT)");
+                Assert.assertEquals(1, calls.get());
             }
         });
     }
@@ -446,6 +473,40 @@ public class CairoEngineTest extends AbstractCairoTest {
                     TableToken y = engine.rename(securityContext, path, mem, "x", otherPath, "y");
                     assertWriter(engine, y);
                     assertReader(engine, y);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNextTableIdOverrideNumbersTheTable() throws Exception {
+        assertMemoryLeak(() -> {
+            final CairoConfiguration config = new DefaultCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final int customBit = 1 << 30;
+            final AtomicInteger generatedId = new AtomicInteger();
+            try (CairoEngine engine = new CairoEngine(config) {
+                @Override
+                protected int nextTableId(TableStructure struct) {
+                    generatedId.set(super.nextTableId(struct));
+                    return customBit | generatedId.get();
+                }
+            }) {
+                engine.execute("CREATE TABLE x(a INT)");
+                final TableToken x = engine.verifyTableName("x");
+                Assert.assertEquals(customBit | generatedId.get(), x.getTableId());
+                try (TableReader reader = engine.getReader(x)) {
+                    Assert.assertEquals(customBit | generatedId.get(), reader.getMetadata().getTableId());
+                }
+            }
+
+            try (CairoEngine engine = new CairoEngine(config)) {
+                Assert.assertEquals(customBit | generatedId.get(), engine.verifyTableName("x").getTableId());
+                // without the override the engine takes the next number from the generator
+                engine.execute("CREATE TABLE y(a INT)");
+                final TableToken y = engine.verifyTableName("y");
+                Assert.assertEquals(generatedId.get() + 1, y.getTableId());
+                try (TableReader reader = engine.getReader(y)) {
+                    Assert.assertEquals(generatedId.get() + 1, reader.getMetadata().getTableId());
                 }
             }
         });
