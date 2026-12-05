@@ -291,6 +291,89 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConversionLicenceLapsesWithTheRows() throws Exception {
+        // Bit 57 licenses TO PARQUET of a partition's current rows. A commit, a write of another partition and a
+        // conversion to parquet keep it; a write of the rows, parquet ones included, a new stamp and a flip back to
+        // native clear it. A reader open throughout sees every change, an older partition's too, whose entry it
+        // reloads only when the partition table version moves.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 1)");
+            drainWalQueue();
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:00', 2)");
+            drainWalQueue();
+            try (TableReader reader = getReader("t")) {
+                final TxReader tx = reader.getTxFile();
+                final long newestSeqTxn = tx.getNativePartitionSeqTxn(1);
+                try (TableWriter writer = getWriter("t")) {
+                    writer.getTxWriter().setPartitionConversionLicensed(0, true);
+                    writer.getTxWriter().setPartitionConversionLicensed(1, true);
+                    writer.commit();
+                }
+                Assert.assertTrue(reader.reload());
+                Assert.assertTrue(tx.isPartitionConversionLicensed(0));
+                Assert.assertTrue(tx.isPartitionConversionLicensed(1));
+                Assert.assertTrue(tx.isLastPartitionRunLicensed(1));
+                Assert.assertFalse("a licence is no seal", tx.isPartitionSealStamped(1));
+                Assert.assertFalse(tx.isPartitionReadOnly(1));
+                Assert.assertEquals("a licence keeps the stamp", newestSeqTxn, tx.getNativePartitionSeqTxn(1));
+
+                execute("INSERT INTO t VALUES ('2024-01-01T01:00:00', 3)");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertFalse("a write of the rows clears it", tx.isPartitionConversionLicensed(0));
+                Assert.assertTrue("a write of another partition keeps it", tx.isPartitionConversionLicensed(1));
+                Assert.assertTrue(tx.isLastPartitionRunLicensed(1));
+
+                execute("INSERT INTO t VALUES ('2024-01-02T01:00:00', 4)");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertFalse("so does an append to the newest partition", tx.isPartitionConversionLicensed(1));
+                Assert.assertFalse(tx.isLastPartitionRunLicensed(1));
+
+                try (TableWriter writer = getWriter("t")) {
+                    writer.getTxWriter().setPartitionConversionLicensed(0, true);
+                    writer.commit();
+                }
+                Assert.assertTrue(reader.reload());
+                Assert.assertTrue(tx.isPartitionConversionLicensed(0));
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertTrue(tx.isPartitionParquet(0));
+                Assert.assertTrue("a conversion keeps it, as the rows are the same", tx.isPartitionConversionLicensed(0));
+
+                execute("INSERT INTO t VALUES ('2024-01-01T02:00:00', 5)");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertTrue(tx.isPartitionParquet(0));
+                Assert.assertFalse("a write of the parquet rows clears it", tx.isPartitionConversionLicensed(0));
+
+                try (TableWriter writer = getWriter("t")) {
+                    writer.getTxWriter().setPartitionConversionLicensed(0, true);
+                    writer.commit();
+                }
+                execute("ALTER TABLE t CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertFalse(tx.isPartitionParquet(0));
+                Assert.assertFalse("a flip back to native clears it", tx.isPartitionConversionLicensed(0));
+            }
+
+            try (TableWriter writer = getWriter("t")) {
+                final TxWriter tx = writer.getTxWriter();
+                tx.setPartitionConversionLicensed(1, true);
+                Assert.assertTrue(tx.isPartitionConversionLicensed(1));
+                tx.setPartitionSeqTxn(1, tx.getSeqTxn());
+                Assert.assertFalse("a new stamp clears it", tx.isPartitionConversionLicensed(1));
+                tx.setPartitionConversionLicensed(1, true);
+                tx.setPartitionConversionLicensed(1, false);
+                Assert.assertFalse(tx.isPartitionConversionLicensed(1));
+            }
+        });
+    }
+
+    @Test
     public void testConvertParquetToNativePreservesRemoteClearsGenerated() throws Exception {
         // CONVERT PARTITION TO NATIVE is a pure format transition: the rows do not change, so the
         // remote copy still vouches for the partition and REMOTE must survive. The conversion does

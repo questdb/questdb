@@ -291,6 +291,8 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             // treats a record whose checksum stamp names it but whose geometry stamp does not as torn, falls
             // back to the previous area and can never acquire this txn, so restamp it for the new txn.
             storeGeometryVersion(writeBaseOffset);
+            // Same for the active-partition stamp: its marker still names the txn the area last carried.
+            storeActivePartitionLastCommit(writeBaseOffset);
 
             // The fast path keeps the previous record's structure, so the committed size is readRecordSize
             // and the partition table starts at getPartitionTableSizeOffset(symbolColumnCount), the range the
@@ -326,9 +328,12 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
 
     /**
      * Commits only a swap of committed entries {@code [lo, committedHi)} for in-memory {@code [lo, lo + count)}; the
-     * open transaction's state stays uncommitted. Every other in-memory entry must equal its committed one.
+     * open transaction's state stays uncommitted. Every other in-memory entry must equal its committed one, as the
+     * load keeps it: when a binary that predates the conversion licence published the committed record, the load
+     * dropped every licence, and so does the copy, or the swap, which marks its record, would make them hold again.
      */
     public void commitPartitionRange(int commitMode, int lo, int committedHi, int count) {
+        final boolean isLicenceStale = !unsafeIsActivePartitionStampMarked(txMemBase.getLong(readBaseOffset + TX_OFFSET_TXN_64));
         final int symbolCount = txMemBase.getInt(readBaseOffset + TX_OFFSET_MAP_WRITER_COUNT_32);
         final long partitionTableOffset = getPartitionTableSizeOffset(symbolCount);
         final int committedPartitionLongs = txMemBase.getInt(readBaseOffset + partitionTableOffset) / Long.BYTES;
@@ -360,13 +365,13 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         }
         int dst = 0;
         for (int i = 0; i < rawLo; i++) {
-            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i));
+            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i, isLicenceStale));
         }
         for (int i = 0; i < rawCount; i++) {
             putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), attachedPartitions.getQuick(rawLo + i));
         }
         for (int i = rawCommittedHi; i < committedPartitionLongs; i++) {
-            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i));
+            putLong(getPartitionTableIndexOffset(partitionTableOffset, dst++), committedPartitionLong(partitionTableOffset, i, isLicenceStale));
         }
         assert dst == partitionLongs;
         putInt(partitionTableOffset, partitionTableBytes);
@@ -657,6 +662,8 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             ObjList<? extends SymbolCountProvider> symbolCountProviders
     ) {
         recordStructureVersion++;
+        // Keeps the active-partition stamp: the table keeps rows, and an unset stamp reads as a table no commit of this
+        // release has touched. The caller restarts the window if the reset changes the live range.
         this.fixedRowCount = fixedRowCount;
         this.maxTimestamp = maxTimestamp;
         this.transientRowCount = transientRowCount;
@@ -741,6 +748,22 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         }
     }
 
+    /**
+     * Raises the active-partition stamp to {@code commitMicros}, at the whole-second resolution the base header
+     * persists it in (see {@link TableUtils#activePartitionLastCommitMicrosToSeconds(long)}), so this writer holds
+     * exactly the value a reader loads from the commit.
+     */
+    public void setActivePartitionLastCommitMicros(long commitMicros) {
+        // The stamp holds whole seconds, so a commit no later than it leaves it as it is: skip the conversions, which
+        // every commit within the same second would otherwise pay.
+        if (commitMicros > activePartitionLastCommitMicros) {
+            activePartitionLastCommitMicros = Math.max(
+                    activePartitionLastCommitMicros,
+                    activePartitionLastCommitSecondsToMicros(activePartitionLastCommitMicrosToSeconds(commitMicros))
+            );
+        }
+    }
+
     public void setColumnVersion(long newVersion) {
         if (columnVersion != newVersion) {
             recordStructureVersion++;
@@ -810,6 +833,25 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
     }
 
     /**
+     * Marks the partition's current rows as licensed for TO PARQUET, or clears the mark, preserving the rest of the
+     * offset-3 word. The next write of the rows clears it too, see {@link TxReader#PARTITION_CONVERSION_LICENCE_BIT}.
+     */
+    public void setPartitionConversionLicensed(int partitionIndex, boolean isLicensed) {
+        final int indexRaw = partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION;
+        final long word = getPartitionOffset3(indexRaw);
+        final long updated = isLicensed
+                ? word | PARTITION_CONVERSION_LICENCE_BIT
+                : word & ~PARTITION_CONVERSION_LICENCE_BIT;
+        if (updated != word) {
+            markPartitionDirtyByRawIndex(indexRaw);
+            attachedPartitions.setQuick(indexRaw + PARTITION_VERSION_OFFSET, updated);
+            // The commit's fast path rewrites no partition entry, and a reader reloads the entries of all but the
+            // newest partition only when the partition table version moves, so the flag alone has to bump both.
+            bumpPartitionTableVersion();
+        }
+    }
+
+    /**
      * Sets the delta-write bit, preserving REMOTE, VALID and the offset-3 value. Set-only: the bit
      * is the replicated delta-mode gate and is never cleared in place -- DROP PARTITION removes the
      * whole record.
@@ -864,6 +906,8 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
             assert !isPartitionParquetByRawIndex(indexRaw) : "slot 3 of a parquet partition is its file size";
             assert (geometryRef & PARTITION_VERSION_FLAGS_MASK & ~PARTITION_COMPOSITE_FLAG) == 0
                     : "a geometry ref must not carry foreign flag bits";
+            // A composite partition takes its writes as geometry, not as seqTxn stamps.
+            revokePartitionConversionLicenceByRawIndex(indexRaw);
             final long oldOffset3 = getPartitionOffset3(indexRaw);
             final long flags = oldOffset3 & PARTITION_VERSION_FLAGS_MASK
                     & ~(PARTITION_COMPOSITE_FLAG | PARTITION_SEQ_TXN_VALID_BIT);
@@ -898,6 +942,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         if (indexRaw < 0) {
             throw CairoException.nonCritical().put("bad partition index -1");
         }
+        revokePartitionConversionLicenceByRawIndex(indexRaw);
         long flags = getPartitionOffset3(indexRaw) & PARTITION_VERSION_FLAGS_MASK & ~PARTITION_REMOTE_BIT;
         attachedPartitions.setQuick(indexRaw + PARTITION_VERSION_OFFSET, (size & PARTITION_VERSION_VALUE_MASK) | flags);
     }
@@ -1003,6 +1048,8 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
      */
     public boolean setPartitionSeqTxnByRawIndex(int indexRaw, long seqTxn) {
         markPartitionDirtyByRawIndex(indexRaw);
+        // A stamp records a change of the rows, composite ones included, so no licence of the old rows stands.
+        revokePartitionConversionLicenceByRawIndex(indexRaw);
         if (isPartitionCompositeByRawIndex(indexRaw)) {
             // A composite partition spends the offset-3 value field on its geometry pointer, so there is nowhere here
             // to put a stamp; its seqTxn goes into the _geometry record instead.
@@ -1055,6 +1102,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         assert areaSize == calculateWriteSize(symbolColumnCount);
         writeAreaSize = areaSize;
         writeBaseOffset = areaOffset;
+        activePartitionLastCommitMicros = Numbers.LONG_NULL;
         // The slot's cached partition-table hash stops describing its area as soon as the body write starts.
         partitionTableHashOfNextSlot().invalidate();
         resetTxn(
@@ -1267,8 +1315,11 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         prevPartitionTableVersion = partitionTableVersion;
     }
 
-    private long committedPartitionLong(long partitionTableOffset, int rawIndex) {
-        return txMemBase.getLong(readBaseOffset + getPartitionTableIndexOffset(partitionTableOffset, rawIndex));
+    private long committedPartitionLong(long partitionTableOffset, int rawIndex, boolean isLicenceStale) {
+        final long word = txMemBase.getLong(readBaseOffset + getPartitionTableIndexOffset(partitionTableOffset, rawIndex));
+        return isLicenceStale && rawIndex % LONGS_PER_TX_ATTACHED_PARTITION == PARTITION_VERSION_OFFSET
+                ? dropConversionLicence(word)
+                : word;
     }
 
     private void finishABHeader(int areaOffset, int bytesSymbols, int bytesPartitions, int commitMode) {
@@ -1283,6 +1334,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         txMemBase.putInt(symbolSizeOffset, bytesSymbols);
         txMemBase.putInt(partitionsSizeOffset, bytesPartitions);
         storeGeometryVersion(areaOffset);
+        storeActivePartitionLastCommit(areaOffset);
 
         // The size comes from calculateTxRecordSize and the partition-table start from TX_RECORD_HEADER_SIZE +
         // bytesSymbols (== getPartitionTableSizeOffset(symbolCount)), as the reader derives them. The checksum
@@ -1432,6 +1484,22 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         txMemBase.putLong(writeBaseOffset + offset, value);
     }
 
+    /**
+     * Clears the conversion licence of a partition whose rows or geometry are about to change, or which flips back to
+     * native. A licence covers the rows it was granted for, no later ones. Bumps the versions, as
+     * {@link #setPartitionConversionLicensed} does.
+     */
+    private void revokePartitionConversionLicenceByRawIndex(int indexRaw) {
+        if (indexRaw < 0) {
+            return;
+        }
+        final long word = getPartitionOffset3(indexRaw);
+        if ((word & PARTITION_CONVERSION_LICENCE_BIT) != 0) {
+            attachedPartitions.setQuick(indexRaw + PARTITION_VERSION_OFFSET, word & ~PARTITION_CONVERSION_LICENCE_BIT);
+            bumpPartitionTableVersion();
+        }
+    }
+
     // Writes the partition table. A valid partitionTableHash describes the bytes in place, which have this
     // record's geometry; each int that changes is folded into it right after its store, so it stays exact for
     // the bytes in place even if the write stops midway, and costs what changed instead of a second pass.
@@ -1471,6 +1539,11 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         if (indexRaw < 0) {
             throw CairoException.nonCritical().put("bad partition index -1");
         }
+        if (!isParquetFormat) {
+            // A conversion keeps the licence of the rows it copies, as the merge does. A flip back to native undoes
+            // what the licence was for, so the walk decides afresh.
+            revokePartitionConversionLicenceByRawIndex(indexRaw);
+        }
         int offset = indexRaw + PARTITION_MASKED_SIZE_OFFSET;
         long maskedSize = attachedPartitions.getQuick(offset);
 
@@ -1501,6 +1574,22 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         // Set the new squash counter value
         partitionSizeMasked |= ((long) (partitionSquashCounter & PARTITION_SQUASH_COUNTER_MAX) << PARTITION_SQUASH_COUNTER_BIT_OFFSET);
         attachedPartitions.setQuick(rawIndex, partitionSizeMasked);
+    }
+
+    // Stores the active-partition stamp and its validity marker in the base-header slot of the area about to go
+    // live, before the storeFence() and version bump, like storeGeometryVersion(). The marker names the record at
+    // areaOffset, read from the record itself; a reader takes a stamp whose marker names another txn as absent,
+    // so every publication of an area must restamp it, the fast path included.
+    private void storeActivePartitionLastCommit(int areaOffset) {
+        final boolean currentIsA = (baseVersion & 1) == 0;
+        txMemBase.putInt(
+                currentIsA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32,
+                activePartitionLastCommitMicrosToSeconds(activePartitionLastCommitMicros)
+        );
+        txMemBase.putInt(
+                currentIsA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_B_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_VALID_A_32,
+                getActivePartitionLastCommitValidMarker(txMemBase.getLong(areaOffset + TX_OFFSET_TXN_64))
+        );
     }
 
     // Stores the body checksum and its stamp. Compute the checksum after the covered fields are written and

@@ -464,15 +464,29 @@ public class WriterPool extends AbstractPool {
             e.ownershipReason = OWNERSHIP_REASON_ASYNC_COMMAND;
             // Writer became available straight after setting items in the queue.
             // Don't leave it unprocessed
+            boolean isDistressed = false;
             try {
                 // Re-read the writer under ownership: a close racing our publish may have
                 // freed the one we captured. Only tick a live writer.
                 TableWriter w = e.writer;
                 if (w != null) {
                     w.tick(true);
+                    // A command the tick ran can leave the writer distressed, as in returnToPool().
+                    isDistressed = w.isDistressed();
                 }
             } finally {
-                Unsafe.cas(e, ENTRY_OWNER, thread, UNALLOCATED);
+                if (!isDistressed) {
+                    Unsafe.cas(e, ENTRY_OWNER, thread, UNALLOCATED);
+                }
+            }
+            if (isDistressed) {
+                // Close it rather than leave it in the pool for the next borrower. This thread keeps owning the
+                // entry, which never goes back into the pool.
+                try {
+                    closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_DISTRESSED);
+                } finally {
+                    evictEntry(e);
+                }
             }
         }
     }
@@ -770,7 +784,12 @@ public class WriterPool extends AbstractPool {
                 }
                 // We can apply structure changes with ALTER TABLE and do UPDATE(s) before the writer returned to the pool
                 e.writer.tick(true);
-                e.writer.goPassive();
+                // A command the tick ran can leave the writer distressed too, such as one that failed after closing
+                // the active partition's append columns. Observe it again, or the pool hands the writer out.
+                isDistressed = e.writer.isDistressed();
+                if (!isDistressed) {
+                    e.writer.goPassive();
+                }
             }
         } catch (Throwable ex) {
             // We are here because of a systemic issues of some kind
@@ -780,6 +799,11 @@ public class WriterPool extends AbstractPool {
         }
 
         if (isDistressed) {
+            if (e.owner == QUEUE_PROCESSING_OWNER) {
+                // A command publisher waits while the owner is QUEUE_PROCESSING_OWNER, and the close below takes
+                // the entry out of the pool for good: take the entry back first, or the publisher waits forever.
+                e.owner = thread;
+            }
             try {
                 closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_DISTRESSED);
             } finally {
