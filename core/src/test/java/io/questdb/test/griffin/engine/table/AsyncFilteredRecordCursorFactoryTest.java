@@ -56,8 +56,12 @@ import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
+import io.questdb.griffin.engine.join.AsyncWindowJoinAtom;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
+import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionAtom;
+import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
@@ -66,6 +70,7 @@ import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.SCSequence;
@@ -822,6 +827,176 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJitLeanFilterJoinsWithWorkers() throws Exception {
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        // Reuses compiled parallel WINDOW JOIN (fast and standard) and HORIZON JOIN projection
+        // factories across 72 hourly frames with 4 workers over Europe/London's fall-back day so
+        // the owner thread refreshes the lean selector slot before workers reduce frames.
+        withPool(
+                (_, compiler, context) -> {
+                    try {
+                        execute(
+                                compiler,
+                                """
+                                        CREATE TABLE x AS (
+                                            SELECT
+                                                x::INT k,
+                                                CASE WHEN x % 2 = 1 THEN 'a' ELSE 'b' END::SYMBOL s,
+                                                (x % 2)::INT grp,
+                                                timestamp_sequence('2024-10-26'::TIMESTAMP, 30_000_000) tm,
+                                                timestamp_sequence('2024-10-26'::TIMESTAMP, 30_000_000) ts
+                                            FROM long_sequence(8_640)
+                                        ) TIMESTAMP(ts) PARTITION BY HOUR
+                                        """,
+                                context
+                        );
+                        execute(
+                                compiler,
+                                "CREATE TABLE p (s SYMBOL, grp INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
+                                context
+                        );
+                        execute(
+                                compiler,
+                                """
+                                        INSERT INTO p VALUES
+                                        ('a', 1, 10.0, '2024-10-25T00:00:00.000000Z'),
+                                        ('b', 0, 20.0, '2024-10-25T00:00:00.000000Z')
+                                        """,
+                                context
+                        );
+
+                        final String fastWindowJoinQuery = """
+                                SELECT t.k, sum(p.v) sv
+                                FROM x t
+                                WINDOW JOIN p ON (t.s = p.s)
+                                RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING INCLUDE PREVAILING
+                                WHERE t.tm IN '$todayT01:30@Europe/London'
+                                """;
+                        final String standardWindowJoinQuery = """
+                                SELECT t.k, sum(p.v) sv
+                                FROM x t
+                                WINDOW JOIN p ON (t.grp = p.grp)
+                                RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING INCLUDE PREVAILING
+                                WHERE t.tm IN '$todayT01:30@Europe/London'
+                                """;
+                        final String horizonProjectionQuery = """
+                                SELECT t.k, h.offset, p.v
+                                FROM x t
+                                HORIZON JOIN p ON (t.s = p.s)
+                                LIST (0s) AS h
+                                WHERE t.tm IN '$todayT01:30@Europe/London'
+                                """;
+
+                        final long[] nows = {
+                                Micros.toMicros(2024, 10, 26, 12, 0),
+                                Micros.toMicros(2024, 10, 27, 12, 0),
+                                Micros.toMicros(2024, 10, 28, 12, 0)
+                        };
+                        final boolean[] isLeanExpected = {true, false, true};
+                        final String[] windowExpected = {
+                                "k\tsv\n61\t10.0\n62\t20.0\n",
+                                "k\tsv\n2941\t10.0\n2942\t20.0\n3061\t10.0\n3062\t20.0\n",
+                                "k\tsv\n5941\t10.0\n5942\t20.0\n"
+                        };
+                        final String[] horizonExpected = {
+                                "k\toffset\tv\n61\t0\t10.0\n62\t0\t20.0\n",
+                                "k\toffset\tv\n2941\t0\t10.0\n2942\t0\t20.0\n3061\t0\t10.0\n3062\t0\t20.0\n",
+                                "k\toffset\tv\n5941\t0\t10.0\n5942\t0\t20.0\n"
+                        };
+
+                        // Verify 4-worker parallel plans.
+                        setCurrentMicros(nows[0]);
+                        assertQuery(fastWindowJoinQuery)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .withPlanContaining("Async Window Fast Join workers: 4")
+                                .returns(windowExpected[0]);
+                        assertQuery(standardWindowJoinQuery)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .withPlanContaining("Async Window Join workers: 4")
+                                .returns(windowExpected[0]);
+                        assertQuery(horizonProjectionQuery)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .withPlanContaining("Async JIT Horizon Join Projection workers: 4")
+                                .returns(horizonExpected[0]);
+
+                        // Reuse each compiled factory across lean -> full -> lean and full -> lean -> full.
+                        final int[][] schedules = {{0, 1, 2}, {1, 2, 1}};
+                        for (int[] order : schedules) {
+                            setCurrentMicros(nows[order[0]]);
+                            try (
+                                    RecordCursorFactory fastFactory = CairoEngine.select(compiler, fastWindowJoinQuery, context);
+                                    RecordCursorFactory standardFactory = CairoEngine.select(compiler, standardWindowJoinQuery, context);
+                                    RecordCursorFactory horizonFactory = CairoEngine.select(compiler, horizonProjectionQuery, context)
+                            ) {
+                                final AsyncWindowJoinFastRecordCursorFactory fastJoin =
+                                        findFactory(fastFactory, AsyncWindowJoinFastRecordCursorFactory.class);
+                                final AsyncWindowJoinRecordCursorFactory standardJoin =
+                                        findFactory(standardFactory, AsyncWindowJoinRecordCursorFactory.class);
+                                final AsyncHorizonJoinProjectionRecordCursorFactory horizonJoin =
+                                        findFactory(horizonFactory, AsyncHorizonJoinProjectionRecordCursorFactory.class);
+                                final AsyncWindowJoinAtom fastAtom = fastJoin.getAtom();
+                                final AsyncWindowJoinAtom standardAtom = standardJoin.getAtom();
+                                final AsyncHorizonJoinProjectionAtom horizonAtom = (AsyncHorizonJoinProjectionAtom) horizonJoin.getAtom();
+                                Assert.assertNotNull(fastAtom.getCompiledMasterFilter());
+                                Assert.assertNotNull(standardAtom.getCompiledMasterFilter());
+                                Assert.assertTrue(horizonFactory.usesCompiledFilter());
+                                Assert.assertNotNull(horizonAtom.getCompiledFilter());
+
+                                for (int idx : order) {
+                                    setCurrentMicros(nows[idx]);
+
+                                    assertFactory(fastFactory)
+                                            .withContext(context)
+                                            .noRandomAccess()
+                                            .returns(windowExpected[idx]);
+                                    assertLeanSelected(
+                                            fastAtom.getCompiledMasterFilter(),
+                                            fastAtom.getBindVarMemory().getAddress(),
+                                            fastAtom.getBindVarFunctions().size(),
+                                            nows[idx],
+                                            isLeanExpected[idx]
+                                    );
+
+                                    assertFactory(standardFactory)
+                                            .withContext(context)
+                                            .noRandomAccess()
+                                            .returns(windowExpected[idx]);
+                                    assertLeanSelected(
+                                            standardAtom.getCompiledMasterFilter(),
+                                            standardAtom.getBindVarMemory().getAddress(),
+                                            standardAtom.getBindVarFunctions().size(),
+                                            nows[idx],
+                                            isLeanExpected[idx]
+                                    );
+
+                                    assertFactory(horizonFactory)
+                                            .withContext(context)
+                                            .noRandomAccess()
+                                            .returns(horizonExpected[idx]);
+                                    assertLeanSelected(
+                                            horizonAtom.getCompiledFilter(),
+                                            horizonAtom.getBindVarMemory().getAddress(),
+                                            horizonAtom.getBindVarFunctions().size(),
+                                            nows[idx],
+                                            isLeanExpected[idx]
+                                    );
+                                }
+                            }
+                        }
+                    } finally {
+                        setCurrentMicros(-1);
+                    }
+                }
+        );
+    }
+
+    @Test
     public void testJitLeanFilterWithWorkers() throws Exception {
         Assume.assumeTrue(JitUtil.isJitSupported());
         // The cursor fills the last bind variable slot before it publishes the frames, and the
@@ -1556,14 +1731,27 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertLeanSelected(RecordCursorFactory jitFactory, long micros, boolean isLeanExpected) {
+    private static void assertLeanSelected(
+            CompiledFilter compiledFilter,
+            long varsAddress,
+            int varsSize,
+            long micros,
+            boolean isLeanExpected
+    ) {
         Assert.assertEquals(
                 "lean at " + Micros.toString(micros),
                 isLeanExpected,
-                jitFactory.getCompiledFilter().isLeanSelected(
-                        jitFactory.getBindVarMemory().getAddress(),
-                        jitFactory.getBindVarFunctions().size()
-                )
+                compiledFilter.isLeanSelected(varsAddress, varsSize)
+        );
+    }
+
+    private static void assertLeanSelected(RecordCursorFactory jitFactory, long micros, boolean isLeanExpected) {
+        assertLeanSelected(
+                jitFactory.getCompiledFilter(),
+                jitFactory.getBindVarMemory().getAddress(),
+                jitFactory.getBindVarFunctions().size(),
+                micros,
+                isLeanExpected
         );
     }
 
@@ -1585,6 +1773,16 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             factory = factory.getBaseFactory();
         }
         Assert.fail("expected a factory with a compiled JIT filter");
+        return null;
+    }
+
+    private static <T extends RecordCursorFactory> T findFactory(RecordCursorFactory factory, Class<T> factoryClass) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (factoryClass.isInstance(f)) {
+                return factoryClass.cast(f);
+            }
+        }
+        Assert.fail("expected " + factoryClass.getSimpleName() + " in factory tree");
         return null;
     }
 

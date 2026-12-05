@@ -38,8 +38,20 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.join.AsyncWindowJoinAtom;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
+import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionAtom;
+import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestByCompiledFilter;
+import io.questdb.griffin.engine.table.LatestByDeferredListValuesFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestBySubQueryRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestByValueDeferredFilteredRecordCursorFactory;
+import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
@@ -655,6 +667,300 @@ public class CompiledFilterTest extends AbstractCairoTest {
                 assertFilterFollowsClock(mixed, true, oct26, keys(1, 2), oct27, keys(4, 6, 7, 8));
                 assertLeanSelectionFollowsClock(mixed, oct26, true, oct27, false);
             }
+        });
+    }
+
+    @Test
+    public void testDateVariableIntervalLeanFilterDstSwitchingInHorizonJoinProjection() throws Exception {
+        // AsyncHorizonJoinProjectionAtom manages its own bind variable memory independently of
+        // AsyncFilterContext. Reusing a compiled factory across Europe/London's fall-back day must
+        // switch between the lean and full JIT functions in both compile-clock directions.
+        assertMemoryLeak(() -> {
+            createFallBackJoinTables();
+            final String[][] cases = {
+                    // Keyed single-slave row-preserving HORIZON JOIN
+                    {
+                            "SELECT t.k, h.offset, p.v FROM x t HORIZON JOIN p ON (t.s = p.s) LIST (0s) AS h WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\toffset\tv\n1\t0\t100.0\n2\t0\t200.0\n",
+                            "k\toffset\tv\n4\t0\t400.0\n5\t0\t500.0\n7\t0\t700.0\n8\t0\t800.0\n",
+                            "k\toffset\tv\n10\t0\t1000.0\n11\t0\t1100.0\n"
+                    },
+                    // Unkeyed single-slave row-preserving HORIZON JOIN
+                    {
+                            "SELECT t.k, h.offset, p1.v FROM x t HORIZON JOIN p p1 LIST (0s) AS h WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\toffset\tv\n1\t0\t100.0\n2\t0\t200.0\n",
+                            "k\toffset\tv\n4\t0\t400.0\n5\t0\t500.0\n7\t0\t700.0\n8\t0\t800.0\n",
+                            "k\toffset\tv\n10\t0\t1000.0\n11\t0\t1100.0\n"
+                    },
+                    // Multi-offset keyed row-preserving HORIZON JOIN
+                    {
+                            "SELECT t.k, h.offset, p.v FROM x t HORIZON JOIN p ON (t.s = p.s) LIST (-10s, 0s) AS h WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\toffset\tv\n1\t-10000000\t10.0\n1\t0\t100.0\n2\t-10000000\t20.0\n2\t0\t200.0\n",
+                            "k\toffset\tv\n4\t-10000000\t100.0\n4\t0\t400.0\n5\t-10000000\t200.0\n5\t0\t500.0\n7\t-10000000\t400.0\n7\t0\t700.0\n8\t-10000000\t30.0\n8\t0\t800.0\n",
+                            "k\toffset\tv\n10\t-10000000\t700.0\n10\t0\t1000.0\n11\t-10000000\t500.0\n11\t0\t1100.0\n"
+                    },
+                    // Multi-slave row-preserving HORIZON JOIN
+                    {
+                            "SELECT t.k, h.offset, p1.v v1, p2.v v2 FROM x t HORIZON JOIN p p1 ON (t.s = p1.s) HORIZON JOIN p p2 ON (t.s = p2.s) LIST (0s) AS h WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\toffset\tv1\tv2\n1\t0\t100.0\t100.0\n2\t0\t200.0\t200.0\n",
+                            "k\toffset\tv1\tv2\n4\t0\t400.0\t400.0\n5\t0\t500.0\t500.0\n7\t0\t700.0\t700.0\n8\t0\t800.0\t800.0\n",
+                            "k\toffset\tv1\tv2\n10\t0\t1000.0\t1000.0\n11\t0\t1100.0\t1100.0\n"
+                    },
+                    // NOT IN across fall-back transition
+                    {
+                            "SELECT t.k, h.offset, p.v FROM x t HORIZON JOIN p ON (t.s = p.s) LIST (0s) AS h WHERE t.tm NOT IN '$todayT01:30@Europe/London'",
+                            "k\toffset\tv\n3\t0\t100.0\n4\t0\t400.0\n5\t0\t500.0\n6\t0\t400.0\n7\t0\t700.0\n8\t0\t800.0\n9\t0\t700.0\n10\t0\t1000.0\n11\t0\t1100.0\n",
+                            "k\toffset\tv\n1\t0\t100.0\n2\t0\t200.0\n3\t0\t100.0\n6\t0\t400.0\n9\t0\t700.0\n10\t0\t1000.0\n11\t0\t1100.0\n",
+                            "k\toffset\tv\n1\t0\t100.0\n2\t0\t200.0\n3\t0\t100.0\n4\t0\t400.0\n5\t0\t500.0\n6\t0\t400.0\n7\t0\t700.0\n8\t0\t800.0\n9\t0\t700.0\n"
+                    }
+            };
+            final long[] clocks = {
+                    Micros.toMicros(2024, 10, 26, 12, 0),
+                    Micros.toMicros(2024, 10, 27, 12, 0),
+                    Micros.toMicros(2024, 10, 28, 12, 0)
+            };
+            final boolean[] isLean = {true, false, true};
+            final int[][] schedules = {{0, 1, 2}, {1, 2, 1}};
+            try {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    for (String[] tc : cases) {
+                        final String sql = tc[0];
+                        for (int[] order : schedules) {
+                            setCurrentMicros(clocks[order[0]]);
+                            try (RecordCursorFactory factory = select(sql)) {
+                                final AsyncHorizonJoinProjectionRecordCursorFactory projection =
+                                        findFactory(factory, AsyncHorizonJoinProjectionRecordCursorFactory.class);
+                                Assert.assertNotNull(sql, projection);
+                                Assert.assertEquals(sql, mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                                final AsyncHorizonJoinProjectionAtom atom = (AsyncHorizonJoinProjectionAtom) projection.getAtom();
+                                final CompiledFilter compiledFilter = atom.getCompiledFilter();
+                                Assert.assertEquals(sql, mode != SqlJitMode.JIT_MODE_DISABLED, compiledFilter != null);
+                                for (int idx : order) {
+                                    setCurrentMicros(clocks[idx]);
+                                    assertFactory(factory)
+                                            .withContext(sqlExecutionContext)
+                                            .noRandomAccess()
+                                            .returns(tc[idx + 1]);
+                                    if (compiledFilter != null) {
+                                        Assert.assertEquals(
+                                                "lean at " + Micros.toString(clocks[idx]) + " for " + sql,
+                                                isLean[idx],
+                                                compiledFilter.isLeanSelected(
+                                                        atom.getBindVarMemory().getAddress(),
+                                                        atom.getBindVarFunctions().size()
+                                                )
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testDateVariableIntervalLeanFilterDstSwitchingInLatestOn() throws Exception {
+        // SqlCodeGenerator.compileLatestByFilter() compiles its own lean function, and
+        // LatestByCompiledFilter prepares its own bind variable memory. Reusing each LATEST ON
+        // cursor factory across Europe/London's fall-back day must switch between lean and full
+        // JIT batches in both compile-clock directions.
+        assertMemoryLeak(() -> {
+            createFallBackJoinTables();
+            final String[][] cases = {
+                    {
+                            "SELECT s, k FROM x WHERE tm IN '$todayT01:30@Europe/London' LATEST ON ts PARTITION BY s",
+                            LatestByDeferredListValuesFilteredRecordCursorFactory.class.getSimpleName(),
+                            "s\tk\na\t1\nb\t2\n",
+                            "s\tk\nb\t5\na\t7\nc\t8\n",
+                            "s\tk\na\t10\nb\t11\n"
+                    },
+                    {
+                            "SELECT s, s2, k FROM x WHERE tm IN '$todayT01:30@Europe/London' LATEST ON ts PARTITION BY s, s2",
+                            LatestByAllSymbolsFilteredRecordCursorFactory.class.getSimpleName(),
+                            "s\ts2\tk\na\tx\t1\nb\ty\t2\n",
+                            "s\ts2\tk\nb\ty\t5\na\tx\t7\nc\tz\t8\n",
+                            "s\ts2\tk\na\tx\t10\nb\ty\t11\n"
+                    },
+                    {
+                            "SELECT grp, k FROM x WHERE tm IN '$todayT01:30@Europe/London' LATEST ON ts PARTITION BY grp",
+                            LatestByAllFilteredRecordCursorFactory.class.getSimpleName(),
+                            "grp\tk\n1\t1\n2\t2\n",
+                            "grp\tk\n2\t5\n1\t7\n3\t8\n",
+                            "grp\tk\n1\t10\n2\t11\n"
+                    },
+                    {
+                            "SELECT s, k FROM x WHERE s = 'a' AND tm IN '$todayT01:30@Europe/London' LATEST ON ts PARTITION BY s",
+                            LatestByValueDeferredFilteredRecordCursorFactory.class.getSimpleName(),
+                            "s\tk\na\t1\n",
+                            "s\tk\na\t7\n",
+                            "s\tk\na\t10\n"
+                    },
+                    {
+                            "SELECT s, k FROM x WHERE s IN (SELECT 'a'::STRING) AND tm IN '$todayT01:30@Europe/London' LATEST ON ts PARTITION BY s",
+                            LatestBySubQueryRecordCursorFactory.class.getSimpleName(),
+                            "s\tk\na\t1\n",
+                            "s\tk\na\t7\n",
+                            "s\tk\na\t10\n"
+                    },
+                    {
+                            "SELECT s, k FROM x WHERE tm NOT IN '$todayT01:30@Europe/London' LATEST ON ts PARTITION BY s",
+                            LatestByDeferredListValuesFilteredRecordCursorFactory.class.getSimpleName(),
+                            "s\tk\nc\t8\na\t10\nb\t11\n",
+                            "s\tk\na\t10\nb\t11\n",
+                            "s\tk\nb\t5\nc\t8\na\t9\n"
+                    }
+            };
+            final long[] clocks = {
+                    Micros.toMicros(2024, 10, 26, 12, 0),
+                    Micros.toMicros(2024, 10, 27, 12, 0),
+                    Micros.toMicros(2024, 10, 28, 12, 0)
+            };
+            final boolean[] isLean = {true, false, true};
+            final int[][] schedules = {{0, 1, 2}, {1, 2, 1}};
+            final int[] counts = new int[3]; // [0]=leanBatches, [1]=fullBatches, [2]=javaFallbackFrames
+            LatestByCompiledFilter.setBatchObserverForTesting(new LatestByCompiledFilter.BatchObserver() {
+                @Override
+                public void onJavaFallbackFrame() {
+                    counts[2]++;
+                }
+
+                @Override
+                public void onJitBatch() {
+                    Assert.fail("expected onJitBatch(boolean) to run");
+                }
+
+                @Override
+                public void onJitBatch(boolean isLeanBatch) {
+                    counts[isLeanBatch ? 0 : 1]++;
+                }
+            });
+            try {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    for (String[] tc : cases) {
+                        final String sql = tc[0];
+                        final String expectedFactory = tc[1];
+                        for (int[] order : schedules) {
+                            setCurrentMicros(clocks[order[0]]);
+                            final long jitBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                            try (RecordCursorFactory factory = select(sql)) {
+                                Assert.assertEquals(sql, mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                                Assert.assertTrue(sql + " got " + factory.getClass().getSimpleName(), hasFactoryNamed(factory, expectedFactory));
+                                if (mode != SqlJitMode.JIT_MODE_DISABLED) {
+                                    // Full + lean compiled functions (bindVarMemory allocates on cursor open).
+                                    Assert.assertEquals(sql, 2L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT) - jitBefore);
+                                }
+                                for (int idx : order) {
+                                    counts[0] = 0;
+                                    counts[1] = 0;
+                                    counts[2] = 0;
+                                    setCurrentMicros(clocks[idx]);
+                                    assertFactory(factory)
+                                            .withContext(sqlExecutionContext)
+                                            .sizeMayVary()
+                                            .returns(tc[idx + 2]);
+                                    Assert.assertEquals("java fallback for " + sql, 0, counts[2]);
+                                    if (mode == SqlJitMode.JIT_MODE_DISABLED) {
+                                        Assert.assertEquals(0, counts[0]);
+                                        Assert.assertEquals(0, counts[1]);
+                                    } else if (isLean[idx]) {
+                                        Assert.assertTrue("expected lean JIT batches at " + Micros.toString(clocks[idx]) + " for " + sql, counts[0] > 0);
+                                        Assert.assertEquals("unexpected full JIT batches at " + Micros.toString(clocks[idx]) + " for " + sql, 0, counts[1]);
+                                    } else {
+                                        Assert.assertEquals("unexpected lean JIT batches at " + Micros.toString(clocks[idx]) + " for " + sql, 0, counts[0]);
+                                        Assert.assertTrue("expected full JIT batches at " + Micros.toString(clocks[idx]) + " for " + sql, counts[1] > 0);
+                                    }
+                                }
+                            }
+                            Assert.assertEquals(jitBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        }
+                    }
+                }
+            } finally {
+                LatestByCompiledFilter.clearBatchObserverForTesting();
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testDateVariableIntervalLeanFilterDstSwitchingInWindowJoin() throws Exception {
+        // Both AsyncWindowJoinFastRecordCursorFactory and AsyncWindowJoinRecordCursorFactory share
+        // AsyncWindowJoinAtom.init() to refresh bind variable memory. Reusing compiled factories
+        // across Europe/London's fall-back day must flip the lean selector slot across both
+        // factories and multiple reducer paths.
+        assertMemoryLeak(() -> {
+            createFallBackJoinTables();
+            final String[][] fastCases = {
+                    {
+                            "SELECT t.k, sum(p.v) sv FROM x t WINDOW JOIN p ON (t.s = p.s) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING INCLUDE PREVAILING WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\tsv\n1\t110.0\n2\t220.0\n",
+                            "k\tsv\n4\t500.0\n5\t700.0\n7\t1100.0\n8\t830.0\n",
+                            "k\tsv\n10\t1700.0\n11\t1600.0\n"
+                    },
+                    {
+                            "SELECT t.k, sum(p.v) sv FROM x t WINDOW JOIN p ON (t.s = p.s) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING EXCLUDE PREVAILING WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\tsv\n1\t100.0\n2\t200.0\n",
+                            "k\tsv\n4\t400.0\n5\t500.0\n7\t700.0\n8\t800.0\n",
+                            "k\tsv\n10\t1000.0\n11\t1100.0\n"
+                    },
+                    {
+                            "SELECT t.k, avg(p.v) sv FROM x t WINDOW JOIN p ON (t.s = p.s AND p.v > 0) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING INCLUDE PREVAILING WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\tsv\n1\t55.0\n2\t110.0\n",
+                            "k\tsv\n4\t250.0\n5\t350.0\n7\t550.0\n8\t415.0\n",
+                            "k\tsv\n10\t850.0\n11\t800.0\n"
+                    }
+            };
+            final String[][] standardCases = {
+                    // Non-symbol ON key (FILTER_AND_AGGREGATE)
+                    {
+                            "SELECT t.k, sum(p.v) sv FROM x t WINDOW JOIN p ON (t.grp = p.grp) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING EXCLUDE PREVAILING WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\tsv\n1\t100.0\n2\t200.0\n",
+                            "k\tsv\n4\t400.0\n5\t500.0\n7\t700.0\n8\t800.0\n",
+                            "k\tsv\n10\t1000.0\n11\t1100.0\n"
+                    },
+                    // Non-symbol ON key + INCLUDE PREVAILING
+                    {
+                            "SELECT t.k, sum(p.v) sv FROM x t WINDOW JOIN p ON (t.grp = p.grp) RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING INCLUDE PREVAILING WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\tsv\n1\t110.0\n2\t220.0\n",
+                            "k\tsv\n4\t500.0\n5\t700.0\n7\t1100.0\n8\t830.0\n",
+                            "k\tsv\n10\t1700.0\n11\t1600.0\n"
+                    },
+                    // Unkeyed vectorized (FILTER_AND_AGGREGATE_VECT)
+                    {
+                            "SELECT t.k, sum(p.v) sv FROM x t WINDOW JOIN p RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING EXCLUDE PREVAILING WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\tsv\n1\t300.0\n2\t300.0\n",
+                            "k\tsv\n4\t900.0\n5\t900.0\n7\t1500.0\n8\t1500.0\n",
+                            "k\tsv\n10\t2100.0\n11\t2100.0\n"
+                    },
+                    // Dynamic window bounds (FILTER_AND_AGGREGATE_DYNAMIC)
+                    {
+                            "SELECT t.k, sum(p.v) sv FROM x t WINDOW JOIN p ON (t.s = p.s) RANGE BETWEEN t.w SECOND PRECEDING AND t.w SECOND FOLLOWING EXCLUDE PREVAILING WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\tsv\n1\t100.0\n2\t200.0\n",
+                            "k\tsv\n4\t400.0\n5\t500.0\n7\t700.0\n8\t800.0\n",
+                            "k\tsv\n10\t1000.0\n11\t1100.0\n"
+                    },
+                    // Dynamic window bounds + INCLUDE PREVAILING
+                    {
+                            "SELECT t.k, sum(p.v) sv FROM x t WINDOW JOIN p ON (t.s = p.s) RANGE BETWEEN t.w SECOND PRECEDING AND t.w SECOND FOLLOWING INCLUDE PREVAILING WHERE t.tm IN '$todayT01:30@Europe/London'",
+                            "k\tsv\n1\t110.0\n2\t220.0\n",
+                            "k\tsv\n4\t500.0\n5\t700.0\n7\t1100.0\n8\t830.0\n",
+                            "k\tsv\n10\t1700.0\n11\t1600.0\n"
+                    }
+            };
+            final CharSequenceHashSet fastReducers = new CharSequenceHashSet();
+            final CharSequenceHashSet standardReducers = new CharSequenceHashSet();
+            assertWindowJoinDstSwitching(fastCases, AsyncWindowJoinFastRecordCursorFactory.class, fastReducers);
+            assertWindowJoinDstSwitching(standardCases, AsyncWindowJoinRecordCursorFactory.class, standardReducers);
+            Assert.assertTrue("expected >= 3 distinct fast reducers, got " + fastReducers, fastReducers.size() >= 3);
+            Assert.assertTrue("expected >= 5 distinct standard reducers, got " + standardReducers, standardReducers.size() >= 5);
         });
     }
 
@@ -3615,6 +3921,24 @@ public class CompiledFilterTest extends AbstractCairoTest {
         return sb.toString();
     }
 
+    private static <T extends RecordCursorFactory> T findFactory(RecordCursorFactory factory, Class<T> clazz) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (clazz.isInstance(f)) {
+                return clazz.cast(f);
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasFactoryNamed(RecordCursorFactory factory, String simpleName) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f.getClass().getSimpleName().equals(simpleName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // 01:00 UTC on the given day of January 2024. 2024-01-01 is a Monday.
     private static long jan2024(int day) {
         return Micros.toMicros(2024, 1, day, 1, 0);
@@ -3757,6 +4081,66 @@ public class CompiledFilterTest extends AbstractCairoTest {
         assertSqlRunWithJit(query);
     }
 
+    private void assertWindowJoinDstSwitching(
+            String[][] cases,
+            Class<? extends RecordCursorFactory> expectedFactoryClass,
+            CharSequenceHashSet seenReducers
+    ) throws Exception {
+        final long[] clocks = {
+                Micros.toMicros(2024, 10, 26, 12, 0),
+                Micros.toMicros(2024, 10, 27, 12, 0),
+                Micros.toMicros(2024, 10, 28, 12, 0)
+        };
+        final boolean[] isLean = {true, false, true};
+        final int[][] schedules = {{0, 1, 2}, {1, 2, 1}};
+        try {
+            for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(mode);
+                for (String[] tc : cases) {
+                    final String sql = tc[0];
+                    for (int[] order : schedules) {
+                        setCurrentMicros(clocks[order[0]]);
+                        try (RecordCursorFactory factory = select(sql)) {
+                            final RecordCursorFactory windowJoin = findFactory(factory, expectedFactoryClass);
+                            Assert.assertNotNull("expected " + expectedFactoryClass.getSimpleName() + " for " + sql, windowJoin);
+                            final AsyncWindowJoinAtom atom;
+                            if (windowJoin instanceof AsyncWindowJoinFastRecordCursorFactory fast) {
+                                atom = fast.getAtom();
+                                seenReducers.add(fast.getReducerName());
+                            } else {
+                                final AsyncWindowJoinRecordCursorFactory standard = (AsyncWindowJoinRecordCursorFactory) windowJoin;
+                                atom = standard.getAtom();
+                                seenReducers.add(standard.getReducerName());
+                            }
+                            final CompiledFilter compiledFilter = atom.getCompiledMasterFilter();
+                            Assert.assertEquals(sql, mode != SqlJitMode.JIT_MODE_DISABLED, compiledFilter != null);
+                            for (int idx : order) {
+                                setCurrentMicros(clocks[idx]);
+                                assertFactory(factory)
+                                        .withContext(sqlExecutionContext)
+                                        .noRandomAccess()
+                                        .returns(tc[idx + 1]);
+                                if (compiledFilter != null) {
+                                    Assert.assertEquals(
+                                            "lean at " + Micros.toString(clocks[idx]) + " for " + sql,
+                                            isLean[idx],
+                                            compiledFilter.isLeanSelected(
+                                                    atom.getBindVarMemory().getAddress(),
+                                                    atom.getBindVarFunctions().size()
+                                            )
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            setCurrentMicros(-1);
+        }
+    }
+
     private void assertWindowJoinUsesCompiledFilter(String query, boolean isJitExpected) throws Exception {
         try (RecordCursorFactory factory = select(query)) {
             RecordCursorFactory base = factory;
@@ -3765,6 +4149,47 @@ public class CompiledFilterTest extends AbstractCairoTest {
             }
             Assert.assertEquals(query, isJitExpected, windowJoin.getAtom().getCompiledMasterFilter() != null);
         }
+    }
+
+    // Master table x spans 2024-10-26..2024-10-28 across Europe/London's fall-back day (2024-10-27),
+    // with decoys at 2024-10-26T01:30Z, 2024-10-27T01:00Z (gap), and 2024-10-28T00:30Z. On 2024-10-27,
+    // s = 'a' has rows in both 01:30 occurrences (k = 4 at 00:30Z BST and k = 7 at 01:30Z GMT) and
+    // s = 'c' exists only in the second occurrence (k = 8), so dropping interval 2 breaks both row
+    // counts and LATEST ON winners.
+    private void createFallBackJoinTables() throws SqlException {
+        execute("CREATE TABLE x (k INT, s SYMBOL, s2 SYMBOL, grp INT, w INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO x
+                SELECT k, s, s2, grp, 60, t::DATE, t, t::TIMESTAMP_NS, t
+                FROM (
+                    SELECT 1 k, 'a'::SYMBOL s, 'x'::SYMBOL s2, 1 grp, '2024-10-26T00:30:10.000000Z'::TIMESTAMP t UNION ALL
+                    SELECT 2,   'b'::SYMBOL,   'y'::SYMBOL,    2,     '2024-10-26T00:30:20.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 3,   'a'::SYMBOL,   'x'::SYMBOL,    1,     '2024-10-26T01:30:10.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 4,   'a'::SYMBOL,   'x'::SYMBOL,    1,     '2024-10-27T00:30:10.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 5,   'b'::SYMBOL,   'y'::SYMBOL,    2,     '2024-10-27T00:30:20.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 6,   'a'::SYMBOL,   'x'::SYMBOL,    1,     '2024-10-27T01:00:10.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 7,   'a'::SYMBOL,   'x'::SYMBOL,    1,     '2024-10-27T01:30:10.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 8,   'c'::SYMBOL,   'z'::SYMBOL,    3,     '2024-10-27T01:30:20.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 9,   'a'::SYMBOL,   'x'::SYMBOL,    1,     '2024-10-28T00:30:10.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 10,  'a'::SYMBOL,   'x'::SYMBOL,    1,     '2024-10-28T01:30:10.000000Z'::TIMESTAMP UNION ALL
+                    SELECT 11,  'b'::SYMBOL,   'y'::SYMBOL,    2,     '2024-10-28T01:30:20.000000Z'::TIMESTAMP
+                )
+                """);
+        execute("CREATE TABLE p (s SYMBOL, grp INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO p VALUES
+                ('a', 1, 10.0, '2024-10-25T00:00:00.000000Z'),
+                ('b', 2, 20.0, '2024-10-25T00:00:00.000000Z'),
+                ('c', 3, 30.0, '2024-10-25T00:00:00.000000Z'),
+                ('a', 1, 100.0, '2024-10-26T00:30:10.000000Z'),
+                ('b', 2, 200.0, '2024-10-26T00:30:20.000000Z'),
+                ('a', 1, 400.0, '2024-10-27T00:30:10.000000Z'),
+                ('b', 2, 500.0, '2024-10-27T00:30:20.000000Z'),
+                ('a', 1, 700.0, '2024-10-27T01:30:10.000000Z'),
+                ('c', 3, 800.0, '2024-10-27T01:30:20.000000Z'),
+                ('a', 1, 1000.0, '2024-10-28T01:30:10.000000Z'),
+                ('b', 2, 1100.0, '2024-10-28T01:30:20.000000Z')
+                """);
     }
 
     // Rows 1 and 2 are 01:30 and 09:00 BST on 2024-10-26, 3 and 4 are 01:15 and 01:30 BST on 2024-10-27,

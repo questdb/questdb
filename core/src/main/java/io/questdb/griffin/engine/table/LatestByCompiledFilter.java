@@ -99,9 +99,6 @@ public class LatestByCompiledFilter extends BooleanFunction implements UnaryFunc
                     jit.preparedFrameIndex = frameIndex;
                 }
                 if (jit.isFrameCompiled) {
-                    if (jit.batchObserver != null) {
-                        jit.batchObserver.onJitBatch();
-                    }
                     jit.applyBatch(memory, addressCache, rowLo, rowHi - rowLo);
                     return jit.filteredRows;
                 }
@@ -195,12 +192,17 @@ public class LatestByCompiledFilter extends BooleanFunction implements UnaryFunc
         if (filteredRows.getCapacity() < rowCount) {
             filteredRows.setCapacity(rowCount);
         }
+        final long varsAddress = bindVarMemory.getAddress();
+        final int varsSize = bindVarFunctions.size();
+        if (batchObserver != null) {
+            batchObserver.onJitBatch(compiledFilter.isLeanSelected(varsAddress, varsSize));
+        }
         long hi = compiledFilter.call(
                 dataAddresses.getAddress(),
                 dataAddresses.size(),
                 auxAddresses.getAddress(),
-                bindVarMemory.getAddress(),
-                bindVarFunctions.size(),
+                varsAddress,
+                varsSize,
                 filteredRows.getAddress(),
                 rowCount
         );
@@ -247,5 +249,9 @@ public class LatestByCompiledFilter extends BooleanFunction implements UnaryFunc
         void onJavaFallbackFrame();
 
         void onJitBatch();
+
+        default void onJitBatch(boolean isLean) {
+            onJitBatch();
+        }
     }
 }
