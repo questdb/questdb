@@ -73,8 +73,11 @@ import java.util.concurrent.TimeUnit;
  * <p>
  * Each iteration builds a fresh base of {@code rows} rows over ten days, 100 keys, half of them
  * passing {@code WHERE x > 0}, and converts all but the newest day to parquet when the format is
- * PARQUET. The measured call creates the view and drives its seed to completion. The scenario
- * reads {@code format:filter:rows:turnRows}.
+ * PARQUET. FILTERED_TIES puts each day's rows on one timestamp instead, under
+ * {@code WHERE x * 2 > 0}, which passes the same rows and which the scan cannot push down: a turn
+ * that found where the turn before it stopped by running the filter again over the rows at that
+ * timestamp paid for the whole tie group read so far. The measured call creates the view and
+ * drives its seed to completion. The scenario reads {@code format:filter:rows:turnRows}.
  * <pre>
  * mvn -pl benchmarks -am package -o -DskipTests
  * java --enable-native-access=ALL-UNNAMED \
@@ -99,14 +102,17 @@ public class LiveViewSeedSweepBenchmark {
             "PARQUET:FILTERED:4000000:10000",
             "PARQUET:UNFILTERED:2000000:10000",
             "NATIVE:FILTERED:2000000:10000",
-            "NATIVE:UNFILTERED:2000000:10000"
+            "NATIVE:UNFILTERED:2000000:10000",
+            "PARQUET:FILTERED_TIES:2000000:10000",
+            "NATIVE:FILTERED_TIES:2000000:10000"
     })
     public String scenario;
     private CairoEngine engine;
-    private boolean isFiltered;
     private LiveViewRefreshJob job;
     private Path root;
     private SqlExecutionContext sqlCtx;
+    // The view's WHERE clause, empty for an unfiltered view.
+    private String where;
 
     public static void main(String[] args) throws RunnerException {
         final Options opt = new OptionsBuilder()
@@ -117,7 +123,7 @@ public class LiveViewSeedSweepBenchmark {
 
     @Benchmark
     public long seed() throws SqlException {
-        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + SELECT + (isFiltered ? " WHERE x > 0" : ""));
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + SELECT + where);
         final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
         for (int i = 0; i < 1_000_000; i++) {
             if (instance.getStateReader().getSeedState() != LiveViewState.SEED_STATE_SEEDING) {
@@ -135,7 +141,12 @@ public class LiveViewSeedSweepBenchmark {
     public void setUp() throws Exception {
         final String[] parts = scenario.split(":");
         final boolean isParquet = "PARQUET".equals(parts[0]);
-        isFiltered = "FILTERED".equals(parts[1]);
+        final boolean isTied = "FILTERED_TIES".equals(parts[1]);
+        where = switch (parts[1]) {
+            case "FILTERED" -> " WHERE x > 0";
+            case "FILTERED_TIES" -> " WHERE x * 2 > 0";
+            default -> "";
+        };
         final long rows = Long.parseLong(parts[2]);
         final long turnRows = Long.parseLong(parts[3]);
         root = Files.createTempDirectory("lv-seed-sweep-");
@@ -163,8 +174,10 @@ public class LiveViewSeedSweepBenchmark {
                 null, null, -1, null
         );
         execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
-        final long step = DAYS * Micros.DAY_MICROS / rows;
-        execute("INSERT INTO base SELECT (" + DAY_ZERO_MICROS + " + x * " + step + ")::timestamp,"
+        final String ts = isTied
+                ? DAY_ZERO_MICROS + " + (x - 1) / " + (rows / DAYS) + " * " + Micros.DAY_MICROS
+                : DAY_ZERO_MICROS + " + x * " + (DAYS * Micros.DAY_MICROS / rows);
+        execute("INSERT INTO base SELECT (" + ts + ")::timestamp,"
                 + " ('s' || (x % 100))::symbol, CASE WHEN x % 2 = 0 THEN 1.0 ELSE -1.0 END FROM long_sequence(" + rows + ")");
         drainWal();
         if (isParquet) {

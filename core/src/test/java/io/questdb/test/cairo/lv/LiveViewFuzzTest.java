@@ -426,10 +426,27 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // The seed pair of testFuzzClearedHeadLandsOnBothRoutes.
     private static final long CLEARED_HEAD_SEED0 = 896886180891510L;
     private static final long CLEARED_HEAD_SEED1 = 1795456659012L;
+    // The seed pairs of testFuzzAnchoredNanosBasePricesAKeyedSegmentRead and
+    // testFuzzAnchoredNanosBaseWithoutAKeyedSegmentRead.
+    private static final long ANCHORED_NANOS_KEYED_READ_SEED0 = 615025097050626630L;
+    private static final long ANCHORED_NANOS_KEYED_READ_SEED1 = 1235325578091082278L;
+    private static final long ANCHORED_NANOS_NO_KEYED_READ_SEED0 = -8330801915231837193L;
+    private static final long ANCHORED_NANOS_NO_KEYED_READ_SEED1 = -4661313189762307154L;
     // Salt the draws of a shutdown that cancels a lead drain ahead of a restart of runFuzz apart from the
     // run's sequence, for the same reason.
     private static final long SHUTDOWN_MID_DRAIN_SALT0 = 0x94D049BB133111EBL;
     private static final long SHUTDOWN_MID_DRAIN_SALT1 = 0x2545F4914F6CDD1DL;
+    // The seed pair of testFuzzRemovalFreezeAndContinueLaggingUnderAFullViewReaderPool.
+    private static final long LAGGING_VIEW_READER_POOL_SEED0 = -2773116752729423908L;
+    private static final long LAGGING_VIEW_READER_POOL_SEED1 = 2423001256494287648L;
+    // Salt the draw of a full reader pool of the view's table under a lagging removal run's repair
+    // apart from the run's sequence, so the run draws what it drew before the fault existed: see
+    // driveTheLaggingRepair.
+    private static final long LAGGING_VIEW_READER_POOL_SALT0 = 0x7FB5D329728EA185L;
+    private static final long LAGGING_VIEW_READER_POOL_SALT1 = 0x81DADEF4BC2DD44DL;
+    // What a repair rebuilding the view from its boundary logs when its check for rows the base
+    // lost cannot read the view's table.
+    private static final String LOST_ROW_CHECK_UNREADABLE = "live view out-of-order repair could not check whether the base lost rows the view keeps [view=lv";
     // Salt the draws of a two-commit departure episode apart from the run's sequence, so the run
     // draws what it drew before the episode existed.
     private static final long TWO_COMMIT_DEPARTURE_SALT0 = 0xA4093822299F31D0L;
@@ -454,10 +471,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SPARSE_DEPARTURE_KEEP = 1;
     private static final int SPARSE_DEPARTURE_SHAPES = 3;
     private static final int SPARSE_DEPARTURE_TRUNCATE = 0;
+    // Salt the draw of a runSeedResumeFuzz run's parquet row group size apart from the run's sequence, so the run
+    // draws what it drew before the draw existed.
+    private static final long SEED_RESUME_ROW_GROUP_SALT0 = 0x2127599BF4325C37L;
+    private static final long SEED_RESUME_ROW_GROUP_SALT1 = 0x880355F21E6D1965L;
     // The shapes runSeedResumeFuzz records, which testFuzzSeedResumeShapes pins. A DECLINED shape is a removal or a
     // restart the generator drew and did not run.
     private static final int SEED_RESUME_SHAPE_DECLINED_REMOVAL = 0;
     private static final int SEED_RESUME_SHAPE_DECLINED_RESTART_OVER_TIE = 1;
+    private static final int SEED_RESUME_SHAPE_FILTERED_TURN_REFILTERED = 10;
+    private static final int SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT = 11;
     private static final String[] SEED_RESUME_SHAPE_NAMES = {
             "a removal declined over rows the resume's root does not cover",
             "a restart declined after a removal and a commit that ties the newest row before CREATE",
@@ -468,7 +491,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             "a seeding view restarted after a removal",
             "a filtered seeding view restarted",
             "a resume that found rows below its root gone from the base",
-            "a sweep turn that skipped more than the one row it fed last where it re-opened the base"
+            "a sweep turn that skipped more than the one row it fed last where it re-opened the base",
+            "a filtered sweep turn that ran the filter again over the rows it skipped, to count them",
+            "a filtered sweep turn that skipped rows the filter rejected by their count, without the filter",
+            "a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned"
     };
     private static final int SEED_RESUME_SHAPE_REBUILT = 2;
     private static final int SEED_RESUME_SHAPE_RESTART = 3;
@@ -476,6 +502,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SEED_RESUME_SHAPE_RESTART_AFTER_CONVERSION = 5;
     private static final int SEED_RESUME_SHAPE_RESTART_AFTER_REMOVAL = 6;
     private static final int SEED_RESUME_SHAPE_RESTART_FILTERED = 7;
+    private static final int SEED_RESUME_SHAPE_RESTART_FILTERED_PAST_PRUNED_ROW_GROUP = 12;
     // Seed pairs for testFuzzSeedResumeShapes, with the shapes each runs.
     private static final long[][] SEED_RESUME_SHAPE_SEEDS = {
             // a filtered seeding view restarted after a removal and after a parquet conversion, on a base that lost
@@ -484,7 +511,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // a seeding view restarted after a back-dated row, whose resume rebuilt the view from the base
             {-356908657081000576L, -2387037750133764849L},
             // a restart declined after a removal and a commit that ties the newest row before CREATE
-            {2911813235356583669L, 8821627418422129891L}
+            {2911813235356583669L, 8821627418422129891L},
+            // a filtered seeding view restarted whose resume counted its root's rows past a row group the pushdown pruned
+            {-9215457530176785074L, -2411719764940844883L}
     };
     private static final int SEED_RESUME_SHAPE_SHIFTED = 8;
     private static final int SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS = 9;
@@ -587,6 +616,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // view's _timeline for a retire an episode drew the lock for: see failTheOwedSealOfALateRow and
     // departOverSparseRootsFailingTheFrontierSeal. The tests whose runs end on departures install it.
     private final CheckpointFaults checkpointFaults = new CheckpointFaults();
+    // Runs the fill of the view's reader pool at a lagging removal run's first read of the base's
+    // newest day and lets the read go ahead: see driveTheLaggingRepair. runLaggingRemovalBatch
+    // installs it.
+    private final LiveViewBasePartitionReadFault basePartitionReadFault = new LiveViewBasePartitionReadFault();
     // The second late row failTheSecondRepairsCommit committed to the base alone, which base_shadow
     // takes once the restart after the episode has been checked against it; empty outside such an
     // episode.
@@ -707,6 +740,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private int clearedHeadHeadMissEpisodes;
     private int clearedHeadLandings;
     private int clearedHeadHeadMissLandings;
+    // Lagging removal runs of a batch whose repair met a full reader pool of the view's table, and,
+    // of those, the ones whose check for rows the base lost met it: see driveTheLaggingRepair.
+    private int laggingViewReaderPoolRefusals;
+    private int laggingLostRowCheckRefusals;
     // Departure episodes of a batch whose departed rows no root sealed, so the resume repairing
     // their departure anchored on the head's own root and emitted nothing: see departNewestRows.
     private int unsealedDepartures;
@@ -857,27 +894,36 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // nanoseconds. The recompute oracle holds as over a microsecond base. Every other variant
         // indexes sym, the odd or the even ones by the run's draw, so its segment repairs weigh a
         // keyed read, and a one-row index open price lets a segment as small as a fuzz run's price
-        // one. The batch asserts it repaired segments and weighed a keyed read of at least one. It
-        // does not assert a priced one: the walk counts a segment it cannot price as unpriced, and
-        // in some draws the indexed variants repair only such segments.
-        final Rnd rnd = TestUtils.generateRandom(LOG);
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
-        if (rnd.nextBoolean()) {
-            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1 + rnd.nextInt(8));
-        }
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
-        final int indexedVariantParity = rnd.nextInt(2);
-        assertMemoryLeak(() -> {
-            for (int v = 0; v < ANCHORED_VARIANT_COUNT; v++) {
-                runAnchoredFuzz(rnd, v, 120 + rnd.nextInt(180), rnd.nextBoolean(), rnd.nextBoolean(), true, v % 2 == indexedVariantParity);
-            }
-        });
-        coverage.log(LOG, "anchored nanos");
+        // one. After each run the batch asserts what holds for every draw: an unindexed run weighed
+        // no keyed read of a segment, and an indexed run that repaired a segment weighed a keyed
+        // read of one, priced or not. It asserts no coverage over the draw: an indexed run that
+        // seeds nearly all its rows before CREATE corrects only the open segment, and in some draws
+        // every indexed run does. testFuzzAnchoredNanosBasePricesAKeyedSegmentRead pins a batch
+        // that prices keyed reads of segments, and testFuzzAnchoredNanosBaseWithoutAKeyedSegmentRead
+        // one that weighs none.
+        runAnchoredNanosBaseBatch(TestUtils.generateRandom(LOG));
+    }
+
+    @Test
+    public void testFuzzAnchoredNanosBasePricesAKeyedSegmentRead() throws Exception {
+        // A pinned seed pair whose testFuzzAnchoredNanosBase batch repairs closed segments in each
+        // of its indexed runs and prices keyed reads of them. A priced read logs the segment's
+        // start, which the runs' nanosecond check reads. A generator change that stops producing
+        // it fails here.
+        runAnchoredNanosBaseBatch(TestUtils.generateRandom(LOG, ANCHORED_NANOS_KEYED_READ_SEED0, ANCHORED_NANOS_KEYED_READ_SEED1));
         coverage.assertReachedStat(LiveViewRefreshStats.SEGMENT_REPAIR_COUNT);
-        Assert.assertTrue(
-                "no indexed variant weighed a keyed read of a segment\n" + coverage.table(),
-                coverage.get(LiveViewRefreshStats.KEYED_SCAN_PRICED_COUNT) + coverage.get(LiveViewRefreshStats.KEYED_SCAN_UNPRICED_COUNT) > 0
-        );
+        coverage.assertReachedStat(LiveViewRefreshStats.KEYED_SCAN_PRICED_COUNT);
+    }
+
+    @Test
+    public void testFuzzAnchoredNanosBaseWithoutAKeyedSegmentRead() throws Exception {
+        // A pinned seed pair whose testFuzzAnchoredNanosBase batch repairs closed segments in its
+        // unindexed runs alone: its indexed runs seed nearly all their rows before CREATE, and
+        // their few later rows correct only the open segment, so no run weighs a keyed read of a
+        // closed segment. The batch once asserted that one did, and failed on this pair.
+        runAnchoredNanosBaseBatch(TestUtils.generateRandom(LOG, ANCHORED_NANOS_NO_KEYED_READ_SEED0, ANCHORED_NANOS_NO_KEYED_READ_SEED1));
+        coverage.assertReachedStat(LiveViewRefreshStats.SEGMENT_REPAIR_COUNT);
+        Assert.assertEquals("keyed reads of closed segments\n" + coverage.table(), 0, keyedSegmentReads());
     }
 
     @Test
@@ -1531,11 +1577,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     public void testFuzzSeedResume() throws Exception {
         // A seeding view restarted mid-sweep, again and again, over a base that changes between the restarts: rows
         // committed above every row, and either rows back-dated below the rows the sweep read, or removals of days
-        // the view's checkpoint root covers together with parquet conversions of days, under an optional filter.
-        // Each restart resumes on a fresh pin of the base, and must find its place there by content, re-read the
-        // rows it holds past its root, and rebuild the view when a back-dated row reached the rows it read. The
-        // view equals its SELECT over a shadow of every insert. The questdb.fuzz.lv.seed.resume.runs property sets
-        // the number of runs, 4 by default.
+        // the view's checkpoint root covers together with parquet conversions of days into row groups of a few rows,
+        // under an optional filter whose pushdown prunes some of them. Each restart resumes on a fresh pin of the
+        // base, and must find its place there by content, re-read the rows it holds past its root, and rebuild the
+        // view when a back-dated row reached the rows it read. The view equals its SELECT over a shadow of every
+        // insert. The questdb.fuzz.lv.seed.resume.runs property sets the number of runs, 4 by default.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
@@ -1548,10 +1594,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     @Test
     public void testFuzzSeedResumeShapes() throws Exception {
         // Pinned seeds whose runs, between them, restart a seeding view after a removal, a back-dated row and a
-        // parquet conversion, restart a filtered one, resume on a base that lost rows below the root, rebuild
-        // the view from the base, and re-open the base in a turn at a timestamp where the sweep fed or the filter
-        // rejected more rows than the one it fed last. And the removal and restart the generator declines. A generator change that stops
-        // producing a shape fails here.
+        // parquet conversion, restart a filtered one, whose resume also counts its root's rows past a row group the
+        // pushdown pruned, resume on a base that lost rows below the root, rebuild the view from the base, and
+        // re-open the base in a turn at a timestamp where the sweep fed or the filter rejected more rows than the
+        // one it fed last, under a filter both running it again over those rows and skipping them by count. And the
+        // removal and restart the generator declines. A generator change that stops producing a shape fails here.
         final IntHashSet shapes = new IntHashSet();
         assertMemoryLeak(() -> {
             for (int s = 0; s < SEED_RESUME_SHAPE_SEEDS.length; s++) {
@@ -1649,18 +1696,20 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // trigger then runs against a base that already holds the later commits, and the
         // view must keep every row it emitted below the trigger's day byte-for-byte,
         // while the rows from that day up follow the base that remains. Half of the
-        // variants run per invocation, picked by a drawn parity.
-        final Rnd rnd = TestUtils.generateRandom(LOG);
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
-        final int laggingParity = rnd.nextInt(2);
-        assertMemoryLeak(() -> {
-            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
-                if ((i & 1) == laggingParity) {
-                    runRemovalFreezeContinueFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
-                            false, rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean(), true);
-                }
-            }
-        });
+        // variants run per invocation, picked by a drawn parity. One run in two fills the
+        // reader pool of the view's table under its repair: see driveTheLaggingRepair.
+        runLaggingRemovalBatch(TestUtils.generateRandom(LOG));
+    }
+
+    @Test
+    public void testFuzzRemovalFreezeAndContinueLaggingUnderAFullViewReaderPool() throws Exception {
+        // A pinned seed pair whose testFuzzRemovalFreezeAndContinueLagging batch fills the reader
+        // pool of the view's table under two repairs that rebuild the view from its boundary over
+        // the days the run dropped, and each one's check for rows the base lost meets the full
+        // pool. A generator change that stops producing it fails here.
+        runLaggingRemovalBatch(TestUtils.generateRandom(LOG, LAGGING_VIEW_READER_POOL_SEED0, LAGGING_VIEW_READER_POOL_SEED1));
+        Assert.assertEquals(2, laggingViewReaderPoolRefusals);
+        Assert.assertEquals(2, laggingLostRowCheckRefusals);
     }
 
     @Test
@@ -2477,6 +2526,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ADAPTIVE_CADENCE_ENABLED, (String) null);
     }
 
+    // The sequence a lagging removal run draws a full reader pool of the view's table under its
+    // repair from, drawn from the run's without advancing it.
+    private static Rnd laggingViewReaderPoolRnd(Rnd rnd) {
+        return new Rnd(rnd.getSeed0() ^ LAGGING_VIEW_READER_POOL_SALT0, rnd.getSeed1() ^ LAGGING_VIEW_READER_POOL_SALT1);
+    }
+
     // The owed-seal episode's own random sequence, drawn from the run's without advancing it.
     private static Rnd owedSealEpisodeRnd(Rnd rnd) {
         return new Rnd(rnd.getSeed0() ^ OWED_SEAL_EPISODE_SALT0, rnd.getSeed1() ^ OWED_SEAL_EPISODE_SALT1);
@@ -2510,6 +2565,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // without advancing it.
     private static Rnd seedMarkerRnd(Rnd rnd) {
         return new Rnd(rnd.getSeed0() ^ SEED_MARKER_SALT0, rnd.getSeed1() ^ SEED_MARKER_SALT1);
+    }
+
+    // The sequence a run of runSeedResumeFuzz draws its parquet row group size from, drawn from the run's without
+    // advancing it.
+    private static Rnd seedResumeRowGroupRnd(Rnd rnd) {
+        return new Rnd(rnd.getSeed0() ^ SEED_RESUME_ROW_GROUP_SALT0, rnd.getSeed1() ^ SEED_RESUME_ROW_GROUP_SALT1);
     }
 
     // The sequence a departure draws a crash at its frontier truncate from, drawn from the run's
@@ -2779,6 +2840,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         if (stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) > stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT)) {
             shapes.add(SEED_RESUME_SHAPE_TURN_SKIPPED_SEVERAL_ROWS);
         }
+        // A filtered turn that could not count the base rows the sweep had read at that timestamp, because the
+        // first row it fed there came after rows the filter rejected.
+        if (stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS) > 0) {
+            shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_REFILTERED);
+        }
     }
 
     // Whether the checkpoint root a seeding view resumes from covers every row at or below ts: such rows are in
@@ -2804,6 +2870,71 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static void recordSeedResumeShapes(LiveViewRefreshJob job, IntHashSet shapes) {
         if (job.getStatsForTest().get(LiveViewRefreshStats.SEED_RESUME_SHIFTED_COUNT) > 0) {
             shapes.add(SUSPENSION_SHAPE_SEED_RESUME_SHIFTED);
+        }
+    }
+
+    // One refresh pass of runSeedResumeFuzz. A filtered seeding view whose sweep counted more base rows at its last
+    // fed timestamp than the rows it fed there, so rows the filter rejected among them, has its next turn skip them
+    // by that count. The pass records that shape when its one turn did: it skipped exactly those rows, and ran the
+    // filter over none of them again. A filtered view's resume from a root counts the base rows at the root's newest
+    // timestamp through the root's last row on the scan the filter's pushdown prunes, and its turn skips them by that
+    // count. The pass records the restart whose count passed a pruned row group: its turn skipped fewer rows than the
+    // base holds there.
+    private static void runSeedResumeFuzzPass(
+            LiveViewRefreshJob job,
+            LiveViewInstance instance,
+            boolean withWhere,
+            IntHashSet shapes
+    ) throws SqlException {
+        final LiveViewSeedResumePlan resumePlan = instance.getSeedResumePlan();
+        final boolean isPositionOwed = withWhere
+                && (!instance.isSeedResumeAttempted() || resumePlan.isOwed(LiveViewSeedResumePlan.CHECK_POSITION));
+        final long lastFedTsRows = instance.getSeedLastFedTsRows();
+        final long lastFedTsBaseRows = instance.getSeedLastFedTsBaseRows();
+        final boolean isSkipOverRejectedRowsDue = withWhere
+                && instance.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING
+                && lastFedTsRows > 0
+                && lastFedTsBaseRows > lastFedTsRows;
+        final LiveViewRefreshStats stats = job.getStatsForTest();
+        final long resumesBefore = stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT);
+        final long skippedBefore = stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS);
+        final long refilteredBefore = stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS);
+        job.run();
+        drainWalQueue();
+        if (isSkipOverRejectedRowsDue
+                && stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT) - resumesBefore == 1
+                && stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore == lastFedTsBaseRows
+                && stats.get(LiveViewRefreshStats.SEED_TURN_REFILTERED_ROWS) == refilteredBefore) {
+            shapes.add(SEED_RESUME_SHAPE_FILTERED_TURN_SKIPPED_BY_BASE_COUNT);
+        }
+        if (isPositionOwed
+                && instance.isSeedResumeAttempted()
+                && resumePlan.getKeyTs() != Numbers.LONG_NULL
+                && !resumePlan.isOwed(LiveViewSeedResumePlan.CHECK_POSITION)
+                && stats.get(LiveViewRefreshStats.SEED_TURN_RESUME_COUNT) - resumesBefore == 1
+                && stats.get(LiveViewRefreshStats.SEED_TURN_SKIPPED_ROWS) - skippedBefore
+                < countBaseRowsThroughPassingRow(resumePlan.getKeyTs(), resumePlan.getKeyTsRows())) {
+            shapes.add(SEED_RESUME_SHAPE_RESTART_FILTERED_PAST_PRUNED_ROW_GROUP);
+        }
+    }
+
+    // The base rows at ts, in the base's order, through the passingRows-th one WHERE i > 0 passes, or -1 when fewer
+    // pass there.
+    private static long countBaseRowsThroughPassingRow(long ts, long passingRows) throws SqlException {
+        try (
+                RecordCursorFactory factory = select("SELECT i FROM base WHERE ts = " + ts + "::timestamp");
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            final Record record = cursor.getRecord();
+            long rows = 0;
+            long passed = 0;
+            while (passed < passingRows && cursor.hasNext()) {
+                rows++;
+                if (record.getLong(0) > 0) {
+                    passed++;
+                }
+            }
+            return passed == passingRows ? rows : -1;
         }
     }
 
@@ -6109,6 +6240,70 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
+    // The batch of testFuzzRemovalFreezeAndContinueLagging: half of the fixed-width variants, picked
+    // by a drawn parity, each a lagging run of runRemovalFreezeContinueFuzz.
+    private void runLaggingRemovalBatch(Rnd rnd) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        final int laggingParity = rnd.nextInt(2);
+        assertMemoryLeak(basePartitionReadFault, () -> {
+            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
+                if ((i & 1) == laggingParity) {
+                    runRemovalFreezeContinueFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
+                            false, rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean(), true);
+                }
+            }
+        });
+        LOG.info().$("LV removal fuzz lagging: full view reader pools [refusals=").$(laggingViewReaderPoolRefusals)
+                .$(", lostRowCheckRefusals=").$(laggingLostRowCheckRefusals).I$();
+    }
+
+    /**
+     * Drives the repair of a lagging removal run (see runRemovalFreezeContinueFuzz) to quiescence.
+     * One run in two fills the reader pool of the view's table at the first open of a column file
+     * of the base's newest day, which the repair's scan makes, or its probe when the base holds no
+     * other day. Where the repair rebuilds the view from its boundary, its next read of the view's
+     * table is its check for rows the base lost, ahead of its commit and over the days the run
+     * dropped. The pool gives its readers back at its first refusal, as busy readers come back on
+     * their own: the repair must not stop the view, or fault, on a refusal that cleared at once.
+     */
+    private void driveTheLaggingRepair(Rnd rnd, LiveViewRefreshJob job) throws Exception {
+        if (laggingViewReaderPoolRnd(rnd).nextBoolean()) {
+            driveRefreshToQuiescence(job);
+            return;
+        }
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        final long baseMaxTs = queryTimestamp("SELECT max(ts) FROM base");
+        final String newestDay = Micros.toString(baseMaxTs - baseMaxTs % Micros.DAY_MICROS).substring(0, 10);
+        final LogCapture capture = walApplySuspensionRule.getCapture();
+        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        final int uncheckedBefore = capture.countOccurrences(LOST_ROW_CHECK_UNREADABLE);
+        // No pooled reader holds the base's newest day open, so the repair's own read opens it.
+        engine.releaseAllReaders();
+        final int refusals;
+        try (LiveViewReaderPoolExhaustion fill = new LiveViewReaderPoolExhaustion(engine, instance.getLiveViewToken())) {
+            engine.setPoolListener(fill);
+            try {
+                basePartitionReadFault.runAtTheFirstRead(engine.verifyTableName("base"), newestDay, fill);
+                driveRefreshToQuiescence(job);
+                Assert.assertTrue("the repair must have read the base's newest day", basePartitionReadFault.hasFired());
+            } finally {
+                basePartitionReadFault.disarm();
+                engine.setPoolListener(null);
+            }
+            refusals = fill.getRefusals();
+        }
+        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        final int unchecked = capture.countOccurrences(LOST_ROW_CHECK_UNREADABLE) - uncheckedBefore;
+        Assert.assertTrue("the full pool refuses one read at most", refusals <= 1);
+        Assert.assertTrue("only a refusal leaves the check unread", unchecked <= refusals);
+        LOG.info().$("LV removal fuzz lagging: filled the view's reader pool [newestDay=").$(newestDay)
+                .$(", refusals=").$(refusals)
+                .$(", lostRowCheckRefusals=").$(unchecked).I$();
+        laggingViewReaderPoolRefusals += refusals;
+        laggingLostRowCheckRefusals += unchecked;
+    }
+
     // Removal traffic for the dedup arm that keeps the recompute oracle sound.
     // Inserts a small batch into a far-future partition (strictly above all real
     // data and the current frontier) and drops it BEFORE the LV refreshes, so the
@@ -6866,6 +7061,48 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
         execute("DROP LIVE VIEW lv");
         execute("DROP TABLE base");
+    }
+
+    // The batch of testFuzzAnchoredNanosBase: every anchored variant over a TIMESTAMP_NS base, with
+    // sym indexed in the odd or the even ones by a drawn parity. After each run it checks the keyed
+    // reads of closed segments that the run's refresh jobs weighed against the run's index:
+    // LiveViewRefreshJob.priceKeyedSegmentScans weighs keyed reads, priced or not, of the closed
+    // segments a segment repair takes over an indexed sym, and none over an unindexed one.
+    private void runAnchoredNanosBaseBatch(Rnd rnd) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        if (rnd.nextBoolean()) {
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1 + rnd.nextInt(8));
+        }
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        final int indexedVariantParity = rnd.nextInt(2);
+        assertMemoryLeak(() -> {
+            for (int v = 0; v < ANCHORED_VARIANT_COUNT; v++) {
+                final boolean isSymIndexed = v % 2 == indexedVariantParity;
+                final long segmentRepairsBefore = coverage.get(LiveViewRefreshStats.SEGMENT_REPAIR_COUNT);
+                final long keyedSegmentReadsBefore = keyedSegmentReads();
+                runAnchoredFuzz(rnd, v, 120 + rnd.nextInt(180), rnd.nextBoolean(), rnd.nextBoolean(), true, isSymIndexed);
+                final long keyedSegmentReads = keyedSegmentReads() - keyedSegmentReadsBefore;
+                if (!isSymIndexed) {
+                    Assert.assertEquals(
+                            "unindexed variant " + v + " weighed a keyed read of a segment\n" + coverage.table(),
+                            0,
+                            keyedSegmentReads
+                    );
+                } else if (coverage.get(LiveViewRefreshStats.SEGMENT_REPAIR_COUNT) > segmentRepairsBefore) {
+                    Assert.assertTrue(
+                            "indexed variant " + v + " repaired segments without weighing a keyed read of one\n" + coverage.table(),
+                            keyedSegmentReads > 0
+                    );
+                }
+            }
+        });
+        coverage.log(LOG, "anchored nanos");
+    }
+
+    // Sums the keyed reads of closed segments, priced or not, over the refresh jobs coverage
+    // absorbed: see LiveViewRefreshJob.priceKeyedSegmentScans.
+    private long keyedSegmentReads() {
+        return coverage.get(LiveViewRefreshStats.KEYED_SCAN_PRICED_COUNT) + coverage.get(LiveViewRefreshStats.KEYED_SCAN_UNPRICED_COUNT);
     }
 
     // One commit of runAnchoredFuzz's rows, whose timestamps are nanoseconds when isNanos.
@@ -9543,6 +9780,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         setCurrentMicros(MicrosTimestampDriver.floor("2025-12-31T00:00:00.000000Z"));
         // A turn sweeps as many rows as a root covers, so a long seed seals many roots.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        // Row groups of a few rows, so the pushdown of WHERE i > 0 prunes row groups inside the ties of a converted
+        // day, and with them rows a resume counts at its root's newest timestamp.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4 + seedResumeRowGroupRnd(rnd).nextInt(4));
         final int rowCount = 60 + rnd.nextInt(140);
         final int symCount = 1 + rnd.nextInt(SYMBOLS.length);
         final int variant = FIXED_WIDTH_VARIANTS[rnd.nextInt(FIXED_WIDTH_VARIANTS.length)];
@@ -9603,8 +9843,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 switch (rnd.nextInt(6)) {
                     case 0, 1 -> {
                         for (int turn = 0, turns = 1 + rnd.nextInt(3); turn < turns; turn++) {
-                            job.run();
-                            drainWalQueue();
+                            runSeedResumeFuzzPass(job, instance, withWhere, shapes);
                         }
                     }
                     case 2 -> {
@@ -10409,11 +10648,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     execute(removalSql);
                 }
                 drainWalQueue();
-                driveRefreshToQuiescence(job);
+                driveTheLaggingRepair(rnd, job);
 
                 final LiveViewInstance repaired = engine.getLiveViewRegistry().getViewInstance("lv");
                 Assert.assertNotNull(repaired);
                 Assert.assertFalse("LV must stay valid after the lagging repair", repaired.isInvalid());
+                Assert.assertFalse("the lagging repair must not stop the view", repaired.isCheckpointRecoveryBlocked());
                 sink.clear();
                 printSql("(SELECT * FROM lv WHERE ts < " + dayX + ") ORDER BY 1, 2", sink);
                 TestUtils.assertEquals("the lagging repair must keep the rows the removal froze", frozenBelowX, sink);
