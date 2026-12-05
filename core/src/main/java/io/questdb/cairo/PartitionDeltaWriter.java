@@ -51,6 +51,17 @@ public interface PartitionDeltaWriter extends QuietCloseable {
     }
 
     /**
+     * Returns the committed sequence transaction up to which the partition's catalog acknowledges a replay, or -1
+     * when it acknowledges none. A catalog runs ahead of the table after a crash between its publication and the
+     * table commit, or after an adaptive restart rewound the table to a save point. It rolls back to the table at
+     * its next publication and takes the replay again, but no lower than its base, or than the end of a compaction
+     * output an earlier version wrote across a save point: it acknowledges those transactions.
+     */
+    default long getWalAcknowledgedSeqTxn(TableWriter writer, int partitionIndex) {
+        return -1;
+    }
+
+    /**
      * Creates or opens the complete catalog before the table commits has_delta.
      */
     void initialize(TableWriter writer, int partitionIndex);
@@ -103,6 +114,17 @@ public interface PartitionDeltaWriter extends QuietCloseable {
      */
     boolean rollback(TableWriter writer, int partitionIndex, long seqTxn);
 
+    /**
+     * Publishes a partition's timestamp-ordered slice {@code [srcOooLo, srcOooHi]} of one WAL transaction, or
+     * of a block of transactions {@code firstSeqTxn..seqTxn} that WAL apply sorted together. Equal timestamps
+     * are in transaction order, then insertion order.
+     *
+     * @param seqTxn            the transaction, or the block's last; a block's slice need not hold it
+     * @param firstSeqTxn       {@code seqTxn} for one transaction, else the block's first
+     * @param rowTxnOffsetsAddr 0 for one transaction, else each slice row's transaction as a 4-byte offset
+     *                          from {@code firstSeqTxn}, starting with row {@code srcOooLo}'s; only accessed
+     *                          during this call
+     */
     void writeCommit(
             TableWriter writer,
             long partitionTimestamp,
@@ -112,6 +134,8 @@ public interface PartitionDeltaWriter extends QuietCloseable {
             long srcOooLo,
             long srcOooHi,
             long seqTxn,
+            long firstSeqTxn,
+            long rowTxnOffsetsAddr,
             long commitTimestamp
     );
 }

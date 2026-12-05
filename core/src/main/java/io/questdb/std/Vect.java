@@ -490,6 +490,12 @@ public final class Vect {
     // This is not In Place sort, to be renamed later
     public static native void radixSortLongIndexAscInPlace(long pLongData, long count, long pCpy);
 
+    /**
+     * Sorts the rows of the transactions {@code txnInfo} lists by timestamp, then transaction. With
+     * {@link #SHUFFLE_INDEX_FORMAT}, {@code txnDestAddr} is 0 or the address of {@code totalRows} ints, which receive
+     * each sorted row's transaction as {@code txnInfo} numbers it, relative to the block's first; the
+     * deduplication format writes none.
+     */
     public static native long radixSortManySegmentsIndexAsc(
             long tsOutAddr,
             long tsOutAddrCopy,
@@ -503,7 +509,8 @@ public final class Vect {
             long minTimestamp,
             long maxTimestamp,
             long totalRows,
-            byte resultFormat
+            byte resultFormat,
+            long txnDestAddr
     );
 
     public static long readIndexResultRowCount(long indexFormat) {

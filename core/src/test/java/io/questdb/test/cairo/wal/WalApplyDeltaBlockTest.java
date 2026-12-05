@@ -1,0 +1,409 @@
+/*******************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.cairo.wal;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.PartitionDeltaWriter;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.vm.api.MemoryCR;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.TableWriterPressureControl;
+import io.questdb.cairo.wal.WalWriter;
+import io.questdb.std.ObjList;
+import io.questdb.std.ReadOnlyObjList;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.Path;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.CairoTestConfiguration;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * WAL apply forms blocks of transactions that write delta-active partitions as it forms native ones, and gives
+ * Delta each row's transaction. Values name their transaction: value {@code k * 100 + row} is a row of the
+ * test's transaction {@code k}.
+ */
+public class WalApplyDeltaBlockTest extends AbstractCairoTest {
+    private static final long DAY_2020_01_01 = 1_577_836_800_000_000L;
+    private static final long DAY_MICROS = 86_400_000_000L;
+    private static final long MINUTE_MICROS = 60_000_000L;
+    // The seqTxn up to which every mock catalog acknowledges a replay, -1 for none.
+    private static final AtomicLong catalogAcknowledgedSeqTxn = new AtomicLong(-1);
+    private static final ObjList<Publication> publications = new ObjList<>();
+
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        configurationFactory = (root, telemetry, overrides) -> new CairoTestConfiguration(root, telemetry, overrides) {
+            @Override
+            public PartitionDeltaWriter newPartitionDeltaWriter() {
+                return new PartitionDeltaWriter() {
+                    @Override
+                    public long getWalAcknowledgedSeqTxn(TableWriter writer, int partitionIndex) {
+                        return catalogAcknowledgedSeqTxn.get();
+                    }
+
+                    @Override
+                    public void initialize(TableWriter writer, int partitionIndex) {
+                    }
+
+                    @Override
+                    public boolean purge(Path partitionDir) {
+                        return true;
+                    }
+
+                    @Override
+                    public void readTimestampBounds(TableWriter writer, int partitionIndex, long boundsAddr) {
+                        Unsafe.getUnsafe().putLong(boundsAddr, Long.MAX_VALUE);
+                        Unsafe.getUnsafe().putLong(boundsAddr + Long.BYTES, Long.MIN_VALUE);
+                    }
+
+                    @Override
+                    public boolean rollback(TableWriter writer, int partitionIndex, long seqTxn) {
+                        return false;
+                    }
+
+                    @Override
+                    public void writeCommit(
+                            TableWriter writer,
+                            long partitionTimestamp,
+                            long partitionNameTxn,
+                            ReadOnlyObjList<? extends MemoryCR> o3Columns,
+                            long sortedTimestampsAddr,
+                            long srcOooLo,
+                            long srcOooHi,
+                            long seqTxn,
+                            long firstSeqTxn,
+                            long rowTxnOffsetsAddr,
+                            long commitTimestamp
+                    ) {
+                        assertEquals(firstSeqTxn == seqTxn, rowTxnOffsetsAddr == 0);
+                        final int rows = (int) (srcOooHi - srcOooLo + 1);
+                        final long valuesAddr = o3Columns.getQuick(TableWriter.getPrimaryColumnIndex(0)).addressOf(0);
+                        final Publication publication = new Publication(partitionTimestamp, firstSeqTxn, seqTxn, rows);
+                        for (int r = 0; r < rows; r++) {
+                            final long row = srcOooLo + r;
+                            // The timestamp index holds (timestamp, row) pairs
+                            publication.timestamps[r] = Unsafe.getUnsafe().getLong(sortedTimestampsAddr + row * 2 * Long.BYTES);
+                            publication.values[r] = Unsafe.getUnsafe().getInt(valuesAddr + row * Integer.BYTES);
+                            publication.seqTxns[r] = rowTxnOffsetsAddr == 0
+                                    ? seqTxn
+                                    : firstSeqTxn + Unsafe.getUnsafe().getInt(rowTxnOffsetsAddr + (long) r * Integer.BYTES);
+                        }
+                        publications.add(publication);
+                    }
+                };
+            }
+        };
+        AbstractCairoTest.setUpStatic();
+    }
+
+    @Before
+    public void resetMock() {
+        catalogAcknowledgedSeqTxn.set(-1);
+        publications.clear();
+    }
+
+    @Test
+    public void testBlockFromTwoWalWriters() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("two_writers");
+            final TableToken token = engine.verifyTableName("two_writers");
+            // Each WAL writer has its own segment, and the sort enumerates segment by segment: the
+            // transactions of the second writer come after all of the first's.
+            try (WalWriter first = engine.getWalWriter(token); WalWriter second = engine.getWalWriter(token)) {
+                for (int k = 0; k < 6; k++) {
+                    final WalWriter writer = k % 2 == 0 ? first : second;
+                    for (int r = 0; r < 3; r++) {
+                        final TableWriter.Row row = writer.newRow(DAY_2020_01_01 + (r * 10 + 5 - k) * MINUTE_MICROS);
+                        row.putInt(0, k * 100 + r);
+                        row.append();
+                    }
+                    writer.commit();
+                }
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 6, 18, applied);
+        });
+    }
+
+    @Test
+    public void testBlockOfInOrderTransactions() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("in_order");
+            // One WAL writer's transactions in order: the block applies without the sort
+            for (int k = 0; k < 5; k++) {
+                insert("in_order", k, k * 3, k * 3 + 1, k * 3 + 2);
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 5, 15, applied);
+        });
+    }
+
+    @Test
+    public void testBlockOfOverlappingTransactions() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("overlapping");
+            // Equal timestamps across transactions too: the sort keeps them in transaction order
+            for (int k = 0; k < 5; k++) {
+                insert("overlapping", k, 40 - k, 20, k, 20 + k * 2);
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 5, 20, applied);
+        });
+    }
+
+    @Test
+    public void testBlockSpanningNativeAndDeltaPartitions() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("mixed");
+            // 2020-01-10 is the native last partition. The block's first transaction writes the delta-active
+            // one, so the Delta gate admits the block; transaction 1 writes only the native partition.
+            final long nativeDay = 9 * DAY_MICROS / MINUTE_MICROS;
+            insert("mixed", 0, 30, nativeDay + 30);
+            insert("mixed", 1, nativeDay + 10, nativeDay + 20);
+            insert("mixed", 2, 10, 20);
+            insert("mixed", 3, nativeDay + 5, 25);
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            final Publication publication = publications.getQuick(0);
+            assertEquals(DAY_2020_01_01, publication.partitionTimestamp);
+            // The bounds are the block's; the rows hold only the transactions that wrote the partition
+            assertPublication(publication, applied + 1, applied + 4, 4, applied);
+            for (int r = 0; r < publication.values.length; r++) {
+                assertNotEquals(1, publication.values[r] / 100);
+            }
+            assertQuery("SELECT v, ts FROM mixed ORDER BY ts")
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            -1\t2020-01-01T00:00:00.000000Z
+                            -2\t2020-01-10T00:00:00.000000Z
+                            300\t2020-01-10T00:05:00.000000Z
+                            100\t2020-01-10T00:10:00.000000Z
+                            101\t2020-01-10T00:20:00.000000Z
+                            1\t2020-01-10T00:30:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testCutBlockReportsItsRowsToPressureControl() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("pressure");
+            final TableToken token = engine.verifyTableName("pressure");
+            insert("pressure", 0, 10, 20);
+            insert("pressure", 1, 30, 40, 50);
+            insertRows("pressure", 2, 501);
+            // One apply per job run: the block of the two small transactions, cut before the large one
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+            try (ApplyWal2TableJob job = new ApplyWal2TableJob(engine, 0)) {
+                engine.notifyWalTxnCommitted(token);
+                job.run();
+            }
+            assertEquals(1, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 2, 5, applied);
+            // An out-of-memory failure sizes the next block by the 5 rows this apply took, not by the 506 the
+            // block it cut held
+            final TableWriterPressureControl control = engine.getTableSequencerAPI().getTxnTracker(token).getMemPressureControl();
+            control.onOutOfMemory();
+            assertTrue(control.getMaxBlockRowCount() <= 5);
+            drainWalQueue();
+            assertEquals(2, publications.size());
+            assertPublication(publications.getQuick(1), applied + 3, applied + 3, 501, applied);
+        });
+    }
+
+    @Test
+    public void testDeltaActiveLastPartitionTakesNoFastAppend() throws Exception {
+        // Merge-append tables take no fast append at all
+        final String mergeAppend = configuration.isO3PartitionMergeAppendEnabled() ? "true" : "false";
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        try {
+            assertLastPartitionTakesNoFastAppend();
+        } finally {
+            // Overrides outlive the test
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, mergeAppend);
+        }
+    }
+
+    @Test
+    public void testLargeTransactionsApplyAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("large");
+            // A transaction of more rows than a Delta block takes applies alone, as Delta publishes its sorted rows
+            // for less than a block sorts them. Blocks end around it; one of exactly the limit still joins.
+            insertRows("large", 0, 501);
+            insert("large", 1, 10, 20);
+            insertRows("large", 2, 500);
+            insertRows("large", 3, 501);
+            insertRows("large", 4, 600);
+            insert("large", 5, 15);
+            drainWalQueue();
+            assertEquals(5, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 1, 501, applied);
+            assertPublication(publications.getQuick(1), applied + 2, applied + 3, 502, applied);
+            assertPublication(publications.getQuick(2), applied + 4, applied + 4, 501, applied);
+            assertPublication(publications.getQuick(3), applied + 5, applied + 5, 600, applied);
+            assertPublication(publications.getQuick(4), applied + 6, applied + 6, 1, applied);
+        });
+    }
+
+    @Test
+    public void testReplayEndsBlockAtCatalogAcknowledgedSeqTxn() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("replay");
+            for (int k = 0; k < 5; k++) {
+                insert("replay", k, 10 - k, 20 + k);
+            }
+            // A catalog that cannot roll back acknowledges the first two transactions, e.g. one an earlier version
+            // compacted above a save point: the replayed block ends there.
+            catalogAcknowledgedSeqTxn.set(applied + 2);
+            drainWalQueue();
+            assertEquals(2, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 2, 4, applied);
+            assertPublication(publications.getQuick(1), applied + 3, applied + 5, 6, applied);
+        });
+    }
+
+    /**
+     * Checks a publication's bounds and rows: timestamp order with equal timestamps in transaction order, each
+     * row's transaction the one its value names, and every row inside the bounds.
+     */
+    private static void assertPublication(Publication publication, long firstSeqTxn, long seqTxn, int rows, long applied) {
+        assertEquals(firstSeqTxn, publication.firstSeqTxn);
+        assertEquals(seqTxn, publication.seqTxn);
+        assertEquals(rows, publication.values.length);
+        for (int r = 0; r < rows; r++) {
+            final long rowSeqTxn = publication.seqTxns[r];
+            assertEquals("row " + r + " of " + publication, applied + 1 + publication.values[r] / 100, rowSeqTxn);
+            assertTrue(rowSeqTxn >= firstSeqTxn && rowSeqTxn <= seqTxn);
+            if (r > 0) {
+                final long previousTimestamp = publication.timestamps[r - 1];
+                assertTrue("timestamp order at row " + r, previousTimestamp <= publication.timestamps[r]);
+                assertTrue(
+                        "transaction order at row " + r,
+                        previousTimestamp < publication.timestamps[r] || publication.seqTxns[r - 1] <= rowSeqTxn
+                );
+            }
+        }
+    }
+
+    // A table with a delta-active partition on 2020-01-01 and a native last partition on 2020-01-10; returns the
+    // applied seqTxn.
+    private static long createTable(String name) throws Exception {
+        execute("CREATE TABLE " + name + " (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO " + name + " VALUES (-1, '2020-01-01T00:00:00'), (-2, '2020-01-10T00:00:00')");
+        drainWalQueue();
+        try (TableWriter writer = getWriter(name)) {
+            writer.getTxWriter().setPartitionDeltaActiveByTimestamp(DAY_2020_01_01);
+            writer.bumpPartitionTableVersion();
+            writer.commit();
+            return writer.getSeqTxn();
+        }
+    }
+
+    // One WAL transaction, the test's k-th, with rows at the given minutes of 2020-01-01.
+    private static void insert(String table, int k, long... minutes) throws Exception {
+        final StringBuilder sql = new StringBuilder("INSERT INTO ").append(table).append(" VALUES ");
+        for (int r = 0; r < minutes.length; r++) {
+            sql.append(r > 0 ? ", (" : "(").append(k * 100 + r).append(", ")
+                    .append(DAY_2020_01_01 + minutes[r] * MINUTE_MICROS).append("::TIMESTAMP)");
+        }
+        execute(sql);
+    }
+
+    // One WAL transaction, the test's k-th, of rows a second apart from 2020-01-01T00:00:01; values name it.
+    private static void insertRows(String table, int k, int rows) throws Exception {
+        execute("INSERT INTO " + table + " SELECT (" + k * 100 + " + x % 100)::INT, (" + DAY_2020_01_01
+                + " + x * 1_000_000)::TIMESTAMP FROM long_sequence(" + rows + ")");
+    }
+
+    private void assertLastPartitionTakesNoFastAppend() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE last_delta (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO last_delta VALUES (-1, '2020-01-01T00:00:00')");
+            drainWalQueue();
+            final long applied;
+            try (TableWriter writer = getWriter("last_delta")) {
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(DAY_2020_01_01);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+                applied = writer.getSeqTxn();
+            }
+            // In-order appends to the last partition: a native one would take them as a fast append
+            for (int k = 0; k < 3; k++) {
+                insert("last_delta", k, 60 + k * 2, 61 + k * 2);
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 3, 6, applied);
+            assertQuery("SELECT v, ts FROM last_delta")
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            -1\t2020-01-01T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    private static final class Publication {
+        final long firstSeqTxn;
+        final long partitionTimestamp;
+        final long seqTxn;
+        final long[] seqTxns;
+        final long[] timestamps;
+        final int[] values;
+
+        Publication(long partitionTimestamp, long firstSeqTxn, long seqTxn, int rows) {
+            this.partitionTimestamp = partitionTimestamp;
+            this.firstSeqTxn = firstSeqTxn;
+            this.seqTxn = seqTxn;
+            this.seqTxns = new long[rows];
+            this.timestamps = new long[rows];
+            this.values = new int[rows];
+        }
+
+        @Override
+        public String toString() {
+            return "publication [seqTxn=" + firstSeqTxn + ".." + seqTxn
+                    + ", values=" + Arrays.toString(values)
+                    + ", seqTxns=" + Arrays.toString(seqTxns) + ']';
+        }
+    }
+}

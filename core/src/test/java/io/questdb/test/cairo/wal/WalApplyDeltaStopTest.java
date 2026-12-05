@@ -104,6 +104,8 @@ public class WalApplyDeltaStopTest extends AbstractCairoTest {
                             long srcOooLo,
                             long srcOooHi,
                             long seqTxn,
+                            long firstSeqTxn,
+                            long rowTxnOffsetsAddr,
                             long commitTimestamp
                     ) {
                     }

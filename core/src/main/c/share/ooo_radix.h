@@ -38,7 +38,7 @@
 template<typename TRevIdx>
 void radix_shuffle_clean(
         uint64_t *counts, const index_tr<TRevIdx> *src, index_l *dest, const uint64_t size,
-        int64_t min_value, uint8_t result_format, uint16_t sh, uint16_t txn_bits
+        int64_t min_value, uint8_t result_format, uint16_t sh, uint16_t txn_bits, uint32_t *txn_dest
 ) {
     MM_PREFETCH_T0(counts);
 
@@ -50,13 +50,28 @@ void radix_shuffle_clean(
         auto row_count_addr = reinterpret_cast<uint64_t *>(&dest[size]);
         auto dest_rev_idx = reinterpret_cast<TRevIdx *>(&row_count_addr[1]);
 
-        for (uint64_t x = 0; x < size; x++) {
-            const auto digit = (src[x].ts >> sh) & 0xffu;
-            dest[counts[digit]].ts = (int64_t) (min_value + (src[x].ts >> txn_bits));
-            dest[counts[digit]].i = src[x].i.i;
-            dest_rev_idx[src[x].i.ri] = counts[digit];
-            counts[digit]++;
-            MM_PREFETCH_T2(src + x + 64);
+        if (txn_dest == nullptr) {
+            for (uint64_t x = 0; x < size; x++) {
+                const auto digit = (src[x].ts >> sh) & 0xffu;
+                dest[counts[digit]].ts = (int64_t) (min_value + (src[x].ts >> txn_bits));
+                dest[counts[digit]].i = src[x].i.i;
+                dest_rev_idx[src[x].i.ri] = counts[digit];
+                counts[digit]++;
+                MM_PREFETCH_T2(src + x + 64);
+            }
+        } else {
+            // Also keeps each row's transaction, the low bits of its key, in sorted order.
+            const uint64_t txn_mask = (1ull << txn_bits) - 1;
+            for (uint64_t x = 0; x < size; x++) {
+                const auto digit = (src[x].ts >> sh) & 0xffu;
+                const auto row = counts[digit];
+                dest[row].ts = (int64_t) (min_value + (src[x].ts >> txn_bits));
+                dest[row].i = src[x].i.i;
+                txn_dest[row] = (uint32_t) (src[x].ts & txn_mask);
+                dest_rev_idx[src[x].i.ri] = row;
+                counts[digit]++;
+                MM_PREFETCH_T2(src + x + 64);
+            }
         }
         row_count_addr[0] = size;
     } else {
@@ -112,7 +127,8 @@ radix_sort_segments_index_asc(
         uint8_t result_format,
         uint16_t segment_bits,
         uint16_t ts_bits,
-        uint16_t txn_bits
+        uint16_t txn_bits,
+        uint32_t *txn_dest
 ) {
     // Reverse index type must be an unsigned integer.
     static_assert(std::is_integral_v<TRevIdx> && std::is_unsigned_v<TRevIdx>, "TRevIdx must be a signed integer");
@@ -201,33 +217,33 @@ radix_sort_segments_index_asc(
                                 radix_shuffle(counts[n - 7], buff1, buff2, size, 48u);
                                 radix_shuffle_clean<TRevIdx>(
                                         counts[n - 8], buff2, out, size,
-                                        min_value, result_format, 56u, txn_bits);
+                                        min_value, result_format, 56u, txn_bits, txn_dest);
                             } else {
                                 radix_shuffle_clean<TRevIdx>(
                                         counts[n - 7], buff1, out, size,
-                                        min_value, result_format, 48u, txn_bits);
+                                        min_value, result_format, 48u, txn_bits, txn_dest);
                             }
                         } else {
                             radix_shuffle_clean<TRevIdx>(
-                                    counts[n - 6], buff2, out, size, min_value, result_format, 40u, txn_bits);
+                                    counts[n - 6], buff2, out, size, min_value, result_format, 40u, txn_bits, txn_dest);
                         }
                     } else {
                         radix_shuffle_clean<TRevIdx>(
-                                counts[n - 5], buff1, out, size, min_value, result_format, 32u, txn_bits);
+                                counts[n - 5], buff1, out, size, min_value, result_format, 32u, txn_bits, txn_dest);
                     }
                 } else {
                     radix_shuffle_clean<TRevIdx>(
-                            counts[n - 4], buff2, out, size, min_value, result_format, 24u, txn_bits);
+                            counts[n - 4], buff2, out, size, min_value, result_format, 24u, txn_bits, txn_dest);
                 }
             } else {
                 radix_shuffle_clean<TRevIdx>(
-                        counts[n - 3], buff1, out, size, min_value, result_format, 16u, txn_bits);
+                        counts[n - 3], buff1, out, size, min_value, result_format, 16u, txn_bits, txn_dest);
             }
         } else {
-            radix_shuffle_clean<TRevIdx>(counts[n - 2], buff2, out, size, min_value, result_format, 8u, txn_bits);
+            radix_shuffle_clean<TRevIdx>(counts[n - 2], buff2, out, size, min_value, result_format, 8u, txn_bits, txn_dest);
         }
     } else {
-        radix_shuffle_clean<TRevIdx>(counts[n - 1], buff1, out, size, min_value, result_format, 0u, txn_bits);
+        radix_shuffle_clean<TRevIdx>(counts[n - 1], buff1, out, size, min_value, result_format, 0u, txn_bits, txn_dest);
     }
     return (int64_t) size;
 }
@@ -249,7 +265,8 @@ int64_t radix_sort_segments_index_asc_rev(
         uint8_t result_format,
         uint16_t segment_bits,
         uint16_t ts_bits,
-        uint16_t txn_bits
+        uint16_t txn_bits,
+        uint32_t *txn_dest
 ) {
     if (total_row_count_bytes != integral_type_bytes(range_bytes(total_row_count + 1))) {
         // Error, invalid total row count bytes
@@ -260,22 +277,22 @@ int64_t radix_sort_segments_index_asc_rev(
         case 1u:
             return radix_sort_segments_index_asc<N, uint8_t>(
                     lag_ts, lag_size, segment_ts_maps, segment_txns, txn_count, out, cpy, segment_count,
-                    min_value, result_format, segment_bits, ts_bits, txn_bits
+                    min_value, result_format, segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 2u:
             return radix_sort_segments_index_asc<N, uint16_t>(
                     lag_ts, lag_size, segment_ts_maps, segment_txns, txn_count, out, cpy, segment_count,
-                    min_value, result_format, segment_bits, ts_bits, txn_bits
+                    min_value, result_format, segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 4u:
             return radix_sort_segments_index_asc<N, uint32_t>(
                     lag_ts, lag_size, segment_ts_maps, segment_txns, txn_count, out, cpy, segment_count,
-                    min_value, result_format, segment_bits, ts_bits, txn_bits
+                    min_value, result_format, segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 8u:
             return radix_sort_segments_index_asc<N, uint64_t>(
                     lag_ts, lag_size, segment_ts_maps, segment_txns, txn_count, out, cpy, segment_count,
-                    min_value, result_format, segment_bits, ts_bits, txn_bits
+                    min_value, result_format, segment_bits, ts_bits, txn_bits, txn_dest
             );
         default:
             // Error, unsupported type
@@ -292,7 +309,8 @@ inline int64_t radix_sort_segments_index_asc_precompiled(
         int64_t min_value,
         int32_t total_row_count_bytes,
         int64_t total_row_count,
-        uint8_t result_format
+        uint8_t result_format,
+        uint32_t *txn_dest
 ) {
     auto n = (ts_bits + txn_bits + 7) >> 3;
     switch (n) {
@@ -301,56 +319,56 @@ inline int64_t radix_sort_segments_index_asc_precompiled(
                     lag_ts, lag_size,
                     segment_ts, segment_txns, txn_count, out, cpy,
                     segment_count, min_value, total_row_count_bytes, total_row_count, result_format,
-                    segment_bits, ts_bits, txn_bits
+                    segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 2:
             return radix_sort_segments_index_asc_rev<2>(
                     lag_ts, lag_size,
                     segment_ts, segment_txns, txn_count, out, cpy,
                     segment_count, min_value, total_row_count_bytes, total_row_count, result_format,
-                    segment_bits, ts_bits, txn_bits
+                    segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 3:
             return radix_sort_segments_index_asc_rev<3>(
                     lag_ts, lag_size,
                     segment_ts, segment_txns, txn_count, out, cpy,
                     segment_count, min_value, total_row_count_bytes, total_row_count, result_format,
-                    segment_bits, ts_bits, txn_bits
+                    segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 4:
             return radix_sort_segments_index_asc_rev<4>(
                     lag_ts, lag_size,
                     segment_ts, segment_txns, txn_count, out, cpy,
                     segment_count, min_value, total_row_count_bytes, total_row_count, result_format,
-                    segment_bits, ts_bits, txn_bits
+                    segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 5:
             return radix_sort_segments_index_asc_rev<5>(
                     lag_ts, lag_size,
                     segment_ts, segment_txns, txn_count, out, cpy,
                     segment_count, min_value, total_row_count_bytes, total_row_count, result_format,
-                    segment_bits, ts_bits, txn_bits
+                    segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 6:
             return radix_sort_segments_index_asc_rev<6>(
                     lag_ts, lag_size,
                     segment_ts, segment_txns, txn_count, out, cpy,
                     segment_count, min_value, total_row_count_bytes, total_row_count, result_format,
-                    segment_bits, ts_bits, txn_bits
+                    segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 7:
             return radix_sort_segments_index_asc_rev<7>(
                     lag_ts, lag_size,
                     segment_ts, segment_txns, txn_count, out, cpy,
                     segment_count, min_value, total_row_count_bytes, total_row_count, result_format,
-                    segment_bits, ts_bits, txn_bits
+                    segment_bits, ts_bits, txn_bits, txn_dest
             );
         case 8:
             return radix_sort_segments_index_asc_rev<8>(
                     lag_ts, lag_size,
                     segment_ts, segment_txns, txn_count, out, cpy,
                     segment_count, min_value, total_row_count_bytes, total_row_count, result_format,
-                    segment_bits, ts_bits, txn_bits
+                    segment_bits, ts_bits, txn_bits, txn_dest
             );
         default:
             // Error, total radix bytes should be 0-8

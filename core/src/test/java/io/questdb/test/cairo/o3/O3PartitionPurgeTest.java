@@ -1454,6 +1454,8 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                         long srcOooLo,
                         long srcOooHi,
                         long seqTxn,
+                        long firstSeqTxn,
+                        long rowTxnOffsetsAddr,
                         long commitTimestamp
                 ) {
                 }
