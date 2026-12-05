@@ -4510,7 +4510,7 @@ public final class IntervalUtils {
                 && out.size() > mergeRange.mergedLim
                 && (out.size() - mergeRange.mergeBase) / 2 >= incrementalMergeThreshold(configuration)
                 && (mergeRange.rangeMaxIntervals < 0
-                        || (out.size() - mergeRange.mergeBase) / 2 > mergeRange.rangeMaxIntervals)) {
+                || (out.size() - mergeRange.mergeBase) / 2 > mergeRange.rangeMaxIntervals)) {
             mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
         }
 
