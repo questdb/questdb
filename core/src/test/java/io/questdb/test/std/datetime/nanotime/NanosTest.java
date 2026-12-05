@@ -243,6 +243,15 @@ public class NanosTest {
         );
         Assert.assertEquals(Long.MIN_VALUE, Nanos.addMonths(sep21, -1));
         Assert.assertEquals(Long.MIN_VALUE, Nanos.addMonths(sep21, -12));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.addMonths(sep21, Integer.MIN_VALUE));
+        final long jun15 = parseNSecUTC("1970-06-15T12:00:00.000000000Z");
+        final long maxMonthTarget = Nanos.toNanos(
+                1970 + (int) Math.floorDiv(5L + Integer.MAX_VALUE, 12),
+                Math.floorMod(5L + Integer.MAX_VALUE, 12) + 1,
+                15
+        ) + 12 * Nanos.HOUR_NANOS;
+        Assert.assertNotEquals(Long.MIN_VALUE, maxMonthTarget);
+        Assert.assertEquals(maxMonthTarget, Nanos.addMonths(jun15, Integer.MAX_VALUE));
         Assert.assertEquals(1, Nanos.getMonthsBetween(sep21, oct21));
 
         // Upward rounding in 1677 lands on exact calendar boundaries.

@@ -96,25 +96,13 @@ public final class Micros {
         int y = Micros.getYear(micros);
         boolean l = CommonUtils.isLeapYear(y);
         int m = getMonthOfYear(micros, y, l);
-        int _y;
-        int _m = m - 1 + months;
-        if (_m > -1) {
-            _y = y + _m / 12;
-            _m = (_m % 12) + 1;
-        } else {
-            _y = y + _m / 12 - 1;
-            _m = -_m % 12;
-            if (_m == 0) {
-                _m = 12;
-            }
-            _m = 12 - _m + 1;
-            if (_m == 1) {
-                _y += 1;
-            }
-        }
-        if (_y < MIN_YEAR) {
+        final long totalMonths = (long) (m - 1) + months;
+        final long targetYear = y + Math.floorDiv(totalMonths, 12);
+        if (targetYear < MIN_YEAR) {
             return Long.MIN_VALUE;
         }
+        int _y = (int) targetYear;
+        int _m = Math.floorMod(totalMonths, 12) + 1;
         int _d = getDayOfMonth(micros, y, m, l);
         int maxDay = CommonUtils.getDaysPerMonth(_m, CommonUtils.isLeapYear(_y));
         if (_d > maxDay) {

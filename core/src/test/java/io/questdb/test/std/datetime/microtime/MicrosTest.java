@@ -226,6 +226,15 @@ public class MicrosTest {
         Assert.assertEquals(nextJan22, Micros.addMonths(dec22, 1));
         Assert.assertEquals(Long.MIN_VALUE, Micros.addMonths(dec22, -1));
         Assert.assertEquals(Long.MIN_VALUE, Micros.addMonths(dec22, -12));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.addMonths(dec22, Integer.MIN_VALUE));
+        final long jun15 = MicrosFormatUtils.parseTimestamp("1970-06-15T12:00:00.000000Z");
+        final long maxMonthTarget = Micros.toMicros(
+                1970 + (int) Math.floorDiv(5L + Integer.MAX_VALUE, 12),
+                Math.floorMod(5L + Integer.MAX_VALUE, 12) + 1,
+                15
+        ) + 12 * Micros.HOUR_MICROS;
+        Assert.assertNotEquals(Long.MIN_VALUE, maxMonthTarget);
+        Assert.assertEquals(maxMonthTarget, Micros.addMonths(jun15, Integer.MAX_VALUE));
         Assert.assertEquals(1, Micros.getMonthsBetween(dec22, nextJan22));
 
         final long nextYearStart = Micros.yearMicros(-290_307, false);

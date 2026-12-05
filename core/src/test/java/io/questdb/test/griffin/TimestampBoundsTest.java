@@ -598,8 +598,7 @@ public class TimestampBoundsTest extends AbstractCairoTest {
                         "dateadd('y', 300, {col}) IN '[1977-09-21;48h, $today]'",
                         "dateadd('y', 300, {col}, 'Pacific/Kiritimati') IN '[1977-09-21;48h, $today]'",
                         "dateadd('M', 3_600, {col}) IN '[1977-09-21;48h, $today]'",
-                        "dateadd('y', 0, {col}, 'Pacific/Kiritimati') IN '[1677-09-22, $today]'",
-                        "dateadd('y', -1, {col}, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'"
+                        "dateadd('y', 0, {col}, 'Pacific/Kiritimati') IN '[1677-09-22, $today]'"
                 }) {
                     final String sql = "SELECT x, ts FROM legacy_ceil WHERE " + predicate.replace("{col}", "ts");
                     assertSqlCursors("SELECT x, ts FROM legacy_ceil WHERE " + predicate.replace("{col}", "ts2"), sql);
@@ -609,6 +608,17 @@ public class TimestampBoundsTest extends AbstractCairoTest {
                             .withPlanContaining("filter:")
                             .returns(legacyThreeRows);
                 }
+                // Negative calendar dateadd clamps underflow to NULL instead of shifting Long.MIN_VALUE by -firstWall.
+                final String manilaNegSql = "SELECT x, ts FROM legacy_ceil WHERE dateadd('y', -1, ts, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'";
+                assertSqlCursors(
+                        "SELECT x, ts FROM legacy_ceil WHERE dateadd('y', -1, ts2, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'",
+                        manilaNegSql
+                );
+                assertQuery(manilaNegSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns("x\tts\n");
             } finally {
                 setCurrentMicros(-1);
             }

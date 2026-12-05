@@ -128,7 +128,31 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
         return localTimestamp - timeZoneRules.getLocalOffset(localTimestamp);
     }
 
+    private static long computeCalendarNegative(long timestamp, TimeZoneRules timeZoneRules, int stride, TimestampDriver.TimestampAddMethod periodAddFunction) {
+        if (timestamp == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        final long offset = timeZoneRules.getOffset(timestamp);
+        if (offset < 0 && timestamp <= Long.MIN_VALUE - offset) {
+            return Numbers.LONG_NULL;
+        }
+        final long localTimestamp = periodAddFunction.add(timestamp + offset, stride);
+        if (localTimestamp == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        final long localOffset = timeZoneRules.getLocalOffset(localTimestamp);
+        if (localOffset > 0 && localTimestamp <= Long.MIN_VALUE + localOffset) {
+            return Numbers.LONG_NULL;
+        }
+        return localTimestamp - localOffset;
+    }
+
+    private static boolean isCalendarUnit(char period) {
+        return period == 'M' || period == 'y';
+    }
+
     private static class TimestampAddConstConstVarConst extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
+        private final boolean isCalendarNegative;
         private final char period;
         private final TimestampDriver.TimestampAddMethod periodAddFunction;
         private final int stride;
@@ -146,6 +170,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
                 int timestampType
         ) {
             super(timestampType);
+            this.isCalendarNegative = isCalendarUnit(period) && stride < 0;
             this.period = period;
             this.periodAddFunction = periodAddFunction;
             this.stride = stride;
@@ -161,7 +186,10 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
 
         @Override
         public long getTimestamp(Record rec) {
-            return compute(timestampFunc.getTimestamp(rec), timeZoneRules, stride, periodAddFunction);
+            final long timestamp = timestampFunc.getTimestamp(rec);
+            return isCalendarNegative
+                    ? computeCalendarNegative(timestamp, timeZoneRules, stride, periodAddFunction)
+                    : compute(timestamp, timeZoneRules, stride, periodAddFunction);
         }
 
         @Override
@@ -184,7 +212,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             }
             final long minTimestamp = shiftInputFloor();
             final long maxTimestamp = shiftInputCeiling(getType());
-            final boolean isCalendar = period == 'M' || period == 'y';
+            final boolean isCalendar = isCalendarUnit(period);
             final long rawShift = isCalendar ? 0L : periodAddFunction.add(0, stride);
             if (!isCalendar) {
                 if (addOverflows(0, rawShift, stride)) {
@@ -431,6 +459,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
     }
 
     private static class TimestampAddConstVarVarConst extends TimestampFunction implements TernaryFunction {
+        private final boolean isCalendar;
         private final char period;
         private final TimestampDriver.TimestampAddMethod periodAddFunc;
         private final Function strideFunc;
@@ -450,6 +479,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
                 int timestampType
         ) {
             super(timestampType);
+            this.isCalendar = isCalendarUnit(period);
             this.period = period;
             this.periodAddFunc = periodAddFunc;
             this.strideFunc = strideFunc;
@@ -482,7 +512,9 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             if (stride == Numbers.INT_NULL) {
                 throw CairoException.nonCritical().position(stridePosition).put("`null` is not a valid stride");
             }
-            return compute(timestamp, timeZoneRules, stride, periodAddFunc);
+            return isCalendar && stride < 0
+                    ? computeCalendarNegative(timestamp, timeZoneRules, stride, periodAddFunc)
+                    : compute(timestamp, timeZoneRules, stride, periodAddFunc);
         }
 
         @Override
@@ -569,7 +601,9 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory 
             if (periodAddFunc == null) {
                 throw CairoException.nonCritical().position(periodPosition).put("invalid period [period=").put(period).put(']');
             }
-            return compute(timestamp, timeZoneRules, stride, periodAddFunc);
+            return isCalendarUnit(period) && stride < 0
+                    ? computeCalendarNegative(timestamp, timeZoneRules, stride, periodAddFunc)
+                    : compute(timestamp, timeZoneRules, stride, periodAddFunc);
         }
 
         @Override

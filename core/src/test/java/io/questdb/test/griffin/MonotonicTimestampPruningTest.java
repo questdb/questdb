@@ -334,8 +334,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                         "dateadd('y', 300, {col}::TIMESTAMP_NS) IN '[1977-09-21;48h, $today]'",
                         "dateadd('y', 300, {col}::TIMESTAMP_NS, 'Pacific/Kiritimati') IN '[1977-09-21;48h, $today]'",
                         "dateadd('M', 3_600, {col}::TIMESTAMP_NS) IN '[1977-09-21;48h, $today]'",
-                        "dateadd('y', 0, {col}::TIMESTAMP_NS, 'Pacific/Kiritimati') IN '[1677-09-21T18:00;6h, $today]'",
-                        "dateadd('y', -1, {col}::TIMESTAMP_NS, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'"
+                        "dateadd('y', 0, {col}::TIMESTAMP_NS, 'Pacific/Kiritimati') IN '[1677-09-21T18:00;6h, $today]'"
                 }) {
                     final String sql = "SELECT id, ts FROM t_cast WHERE " + predicate.replace("{col}", "ts");
                     assertSqlCursors("SELECT id, ts FROM t_cast WHERE " + predicate.replace("{col}", "ts2"), sql);
@@ -345,6 +344,17 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             .withPlanContaining("filter:")
                             .returns(castRow2);
                 }
+                // Negative calendar dateadd clamps underflow to NULL instead of shifting Long.MIN_VALUE by -firstWall.
+                final String manilaNegSql = "SELECT id, ts FROM t_cast WHERE dateadd('y', -1, ts::TIMESTAMP_NS, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'";
+                assertSqlCursors(
+                        "SELECT id, ts FROM t_cast WHERE dateadd('y', -1, ts2::TIMESTAMP_NS, 'Asia/Manila') IN '[1677-09-21T12:00;12h, $today]'",
+                        manilaNegSql
+                );
+                assertQuery(manilaNegSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("filter:")
+                        .returns("id\tts\n");
 
                 // 2. Ordinary TIMESTAMP_NS rows under full-cycle calendar strides and multi-interval
                 //    date-variable TICK predicates.
@@ -400,10 +410,6 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             (2, '2023-06-30T12:00:00.000000Z', '2023-06-30T12:00:00.000000Z'),
                             (3, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
                         """);
-                final String usRow1 = """
-                        id\tts
-                        1\t1970-01-01T00:00:00.000000Z
-                        """;
                 final String usRow2 = """
                         id\tts
                         2\t2023-06-30T12:00:00.000000Z
@@ -411,7 +417,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                 final String[][] usCases = {
                         {"dateadd('y', 584_555, {col}) IN '[$today, $today + 2d]'", usRow2},
                         {"dateadd('M', 7_014_660, {col}) IN '[$today, $today + 2d]'", usRow2},
-                        {"dateadd('y', -292_300, {col}, 'Asia/Tokyo') >= '1900-01-01'", usRow1},
+                        {"dateadd('y', -292_300, {col}, 'Asia/Tokyo') >= '1900-01-01'", "id\tts\n"},
                 };
                 for (String[] c : usCases) {
                     final String sql = "SELECT id, ts FROM t_us WHERE " + c[0].replace("{col}", "ts");
@@ -966,8 +972,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     "dateadd('h', -1, dateadd('d', 103_819_094, {c}), 'Pacific/Kiritimati') BETWEEN (-9_223_371_972_054_775_808L)::timestamp AND '2024-01-01'",
                     "dateadd('h', 0, dateadd('d', 103_819_094, {c}), 'Pacific/Kiritimati') BETWEEN (-9_223_371_972_054_775_808L)::timestamp AND '2024-01-01'",
                     "dateadd('h', 0, dateadd('d', 103_819_094, {c}), 'Asia/Manila') BETWEEN (-9_223_372_000_000_000_000L)::timestamp AND '2024-01-01'",
-                    // Calendar stride <= 0 wrapping via x + offset into negative firstWall
-                    "dateadd('y', -1, dateadd('d', 103_819_094, {c}), 'Asia/Manila') BETWEEN (-9_223_371_993_654_775_808L)::timestamp AND '2024-01-01'",
+                    // Calendar stride == 0 wrapping via x + offset into negative firstWall
                     "dateadd('y', 0, dateadd('d', 103_819_094, {c}), 'Pacific/Kiritimati') BETWEEN (-9_223_371_972_054_775_808L)::timestamp AND '2024-01-01'",
                     // Calendar stride > 0 with finite lo near Long.MIN_VALUE + stride
                     "dateadd('y', 1, dateadd('d', 103_819_094, {c}), 'Pacific/Kiritimati') BETWEEN (-9_223_340_497_254_775_808L)::timestamp AND '2024-01-01'",
@@ -983,6 +988,18 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                         .withPlanContaining("filter:")
                         .returns(expectedHi);
             }
+            // Negative calendar stride clamps underflow to NULL rather than shifting Long.MIN_VALUE by -firstWall.
+            final String manilaMicroNegSql = "SELECT ts FROM t_hi WHERE dateadd('y', -1, dateadd('d', 103_819_094, ts), 'Asia/Manila') BETWEEN (-9_223_371_993_654_775_808L)::timestamp AND '2024-01-01'";
+            assertSqlCursors(
+                    "SELECT ts FROM t_hi WHERE dateadd('y', -1, dateadd('d', 103_819_094, ts2), 'Asia/Manila') BETWEEN (-9_223_371_993_654_775_808L)::timestamp AND '2024-01-01'",
+                    manilaMicroNegSql
+            );
+            assertQuery(manilaMicroNegSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: t_hi")
+                    .withPlanContaining("filter:")
+                    .returns("ts\n");
 
             // Runtime bind variable exercises TimestampMonotonicInverter on the same non-positive wrap.
             bindVariableService.clear();
@@ -1011,8 +1028,8 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             2262-04-11T23:47:16.000000Z
                             """);
 
-            // 2. Direct TIMESTAMP_NS calendar wraparound (negative stride clamping to Long.MIN_VALUE and
-            //    shifting via -firstWall, plus positive stride and_offset pushdown).
+            // 2. Direct TIMESTAMP_NS calendar underflow (negative stride clamping to NULL rather than
+            //    wrapping via -firstWall, plus positive stride and_offset pushdown).
             execute("CREATE TABLE t_ns_cal (ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR;");
             execute("""
                     INSERT INTO t_ns_cal VALUES
@@ -1023,19 +1040,19 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             final String[][] nsNegativeCalendarCases = {
                     {
                             "dateadd('y', -350, {c}, 'Asia/Tokyo') >= '1900-01-01'",
-                            "ts\n1970-09-21T12:00:00.000000000Z\n2024-01-01T00:00:00.000000000Z\n2261-12-31T23:59:59.999999999Z\n"
+                            "ts\n2261-12-31T23:59:59.999999999Z\n"
                     },
                     {
                             "dateadd('y', -350, {c}, 'Asia/Tokyo') BETWEEN '1900-01-01' AND (9_223_372_036_854_775_806L)::timestamp_ns",
-                            "ts\n1970-09-21T12:00:00.000000000Z\n2024-01-01T00:00:00.000000000Z\n2261-12-31T23:59:59.999999999Z\n"
+                            "ts\n2261-12-31T23:59:59.999999999Z\n"
                     },
                     {
                             "dateadd('y', -350, {c}, 'America/New_York') BETWEEN '1677-09-21T03:00:00.000000000Z' AND '1900-01-01'",
-                            "ts\n1970-09-21T12:00:00.000000000Z\n2024-01-01T00:00:00.000000000Z\n"
+                            "ts\n"
                     },
                     {
                             "dateadd('y', -293, {c}, 'America/Sitka') >= '1960-01-01'",
-                            "ts\n1970-09-21T12:00:00.000000000Z\n2261-12-31T23:59:59.999999999Z\n"
+                            "ts\n2261-12-31T23:59:59.999999999Z\n"
                     },
                     // Multi-wrap positive -stride on hi/lo (> 584y span) declines cleanly for both TZ and 3-arg forms
                     {
