@@ -27,7 +27,6 @@ package io.questdb.test.cairo.lv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
@@ -52,8 +51,6 @@ import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewSeedResumePlan;
 import io.questdb.cairo.lv.LiveViewState;
-import io.questdb.cairo.pool.AbstractMultiTenantPool;
-import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -78,7 +75,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
@@ -612,6 +608,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // view's _timeline for a retire an episode drew the lock for: see failTheOwedSealOfALateRow and
     // departOverSparseRootsFailingTheFrontierSeal. The tests whose runs end on departures install it.
     private final CheckpointFaults checkpointFaults = new CheckpointFaults();
+    // Runs the fill of the view's reader pool at a lagging removal run's first read of the base's
+    // newest day and lets the read go ahead: see driveTheLaggingRepair. runLaggingRemovalBatch
+    // installs it.
+    private final LiveViewBasePartitionReadFault basePartitionReadFault = new LiveViewBasePartitionReadFault();
     // The second late row failTheSecondRepairsCommit committed to the base alone, which base_shadow
     // takes once the restart after the episode has been checked against it; empty outside such an
     // episode.
@@ -6196,7 +6196,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private void runLaggingRemovalBatch(Rnd rnd) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
         final int laggingParity = rnd.nextInt(2);
-        assertMemoryLeak(checkpointFaults, () -> {
+        assertMemoryLeak(basePartitionReadFault, () -> {
             for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
                 if ((i & 1) == laggingParity) {
                     runRemovalFreezeContinueFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
@@ -6232,13 +6232,14 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // No pooled reader holds the base's newest day open, so the repair's own read opens it.
         engine.releaseAllReaders();
         final int refusals;
-        try (ViewReaderPoolFill fill = new ViewReaderPoolFill(instance.getLiveViewToken())) {
+        try (LiveViewReaderPoolExhaustion fill = new LiveViewReaderPoolExhaustion(engine, instance.getLiveViewToken())) {
             engine.setPoolListener(fill);
             try {
-                checkpointFaults.runAtTheNextBaseColumnRead(engine.verifyTableName("base").getDirName(), newestDay, fill);
+                basePartitionReadFault.runAtTheFirstRead(engine.verifyTableName("base"), newestDay, fill);
                 driveRefreshToQuiescence(job);
+                Assert.assertTrue("the repair must have read the base's newest day", basePartitionReadFault.hasFired());
             } finally {
-                checkpointFaults.disarmTheBaseColumnRead();
+                basePartitionReadFault.disarm();
                 engine.setPoolListener(null);
             }
             refusals = fill.getRefusals();
@@ -11865,9 +11866,6 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         private final AtomicInteger failedViewTableReads = new AtomicInteger();
         // The directory of the view whose table's next _txn open fails, or null.
         private final AtomicReference<String> failedViewTableDir = new AtomicReference<>();
-        // What runs ahead of the next open of a column file under baseReadPathPart, or null.
-        private final AtomicReference<Runnable> onTheBaseColumnRead = new AtomicReference<>();
-        private volatile String baseReadPathPart;
         // The directory of the base whose WAL reads armClosingAtBaseWalRead counts.
         private volatile String closingBaseDir;
         private volatile boolean hasCrashed;
@@ -11896,13 +11894,6 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
         @Override
         public long openRO(LPSZ name) {
-            final Runnable onRead = onTheBaseColumnRead.get();
-            if (onRead != null
-                    && Utf8s.containsAscii(name, baseReadPathPart)
-                    && Utf8s.endsWithAscii(name, ".d")
-                    && onTheBaseColumnRead.compareAndSet(onRead, null)) {
-                onRead.run();
-            }
             final String viewDir = failedViewTableDir.get();
             if (viewDir != null
                     && Utf8s.containsAscii(name, Files.SEPARATOR + viewDir + Files.SEPARATOR)
@@ -12038,19 +12029,6 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             failedViewTableDir.set(null);
         }
 
-        // Disarms the action runAtTheNextBaseColumnRead armed, if it has not run.
-        void disarmTheBaseColumnRead() {
-            onTheBaseColumnRead.set(null);
-        }
-
-        // Runs action once, ahead of the next open of a column file in the partition named
-        // partitionName of the base in baseDir, and lets the open go ahead. Only a reader opens a
-        // partition's column files read-only.
-        void runAtTheNextBaseColumnRead(String baseDir, String partitionName, Runnable action) {
-            baseReadPathPart = Files.SEPARATOR + baseDir + Files.SEPARATOR + partitionName;
-            onTheBaseColumnRead.set(action);
-        }
-
         // Fails the next read of the view's table: evicts its pooled readers, which would serve the
         // read without opening a file, and fails the next open of the table's _txn. The caller holds
         // no reader of the view's table.
@@ -12106,59 +12084,6 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         int unlockTheTimeline() {
             isTimelineLocked = false;
             return refusedTimelineUnlinks.getAndSet(0);
-        }
-    }
-
-    /**
-     * Fills one table's reader pool when run, taking every reader the pool still has to give, so
-     * the next acquisition of that table's reader finds the pool full. Installed as the engine's
-     * pool listener, it gives them all back the moment the pool refuses that acquisition, before
-     * the refused caller can ask again - the way busy readers come back on their own.
-     * {@link #close()} gives back whatever it still holds.
-     */
-    private static final class ViewReaderPoolFill implements PoolListener, Runnable, QuietCloseable {
-        private final ObjList<TableReader> heldReaders = new ObjList<>();
-        private final TableToken token;
-        private boolean isArmed;
-        private int refusals;
-
-        ViewReaderPoolFill(TableToken token) {
-            this.token = token;
-        }
-
-        @Override
-        public void close() {
-            isArmed = false;
-            Misc.freeObjListAndClear(heldReaders);
-        }
-
-        @Override
-        public void onEvent(byte factoryType, long thread, TableToken tableToken, short event, short segment, short position) {
-            if (isArmed
-                    && factoryType == PoolListener.SRC_READER
-                    && event == PoolListener.EV_FULL
-                    && token.equals(tableToken)) {
-                refusals++;
-                close();
-            }
-        }
-
-        @Override
-        public void run() {
-            Assert.assertEquals("the pool must be filled once", 0, heldReaders.size());
-            try {
-                while (true) {
-                    heldReaders.add(engine.getReader(token));
-                }
-            } catch (EntryUnavailableException full) {
-                TestUtils.assertContains(full.getFlyweightMessage(), AbstractMultiTenantPool.POOL_SIZE);
-            }
-            Assert.assertTrue("the pool must have had readers to give", heldReaders.size() > 0);
-            isArmed = true;
-        }
-
-        int getRefusals() {
-            return refusals;
         }
     }
 }

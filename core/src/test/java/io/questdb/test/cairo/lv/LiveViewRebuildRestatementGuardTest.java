@@ -28,7 +28,6 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -48,7 +47,6 @@ import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.lv.LiveViewStateReader;
 import io.questdb.cairo.lv.LiveViewWindow;
 import io.questdb.cairo.pool.AbstractMultiTenantPool;
-import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.wal.WalPurgeJob;
@@ -59,10 +57,8 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -1299,7 +1295,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         // has emitted day two when its read of day three fails. The wipe left the runtime dirty,
         // so the mid-drain recovery restores it in place, from the timeline the replay had not
         // moved anything under yet.
-        final BasePartitionReadFault fault = new BasePartitionReadFault();
+        final LiveViewBasePartitionReadFault fault = new LiveViewBasePartitionReadFault();
         assertMemoryLeak(fault, () -> {
             seedUnlocalizedView();
             dropPartitionAndRefresh("2026-01-01", UNLOCALIZED_ROWS);
@@ -1394,7 +1390,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         // would leave the view to the recovery, and one that had retired the timeline first would
         // leave that recovery a rebuild from the applied base the guard refuses over the day the
         // base lost: the view would stop on a fault that cleared at the refusal.
-        final BasePartitionReadWitness witness = new BasePartitionReadWitness();
+        final LiveViewBasePartitionReadFault witness = new LiveViewBasePartitionReadFault();
         assertMemoryLeak(witness, () -> {
             seedUnlocalizedView();
             dropPartitionAndRefresh("2026-01-01", UNLOCALIZED_ROWS);
@@ -1405,10 +1401,10 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             // The base has applied the correction, and no pooled reader holds day three open, so the
             // repair's own scan is the first to read it.
             engine.releaseAllReaders();
-            try (ReaderPoolExhaustion busyPool = new ReaderPoolExhaustion(instance.getLiveViewToken())) {
+            try (LiveViewReaderPoolExhaustion busyPool = new LiveViewReaderPoolExhaustion(engine, instance.getLiveViewToken())) {
                 engine.setPoolListener(busyPool);
                 try {
-                    witness.arm(engine.verifyTableName("tx"), "2026-01-03", busyPool);
+                    witness.runAtTheFirstRead(engine.verifyTableName("tx"), "2026-01-03", busyPool);
                     try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                         driveRefreshToQuiescence(job);
                     }
@@ -1944,7 +1940,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
         // The truncating head miss that reaches the end of the base replays through the primary
         // runtime and leaves it dirty, so a fault inside its replay unwinds into the in-place
         // recovery rather than costing only the candidate.
-        final BasePartitionReadFault fault = new BasePartitionReadFault();
+        final LiveViewBasePartitionReadFault fault = new LiveViewBasePartitionReadFault();
         assertMemoryLeak(fault, () -> {
             seedSixRows("");
             dropPartitionAndRefresh("2026-01-01");
@@ -3148,7 +3144,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
             final LiveViewInstance instance = instance("lv");
             final long generationBefore = newestGeneration(instance);
             final LiveViewRebuildRestatementGuard guard;
-            try (ReaderPoolExhaustion busyPool = new ReaderPoolExhaustion(instance.getLiveViewToken())) {
+            try (LiveViewReaderPoolExhaustion busyPool = new LiveViewReaderPoolExhaustion(engine, instance.getLiveViewToken())) {
                 engine.setPoolListener(busyPool);
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     // The first commit lands in the view's un-flushed lead, and the next two coalesce
@@ -5885,7 +5881,7 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
      * day the base lost and stop the view.
      */
     private void failRepairReadAndRestoreInPlace(
-            BasePartitionReadFault fault,
+            LiveViewBasePartitionReadFault fault,
             String correction,
             String correctedRows
     ) throws Exception {
@@ -6717,80 +6713,6 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
     }
 
     /**
-     * Once armed, fails the first read-only open of a column file in one base partition, which
-     * is what a bad partition read inside a repair replay looks like: a fault that is not a base
-     * metadata change, so the view recovers from it as a mid-drain failure. Only a reader opens a
-     * partition's column files read-only, and the cases arm it once the base has applied the
-     * commit they repair and every pooled reader is gone, so the replay's own scan is the first
-     * to read that partition.
-     */
-    private static final class BasePartitionReadFault extends TestFilesFacadeImpl {
-        private final AtomicBoolean hasFired = new AtomicBoolean();
-        private final AtomicBoolean isArmed = new AtomicBoolean();
-        private volatile Runnable onFault;
-        private volatile String partitionPathPart;
-
-        @Override
-        public long openRO(LPSZ name) {
-            if (isArmed.get()
-                    && Utf8s.containsAscii(name, partitionPathPart)
-                    && Utf8s.endsWithAscii(name, ".d")
-                    && isArmed.compareAndSet(true, false)) {
-                onFault.run();
-                hasFired.set(true);
-                return -1;
-            }
-            return super.openRO(name);
-        }
-
-        void arm(TableToken baseToken, String partitionName, Runnable onFault) {
-            this.partitionPathPart = Files.SEPARATOR + baseToken.getDirName() + Files.SEPARATOR + partitionName;
-            this.onFault = onFault;
-            hasFired.set(false);
-            isArmed.set(true);
-        }
-
-        boolean hasFired() {
-            return hasFired.get();
-        }
-    }
-
-    /**
-     * Runs the armed action once, ahead of the first read-only open of a column file in one base
-     * partition, and lets the open go ahead. Fails nothing. Armed the way
-     * {@link BasePartitionReadFault} is, so the action runs inside the repair replay's scan.
-     */
-    private static final class BasePartitionReadWitness extends TestFilesFacadeImpl {
-        private final AtomicBoolean hasFired = new AtomicBoolean();
-        private final AtomicBoolean isArmed = new AtomicBoolean();
-        private volatile Runnable onRead;
-        private volatile String partitionPathPart;
-
-        @Override
-        public long openRO(LPSZ name) {
-            if (isArmed.get()
-                    && Utf8s.containsAscii(name, partitionPathPart)
-                    && Utf8s.endsWithAscii(name, ".d")
-                    && isArmed.compareAndSet(true, false)) {
-                onRead.run();
-                hasFired.set(true);
-            }
-            return super.openRO(name);
-        }
-
-        void arm(TableToken baseToken, String partitionName, Runnable onRead) {
-            this.partitionPathPart = Files.SEPARATOR + baseToken.getDirName() + Files.SEPARATOR + partitionName;
-            this.onRead = onRead;
-            hasFired.set(false);
-            isArmed.set(true);
-        }
-
-        boolean hasFired() {
-            return hasFired.get();
-        }
-    }
-
-    /**
      * A {@link TimelineOpenFault} that can also fail every read-only open of one table's
      * sequencer metadata change index, {@code _txnlog.meta.i}. Nothing else opens that file
      * read-only once the base has applied its backlog: the change log is what records which
@@ -6986,59 +6908,6 @@ public class LiveViewRebuildRestatementGuardTest extends AbstractLiveViewCheckpo
                 hasFired.set(true);
                 throw CairoException.critical(0).put("simulated replacement commit failure");
             }
-        }
-    }
-
-    /**
-     * Fills one table's reader pool when run, taking every reader the pool still has to give, so
-     * the next acquisition of that table's reader finds the pool full. Installed as the engine's
-     * pool listener, it gives them all back the moment the pool refuses that acquisition, before
-     * the refused caller can ask again - the way busy readers come back on their own.
-     * {@link #close()} gives back whatever it still holds.
-     */
-    private static final class ReaderPoolExhaustion implements PoolListener, Runnable, QuietCloseable {
-        private final ObjList<TableReader> heldReaders = new ObjList<>();
-        private final TableToken token;
-        private boolean isArmed;
-        private int refusals;
-
-        ReaderPoolExhaustion(TableToken token) {
-            this.token = token;
-        }
-
-        @Override
-        public void close() {
-            isArmed = false;
-            Misc.freeObjListAndClear(heldReaders);
-        }
-
-        @Override
-        public void onEvent(byte factoryType, long thread, TableToken tableToken, short event, short segment, short position) {
-            if (isArmed
-                    && factoryType == PoolListener.SRC_READER
-                    && event == PoolListener.EV_FULL
-                    && token.equals(tableToken)) {
-                refusals++;
-                close();
-            }
-        }
-
-        @Override
-        public void run() {
-            Assert.assertEquals("the pool must be filled once", 0, heldReaders.size());
-            try {
-                while (true) {
-                    heldReaders.add(engine.getReader(token));
-                }
-            } catch (EntryUnavailableException full) {
-                TestUtils.assertContains(full.getFlyweightMessage(), AbstractMultiTenantPool.POOL_SIZE);
-            }
-            Assert.assertTrue("the pool must have had readers to give", heldReaders.size() > 0);
-            isArmed = true;
-        }
-
-        int getRefusals() {
-            return refusals;
         }
     }
 
