@@ -43,6 +43,7 @@ import io.questdb.std.LongLongHashSet;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjectStackPool;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocale;
@@ -135,10 +136,12 @@ public final class IntervalUtils {
     private static final long LENIENT_INTERVAL_LIMIT_MULTIPLIER = 8L;
     // Sentinel for knownLimit passed to dropped-interval checks when the caller has not read it.
     private static final long LIMIT_UNREAD = -1L;
+    private static final int MAX_RETAINED_BRACKET_LEVELS = 16;
     // Caps retained capacity of compile and time-suffix scratch LongLists (4096 longs = 32 KiB,
     // sufficient for default maxIntervalsAfterMerge=1024 + mergeThreshold=256 + sort stack
     // without reallocating).
     private static final int MAX_RETAINED_SCRATCH_CAPACITY = 4096;
+    private static final int MAX_RETAINED_TIME_LIST_SLOTS = 32;
     // Day of week constants (Monday=1, Sunday=7, matching TimestampDriver.getDayOfWeek())
     private static final int MONDAY = 1;
     // Bitmask flags returned by expandDateVariableRange()
@@ -163,6 +166,8 @@ public final class IntervalUtils {
     private static final AtomicLong durationValidateCallCount = new AtomicLong();
     private static final AtomicLong staticElementCompileCallCount = new AtomicLong();
     private static final AtomicLong timeSuffixValidateCallCount = new AtomicLong();
+    private static final FiberLocal<ObjectStackPool<BracketExpansionCache>> tlBracketCaches =
+            new FiberLocal<>(() -> new ObjectStackPool<>(BracketExpansionCache::new, 2));
     // compileTickExpr thread-locals (3 sinks + 2 LongLists + 1 LongLongHashSet):
     //   tlCompileDateVarElements — the date variable elements of the date list being compiled, by
     //                              their IR words
@@ -507,7 +512,8 @@ public final class IntervalUtils {
      */
     @TestOnly
     public static int getPooledObjectsInUseCountForTesting() {
-        return tlExpansionSinks.get().getOutieCount()
+        return tlBracketCaches.get().getOutieCount()
+                + tlExpansionSinks.get().getOutieCount()
                 + tlMergeRanges.get().getOutieCount()
                 + tlParsedSuffixes.get().getOutieCount()
                 + tlPendingSteps.get().getOutieCount();
@@ -1425,6 +1431,8 @@ public final class IntervalUtils {
         final PendingSteps expressionSteps = stepsPool.next();
         final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
         final MergeRange mergeRange = mergeRanges.next().of(outSize, configuration, effectiveCircuitBreaker);
+        final ObjectStackPool<BracketExpansionCache> bracketCaches = tlBracketCaches.get();
+        final BracketExpansionCache bracketCache = bracketCaches.next();
         try {
             expressionSteps.isElement = true;
             expressionSteps.startAt(outSize);
@@ -1454,11 +1462,13 @@ public final class IntervalUtils {
                     expansionSink,
                     0,
                     true,
+                    false,
                     mergeRange,
                     expressionSteps,
                     effectiveSeq, // globalTzSeq - sequence with timezone
                     tzLo,         // globalTzLo
-                    tzHi          // globalTzHi
+                    tzHi,         // globalTzHi
+                    bracketCache
             );
             // Time list brackets run the day filter and timezone of the expression on their slots,
             // and mark the expression so that its steps skip them
@@ -1491,6 +1501,7 @@ public final class IntervalUtils {
             out.setPos(outSize);
             throw e;
         } finally {
+            releaseBracketCache(bracketCaches, bracketCache);
             releaseParsedSuffix(suffixPool, parsedSuffix);
             mergeRanges.release(mergeRange);
             stepsPool.release(expressionSteps);
@@ -2313,9 +2324,25 @@ public final class IntervalUtils {
             int lo,
             int lim,
             int position,
-            SqlExecutionCircuitBreaker circuitBreaker
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable ParsedIntervalSuffix sharedDuration
     ) throws SqlException {
         final int size = out.size();
+        if (sharedDuration != null) {
+            int i = startIndex + 1;
+            assert i < size;
+            if (!sharedDuration.isParsed) {
+                long firstHi = out.getQuick(i);
+                out.setQuick(i, sharedDuration.parseAndApplyDuration(timestampDriver, firstHi, seq, lo, lim, position, circuitBreaker));
+                sharedDuration.isParsed = true;
+                i += 2;
+            }
+            for (; i < size; i += 2) {
+                long hi = out.getQuick(i);
+                out.setQuick(i, sharedDuration.applyDuration(timestampDriver, hi, position, circuitBreaker));
+            }
+            return;
+        }
         if (size - startIndex <= 2) {
             assert startIndex + 1 < size;
             long hi = out.getQuick(startIndex + 1);
@@ -2355,10 +2382,29 @@ public final class IntervalUtils {
             boolean validateIfEmpty,
             SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
+        applyExchangeFilterAndDuration(
+                timestampDriver, exchangeSchedule, out, startIndex,
+                durationSeq, durationLo, durationLim, position, validateIfEmpty, circuitBreaker, null
+        );
+    }
+
+    private static void applyExchangeFilterAndDuration(
+            TimestampDriver timestampDriver,
+            LongList exchangeSchedule,
+            LongList out,
+            int startIndex,
+            CharSequence durationSeq,
+            int durationLo,
+            int durationLim,
+            int position,
+            boolean validateIfEmpty,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable ParsedIntervalSuffix sharedDuration
+    ) throws SqlException {
         applyTickCalendarFilter(timestampDriver, exchangeSchedule, out, startIndex);
         if (durationLo >= 0) {
             if (startIndex < out.size()) {
-                applyDurationToIntervals(timestampDriver, out, startIndex, durationSeq, durationLo, durationLim, position, circuitBreaker);
+                applyDurationToIntervals(timestampDriver, out, startIndex, durationSeq, durationLo, durationLim, position, circuitBreaker, sharedDuration);
             } else if (validateIfEmpty) {
                 validateDuration(timestampDriver, durationSeq, durationLo, durationLim, position, circuitBreaker);
             }
@@ -2424,7 +2470,7 @@ public final class IntervalUtils {
         // Tick calendar filter applies AFTER timezone conversion (intersects with UTC trading hours)
         if (steps.exchangeSchedule != null) {
             applyExchangeFilterAndDuration(timestampDriver, steps.exchangeSchedule, out, lo, steps.durationSeq,
-                    steps.durationLo, steps.durationLim, errorPos, false, circuitBreaker);
+                    steps.durationLo, steps.durationLim, errorPos, false, circuitBreaker, steps.calendarDurationSuffix);
         }
     }
 
@@ -3337,13 +3383,20 @@ public final class IntervalUtils {
             // step 2 below filters every day of every interval, so no step is pending here
             compileMergeRange.openMergeRange(0);
             compileMergeRange.isDurationValidated = false;
-            expandBracketsRecursive(
-                    timestampDriver, configuration, TICK_CHECK_ALL, parseSink,
-                    0, parseSink.length(), null,
-                    position, tmp,
-                    expansionSink, 0, true, compileMergeRange, null,
-                    null, -1, -1
-            );
+            final ObjectStackPool<BracketExpansionCache> bracketCaches = tlBracketCaches.get();
+            final BracketExpansionCache bracketCache = bracketCaches.next();
+            try {
+                expandBracketsRecursive(
+                        timestampDriver, configuration, TICK_CHECK_ALL, parseSink,
+                        0, parseSink.length(), null,
+                        position, tmp,
+                        expansionSink, 0, true, false, compileMergeRange, null,
+                        null, -1, -1,
+                        bracketCache
+                );
+            } finally {
+                releaseBracketCache(bracketCaches, bracketCache);
+            }
         } else {
             parseIntervalSuffix(timestampDriver, parseSink, 0, parseSink.length(), position, tmp, IntervalOperation.INTERSECT, DURATION_APPLY, compileMergeRange.circuitBreaker);
             assert decodePeriodType(tmp, tmp.size() - 4) == PeriodType.NONE;
@@ -3619,6 +3672,8 @@ public final class IntervalUtils {
                 expansionSink.clear();
                 final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
                 final MergeRange mergeRange = mergeRanges.next().ofChild(0, compileMergeRange);
+                final ObjectStackPool<BracketExpansionCache> bracketCaches = tlBracketCaches.get();
+                final BracketExpansionCache bracketCache = bracketCaches.next();
                 // Phase 3c (compileDurationParts) already verified every duration unit when
                 // isDurationValidated holds; otherwise validate on the first leaf without
                 // adding duration to static dates.
@@ -3628,8 +3683,9 @@ public final class IntervalUtils {
                             timestampDriver, configuration, TICK_CHECK_ALL, parseSink,
                             0, dateLimInSink, activeSuffix,
                             position, tmp,
-                            expansionSink, 0, true, mergeRange, elementSteps,
-                            listTzSeq, listTzLo, listTzHi
+                            expansionSink, 0, true, false, mergeRange, elementSteps,
+                            listTzSeq, listTzLo, listTzHi,
+                            bracketCache
                     );
                     if (tmp.size() >= 2) {
                         applyPendingSteps(timestampDriver, configuration, TICK_CHECK_ALL, tmp, elementSteps, mergeRange, maxIntervalsAfterMerge, true, position, "Bracket expansion");
@@ -3637,6 +3693,7 @@ public final class IntervalUtils {
                         mergeRange.checkDroppedIntervals(configuration, TICK_CHECK_ALL, maxIntervalsAfterMerge, true, position, "Bracket expansion");
                     }
                 } finally {
+                    releaseBracketCache(bracketCaches, bracketCache);
                     compileMergeRange.copyBudgetStateFrom(mergeRange);
                     mergeRanges.release(mergeRange);
                 }
@@ -4680,19 +4737,53 @@ public final class IntervalUtils {
             StringSink sink,
             int depth,
             boolean isMergeRangeRoot,
+            boolean isFromTimeList,
             MergeRange mergeRange,
             @Nullable PendingSteps pendingSteps, // steps of the enclosing elements, null if none
             CharSequence globalTzSeq, // original sequence containing timezone (for applying global TZ)
             int globalTzLo,           // start of global timezone in globalTzSeq (-1 if none)
-            int globalTzHi            // end of global timezone in globalTzSeq (-1 if none)
+            int globalTzHi,           // end of global timezone in globalTzSeq (-1 if none)
+            BracketExpansionCache bracketCache
     ) throws SqlException {
-        // Find first bracket starting from pos
-        int bracketStart = -1;
-        for (int i = pos; i < dateLim; i++) {
-            if (seq.charAt(i) == '[') {
-                bracketStart = i;
-                break;
+        final BracketLevel level = bracketCache.level(depth);
+        final int bracketStart;
+        if (level.pos == pos) {
+            bracketStart = level.bracketStart;
+        } else {
+            level.clear();
+            int found = -1;
+            for (int i = pos; i < dateLim; i++) {
+                if (((i - pos) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > pos) {
+                    mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
+                if (seq.charAt(i) == '[') {
+                    found = i;
+                    break;
+                }
             }
+            if (found >= 0) {
+                final int foundEnd = findMatchingBracket(seq, found, dateLim, errorPos, mergeRange.circuitBreaker);
+                final boolean timeList = isTimeListBracket(seq, found, foundEnd, mergeRange.circuitBreaker);
+                boolean suffixBrackets = false;
+                if (timeList) {
+                    for (int j = foundEnd + 1; j < dateLim; j++) {
+                        if (((j - foundEnd) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0) {
+                            mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                        }
+                        if (seq.charAt(j) == '[') {
+                            suffixBrackets = true;
+                            break;
+                        }
+                    }
+                }
+                level.bracketStart = found;
+                level.bracketEnd = foundEnd;
+                level.isTimeList = timeList;
+                level.hasSuffixBrackets = suffixBrackets;
+                level.nextScanIdx = found + 1;
+            }
+            level.pos = pos;
+            bracketStart = found;
         }
 
         // Save sink state before modifications
@@ -4731,15 +4822,15 @@ public final class IntervalUtils {
         sink.put(seq, pos, bracketStart);
         int afterPrefixLen = sink.length();
 
-        // Find closing bracket
-        int bracketEnd = findMatchingBracket(seq, bracketStart, dateLim, errorPos);
+        final int bracketEnd = level.bracketEnd;
 
         // Check if bracket contains time list (has ':' inside, e.g., [09:00,14:30])
         // vs numeric expansion (no ':', e.g., [09,14])
-        if (isTimeListBracket(seq, bracketStart, bracketEnd)) {
+        if (level.isTimeList) {
             // When the prefix (before 'T') is an imprecise date, expand to
             // individual days so each day gets the time list applied correctly.
-            if (afterPrefixLen > startLen + 1
+            if (afterPrefixLen > 1
+                    && (afterPrefixLen > startLen + 1 || isFromTimeList)
                     && sink.charAt(afterPrefixLen - 1) == 'T'
                     && !hasDatePrecision(sink, 0, afterPrefixLen - 1)) {
                 expandImpreciseDateWithTimeListBracket(
@@ -4747,7 +4838,8 @@ public final class IntervalUtils {
                         bracketStart, bracketEnd, dateLim, parsedSuffix, errorPos, out,
                         sink, startLen, afterPrefixLen, depth,
                         mergeRange, pendingSteps,
-                        globalTzSeq, globalTzLo, globalTzHi
+                        globalTzSeq, globalTzLo, globalTzHi,
+                        bracketCache, level
                 );
                 sink.clear(startLen);
                 return true;
@@ -4770,7 +4862,9 @@ public final class IntervalUtils {
                     pendingSteps,
                     globalTzSeq,
                     globalTzLo,
-                    globalTzHi
+                    globalTzHi,
+                    bracketCache,
+                    level
             );
             sink.clear(startLen);
             return true; // Time list bracket was processed
@@ -4784,74 +4878,133 @@ public final class IntervalUtils {
         // Track if any time list bracket was found in recursive calls
         boolean foundTimeListBracket = false;
 
-        // Iterate through values in bracket without allocating collections
-        int i = bracketStart + 1;
-        int valueCount = 0;
+        // Iterate through values in bracket, lazily caching parsed (value, rangeEnd) pairs
+        // in level.numericRanges on visit 1 so subsequent outer leaves avoid rescanning seq.
+        final LongList numericRanges = level.ensureNumericRanges();
+        int itemIdx = 0;
 
-        while (i < bracketEnd) {
-            // Skip whitespace
-            while (i < bracketEnd && Chars.isAsciiWhitespace(seq.charAt(i))) {
-                i++;
-            }
-            if (i >= bracketEnd) {
+        while (true) {
+            final int value;
+            final int rangeEnd;
+            final boolean isNewlyParsed;
+            int scanPos = 0;
+
+            if (itemIdx < numericRanges.size()) {
+                final long packed = numericRanges.getQuick(itemIdx);
+                value = Numbers.decodeLowInt(packed);
+                rangeEnd = Numbers.decodeHighInt(packed);
+                isNewlyParsed = false;
+                // Check for military time format (e.g., [0900,1430] instead of [09:00,14:30])
+                if (afterPrefixLen > 0 && sink.charAt(afterPrefixLen - 1) == 'T' && value >= 100) {
+                    throw SqlException.$(errorPos, "Military time format not supported in bracket expansion. Use colons: [09:00,14:30] instead of [0900,1430]");
+                }
+                assert depth < maxBracketDepth;
+            } else if (level.isComplete) {
                 break;
-            }
-
-            // Parse number
-            int numStart = i;
-            while (i < bracketEnd && Chars.isAsciiDigit(seq.charAt(i))) {
-                i++;
-            }
-            if (numStart == i) {
-                throw SqlException.$(errorPos, "Expected number in bracket expansion");
-            }
-
-            int value;
-            try {
-                value = Numbers.parseInt(seq, numStart, i);
-            } catch (NumericException e) {
-                throw SqlException.$(errorPos, "Expected number in bracket expansion");
-            }
-
-            // Check for military time format (e.g., [0900,1430] instead of [09:00,14:30])
-            // If prefix ends with 'T' and value >= 100, user likely meant military time
-            if (afterPrefixLen > 0 && sink.charAt(afterPrefixLen - 1) == 'T' && value >= 100) {
-                throw SqlException.$(errorPos, "Military time format not supported in bracket expansion. Use colons: [09:00,14:30] instead of [0900,1430]");
-            }
-
-            // Skip whitespace
-            while (i < bracketEnd && Chars.isAsciiWhitespace(seq.charAt(i))) {
-                i++;
-            }
-
-            // Check for range (..)
-            int rangeEnd = value;
-            if (i + 1 < bracketEnd && seq.charAt(i) == '.' && seq.charAt(i + 1) == '.') {
-                i += 2;
+            } else {
+                int i = level.nextScanIdx;
                 // Skip whitespace
+                final int wsStart = i;
                 while (i < bracketEnd && Chars.isAsciiWhitespace(seq.charAt(i))) {
+                    if (((i - wsStart) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > wsStart) {
+                        mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
                     i++;
                 }
-                // Parse range end
-                int endStart = i;
-                while (i < bracketEnd && Chars.isAsciiDigit(seq.charAt(i))) {
-                    i++;
+                if (i >= bracketEnd) {
+                    level.nextScanIdx = i;
+                    level.isComplete = true;
+                    break;
                 }
-                if (endStart == i) {
-                    throw SqlException.$(errorPos, "Expected number after '..'");
-                }
-                try {
-                    rangeEnd = Numbers.parseInt(seq, endStart, i);
-                } catch (NumericException e) {
-                    throw SqlException.$(errorPos, "Expected number after '..'");
-                }
-                if (rangeEnd < value) {
-                    throw SqlException.$(errorPos, "Range must be ascending: ").put(value).put("..").put(rangeEnd);
-                }
-            }
 
-            if (depth >= maxBracketDepth) {
-                throw SqlException.$(errorPos, "Too many bracket groups (max ").put(maxBracketDepth).put(')');
+                // Parse number (skip leading zeros so long zero-padded numbers stay fast and cancellable)
+                int numStart = i;
+                while (i < bracketEnd && Chars.isAsciiDigit(seq.charAt(i))) {
+                    if (((i - numStart) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > numStart) {
+                        mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    i++;
+                }
+                if (numStart == i) {
+                    throw SqlException.$(errorPos, "Expected number in bracket expansion");
+                }
+                int parseStart = numStart;
+                while (parseStart < i - 1 && seq.charAt(parseStart) == '0') {
+                    if (((parseStart - numStart) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && parseStart > numStart) {
+                        mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    parseStart++;
+                }
+
+                try {
+                    value = Numbers.parseInt(seq, parseStart, i);
+                } catch (NumericException e) {
+                    throw SqlException.$(errorPos, "Expected number in bracket expansion");
+                }
+
+                // Check for military time format (e.g., [0900,1430] instead of [09:00,14:30])
+                // If prefix ends with 'T' and value >= 100, user likely meant military time
+                if (afterPrefixLen > 0 && sink.charAt(afterPrefixLen - 1) == 'T' && value >= 100) {
+                    throw SqlException.$(errorPos, "Military time format not supported in bracket expansion. Use colons: [09:00,14:30] instead of [0900,1430]");
+                }
+
+                // Skip whitespace
+                final int wsAfterVal = i;
+                while (i < bracketEnd && Chars.isAsciiWhitespace(seq.charAt(i))) {
+                    if (((i - wsAfterVal) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > wsAfterVal) {
+                        mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    i++;
+                }
+
+                // Check for range (..)
+                int parsedRangeEnd = value;
+                if (i + 1 < bracketEnd && seq.charAt(i) == '.' && seq.charAt(i + 1) == '.') {
+                    i += 2;
+                    // Skip whitespace
+                    final int wsAfterDots = i;
+                    while (i < bracketEnd && Chars.isAsciiWhitespace(seq.charAt(i))) {
+                        if (((i - wsAfterDots) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > wsAfterDots) {
+                            mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                        }
+                        i++;
+                    }
+                    // Parse range end
+                    int endStart = i;
+                    while (i < bracketEnd && Chars.isAsciiDigit(seq.charAt(i))) {
+                        if (((i - endStart) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > endStart) {
+                            mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                        }
+                        i++;
+                    }
+                    if (endStart == i) {
+                        throw SqlException.$(errorPos, "Expected number after '..'");
+                    }
+                    int endParseStart = endStart;
+                    while (endParseStart < i - 1 && seq.charAt(endParseStart) == '0') {
+                        if (((endParseStart - endStart) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && endParseStart > endStart) {
+                            mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                        }
+                        endParseStart++;
+                    }
+                    try {
+                        parsedRangeEnd = Numbers.parseInt(seq, endParseStart, i);
+                    } catch (NumericException e) {
+                        throw SqlException.$(errorPos, "Expected number after '..'");
+                    }
+                    if (parsedRangeEnd < value) {
+                        throw SqlException.$(errorPos, "Range must be ascending: ").put(value).put("..").put(parsedRangeEnd);
+                    }
+                }
+                rangeEnd = parsedRangeEnd;
+
+                if (depth >= maxBracketDepth) {
+                    throw SqlException.$(errorPos, "Too many bracket groups (max ").put(maxBracketDepth).put(')');
+                }
+
+                numericRanges.add(Numbers.encodeLowHighInts(value, rangeEnd));
+                scanPos = i;
+                isNewlyParsed = true;
             }
 
             // Expand range (or single value if value == rangeEnd)
@@ -4859,8 +5012,8 @@ public final class IntervalUtils {
                 appendPaddedInt(sink, (int) v, padWidth);
                 if (expandBracketsRecursive(
                         timestampDriver, configuration, checks, seq, bracketEnd + 1, dateLim, parsedSuffix,
-                        errorPos, out, sink, depth + 1, false, mergeRange,
-                        pendingSteps, globalTzSeq, globalTzLo, globalTzHi
+                        errorPos, out, sink, depth + 1, false, false, mergeRange,
+                        pendingSteps, globalTzSeq, globalTzLo, globalTzHi, bracketCache
                 )) {
                     foundTimeListBracket = true;
                 }
@@ -4875,24 +5028,35 @@ public final class IntervalUtils {
                 }
             }
 
-            valueCount++;
+            itemIdx++;
 
-            // Skip whitespace
-            while (i < bracketEnd && Chars.isAsciiWhitespace(seq.charAt(i))) {
-                i++;
-            }
-
-            // Expect comma or end
-            if (i < bracketEnd) {
-                if (seq.charAt(i) == ',') {
+            if (isNewlyParsed) {
+                int i = scanPos;
+                // Skip whitespace
+                final int wsEnd = i;
+                while (i < bracketEnd && Chars.isAsciiWhitespace(seq.charAt(i))) {
+                    if (((i - wsEnd) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > wsEnd) {
+                        mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
                     i++;
-                } else {
-                    throw SqlException.$(errorPos, "Expected ',' or end of bracket");
+                }
+
+                // Expect comma or end
+                if (i < bracketEnd) {
+                    if (seq.charAt(i) == ',') {
+                        i++;
+                    } else {
+                        throw SqlException.$(errorPos, "Expected ',' or end of bracket");
+                    }
+                }
+                level.nextScanIdx = i;
+                if (i >= bracketEnd) {
+                    level.isComplete = true;
                 }
             }
         }
 
-        if (valueCount == 0) {
+        if (itemIdx == 0) {
             throw SqlException.$(errorPos, "Empty bracket expansion");
         }
 
@@ -5108,6 +5272,23 @@ public final class IntervalUtils {
         final ParsedIntervalSuffix listSuffix = listSuffixPool != null
                 ? listSuffixPool.next().of(seq, globalDurationSemicolon, lim)
                 : null;
+        // Lazily acquired when any element or range carries a per-element tick calendar and the
+        // list has a trailing ';duration', so the duration parses once across all trading days/elements
+        // without aliasing listSuffix (whose repeating syntax must still fail under '#CAL').
+        ParsedIntervalSuffix calendarDurationSuffix = null;
+        boolean suffixHasBrackets = false;
+        boolean suffixHasMultipleBrackets = false;
+        for (int j = suffixStart; j < suffixHeadEnd; j++) {
+            if (seq.charAt(j) == '[') {
+                if (suffixHasBrackets) {
+                    suffixHasMultipleBrackets = true;
+                    break;
+                }
+                suffixHasBrackets = true;
+            }
+        }
+        BracketExpansionCache listSuffixBracketCache = null;
+        BracketExpansionCache elemBracketCache = null;
 
         try {
             for (int i = contentStart; i <= contentEnd; i++) {
@@ -5163,6 +5344,14 @@ public final class IntervalUtils {
                                     }
                                 }
                             }
+                            if (suffixHasBrackets && listSuffixBracketCache == null) {
+                                listSuffixBracketCache = tlBracketCaches.get().next();
+                            }
+                            if (globalDurationSemicolon >= 0
+                                    && calendarDurationSuffix == null
+                                    && Chars.indexOf(seq, elementStart, elementEnd, '#') >= 0) {
+                                calendarDurationSuffix = tlParsedSuffixes.get().next();
+                            }
                             // Handle date variable range - expand into multiple dates using a
                             // per-range dropped-interval budget matching CompiledTickExpression.emitRange().
                             final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
@@ -5197,7 +5386,11 @@ public final class IntervalUtils {
                                         isDurationAfterCalendar,
                                         !suffixTimeUsed && listHasDayElement == 0,
                                         timeSuffixDateSink,
-                                        listSuffix
+                                        listSuffix,
+                                        calendarDurationSuffix,
+                                        suffixHasBrackets,
+                                        suffixHasMultipleBrackets,
+                                        listSuffixBracketCache
                                 );
                             } finally {
                                 mergeRange.copyBudgetStateFrom(rangeMergeRange);
@@ -5456,49 +5649,73 @@ public final class IntervalUtils {
                         }
                     }
 
-                    // Build the date+time string without copying the global duration suffix;
-                    // elements without a per-element ';' share listSuffix across the list.
-                    sink.clear();
-                    sink.put(elementSeq, resolvedElementStart, effectiveElementEnd);
-
-                    // If element already has time, skip the time part of suffix
-                    int effectiveSuffixStart = elementHasTime ? suffixTimeEnd : suffixStart;
-                    if (effectiveSuffixStart < suffixHeadEnd) {
-                        sink.put(seq, effectiveSuffixStart, suffixHeadEnd);
-                    }
-
                     final ParsedIntervalSuffix trailingListSuffix = activeExchangeSchedule == null ? listSuffix : null;
-                    final int elemSemicolon = findDurationSemicolonOutsideBrackets(sink, 0, sink.length());
+                    final boolean isPreciseElement = hasDatePrecision(elementSeq, resolvedElementStart, effectiveElementEnd);
+                    final boolean canShareSuffixBrackets = suffixHasBrackets
+                            && !elementHasTime
+                            && isPreciseElement
+                            && Chars.indexOf(elementSeq, resolvedElementStart, effectiveElementEnd, '[') < 0
+                            && Chars.indexOf(elementSeq, resolvedElementStart, effectiveElementEnd, ';') < 0;
+
                     final int dateLim;
                     final ObjectStackPool<ParsedIntervalSuffix> elemSuffixPool;
                     final ParsedIntervalSuffix elemSuffix;
                     final ParsedIntervalSuffix activeSuffix;
-                    if (elemSemicolon >= 0) {
-                        if (trailingListSuffix != null) {
-                            trailingListSuffix.appendSplitTailTo(
-                                    sink,
-                                    countSemicolonsOutsideBrackets(sink, elemSemicolon, sink.length()),
-                                    mergeRange.circuitBreaker
-                            );
-                        }
-                        dateLim = elemSemicolon;
-                        elemSuffixPool = tlParsedSuffixes.get();
-                        elemSuffix = elemSuffixPool.next().of(sink, elemSemicolon, sink.length());
-                        activeSuffix = elemSuffix;
-                    } else {
-                        dateLim = sink.length();
+                    final boolean hasBrackets;
+                    if (canShareSuffixBrackets) {
+                        dateLim = 0;
                         elemSuffixPool = null;
                         elemSuffix = null;
                         activeSuffix = trailingListSuffix;
+                        hasBrackets = true;
+                        if (listSuffixBracketCache == null) {
+                            listSuffixBracketCache = tlBracketCaches.get().next();
+                        }
+                    } else {
+                        // Build the date+time string without copying the global duration suffix;
+                        // elements without a per-element ';' share listSuffix across the list.
+                        sink.clear();
+                        sink.put(elementSeq, resolvedElementStart, effectiveElementEnd);
+
+                        // If element already has time, skip the time part of suffix
+                        int effectiveSuffixStart = elementHasTime ? suffixTimeEnd : suffixStart;
+                        if (effectiveSuffixStart < suffixHeadEnd) {
+                            sink.put(seq, effectiveSuffixStart, suffixHeadEnd);
+                        }
+
+                        final int elemSemicolon = findDurationSemicolonOutsideBrackets(sink, 0, sink.length());
+                        if (elemSemicolon >= 0) {
+                            if (trailingListSuffix != null) {
+                                trailingListSuffix.appendSplitTailTo(
+                                        sink,
+                                        countSemicolonsOutsideBrackets(sink, elemSemicolon, sink.length()),
+                                        mergeRange.circuitBreaker
+                                );
+                            }
+                            dateLim = elemSemicolon;
+                            elemSuffixPool = tlParsedSuffixes.get();
+                            elemSuffix = elemSuffixPool.next().of(sink, elemSemicolon, sink.length());
+                            activeSuffix = elemSuffix;
+                        } else {
+                            dateLim = sink.length();
+                            elemSuffixPool = null;
+                            elemSuffix = null;
+                            activeSuffix = trailingListSuffix;
+                        }
+
+                        // Check if the date+time prefix contains brackets that need expansion
+                        boolean foundBrackets = false;
+                        for (int j = 0; j < dateLim; j++) {
+                            if (sink.charAt(j) == '[') {
+                                foundBrackets = true;
+                                break;
+                            }
+                        }
+                        hasBrackets = foundBrackets;
                     }
 
-                    // Check if the date+time prefix contains brackets that need expansion
-                    boolean hasBrackets = false;
-                    for (int j = 0; j < dateLim; j++) {
-                        if (sink.charAt(j) == '[') {
-                            hasBrackets = true;
-                            break;
-                        }
+                    if (activeExchangeSchedule != null && globalDurationSemicolon >= 0 && calendarDurationSuffix == null) {
+                        calendarDurationSuffix = tlParsedSuffixes.get().next();
                     }
 
                     // The day filter, timezone and tick calendar steps of this element. The incremental
@@ -5512,7 +5729,7 @@ public final class IntervalUtils {
                         elementSteps.dayFilterMask = activeDayFilterMask;
                         // Only expand to individual days if the element is an imprecise date (year/month)
                         // Precise dates (with day component) should just be filtered, not expanded
-                        elementSteps.isMultiDayIgnored = hasDatePrecision(elementSeq, resolvedElementStart, effectiveElementEnd);
+                        elementSteps.isMultiDayIgnored = isPreciseElement;
                         elementSteps.tzSeq = activeTzSeq;
                         elementSteps.tzLo = activeTzLo;
                         elementSteps.tzHi = activeTzHi;
@@ -5520,6 +5737,9 @@ public final class IntervalUtils {
                         elementSteps.durationSeq = seq;
                         elementSteps.durationLo = globalDurationSemicolon >= 0 ? globalDurationSemicolon + 1 : -1;
                         elementSteps.durationLim = lim;
+                        elementSteps.calendarDurationSuffix = activeExchangeSchedule != null && globalDurationSemicolon >= 0
+                                ? calendarDurationSuffix
+                                : null;
                         elementSteps.isDurationAfterCalendar = isDurationAfterCalendar;
                         elementSteps.isAppendedUnion = isAppendedUnion;
 
@@ -5541,24 +5761,47 @@ public final class IntervalUtils {
                             final StringSink expansionSink = sinks.next();
                             final boolean hadTimeListBracket;
                             try {
+                                final CharSequence bracketSeq;
+                                final int bracketLo;
+                                final int bracketLim;
+                                final BracketExpansionCache activeBracketCache;
+                                if (canShareSuffixBrackets) {
+                                    expansionSink.put(elementSeq, resolvedElementStart, effectiveElementEnd);
+                                    bracketSeq = seq;
+                                    bracketLo = suffixStart;
+                                    bracketLim = suffixHeadEnd;
+                                    activeBracketCache = listSuffixBracketCache;
+                                } else {
+                                    if (elemBracketCache == null) {
+                                        elemBracketCache = tlBracketCaches.get().next();
+                                    } else {
+                                        elemBracketCache.clear();
+                                    }
+                                    bracketSeq = sink;
+                                    bracketLo = 0;
+                                    bracketLim = dateLim;
+                                    activeBracketCache = elemBracketCache;
+                                }
                                 hadTimeListBracket = expandBracketsRecursive(
                                         timestampDriver,
                                         configuration,
                                         checks,
-                                        sink,
-                                        0,
-                                        dateLim,
+                                        bracketSeq,
+                                        bracketLo,
+                                        bracketLim,
                                         activeSuffix,
                                         errorPos,
                                         out,
                                         expansionSink,
                                         0,
                                         true,
+                                        false,
                                         mergeRange,
                                         elementSteps,
                                         activeTzSeq,   // tzSeq - for time list TZ fallback
                                         activeTzLo,    // tzLo
-                                        activeTzHi     // tzHi
+                                        activeTzHi,    // tzHi
+                                        activeBracketCache
                                 );
                             } finally {
                                 sinks.release(expansionSink);
@@ -5718,6 +5961,9 @@ public final class IntervalUtils {
                 applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), seq, globalTzLo, globalTzHi, errorPos);
             }
         } finally {
+            releaseBracketCache(tlBracketCaches.get(), listSuffixBracketCache);
+            releaseBracketCache(tlBracketCaches.get(), elemBracketCache);
+            releaseParsedSuffix(tlParsedSuffixes.get(), calendarDurationSuffix);
             releaseParsedSuffix(listSuffixPool, listSuffix);
             if (timeSuffixDateSink != null) {
                 tlExpansionSinks.get().release(timeSuffixDateSink);
@@ -5775,7 +6021,11 @@ public final class IntervalUtils {
             boolean isDurationAfterCalendar,
             boolean validatePointInTimeSuffixNow,
             @Nullable StringSink timeSuffixDateSink,
-            @Nullable ParsedIntervalSuffix listSuffix
+            @Nullable ParsedIntervalSuffix listSuffix,
+            @Nullable ParsedIntervalSuffix calendarDurationSuffix,
+            boolean suffixHasBrackets,
+            boolean suffixHasMultipleBrackets,
+            @Nullable BracketExpansionCache listSuffixBracketCache
     ) throws SqlException {
         // Find duration semicolon in suffix (for applying duration after tick calendar filter)
         int durationSemicolon = findDurationSemicolon(seq, suffixStart, lim);
@@ -5971,7 +6221,8 @@ public final class IntervalUtils {
             int flags = (elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0) | RANGE_SUFFIX_DURATION_USED;
             if (elemExchangeSchedule != null) {
                 applyExchangeFilterAndDuration(timestampDriver, elemExchangeSchedule, out, outSizeBeforeInterval, seq,
-                        durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos, false, mergeRange.circuitBreaker);
+                        durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos, false, mergeRange.circuitBreaker,
+                        calendarDurationSuffix);
                 if (durationSemicolon >= 0) {
                     if (out.size() > outSizeBeforeInterval) {
                         flags |= RANGE_CALENDAR_DURATION_APPLIED;
@@ -6056,6 +6307,7 @@ public final class IntervalUtils {
             // Format the date
             dateVarSink.clear();
             appendDate(timestampDriver, currentTimestamp, dateVarSink);
+            final int datePrefixLen = dateVarSink.length();
 
             // Append suffix from original element (timezone/day filter after range)
             if (suffixAfterRangeLo >= 0) {
@@ -6116,30 +6368,46 @@ public final class IntervalUtils {
             int outSizeBeforeElement = out.size();
             final int mergedEndBeforeDay = mergeRange.mergedLim;
 
-            // Build the date+time string without copying the global duration suffix;
-            // all days share listSuffix across the range.
-            sink.clear();
-            sink.put(dateVarSink, resolvedElementStart, effectiveElementEnd);
-            if (suffixStart < suffixHeadEnd) {
-                sink.put(seq, suffixStart, suffixHeadEnd);
-            }
-            final int dateLim = sink.length();
             final ParsedIntervalSuffix activeSuffix = activeExchangeSchedule == null ? listSuffix : null;
-            assert findDurationSemicolonOutsideBrackets(sink, 0, dateLim) < 0;
+            final boolean elemHasBrackets = effectiveElementEnd > datePrefixLen
+                    && Chars.indexOf(dateVarSink, datePrefixLen, effectiveElementEnd, '[') >= 0;
+            final boolean canShareSuffixBrackets = suffixHasBrackets && !elemHasBrackets;
 
-            // Check for brackets in the date+time prefix
-            boolean hasBrackets = false;
-            boolean hasMultipleBrackets = false;
+            final int dateLim;
+            final boolean hasBrackets;
+            final boolean hasMultipleBrackets;
             boolean hasOwnMergeRange = false;
             boolean hadTimeListBracket = false;
-            for (int j = 0; j < dateLim; j++) {
-                if (sink.charAt(j) == '[') {
-                    if (hasBrackets) {
-                        hasMultipleBrackets = true;
-                        break;
-                    }
-                    hasBrackets = true;
+            if (canShareSuffixBrackets) {
+                dateLim = 0;
+                hasBrackets = true;
+                hasMultipleBrackets = suffixHasMultipleBrackets;
+                assert listSuffixBracketCache != null;
+            } else {
+                // Build the date+time string without copying the global duration suffix;
+                // all days share listSuffix across the range.
+                sink.clear();
+                sink.put(dateVarSink, resolvedElementStart, effectiveElementEnd);
+                if (suffixStart < suffixHeadEnd) {
+                    sink.put(seq, suffixStart, suffixHeadEnd);
                 }
+                dateLim = sink.length();
+                assert findDurationSemicolonOutsideBrackets(sink, 0, dateLim) < 0;
+
+                // Check for brackets in the date+time prefix
+                boolean foundBrackets = false;
+                boolean foundMultipleBrackets = false;
+                for (int j = 0; j < dateLim; j++) {
+                    if (sink.charAt(j) == '[') {
+                        if (foundBrackets) {
+                            foundMultipleBrackets = true;
+                            break;
+                        }
+                        foundBrackets = true;
+                    }
+                }
+                hasBrackets = foundBrackets;
+                hasMultipleBrackets = foundMultipleBrackets;
             }
 
             // The clip, day filter, timezone and tick calendar steps of this day. The incremental
@@ -6163,6 +6431,9 @@ public final class IntervalUtils {
                 daySteps.durationSeq = seq;
                 daySteps.durationLo = durationSemicolon >= 0 ? durationSemicolon + 1 : -1;
                 daySteps.durationLim = lim;
+                daySteps.calendarDurationSuffix = activeExchangeSchedule != null && durationSemicolon >= 0
+                        ? calendarDurationSuffix
+                        : null;
                 daySteps.isDurationAfterCalendar = isDurationAfterCalendar;
 
                 if (hasBrackets) {
@@ -6185,27 +6456,47 @@ public final class IntervalUtils {
                     }
                     final ObjectStackPool<StringSink> sinks = tlExpansionSinks.get();
                     final StringSink expansionSink = sinks.next();
+                    final ObjectStackPool<BracketExpansionCache> dayBracketCaches = canShareSuffixBrackets ? null : tlBracketCaches.get();
+                    final BracketExpansionCache dayBracketCache = dayBracketCaches != null ? dayBracketCaches.next() : listSuffixBracketCache;
                     try {
+                        final CharSequence bracketSeq;
+                        final int bracketLo;
+                        final int bracketLim;
+                        if (canShareSuffixBrackets) {
+                            expansionSink.put(dateVarSink, resolvedElementStart, effectiveElementEnd);
+                            bracketSeq = seq;
+                            bracketLo = suffixStart;
+                            bracketLim = suffixHeadEnd;
+                        } else {
+                            bracketSeq = sink;
+                            bracketLo = 0;
+                            bracketLim = dateLim;
+                        }
                         hadTimeListBracket = expandBracketsRecursive(
                                 timestampDriver,
                                 configuration,
                                 checks,
-                                sink,
-                                0,
-                                dateLim,
+                                bracketSeq,
+                                bracketLo,
+                                bracketLim,
                                 activeSuffix,
                                 errorPos,
                                 out,
                                 expansionSink,
                                 0,
                                 true,
+                                false,
                                 mergeRange,
                                 daySteps,
                                 activeTzSeq,
                                 activeTzLo,
-                                activeTzHi
+                                activeTzHi,
+                                dayBracketCache
                         );
                     } finally {
+                        if (dayBracketCaches != null) {
+                            releaseBracketCache(dayBracketCaches, dayBracketCache);
+                        }
                         sinks.release(expansionSink);
                         if (hasOwnMergeRange) {
                             mergeRange.restoreMergeRange(outSizeBeforeExpansion, listMergedLim, listMergeWorkDebt);
@@ -6623,7 +6914,9 @@ public final class IntervalUtils {
             @Nullable PendingSteps pendingSteps,
             CharSequence globalTzSeq,
             int globalTzLo,
-            int globalTzHi
+            int globalTzHi,
+            BracketExpansionCache bracketCache,
+            BracketLevel level
     ) throws SqlException {
         // Parse the imprecise date from sink[0..afterPrefixLen-1] (before 'T')
         int dateEnd = afterPrefixLen - 1; // Position of 'T'
@@ -6633,26 +6926,34 @@ public final class IntervalUtils {
             expandTimeListBracket(timestampDriver, configuration, checks, seq,
                     bracketStart, bracketEnd, dateLim, parsedSuffix, errorPos, out,
                     sink, afterPrefixLen, depth, mergeRange, pendingSteps,
-                    globalTzSeq, globalTzLo, globalTzHi);
+                    globalTzSeq, globalTzLo, globalTzHi, bracketCache, level);
             return;
         }
         int year = (int) (packed >> 16);
         int month = (int) ((packed >> 8) & 0xFF);
         int lastDay = (int) (packed & 0xFF);
 
-        for (int d = 1; d <= lastDay; d++) {
-            sink.clear(startLen);
-            appendPaddedInt(sink, year, 4);
-            sink.put('-');
-            appendPaddedInt(sink, month, 2);
-            sink.put('-');
-            appendPaddedInt(sink, d, 2);
-            sink.put('T');
-            int newPrefixLen = sink.length();
-            expandTimeListBracket(timestampDriver, configuration, checks, seq,
-                    bracketStart, bracketEnd, dateLim, parsedSuffix, errorPos, out,
-                    sink, newPrefixLen, depth, mergeRange, pendingSteps,
-                    globalTzSeq, globalTzLo, globalTzHi);
+        final ObjectStackPool<StringSink> sinks = startLen > 0 ? tlExpansionSinks.get() : null;
+        final StringSink daySink = sinks != null ? sinks.next() : sink;
+        try {
+            for (int d = 1; d <= lastDay; d++) {
+                daySink.clear();
+                appendPaddedInt(daySink, year, 4);
+                daySink.put('-');
+                appendPaddedInt(daySink, month, 2);
+                daySink.put('-');
+                appendPaddedInt(daySink, d, 2);
+                daySink.put('T');
+                int newPrefixLen = daySink.length();
+                expandTimeListBracket(timestampDriver, configuration, checks, seq,
+                        bracketStart, bracketEnd, dateLim, parsedSuffix, errorPos, out,
+                        daySink, newPrefixLen, depth, mergeRange, pendingSteps,
+                        globalTzSeq, globalTzLo, globalTzHi, bracketCache, level);
+            }
+        } finally {
+            if (sinks != null) {
+                sinks.release(daySink);
+            }
         }
     }
 
@@ -6673,7 +6974,7 @@ public final class IntervalUtils {
      * @param seq             the full input string
      * @param bracketStart    position of the opening '['
      * @param bracketEnd      position of the closing ']'
-     * @param fullLim         end of entire string (including duration suffix)
+     * @param dateLim         end of date/time prefix (before depth-0 ';')
      * @param errorPos        position for error reporting
      * @param out             output list for parsed intervals
      * @param sink            reusable StringSink containing the prefix (e.g., "2024-01-15T")
@@ -6702,10 +7003,10 @@ public final class IntervalUtils {
             @Nullable PendingSteps pendingSteps,
             CharSequence globalTzSeq,
             int globalTzLo,
-            int globalTzHi
+            int globalTzHi,
+            BracketExpansionCache bracketCache,
+            BracketLevel level
     ) throws SqlException {
-        int i = bracketStart + 1;
-
         // The time list runs the clip, day filter and timezone steps of the enclosing element on
         // its slots, so the element must not run them again
         PendingSteps enclosingSteps = null;
@@ -6720,38 +7021,50 @@ public final class IntervalUtils {
         final boolean isDayFiltered = enclosingSteps != null && enclosingSteps.isDayFiltered;
         final boolean isDurationAfterCalendar = enclosingSteps != null && enclosingSteps.isDurationAfterCalendar;
 
-        // Check once if the date/time suffix before ';' contains brackets that need expansion
-        boolean hasSuffixBrackets = false;
-        for (int j = bracketEnd + 1; j < dateLim; j++) {
-            if (seq.charAt(j) == '[') {
-                hasSuffixBrackets = true;
-                break;
-            }
-        }
-
-        final ObjectStackPool<StringSink> sinks = hasSuffixBrackets ? tlExpansionSinks.get() : null;
-        final StringSink recursionSink = sinks != null ? sinks.next() : null;
+        final boolean hasSuffixBrackets = level.hasSuffixBrackets;
         final int maxBracketDepth = configuration.getSqlIntervalMaxBracketDepth();
 
-        try {
-            while (i < bracketEnd) {
-                // Skip whitespace
+        int slotIdx = 0;
+        while (true) {
+            final TimeListSlot slot;
+            if (slotIdx < level.usedSlots) {
+                slot = level.slots.getQuick(slotIdx);
+                assert depth < maxBracketDepth;
+            } else if (level.isComplete) {
+                break;
+            } else {
+                int i = level.nextScanIdx;
+                // Skip leading whitespace
+                final int wsStart = i;
                 while (i < bracketEnd && Chars.isAsciiWhitespace(seq.charAt(i))) {
+                    if (((i - wsStart) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > wsStart) {
+                        mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
                     i++;
                 }
                 if (i >= bracketEnd) {
+                    level.nextScanIdx = i;
+                    level.isComplete = true;
                     break;
                 }
 
                 // Find element end (comma or bracket end)
-                int elemStart = i;
+                final int elemStart = i;
                 while (i < bracketEnd && seq.charAt(i) != ',') {
+                    if (((i - elemStart) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > elemStart) {
+                        mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
                     i++;
                 }
                 int elemEnd = i;
+                final int nextIdx = i < bracketEnd ? i + 1 : bracketEnd;
 
                 // Trim trailing whitespace from element
+                final int trimBase = elemEnd;
                 while (elemEnd > elemStart && Chars.isAsciiWhitespace(seq.charAt(elemEnd - 1))) {
+                    if (((trimBase - elemEnd) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && elemEnd < trimBase) {
+                        mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
                     elemEnd--;
                 }
 
@@ -6759,10 +7072,21 @@ public final class IntervalUtils {
                     throw SqlException.$(errorPos, "Empty element in time list");
                 }
 
-                // Check for nested brackets in element (not supported)
+                // Single pass over the slot: reject nested '[', locate first '@', and locate first ';' before '@'
+                int tzMarker = -1;
+                int semiPos = -1;
                 for (int j = elemStart; j < elemEnd; j++) {
-                    if (seq.charAt(j) == '[') {
+                    if (((j - elemStart) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && j > elemStart) {
+                        mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    final char c = seq.charAt(j);
+                    if (c == '[') {
                         throw SqlException.$(errorPos, "Nested brackets not supported in time list. Use separate expansions: T[09:00,09:30] instead of T[09:[00,30]]");
+                    }
+                    if (c == '@' && tzMarker < 0) {
+                        tzMarker = j;
+                    } else if (c == ';' && tzMarker < 0 && semiPos < 0) {
+                        semiPos = j;
                     }
                 }
 
@@ -6772,198 +7096,304 @@ public final class IntervalUtils {
                     throw SqlException.$(errorPos, "Too many bracket groups (max ").put(maxBracketDepth).put(')');
                 }
 
-                // Check for per-element timezone (@)
-                int tzMarker = -1;
-                for (int j = elemStart; j < elemEnd; j++) {
-                    if (seq.charAt(j) == '@') {
-                        tzMarker = j;
-                        break;
+                final int timeEnd = tzMarker >= 0 ? tzMarker : elemEnd;
+                slot = level.slot(slotIdx);
+                slot.elemStart = elemStart;
+                slot.timeEnd = timeEnd;
+                slot.semiPos = semiPos;
+                slot.timePartEnd = semiPos >= 0 ? semiPos : timeEnd;
+                slot.tzLo = tzMarker >= 0 ? tzMarker + 1 : -1;
+                slot.tzHi = tzMarker >= 0 ? elemEnd : -1;
+                level.nextScanIdx = nextIdx;
+                if (nextIdx >= bracketEnd) {
+                    level.isComplete = true;
+                }
+            }
+
+            final int tzLo = slot.tzLo;
+            final int tzHi = slot.tzHi;
+            final boolean hasElemSemicolon = slot.semiPos >= 0;
+            // Brackets never expand after a ';' (consistent with depth-0 ';'): an in-slot ';'
+            // starts the duration suffix, so any trailing text after ']' belongs to that suffix.
+            final boolean expandSuffixBrackets = hasSuffixBrackets && !hasElemSemicolon;
+
+            // Remember output size and leaf count before parsing this element
+            final int outSizeBeforeElement = out.size();
+            final int leafCountBeforeSlot = mergeRange.leafCount;
+
+            final ParsedIntervalSuffix effectiveSuffix;
+            boolean clearSlotSuffixSeqAfterParse = false;
+            if (!hasElemSemicolon) {
+                // Build date+time without copying trailing ';...' or suffix brackets
+                sink.put(seq, slot.elemStart, slot.timePartEnd);
+                if (!expandSuffixBrackets) {
+                    sink.put(seq, bracketEnd + 1, dateLim);
+                }
+                effectiveSuffix = parsedSuffix;
+            } else if (bracketEnd + 1 == dateLim) {
+                assert !isDurationAfterCalendar;
+                if (parsedSuffix == null) {
+                    // Pure in-slot ';duration' / ';duration;period;count': wrap seq directly with zero copy
+                    sink.put(seq, slot.elemStart, slot.semiPos);
+                    final ParsedIntervalSuffix slotSuffix = slot.ensureSlotSuffix();
+                    if (!slotSuffix.isParsed) {
+                        slotSuffix.of(seq, slot.semiPos, slot.timeEnd);
                     }
-                }
-
-                int timeEnd = tzMarker >= 0 ? tzMarker : elemEnd;
-                int tzLo = tzMarker >= 0 ? tzMarker + 1 : -1;
-                int tzHi = tzMarker >= 0 ? elemEnd : -1;
-
-                // Remember output size and leaf count before parsing this element
-                final int outSizeBeforeElement = out.size();
-                final int leafCountBeforeSlot = mergeRange.leafCount;
-
-                // Build date+time without copying the trailing ';...' suffix
-                final boolean hasElemSemicolon = Chars.indexOf(seq, elemStart, timeEnd, ';') >= 0;
-                sink.put(seq, elemStart, timeEnd);          // time value (e.g., "09:00")
-                sink.put(seq, bracketEnd + 1, dateLim);     // date/time tail before ';'
-                if (hasElemSemicolon && parsedSuffix != null) {
-                    parsedSuffix.appendSplitTailTo(
-                            sink,
-                            countSemicolonsOutsideBrackets(seq, elemStart, timeEnd),
-                            mergeRange.circuitBreaker
-                    );
-                }
-
-                // The steps of this slot: the clip and day filter of the enclosing element, then
-                // the timezone, per-element first, then the global fallback. A slot with its own
-                // timezone clips after the timezone, in UTC.
-                final int slotTzLo = tzLo >= 0 ? tzLo : globalTzLo;
-                final PendingSteps slotSteps = isClipped || isDayFiltered || slotTzLo >= 0 ? tlPendingSteps.get().next() : null;
-                // the finally below returns the steps to the pool, also when the timezone of the
-                // range fails to convert the clip of the slot
-                try {
-                    if (slotSteps != null) {
-                        slotSteps.parent = pendingSteps;
-                        slotSteps.startAt(outSizeBeforeElement);
-                        assert tzLo >= 0 || enclosingSteps != null;
-                        if (tzLo < 0 && enclosingSteps.hasParsedTz) {
-                            slotSteps.hasParsedTz = true;
-                            slotSteps.numericTzOffset = enclosingSteps.numericTzOffset;
-                            slotSteps.tzRules = enclosingSteps.tzRules;
-                        } else {
-                            slotSteps.tzSeq = tzLo >= 0 ? seq : globalTzSeq;
-                            slotSteps.tzLo = slotTzLo;
-                            slotSteps.tzHi = tzLo >= 0 ? tzHi : globalTzHi;
-                        }
-                        if (isDayFiltered) {
-                            slotSteps.isDayFiltered = true;
-                            slotSteps.dayFilterMask = enclosingSteps.dayFilterMask;
-                            slotSteps.isMultiDayIgnored = enclosingSteps.isMultiDayIgnored;
-                        }
-                        if (isClipped) {
-                            slotSteps.isClipped = true;
-                            if (tzLo >= 0) {
-                                // The slot keeps the instants whose local time in the timezone of
-                                // the range falls between the range endpoints. Where clocks fall
-                                // back, an endpoint repeats, so these instants can form up to three
-                                // windows.
-                                slotSteps.isClippedInUtc = true;
-                                final LongList clipWindows = slotSteps.clipWindows;
-                                clipWindows.clear();
-                                clipWindows.add(enclosingSteps.clipLo, enclosingSteps.clipHi);
-                                if (enclosingSteps.tzLo >= 0) {
-                                    if (!enclosingSteps.hasParsedTz) {
-                                        resolvePendingTimezone(timestampDriver, configuration, enclosingSteps, errorPos);
-                                    }
-                                    if (enclosingSteps.numericTzOffset != Long.MIN_VALUE) {
-                                        applyFixedOffsetToUtc(enclosingSteps.numericTzOffset, clipWindows, 0, false);
-                                    } else {
-                                        assert enclosingSteps.tzRules != null;
-                                        localIntervalsToUtc(enclosingSteps.tzRules, clipWindows, 0);
-                                    }
-                                    enclosingSteps.isTzUsed = true;
+                    effectiveSuffix = slotSuffix;
+                } else {
+                    // Split tail: slot holds ';duration' or ';duration;period', trailing holds ';period;count' or ';count'
+                    if (!slot.hasSplitChecked) {
+                        parsedSuffix.ensureTailParsed(mergeRange.circuitBreaker);
+                        int semi2 = -1;
+                        int slotSemiCount = 1;
+                        for (int j = slot.semiPos + 1; j < slot.timeEnd; j++) {
+                            if (((j - slot.semiPos) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0) {
+                                mergeRange.circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                            }
+                            if (seq.charAt(j) == ';') {
+                                slotSemiCount++;
+                                if (slotSemiCount == 2) {
+                                    semi2 = j;
+                                } else {
+                                    assert slotSemiCount == 3;
+                                    break;
                                 }
-                            } else {
-                                slotSteps.clipLo = enclosingSteps.clipLo;
-                                slotSteps.clipHi = enclosingSteps.clipHi;
                             }
+                        }
+                        slot.slotSemiCount = slotSemiCount;
+                        slot.isRawSplitFallback = true;
+                        if (slotSemiCount == 1 && parsedSuffix.tailKind == ParsedIntervalSuffix.TAIL_PERIOD_COUNT) {
+                            slot.ensureSlotSuffix().ofSplitRepeat(
+                                    seq, slot.semiPos, slot.timeEnd,
+                                    parsedSuffix.tailPeriod, parsedSuffix.tailPeriodType, parsedSuffix.tailCount
+                            );
+                            slot.isRawSplitFallback = false;
+                        } else if (slotSemiCount == 2
+                                && parsedSuffix.tailKind == ParsedIntervalSuffix.TAIL_COUNT
+                                && slot.timeEnd - 1 > semi2 + 1) {
+                            final char pt = seq.charAt(slot.timeEnd - 1);
+                            if (isRepeatPeriodType(pt)) {
+                                try {
+                                    final int p = Numbers.parseInt(seq, semi2 + 1, slot.timeEnd - 1);
+                                    slot.ensureSlotSuffix().ofSplitRepeat(
+                                            seq, slot.semiPos, semi2,
+                                            p, pt, parsedSuffix.tailCount
+                                    );
+                                    slot.isRawSplitFallback = false;
+                                } catch (NumericException ignore) {
+                                    // Keep raw fallback so parseIntervalSuffix produces the exact original error.
+                                }
+                            }
+                        }
+                        slot.hasSplitChecked = true;
+                    }
+                    if (!slot.isRawSplitFallback) {
+                        sink.put(seq, slot.elemStart, slot.semiPos);
+                        effectiveSuffix = slot.slotSuffix;
+                    } else {
+                        sink.put(seq, slot.elemStart, slot.timeEnd);
+                        parsedSuffix.appendSplitTailTo(sink, slot.slotSemiCount, mergeRange.circuitBreaker);
+                        effectiveSuffix = null;
+                    }
+                }
+            } else {
+                assert !isDurationAfterCalendar;
+                // Non-empty text after ']' following an in-slot ';' (e.g. T[09:00;1d1d...]1d or
+                // invalid T[09:00;1d][1..1]d): combine once in a non-pooled sink on leaf 1 and fold.
+                sink.put(seq, slot.elemStart, slot.semiPos);
+                if (slot.slotSuffix != null && slot.slotSuffix.isParsed) {
+                    effectiveSuffix = slot.slotSuffix;
+                } else {
+                    final StringSink combinedSuffix = new StringSink();
+                    combinedSuffix.put(seq, slot.semiPos, slot.timeEnd);
+                    combinedSuffix.put(seq, bracketEnd + 1, dateLim);
+                    if (parsedSuffix != null) {
+                        parsedSuffix.appendSplitTailTo(
+                                combinedSuffix,
+                                countSemicolonsOutsideBrackets(combinedSuffix, 0, combinedSuffix.length()),
+                                mergeRange.circuitBreaker
+                        );
+                    }
+                    effectiveSuffix = slot.ensureSlotSuffix().of(combinedSuffix, 0, combinedSuffix.length());
+                    clearSlotSuffixSeqAfterParse = true;
+                }
+            }
+
+            // The steps of this slot: the clip and day filter of the enclosing element, then
+            // the timezone, per-element first, then the global fallback. A slot with its own
+            // timezone clips after the timezone, in UTC.
+            final int slotTzLo = tzLo >= 0 ? tzLo : globalTzLo;
+            final PendingSteps slotSteps = isClipped || isDayFiltered || slotTzLo >= 0 ? tlPendingSteps.get().next() : null;
+            // the finally below returns the steps to the pool, also when the timezone of the
+            // range fails to convert the clip of the slot
+            try {
+                if (slotSteps != null) {
+                    slotSteps.parent = pendingSteps;
+                    slotSteps.startAt(outSizeBeforeElement);
+                    assert tzLo >= 0 || enclosingSteps != null;
+                    if (slot.hasParsedTz) {
+                        slotSteps.hasParsedTz = true;
+                        slotSteps.numericTzOffset = slot.numericTzOffset;
+                        slotSteps.tzRules = slot.tzRules;
+                    } else if (tzLo < 0 && enclosingSteps.hasParsedTz) {
+                        slotSteps.hasParsedTz = true;
+                        slotSteps.numericTzOffset = enclosingSteps.numericTzOffset;
+                        slotSteps.tzRules = enclosingSteps.tzRules;
+                    } else {
+                        slotSteps.tzSeq = tzLo >= 0 ? seq : globalTzSeq;
+                        slotSteps.tzLo = slotTzLo;
+                        slotSteps.tzHi = tzLo >= 0 ? tzHi : globalTzHi;
+                    }
+                    if (isDayFiltered) {
+                        slotSteps.isDayFiltered = true;
+                        slotSteps.dayFilterMask = enclosingSteps.dayFilterMask;
+                        slotSteps.isMultiDayIgnored = enclosingSteps.isMultiDayIgnored;
+                    }
+                    if (isClipped) {
+                        slotSteps.isClipped = true;
+                        if (tzLo >= 0) {
+                            // The slot keeps the instants whose local time in the timezone of
+                            // the range falls between the range endpoints. Where clocks fall
+                            // back, an endpoint repeats, so these instants can form up to three
+                            // windows.
+                            slotSteps.isClippedInUtc = true;
+                            final LongList clipWindows = slotSteps.clipWindows;
+                            clipWindows.clear();
+                            clipWindows.add(enclosingSteps.clipLo, enclosingSteps.clipHi);
+                            if (enclosingSteps.tzLo >= 0) {
+                                if (!enclosingSteps.hasParsedTz) {
+                                    resolvePendingTimezone(timestampDriver, configuration, enclosingSteps, errorPos);
+                                }
+                                if (enclosingSteps.numericTzOffset != Long.MIN_VALUE) {
+                                    applyFixedOffsetToUtc(enclosingSteps.numericTzOffset, clipWindows, 0, false);
+                                } else {
+                                    assert enclosingSteps.tzRules != null;
+                                    localIntervalsToUtc(enclosingSteps.tzRules, clipWindows, 0);
+                                }
+                                enclosingSteps.isTzUsed = true;
+                            }
+                        } else {
+                            slotSteps.clipLo = enclosingSteps.clipLo;
+                            slotSteps.clipHi = enclosingSteps.clipHi;
                         }
                     }
+                }
 
-                    if (hasSuffixBrackets) {
-                        // Recursively expand brackets in the suffix. The expansion may merge before
-                        // the steps of this slot run below, so it takes them as pending steps. The
-                        // time zone of the slot converts this value's intervals only, so a value with
-                        // a zone merges them in a range of its own, whose count the cap bounds. A
-                        // value without one adds its intervals to the enclosing merge range.
-                        final int enclosingMergeBase = mergeRange.mergeBase;
-                        final int enclosingMergedLim = mergeRange.mergedLim;
-                        final int enclosingMergeWorkDebt = mergeRange.mergeWorkDebt;
-                        final long enclosingRangeMaxIntervals = mergeRange.rangeMaxIntervals;
-                        final boolean enclosingInRangeTimeListSlot = mergeRange.isInRangeTimeListSlot;
+                if (expandSuffixBrackets) {
+                    // Recursively expand brackets in the suffix directly on seq using the same
+                    // sink and bracketCache. The expansion may merge before the steps of this slot
+                    // run below, so it takes them as pending steps. The time zone of the slot
+                    // converts this value's intervals only, so a value with a zone merges them in a
+                    // range of its own, whose count the cap bounds. A value without one adds its
+                    // intervals to the enclosing merge range.
+                    final int enclosingMergeBase = mergeRange.mergeBase;
+                    final int enclosingMergedLim = mergeRange.mergedLim;
+                    final int enclosingMergeWorkDebt = mergeRange.mergeWorkDebt;
+                    final long enclosingRangeMaxIntervals = mergeRange.rangeMaxIntervals;
+                    final boolean enclosingInRangeTimeListSlot = mergeRange.isInRangeTimeListSlot;
+                    if (slotTzLo >= 0) {
+                        mergeRange.openMergeRange(outSizeBeforeElement);
+                    } else if (enclosingRangeMaxIntervals >= 0) {
+                        mergeRange.isInRangeTimeListSlot = true;
+                    }
+                    try {
+                        expandBracketsRecursive(
+                                timestampDriver,
+                                configuration,
+                                checks,
+                                seq,
+                                bracketEnd + 1,
+                                dateLim,
+                                effectiveSuffix,
+                                errorPos,
+                                out,
+                                sink,
+                                depth + 1,
+                                slotTzLo >= 0,
+                                true,
+                                mergeRange,
+                                slotSteps != null ? slotSteps : pendingSteps,
+                                globalTzSeq,
+                                tzLo >= 0 ? -1 : globalTzLo,  // Skip global TZ if per-element TZ
+                                tzLo >= 0 ? -1 : globalTzHi,
+                                bracketCache
+                        );
+                    } finally {
                         if (slotTzLo >= 0) {
-                            mergeRange.openMergeRange(outSizeBeforeElement);
-                        } else if (enclosingRangeMaxIntervals >= 0) {
-                            mergeRange.isInRangeTimeListSlot = true;
-                        }
-                        try {
-                            expandBracketsRecursive(
-                                    timestampDriver,
-                                    configuration,
-                                    checks,
-                                    sink,
-                                    // intervalStart
-                                    0,              // pos
-                                    sink.length(),
-                                    hasElemSemicolon ? null : parsedSuffix,
-                                    errorPos,
-                                    out,
-                                    recursionSink,
-                                    depth + 1,
-                                    slotTzLo >= 0,
-                                    mergeRange,
-                                    slotSteps != null ? slotSteps : pendingSteps,
-                                    globalTzSeq,
-                                    tzLo >= 0 ? -1 : globalTzLo,  // Skip global TZ if per-element TZ
-                                    tzLo >= 0 ? -1 : globalTzHi
+                            mergeRange.restoreMergeRange(
+                                    enclosingMergeBase,
+                                    enclosingMergedLim,
+                                    enclosingMergeWorkDebt,
+                                    enclosingRangeMaxIntervals,
+                                    enclosingInRangeTimeListSlot
                             );
-                        } finally {
-                            if (slotTzLo >= 0) {
-                                mergeRange.restoreMergeRange(
-                                        enclosingMergeBase,
-                                        enclosingMergedLim,
-                                        enclosingMergeWorkDebt,
-                                        enclosingRangeMaxIntervals,
-                                        enclosingInRangeTimeListSlot
-                                );
-                            } else if (enclosingRangeMaxIntervals >= 0) {
-                                mergeRange.isInRangeTimeListSlot = enclosingInRangeTimeListSlot;
-                            }
+                        } else if (enclosingRangeMaxIntervals >= 0) {
+                            mergeRange.isInRangeTimeListSlot = enclosingInRangeTimeListSlot;
                         }
-                    } else {
-                        // No brackets in suffix - parse directly
+                    }
+                } else {
+                    // No suffix brackets to expand - parse directly
+                    try {
+                        assert !(hasElemSemicolon && mergeRange.isAnyFormatDateOnly);
                         parseExpandedInterval(timestampDriver, configuration, checks, sink, errorPos, out,
                                 isDurationAfterCalendar, isDayFiltered, mergeRange, slotSteps != null ? slotSteps : pendingSteps,
-                                "Bracket expansion", hasElemSemicolon ? null : parsedSuffix);
-                    }
-                    // Run the steps on the intervals that no merge has processed yet
-                    if (slotSteps != null) {
-                        applyLocalSteps(timestampDriver, configuration, checks, out, slotSteps, slotSteps.lo, mergeRange, errorPos);
-                        if (hasSuffixBrackets && mergeRange.hasUncheckedDrops) {
-                            mergeRange.checkDroppedIntervals(configuration, checks, LIMIT_UNREAD, false, errorPos, "Bracket expansion");
-                        }
-                        if (enclosingSteps != null && tzLo < 0 && globalTzLo >= 0 && slotSteps.isTzUsed) {
-                            enclosingSteps.isTzUsed = true;
-                            if (!enclosingSteps.hasParsedTz) {
-                                assert slotSteps.hasParsedTz;
-                                enclosingSteps.hasParsedTz = true;
-                                enclosingSteps.numericTzOffset = slotSteps.numericTzOffset;
-                                enclosingSteps.tzRules = slotSteps.tzRules;
-                            }
+                                "Bracket expansion", effectiveSuffix);
+                    } finally {
+                        if (clearSlotSuffixSeqAfterParse) {
+                            assert slot.slotSuffix != null;
+                            slot.slotSuffix.seq = null;
                         }
                     }
-                } finally {
-                    tlPendingSteps.get().release(slotSteps);
                 }
-
-                // A value with bracketed suffixes may add many intervals, more so when its suffix
-                // holds another time list, which no numeric bracket merges. Once the value's steps
-                // ran, its intervals are final, and the enclosing merge range unions them once it
-                // grew by the threshold since its last union, or when this slot itself processed at
-                // least threshold leaves outside a range-day time list (keeping total merges bounded
-                // by O(leaves / threshold) while flushing large slots immediately for early cap
-                // checks and compact IR). A value without bracketed suffixes adds the one interval
-                // it spells out.
-                if (hasSuffixBrackets || mergeRange.isDiscardOnly) {
-                    if (mergeRange.shouldMerge(configuration, out, isAppendedUnion(pendingSteps))
-                            || (hasSuffixBrackets
-                            && mergeRange.rangeMaxIntervals < 0
-                            && out.size() > mergeRange.mergedLim
-                            && mergeRange.leafCount - leafCountBeforeSlot >= incrementalMergeThreshold(configuration)
-                            && (out.size() - mergeRange.mergeBase) / 2 >= incrementalMergeThreshold(configuration))) {
-                        mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
+                // Run the steps on the intervals that no merge has processed yet
+                if (slotSteps != null) {
+                    applyLocalSteps(timestampDriver, configuration, checks, out, slotSteps, slotSteps.lo, mergeRange, errorPos);
+                    if (expandSuffixBrackets && mergeRange.hasUncheckedDrops) {
+                        mergeRange.checkDroppedIntervals(configuration, checks, LIMIT_UNREAD, false, errorPos, "Bracket expansion");
+                    }
+                    if (tzLo >= 0 && !slot.hasParsedTz) {
+                        assert slotSteps.hasParsedTz;
+                        slot.hasParsedTz = true;
+                        slot.numericTzOffset = slotSteps.numericTzOffset;
+                        slot.tzRules = slotSteps.tzRules;
+                    }
+                    if (tzLo < 0 && globalTzLo >= 0) {
+                        assert enclosingSteps != null && slotSteps.isTzUsed;
+                        enclosingSteps.isTzUsed = true;
+                        if (!enclosingSteps.hasParsedTz) {
+                            assert slotSteps.hasParsedTz;
+                            enclosingSteps.hasParsedTz = true;
+                            enclosingSteps.numericTzOffset = slotSteps.numericTzOffset;
+                            enclosingSteps.tzRules = slotSteps.tzRules;
+                        }
                     }
                 }
+            } finally {
+                tlPendingSteps.get().release(slotSteps);
+            }
 
-                // Reset sink to prefix for next element
-                sink.clear(sinkPrefixLen);
-
-                // Skip comma (if i < bracketEnd, we exited the element loop at a comma)
-                if (i < bracketEnd) {
-                    i++;
+            // A value with bracketed suffixes may add many intervals, more so when its suffix
+            // holds another time list, which no numeric bracket merges. Once the value's steps
+            // ran, its intervals are final, and the enclosing merge range unions them once it
+            // grew by the threshold since its last union, or when this slot itself processed at
+            // least threshold leaves outside a range-day time list (keeping total merges bounded
+            // by O(leaves / threshold) while flushing large slots immediately for early cap
+            // checks and compact IR). A value without bracketed suffixes adds the one interval
+            // it spells out.
+            if (expandSuffixBrackets || mergeRange.isDiscardOnly) {
+                if (mergeRange.shouldMerge(configuration, out, isAppendedUnion(pendingSteps))
+                        || (expandSuffixBrackets
+                        && mergeRange.rangeMaxIntervals < 0
+                        && out.size() > mergeRange.mergedLim
+                        && mergeRange.leafCount - leafCountBeforeSlot >= incrementalMergeThreshold(configuration)
+                        && (out.size() - mergeRange.mergeBase) / 2 >= incrementalMergeThreshold(configuration))) {
+                    mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
                 }
             }
-        } finally {
-            if (sinks != null) {
-                sinks.release(recursionSink);
-            }
+
+            // Reset sink to prefix for next element
+            sink.clear(sinkPrefixLen);
+            slotIdx++;
         }
     }
 
@@ -7030,10 +7460,19 @@ public final class IntervalUtils {
         return -1;
     }
 
-    private static int findMatchingBracket(CharSequence seq, int start, int lim, int position) throws SqlException {
+    private static int findMatchingBracket(
+            CharSequence seq,
+            int start,
+            int lim,
+            int position,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) throws SqlException {
         // start points to '['
         int depth = 1;
         for (int i = start + 1; i < lim; i++) {
+            if (((i - start) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             char c = seq.charAt(i);
             if (c == '[') {
                 depth++;
@@ -7190,7 +7629,7 @@ public final class IntervalUtils {
                     unionAppendedIntervals(out, outSize, mergedEnd);
                 }
                 if (outSize < out.size()) {
-                    applyDurationToIntervals(timestampDriver, out, outSize, durationSeq, durationLo, durationLim, position, mergeRange.circuitBreaker);
+                    applyDurationToIntervals(timestampDriver, out, outSize, durationSeq, durationLo, durationLim, position, mergeRange.circuitBreaker, null);
                 } else if (validateIfEmpty) {
                     validateDuration(timestampDriver, durationSeq, durationLo, durationLim, position, mergeRange.circuitBreaker);
                 }
@@ -7845,7 +8284,19 @@ public final class IntervalUtils {
      * @return true if this is a time list bracket, false if it's numeric expansion
      */
     private static boolean isTimeListBracket(CharSequence seq, int bracketStart, int bracketEnd) {
+        return isTimeListBracket(seq, bracketStart, bracketEnd, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+    }
+
+    private static boolean isTimeListBracket(
+            CharSequence seq,
+            int bracketStart,
+            int bracketEnd,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
         for (int i = bracketStart + 1; i < bracketEnd; i++) {
+            if (((i - bracketStart) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             if (seq.charAt(i) == ':') {
                 return true;
             }
@@ -8332,6 +8783,20 @@ public final class IntervalUtils {
                 final long hi = decodeIntervalHi(out, writeIndex);
                 replaceHiLoInterval(low, hi, parsedSuffix.period, parsedSuffix.periodType, parsedSuffix.count, operation, out);
             }
+            return false;
+        }
+        if (parsedSuffix.hasPreParsedRepeat) {
+            assert durationMode == DURATION_APPLY;
+            final int writeIndex = out.size();
+            parseRangeWithSuffix(
+                    timestampDriver, dateSeq, dateLo, dateLim,
+                    parsedSuffix.seq, parsedSuffix.semicolonPos + 1, parsedSuffix.lim,
+                    position, operation, out, DURATION_APPLY, parsedSuffix, false, circuitBreaker
+            );
+            final long low = decodeIntervalLo(out, writeIndex);
+            final long hi = decodeIntervalHi(out, writeIndex);
+            replaceHiLoInterval(low, hi, parsedSuffix.period, parsedSuffix.periodType, parsedSuffix.count, operation, out);
+            parsedSuffix.isParsed = true;
             return false;
         }
 
@@ -8953,6 +9418,17 @@ public final class IntervalUtils {
         }
     }
 
+    private static void releaseBracketCache(
+            @Nullable ObjectStackPool<BracketExpansionCache> pool,
+            @Nullable BracketExpansionCache cache
+    ) {
+        if (cache != null) {
+            assert pool != null;
+            cache.clear();
+            pool.release(cache);
+        }
+    }
+
     private static void releaseParsedSuffix(
             @Nullable ObjectStackPool<ParsedIntervalSuffix> pool,
             @Nullable ParsedIntervalSuffix suffix
@@ -9234,6 +9710,8 @@ public final class IntervalUtils {
             // the caller's leaf budget and circuit breaker
             final ObjectStackPool<MergeRange> mergeRanges = tlMergeRanges.get();
             final MergeRange mergeRange = mergeRanges.next().ofChild(0, parentMergeRange);
+            final ObjectStackPool<BracketExpansionCache> bracketCaches = tlBracketCaches.get();
+            final BracketExpansionCache bracketCache = bracketCaches.next();
             final boolean isLimitChecked = hasIntervalLimitCheck(checks);
             mergeRange.isAnyFormatDateOnly = isAnyFormatDateOnly;
             mergeRange.isDiscardOnly = !isLimitChecked;
@@ -9251,16 +9729,19 @@ public final class IntervalUtils {
                         expansionSink,
                         0,
                         true,
+                        false,
                         mergeRange,
                         null,
                         null,
                         -1,
-                        -1
+                        -1,
+                        bracketCache
                 );
                 if (isLimitChecked) {
                     unionRange(timestampDriver, configuration, checks, intervals, false, mergeRange, errorPos, "Bracket expansion");
                 }
             } finally {
+                releaseBracketCache(bracketCaches, bracketCache);
                 parentMergeRange.copyBudgetStateFrom(mergeRange);
                 mergeRanges.release(mergeRange);
                 sinks.release(expansionSink);
@@ -10003,6 +10484,97 @@ public final class IntervalUtils {
         mergeSortedIntervalsInPlace(out, startIndex + 2);
     }
 
+    /**
+     * Pooled per-expansion cache of lazily parsed bracket levels (numeric ranges and time-list
+     * slots, including per-slot {@link ParsedIntervalSuffix} and resolved per-slot timezones) so
+     * inner brackets under outer date brackets or date-variable ranges scan and parse each piece
+     * once instead of per leaf.
+     */
+    private static final class BracketExpansionCache implements Mutable {
+        private final ObjList<BracketLevel> levels = new ObjList<>(4);
+        private int usedLevels;
+
+        @Override
+        public void clear() {
+            for (int i = 0; i < usedLevels; i++) {
+                levels.getQuick(i).clear();
+            }
+            for (int i = levels.size() - 1; i >= MAX_RETAINED_BRACKET_LEVELS; i--) {
+                levels.remove(i);
+            }
+            usedLevels = 0;
+        }
+
+        BracketLevel level(int depth) {
+            while (levels.size() <= depth) {
+                levels.add(new BracketLevel());
+            }
+            if (depth + 1 > usedLevels) {
+                usedLevels = depth + 1;
+            }
+            return levels.getQuick(depth);
+        }
+    }
+
+    private static final class BracketLevel implements Mutable {
+        int bracketEnd = -1;
+        int bracketStart = -1;
+        boolean hasSuffixBrackets;
+        boolean isComplete;
+        boolean isTimeList;
+        int nextScanIdx;
+        @Nullable LongList numericRanges;
+        int pos = -1;
+        @Nullable ObjList<TimeListSlot> slots;
+        int usedSlots;
+
+        @Override
+        public void clear() {
+            bracketEnd = -1;
+            bracketStart = -1;
+            hasSuffixBrackets = false;
+            isComplete = false;
+            isTimeList = false;
+            nextScanIdx = 0;
+            pos = -1;
+            if (numericRanges != null) {
+                if (numericRanges.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+                    numericRanges = null;
+                } else {
+                    numericRanges.clear();
+                }
+            }
+            if (slots != null) {
+                for (int i = 0; i < usedSlots; i++) {
+                    slots.getQuick(i).clear();
+                }
+                if (slots.size() > MAX_RETAINED_TIME_LIST_SLOTS) {
+                    slots = null;
+                }
+                usedSlots = 0;
+            }
+        }
+
+        LongList ensureNumericRanges() {
+            if (numericRanges == null) {
+                numericRanges = new LongList(4);
+            }
+            return numericRanges;
+        }
+
+        TimeListSlot slot(int index) {
+            if (slots == null) {
+                slots = new ObjList<>(4);
+            }
+            while (slots.size() <= index) {
+                slots.add(new TimeListSlot());
+            }
+            assert index == usedSlots;
+            usedSlots = index + 1;
+            return slots.getQuick(index);
+        }
+    }
+
     // The incremental merge state of a bracket expansion: the merge range that its merges union.
     //
     // A merge range is the part of the list, from mergeBase on, whose count the cap bounds after each
@@ -10432,6 +11004,7 @@ public final class IntervalUtils {
         int count;
         long fixedDelta;
         boolean hasFixedDelta;
+        boolean hasPreParsedRepeat;
         boolean isParsed;
         int lim;
         long maxTimestamp;
@@ -10458,6 +11031,7 @@ public final class IntervalUtils {
             count = 0;
             fixedDelta = 0L;
             hasFixedDelta = false;
+            hasPreParsedRepeat = false;
             isParsed = false;
             lim = 0;
             maxTimestamp = 0L;
@@ -10478,51 +11052,7 @@ public final class IntervalUtils {
          * so each leaf avoids copying leading-zero padding.
          */
         void appendSplitTailTo(StringSink dst, int elemSemiCount, SqlExecutionCircuitBreaker circuitBreaker) {
-            if (tailKind == TAIL_UNPARSED) {
-                int secondSemi = -1;
-                int semiCount = 0;
-                for (int i = semicolonPos; i < lim; i++) {
-                    if (((i - semicolonPos) & CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > semicolonPos) {
-                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
-                    }
-                    if (seq.charAt(i) == ';') {
-                        semiCount++;
-                        if (semiCount == 2) {
-                            secondSemi = i;
-                        } else if (semiCount > 2) {
-                            break;
-                        }
-                    }
-                }
-                tailKind = TAIL_RAW;
-                if (semiCount == 2 && secondSemi - 1 > semicolonPos + 1) {
-                    final char pt = seq.charAt(secondSemi - 1);
-                    if (isRepeatPeriodType(pt)) {
-                        try {
-                            final int p = Numbers.parseInt(seq, semicolonPos + 1, secondSemi - 1);
-                            final int c = Numbers.parseInt(seq, secondSemi + 1, lim);
-                            if (c >= 1) {
-                                tailKind = TAIL_PERIOD_COUNT;
-                                tailPeriod = p;
-                                tailPeriodType = pt;
-                                tailCount = c;
-                            }
-                        } catch (NumericException ignore) {
-                            // Keep TAIL_RAW so parseIntervalSuffix produces the exact original error.
-                        }
-                    }
-                } else if (semiCount == 1) {
-                    try {
-                        final int c = Numbers.parseInt(seq, semicolonPos + 1, lim);
-                        if (c >= 1) {
-                            tailKind = TAIL_COUNT;
-                            tailCount = c;
-                        }
-                    } catch (NumericException ignore) {
-                        // Keep TAIL_RAW.
-                    }
-                }
-            }
+            ensureTailParsed(circuitBreaker);
             if (elemSemiCount == 1 && tailKind == TAIL_PERIOD_COUNT) {
                 dst.putAscii(';').put(tailPeriod).putAscii(tailPeriodType).putAscii(';').put(tailCount);
             } else if (elemSemiCount == 2 && tailKind == TAIL_COUNT) {
@@ -10575,11 +11105,79 @@ public final class IntervalUtils {
             return timestamp;
         }
 
+        void ensureTailParsed(SqlExecutionCircuitBreaker circuitBreaker) {
+            if (tailKind != TAIL_UNPARSED) {
+                return;
+            }
+            int secondSemi = -1;
+            int semiCount = 0;
+            for (int i = semicolonPos; i < lim; i++) {
+                if (((i - semicolonPos) & CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > semicolonPos) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
+                if (seq.charAt(i) == ';') {
+                    semiCount++;
+                    if (semiCount == 2) {
+                        secondSemi = i;
+                    } else if (semiCount > 2) {
+                        break;
+                    }
+                }
+            }
+            tailKind = TAIL_RAW;
+            if (semiCount == 2 && secondSemi - 1 > semicolonPos + 1) {
+                final char pt = seq.charAt(secondSemi - 1);
+                if (isRepeatPeriodType(pt)) {
+                    try {
+                        final int p = Numbers.parseInt(seq, semicolonPos + 1, secondSemi - 1);
+                        final int c = Numbers.parseInt(seq, secondSemi + 1, lim);
+                        if (c >= 1) {
+                            tailKind = TAIL_PERIOD_COUNT;
+                            tailPeriod = p;
+                            tailPeriodType = pt;
+                            tailCount = c;
+                        }
+                    } catch (NumericException ignore) {
+                        // Keep TAIL_RAW so parseIntervalSuffix produces the exact original error.
+                    }
+                }
+            } else if (semiCount == 1) {
+                try {
+                    final int c = Numbers.parseInt(seq, semicolonPos + 1, lim);
+                    if (c >= 1) {
+                        tailKind = TAIL_COUNT;
+                        tailCount = c;
+                    }
+                } catch (NumericException ignore) {
+                    // Keep TAIL_RAW.
+                }
+            }
+        }
+
         ParsedIntervalSuffix of(CharSequence seq, int semicolonPos, int lim) {
             clear();
             this.seq = seq;
             this.semicolonPos = semicolonPos;
             this.lim = lim;
+            return this;
+        }
+
+        ParsedIntervalSuffix ofSplitRepeat(
+                CharSequence seq,
+                int semicolonPos,
+                int durLim,
+                int repeatPeriod,
+                char repeatPeriodType,
+                int repeatCount
+        ) {
+            clear();
+            this.seq = seq;
+            this.semicolonPos = semicolonPos;
+            this.lim = durLim;
+            this.period = repeatPeriod;
+            this.periodType = repeatPeriodType;
+            this.count = repeatCount;
+            this.hasPreParsedRepeat = true;
             return this;
         }
 
@@ -10712,6 +11310,7 @@ public final class IntervalUtils {
     private static class PendingSteps implements Mutable {
         // the UTC windows of a clip that runs after the timezone step, sorted and apart
         final LongList clipWindows = new LongList(4);
+        @Nullable ParsedIntervalSuffix calendarDurationSuffix;
         long clipHi;
         long clipLo;
         int dayFilterMask;
@@ -10759,6 +11358,7 @@ public final class IntervalUtils {
 
         @Override
         public void clear() {
+            calendarDurationSuffix = null;
             clipWindows.clear();
             clipHi = 0;
             clipLo = 0;
@@ -10801,6 +11401,48 @@ public final class IntervalUtils {
         void startAt(int lo) {
             this.lo = lo;
             this.deferredLo = lo;
+        }
+    }
+
+    private static final class TimeListSlot implements Mutable {
+        int elemStart;
+        boolean hasParsedTz;
+        boolean hasSplitChecked;
+        boolean isRawSplitFallback;
+        long numericTzOffset = Long.MIN_VALUE;
+        int semiPos = -1;
+        int slotSemiCount;
+        @Nullable ParsedIntervalSuffix slotSuffix;
+        int timeEnd;
+        int timePartEnd;
+        int tzHi = -1;
+        int tzLo = -1;
+        @Nullable TimeZoneRules tzRules;
+
+        @Override
+        public void clear() {
+            elemStart = 0;
+            hasParsedTz = false;
+            hasSplitChecked = false;
+            isRawSplitFallback = false;
+            numericTzOffset = Long.MIN_VALUE;
+            semiPos = -1;
+            slotSemiCount = 0;
+            if (slotSuffix != null) {
+                slotSuffix.clear();
+            }
+            timeEnd = 0;
+            timePartEnd = 0;
+            tzHi = -1;
+            tzLo = -1;
+            tzRules = null;
+        }
+
+        ParsedIntervalSuffix ensureSlotSuffix() {
+            if (slotSuffix == null) {
+                slotSuffix = new ParsedIntervalSuffix();
+            }
+            return slotSuffix;
         }
     }
 }

@@ -5948,6 +5948,91 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickExprInSlotDurationAndPaddedBracketsSql() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-15T12:00:00.000000Z"));
+            execute("""
+                    CREATE TABLE t_slot AS (
+                        SELECT
+                            timestamp_sequence('2025-01-15T00:00:00.000000Z', 3_600_000_000L) ts,
+                            timestamp_sequence('2025-01-15T00:00:00.000000Z', 3_600_000_000L) ts2
+                        FROM long_sequence(24)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+
+            final String inSlotMultiPart = "[2020..2029]-[01..12]-[01..28]T[09:00;" + "1d".repeat(2_000) + "]";
+            final String inSlotZeros = "[2020..2029]-[01..12]-[01..28]T[09:00;" + "0".repeat(4_000) + "4d]";
+            final String paddedNumeric = "[2020..2029]-[01..12]-[01..28]T[" + "0".repeat(4_000) + "9]:00;4d";
+            final String paddedTimeList = "[2020..2029]-[01..12]-[01..28]T[09:00" + " ".repeat(4_000) + "];4d";
+            final String compiledStatic = "[$today," + inSlotMultiPart + "]";
+
+            try {
+                for (String expr : new String[]{inSlotMultiPart, inSlotZeros, paddedNumeric, paddedTimeList, compiledStatic}) {
+                    assertQuery("SELECT count() FROM t_slot WHERE ts IN '" + expr + "'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining("Interval forward scan")
+                            .returns("count\n24\n");
+                    final int savedJit = sqlExecutionContext.getJitMode();
+                    try {
+                        for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                            sqlExecutionContext.setJitMode(jitMode);
+                            assertQuery("SELECT count() FROM t_slot WHERE ts2 IN '" + expr + "'")
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .returns("count\n24\n");
+                        }
+                    } finally {
+                        sqlExecutionContext.setJitMode(savedJit);
+                    }
+                }
+
+                // Bind variables (STRING and VARCHAR)
+                for (boolean isVarchar : new boolean[]{false, true}) {
+                    setTickExprBindVariable(inSlotMultiPart, isVarchar);
+                    assertQuery("SELECT count() FROM t_slot WHERE ts IN $1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n24\n");
+                    assertQuery("SELECT count() FROM t_slot WHERE ts2 IN $1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n24\n");
+                }
+
+                // Per-row expression using rpad (in-slot ;duration under outer date brackets)
+                assertQuery("""
+                        SELECT count() FROM long_sequence(3)
+                        WHERE '2025-01-15T12:00:00Z'::timestamp IN concat(
+                            rpad(concat('[2020..2029]-[01..12]-[01..28]T[09:00;', left(x::string, 0)), 40_038, '1d'),
+                            ']'
+                        )
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n3\n");
+
+                // Brackets after ';' inside a time-list slot fail on leaf 1
+                assertException(
+                        "SELECT count() FROM t_slot WHERE ts IN '[2020..2029]-[01..12]-[01..28]T[09:00;1d][1..1]d'",
+                        39,
+                        "Expected number before unit '['"
+                );
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
     public void testTickExprLongDurationSuffixSqlAndCircuitBreaker() throws Exception {
         assertMemoryLeak(() -> {
             final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
