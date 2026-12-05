@@ -47,6 +47,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointTimelineEntry;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewFunctionSnapshot;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -55,6 +56,7 @@ import io.questdb.cairo.lv.LiveViewWindow;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.log.LogLevel;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -70,7 +72,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -1144,10 +1145,10 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         // and the tracker refuses it with the error it raises for any allocation over the limit.
         final CaptureStagingBreach ff = new CaptureStagingBreach();
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, CAPTURE_BREACH_REFRESH_MEMORY_LIMIT_BYTES);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         assertMemoryLeak(ff, () -> {
             createWideRangeView();
-            capture.start();
+            events.start();
             try {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = buildHistory(job);
@@ -1180,11 +1181,10 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                             instance.getLastProcessedSeqTxn()
                     );
                 }
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-                capture.assertLogged("live view exceeded its refresh memory limit, invalidating [view=lv");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertLogged(LiveViewEvent.REFRESH_MEMORY_LIMIT_EXCEEDED, "[view=lv");
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             // Nothing of the abandoned repair reached the output: the newest row is still the
@@ -1215,10 +1215,10 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX, CAPTURE_FAULT_RETRY_MAX);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX_DURATION_MICROS, CAPTURE_FAULT_RETRY_MAX_DURATION_MICROS);
         final CaptureStagingFault ff = new CaptureStagingFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         assertMemoryLeak(ff, () -> {
             createWideRangeView();
-            capture.start();
+            events.start();
             try {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = buildHistory(job);
@@ -1249,18 +1249,14 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                             instance.getLastProcessedSeqTxn()
                     );
                 }
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure");
-                capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                        + "\\[view=lv, retryCount=0, elapsedUs=0, " + CAPTURE_FAULT_ERROR_RE);
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=0, " + CAPTURE_FAULT_ERROR_RE);
                 final int chargedTurns = refreshRetryTurnsUntilDurationExhausts(CAPTURE_FAULT_RETRY_MAX_DURATION_MICROS);
-                capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                        + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(chargedTurns - 1) + ", "
+                events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(chargedTurns - 1) + ", "
                         + CAPTURE_FAULT_ERROR_RE);
-                capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh budget exhausted, invalidating "
-                        + "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(chargedTurns) + ", " + CAPTURE_FAULT_ERROR_RE);
+                events.assertLoggedRE(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LogLevel.CRITICAL, "\\[view=lv, retryCount=0, elapsedUs=" + refreshRetryStreakMicros(chargedTurns) + ", " + CAPTURE_FAULT_ERROR_RE);
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             // Nothing of the abandoned repairs reached the output: the newest row is still the
@@ -1319,10 +1315,10 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX, CAPTURE_FAULT_RETRY_MAX);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_FLUSH_RETRY_MAX_DURATION_MICROS, Micros.HOUR_MICROS);
         final CaptureStagingFault ff = new CaptureStagingFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         assertMemoryLeak(ff, () -> {
             createWideRangeView();
-            capture.start();
+            events.start();
             try {
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = buildHistory(job);
@@ -1345,13 +1341,11 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                     Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
                     Assert.assertTrue("the view must apply the late commit", instance.getLastProcessedSeqTxn() > processedBefore);
                 }
-                capture.drain();
-                capture.assertLoggedRE("E i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh failed, window state recovered, retrying "
-                        + "\\[view=lv, retryCount=0, elapsedUs=\\d+, " + CAPTURE_FAULT_ERROR_RE);
-                capture.assertNotLogged("retrying [view=lv, retryCount=1");
-                capture.assertNotLogged("live view refresh budget exhausted");
+                events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=\\d+, " + CAPTURE_FAULT_ERROR_RE);
+                events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, "[view=lv, retryCount=1");
+                events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
             } finally {
-                capture.stop();
+                events.stop();
             }
 
             assertQuery("SELECT ts, sym, s FROM lv ORDER BY ts")
