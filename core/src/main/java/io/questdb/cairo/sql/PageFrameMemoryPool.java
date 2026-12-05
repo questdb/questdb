@@ -319,9 +319,15 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         countRowGroupBuffers.reopen();
         try {
             prepareCountDecode(frameIndex);
-            partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, countRowGroupBuffers);
-            final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
             final boolean isBounded = maxRows < requestedRows;
+            if (isBounded) {
+                partitionFrameWindowContext.prepareWindowForward(
+                        addressCache, frameIndex, countRowGroupBuffers, (long) rowGroupLo + maxRows
+                );
+            } else {
+                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, countRowGroupBuffers);
+            }
+            final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
             final long resource = isBounded
                     ? decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi, maxRows)
                     : decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi);
@@ -381,9 +387,17 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         countRowGroupBuffers.reopen();
         try {
             prepareCountDecode(frameIndex);
-            partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, countRowGroupBuffers);
-            final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
             final boolean isBounded = maxRows < requestedRows;
+            final long frameState = addressCache.getPartitionFrameState(frameIndex);
+            final int window = addressCache.getParquetRowGroup(frameIndex);
+            if (isBounded && rowGroupHi == PartitionFrameState.getLogicalRowCount(frameState, window)) {
+                partitionFrameWindowContext.prepareWindowTrailing(
+                        addressCache, frameIndex, countRowGroupBuffers, rowGroupLo, maxRows
+                );
+            } else {
+                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, countRowGroupBuffers);
+            }
+            final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
             final long resource = isBounded
                     ? decoder.decodeTrailingSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi, maxRows, false)
                     : decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi);
@@ -1490,7 +1504,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     private void decodeLeadingAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, int rowLo, int rowHi, int maxRows) {
         try {
-            partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
+            partitionFrameWindowContext.prepareWindowForward(
+                    addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, (long) rowLo + maxRows
+            );
             decodedFrameBuffers.decodeLeading(partitionFrameWindowContext.decoder(), decodeColumns, rowLo, rowHi, maxRows);
         } catch (Throwable th) {
             evictHalfInitialized(decodedFrameBuffers);
@@ -1502,7 +1518,13 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     private void decodeTrailingAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, int rowLo, int rowHi, int maxRows) {
         try {
-            if (partitionFrameWindowContext.hasExtraParquetPayloadColumns(addressCache, frameIndex, decodeColumns)) {
+            final long frameState = addressCache.getPartitionFrameState(frameIndex);
+            final int window = addressCache.getParquetRowGroup(frameIndex);
+            if (rowHi == PartitionFrameState.getLogicalRowCount(frameState, window)
+                    && partitionFrameWindowContext.tryPrepareWindowTrailing(
+                    addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, rowLo, maxRows)) {
+                decodedFrameBuffers.decodeTrailing(partitionFrameWindowContext.decoder(), decodeColumns, rowLo, rowHi, maxRows);
+            } else if (partitionFrameWindowContext.hasExtraParquetPayloadColumns(addressCache, frameIndex, decodeColumns)) {
                 decodeTrailingParquetTwoPhase(frameIndex, decodedFrameBuffers, rowLo, rowHi, maxRows);
             } else {
                 partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
@@ -1610,7 +1632,24 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         final int rowGroupIndex = addressCache.getParquetRowGroup(frameIndex);
         try {
             if (isPartitionFrameDecodeActive()) {
-                partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
+                final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
+                final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+                final boolean isExact = addressCache.isFrameRowCountExact(frameIndex);
+                if (isExact && decodeHi < rowGroupHi) {
+                    partitionFrameWindowContext.prepareWindowForward(
+                            addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, decodeHi
+                    );
+                } else if (isExact
+                        && decodeLo > rowGroupLo
+                        && decodeHi == rowGroupHi
+                        && decodeHi == PartitionFrameState.getLogicalRowCount(
+                        addressCache.getPartitionFrameState(frameIndex), rowGroupIndex)) {
+                    partitionFrameWindowContext.prepareWindowTrailing(
+                            addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, decodeLo, decodeHi - decodeLo
+                    );
+                } else {
+                    partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
+                }
                 decodedFrameBuffers.decode(partitionFrameWindowContext.decoder(), decodeColumns, decodeLo, decodeHi, frameRowLo);
             } else {
                 decodedFrameBuffers.decode(activeDecoder, decodeColumns, rowGroupIndex, decodeLo, decodeHi, frameRowLo);
