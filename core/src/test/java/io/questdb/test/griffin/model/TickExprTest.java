@@ -22890,6 +22890,216 @@ public class TickExprTest {
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
+    @Test
+    public void testDroppedIntervalRetentionAndFastPath() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2026-01-05T12:00:00.000000Z");
+        final StringSink sink = new StringSink();
+        final LongList out = new LongList();
+        final LongList expected = new LongList();
+
+        final int[] mergeThresholdCalls = {0};
+        final CairoConfiguration countingCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                mergeThresholdCalls[0]++;
+                return super.getSqlIntervalIncrementalMergeThreshold();
+            }
+        };
+
+        // 1. 365d 8-slot #Sat (> 2048 dropped intervals): verify exact Saturday intervals against
+        //    independent java.time oracle, single mergeThreshold read, and retained dropped scratch.
+        final String slots365d = "[$today-365d..$today]T[09:00,10:00,11:00,12:00,13:00,14:00,15:00,16:00]#Sat";
+        expected.clear();
+        for (LocalDate d = LocalDate.of(2026, 1, 5).minusDays(365); !d.isAfter(LocalDate.of(2026, 1, 5)); d = d.plusDays(1)) {
+            if (d.getDayOfWeek() == DayOfWeek.SATURDAY) {
+                final long dayStart = driver.fromSeconds(d.atStartOfDay(ZoneOffset.UTC).toEpochSecond());
+                for (int h = 9; h <= 16; h++) {
+                    final long lo = dayStart + driver.fromHours(h);
+                    expected.add(lo, lo + driver.fromMinutes(1) - 1);
+                }
+            }
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, slots365d, 0, slots365d.length(), 0)) {
+            mergeThresholdCalls[0] = 0;
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(expected, out);
+            Assert.assertEquals("in-order drops must not re-read mergeThreshold per day", 1, mergeThresholdCalls[0]);
+            final int capAfterFirst = IntervalUtils.getDroppedIntervalsCapacityForTesting();
+            Assert.assertTrue("expected retained dropped capacity >= 4096 and <= 32768, got " + capAfterFirst,
+                    capAfterFirst >= 4_096 && capAfterFirst <= 32_768);
+
+            // Second evaluation reuses the retained buffer without discarding it.
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(expected, out);
+            Assert.assertEquals(capAfterFirst, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+        }
+
+        // 2. 7000d T09:00#Sat;1h (~6,001 disjoint drops) and 12000bd T09:00#Sat;1h (~12,001 disjoint
+        //    drops, right under 12 * 1024 = 12,288): verify retention up to 32,768 longs (power of 2)
+        //    and single mergeThreshold read.
+        final String expr7000d = "[$today-7000d..$today]T09:00#Sat;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, expr7000d, 0, expr7000d.length(), 0)) {
+            mergeThresholdCalls[0] = 0;
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(1_000, out.size() / 2);
+            Assert.assertEquals(1, mergeThresholdCalls[0]);
+            final int cap7000 = IntervalUtils.getDroppedIntervalsCapacityForTesting();
+            Assert.assertTrue("expected retained dropped capacity in [16384, 32768], got " + cap7000,
+                    cap7000 >= 16_384 && cap7000 <= 32_768);
+        }
+
+        final String expr12000bd = "[$today..$today+12000bd]T09:00#Sat;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, expr12000bd, 0, expr12000bd.length(), 0)) {
+            mergeThresholdCalls[0] = 0;
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(0, out.size());
+            Assert.assertEquals(1, mergeThresholdCalls[0]);
+            Assert.assertEquals(32_768, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+        }
+
+        // 3. Whole-day adjacent drops (lo == prevHi + 1) and overlapping/contained drops (lo <= prevHi,
+        //    both effectiveHi > prevHi and effectiveHi <= prevHi) coalesce in place.
+        final String wholeDay7000d = "[$today-7000d..$today]#Sat";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, wholeDay7000d, 0, wholeDay7000d.length(), 0)) {
+            mergeThresholdCalls[0] = 0;
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(1_000, out.size() / 2);
+            Assert.assertEquals(1, mergeThresholdCalls[0]);
+        }
+
+        final String overlapDrops = "[$today-10d..$today]T[09:00,09:00,09:30,10:00]#Sat;2h";
+        out.clear();
+        expected.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, overlapDrops, 0, overlapDrops.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        IntervalUtils.parseTickExpr(driver, countingCfg, "[$today-10d..$today]T09:00#Sat;3h", 0, "[$today-10d..$today]T09:00#Sat;3h".length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(expected, out);
+
+        // 4. Out-of-order reverse slots fall back to unionAppendedIntervals(), match ascending order
+        //    identically, and cache mergeThreshold in MergeRange (at most 2 reads: emitRange + MergeRange).
+        final String reverseSlots365d = "[$today-365d..$today]T[16:00,15:00,14:00,13:00,12:00,11:00,10:00,09:00]#Sat";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, reverseSlots365d, 0, reverseSlots365d.length(), 0)) {
+            mergeThresholdCalls[0] = 0;
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(416, out.size() / 2);
+            Assert.assertTrue("expected <= 2 mergeThreshold reads on reverse slots, got " + mergeThresholdCalls[0],
+                    mergeThresholdCalls[0] <= 2);
+
+            expected.clear();
+            IntervalUtils.parseTickExpr(driver, countingCfg, reverseSlots365d, 0, reverseSlots365d.length(), 0, expected, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.assertEquals(expected, out);
+        }
+
+        // 5. Zero-duration dropped intervals (hi < lo normalized to lo), parseTickExpr LIMIT_UNREAD
+        //    deferral/crossing under forceCheck=false, validateTimeSuffix child MergeRange release,
+        //    and forceCheck failure under low custom cap.
+        final String zeroDurDrops = "[2025-01-[01..03]T09:00;0h, 2025-01-04]#Sat";
+        out.clear();
+        IntervalUtils.parseTickExpr(driver, countingCfg, zeroDurDrops, 0, zeroDurDrops.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(driver.parseFloorLiteral("2025-01-04T00:00:00.000000Z"), out.getQuick(0));
+        Assert.assertEquals(driver.parseFloorLiteral("2025-01-05T00:00:00.000000Z") - 1, out.getQuick(1));
+
+        final int[] lowThreshMaxCapCalls = {0};
+        final CairoConfiguration lowThreshCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 4;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                lowThreshMaxCapCalls[0]++;
+                return 1_024;
+            }
+        };
+        lowThreshMaxCapCalls[0] = 0;
+        out.clear();
+        final String multiElemDrops = "[2025-01-[01..03], 2025-01-[06..08]]T09:00#Sat";
+        IntervalUtils.parseTickExpr(driver, lowThreshCfg, multiElemDrops, 0, multiElemDrops.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(0, out.size());
+        Assert.assertTrue("expected cap check after crossing mergeThreshold", lowThreshMaxCapCalls[0] >= 1 && lowThreshMaxCapCalls[0] <= 2);
+
+        out.clear();
+        final String emptyRangeBracketTime = "[$today..$today-5d]T[09:00,10:00]";
+        IntervalUtils.parseTickExpr(driver, countingCfg, emptyRangeBracketTime, 0, emptyRangeBracketTime.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+        Assert.assertEquals(0, out.size());
+
+        out.clear();
+        final String smallDrops = "2025-01-[01..03]T[09..14]:00#Sat";
+        IntervalUtils.parseTickExpr(driver, countingCfg, smallDrops, 0, smallDrops.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+        Assert.assertEquals(0, out.size());
+
+        final CairoConfiguration tinyCapCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 1;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 2;
+            }
+        };
+        try {
+            out.clear();
+            final String overTinyCap = "2025-01-[01..03]T[09..18]:00#Sat";
+            IntervalUtils.parseTickExpr(driver, tinyCapCfg, overTinyCap, 0, overTinyCap.length(), 0, out, sink, now, IntervalUtils.TICK_CHECK_ALL);
+            Assert.fail("Expected dropped-interval cap failure under tinyCapCfg");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "produces too many intervals (max 2)");
+        }
+
+        // 6. Over-cap dropped-interval failures (both in-order and out-of-order).
+        final String[] overCapExprs = {
+                "[$today..$today+12500bd]T09:00#Sat;1h",
+                "[$today..$today+2000bd]T[16:00,15:00,14:00,13:00,12:00,11:00,10:00,09:00]#Sat"
+        };
+        for (String overExpr : overCapExprs) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, countingCfg, overExpr, 0, overExpr.length(), 0)) {
+                out.clear();
+                compiled.evaluate(out, now);
+                Assert.fail("Expected over-cap exception for " + overExpr);
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 1024)");
+            }
+        }
+
+        // 7. Oversized dropped scratch (> 32,768 longs under high cap) is trimmed immediately on release
+        //    on both success and error exits so idle fibers never retain > 256 KiB.
+        final CairoConfiguration highCapCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 2_000;
+            }
+        };
+        final String legalHighCap = "[$today..$today+20000bd]T09:00#Sat;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, legalHighCap, 0, legalHighCap.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.assertEquals(0, out.size());
+            Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+        }
+        final String failHighCap = "[$today..$today+25000bd]T09:00#Sat;1h";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, failHighCap, 0, failHighCap.length(), 0)) {
+            out.clear();
+            compiled.evaluate(out, now);
+            Assert.fail("Expected over-cap exception for " + failHighCap);
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 2000)");
+            Assert.assertEquals(0, IntervalUtils.getDroppedIntervalsCapacityForTesting());
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
     // Appends the date variable in a random spelling, which the IR encodes as the variable: the name
     // in a random case, spaces around the operator and before the unit, a leading zero, an
     // underscore in an offset of 10 or more, bd in any case, and - for an offset of 0 half the time

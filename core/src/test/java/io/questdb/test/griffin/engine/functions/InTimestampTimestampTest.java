@@ -71,7 +71,9 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -8008,6 +8010,70 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                 sqlExecutionContext.setJitMode(savedJitMode);
                 setCurrentMicros(-1);
             }
+        });
+    }
+
+    @Test
+    public void testTickScratchRetentionSqlQueries() throws Exception {
+        final LongList xnys12y = new LongList();
+        for (LocalDate d = LocalDate.of(2014, 1, 1); !d.isAfter(LocalDate.of(2026, 12, 31)); d = d.plusDays(1)) {
+            final DayOfWeek dow = d.getDayOfWeek();
+            if (dow != DayOfWeek.SATURDAY && dow != DayOfWeek.SUNDAY) {
+                final long dayUs = d.atStartOfDay(ZoneOffset.UTC).toEpochSecond() * 1_000_000L;
+                xnys12y.add(dayUs + 14L * 3_600_000_000L + 30L * 60_000_000L, dayUs + 21L * 3_600_000_000L - 1L);
+            }
+        }
+        final TickCalendarService svc = exchange -> Chars.equalsIgnoreCase("XNYS", exchange) ? xnys12y : null;
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> svc;
+            }
+        };
+        assertMemoryLeak(() -> {
+            final long nowMicros = MicrosFormatUtils.parseTimestamp("2026-01-05T12:00:00.000000Z");
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            execute("CREATE TABLE tm (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("CREATE TABLE tn (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("""
+                    INSERT INTO tm VALUES
+                        ('2016-01-04T15:00:00.000000Z'),
+                        ('2016-01-05T15:00:00.000000Z'),
+                        ('2016-01-08T15:00:00.000000Z'),
+                        ('2026-01-03T09:00:30.000000Z'),
+                        ('2026-01-05T15:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO tn VALUES
+                        ('2016-01-04T15:00:00.000000000Z'),
+                        ('2016-01-05T15:00:00.000000000Z'),
+                        ('2016-01-08T15:00:00.000000000Z'),
+                        ('2026-01-03T09:00:30.000000000Z'),
+                        ('2026-01-05T15:00:00.000000000Z')
+                    """);
+            setCurrentMicros(nowMicros);
+            try {
+                for (String table : new String[]{"tm", "tn"}) {
+                    assertQuery("SELECT count() FROM " + table + " WHERE ts IN '[$today-365d..$today]T[09:00,10:00,11:00,12:00,13:00,14:00,15:00,16:00]#Sat'")
+                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+                    Assert.assertTrue(IntervalUtils.getDroppedIntervalsCapacityForTesting() <= 32_768);
+
+                    assertQuery("SELECT count() FROM " + table + " WHERE ts IN '[$today-3650d, $today]#XNYS' AND ts >= '2015-01-01'")
+                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+                    Assert.assertTrue(IntervalUtils.getExchangeFilterTempCapacityForTesting() <= 4_096);
+
+                    assertQuery("SELECT count() FROM " + table + " WHERE ts >= '2015-01-01' AND ts IN '[$today-3650d, $today]#XNYS' AND ts <= '2026-12-31'")
+                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+                    Assert.assertTrue(IntervalUtils.getExchangeFilterTempCapacityForTesting() <= 4_096);
+
+                    assertQuery("SELECT count() FROM " + table + " WHERE ts IN '[2016-01-04, 2016-01-05, $today-3650d, $today]#XNYS'")
+                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n4\n");
+                    Assert.assertTrue(IntervalUtils.getExchangeFilterTempCapacityForTesting() <= 4_096);
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
         });
     }
 

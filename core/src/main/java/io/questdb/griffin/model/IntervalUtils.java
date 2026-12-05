@@ -140,9 +140,13 @@ public final class IntervalUtils {
     // Sentinel for knownLimit passed to dropped-interval checks when the caller has not read it.
     private static final long LIMIT_UNREAD = -1L;
     private static final int MAX_RETAINED_BRACKET_LEVELS = 16;
-    // Caps retained capacity of compile and time-suffix scratch LongLists (4096 longs = 32 KiB,
-    // sufficient for default maxIntervalsAfterMerge=1024 + mergeThreshold=256 + sort stack
-    // without reallocating).
+    // Caps retained capacity of MergeRange.droppedIntervals (32,768 longs = 256 KiB): the legal
+    // default dropped-interval cap is DROPPED_INTERVAL_LIMIT_MULTIPLIER * 1024 = 12,288 intervals
+    // (24,576 longs), and LongList's power-of-2 doubling from 16 allocates 32,768 longs to hold it.
+    private static final int MAX_RETAINED_DROPPED_SCRATCH_CAPACITY = 32_768;
+    // Caps retained capacity of compile, exchange-filter, union and time-suffix scratch LongLists
+    // (4096 longs = 32 KiB, sufficient for default maxIntervalsAfterMerge=1024 + mergeThreshold=256
+    // + sort stack without reallocating).
     private static final int MAX_RETAINED_SCRATCH_CAPACITY = 4096;
     private static final int MAX_RETAINED_TIME_LIST_SLOTS = 32;
     // Day of week constants (Monday=1, Sunday=7, matching TimestampDriver.getDayOfWeek())
@@ -519,6 +523,21 @@ public final class IntervalUtils {
     }
 
     /**
+     * Returns the backing capacity (in longs) of the dropped-interval scratch list on the top
+     * pooled {@link MergeRange} of the current thread/fiber, or {@code 0} if none is allocated.
+     */
+    @TestOnly
+    public static int getDroppedIntervalsCapacityForTesting() {
+        final ObjectStackPool<MergeRange> pool = tlMergeRanges.get();
+        final MergeRange mr = pool.next();
+        try {
+            return mr.droppedIntervalsCapacity();
+        } finally {
+            pool.release(mr);
+        }
+    }
+
+    /**
      * Returns the cumulative number of {@link #validateDuration} invocations since class load.
      * Tests capture the count before a parse, compile, or query and assert on the delta afterwards.
      * The assertion in {@link #validateDuration} increments this counter only when assertions are
@@ -527,6 +546,16 @@ public final class IntervalUtils {
     @TestOnly
     public static long getDurationValidateCallCountForTesting() {
         return durationValidateCallCount.get();
+    }
+
+    /**
+     * Returns the backing capacity (in longs) of the current thread/fiber's
+     * {@code tlExchangeFilterTemp} scratch list, for tests asserting that tick calendar
+     * intersection never retains oversized buffers.
+     */
+    @TestOnly
+    public static int getExchangeFilterTempCapacityForTesting() {
+        return tlExchangeFilterTemp.get().capacity();
     }
 
     /**
@@ -1546,7 +1575,7 @@ public final class IntervalUtils {
         } finally {
             releaseBracketCache(bracketCaches, bracketCache);
             releaseParsedSuffix(suffixPool, parsedSuffix);
-            mergeRanges.release(mergeRange);
+            releaseMergeRange(mergeRanges, mergeRange);
             stepsPool.release(expressionSteps);
         }
     }
@@ -2064,6 +2093,41 @@ public final class IntervalUtils {
                     timestampDriver.addYears(baseLo, years),
                     timestampDriver.addYears(baseHi, years));
         }
+    }
+
+    // Gallops forward from startIdx (whose hi is already < targetMicros) to the first even index
+    // in (startIdx, endIdx] whose hi >= targetMicros, or endIdx when no session reaches it.
+    private static int advanceScheduleTo(LongList schedule, int startIdx, int endIdx, long targetMicros) {
+        int lo = (startIdx >>> 1) + 1;
+        final int limit = endIdx >>> 1;
+        int step = 1;
+        while (lo < limit && schedule.getQuick((lo << 1) + 1) < targetMicros) {
+            if (limit - lo <= step) {
+                return binarySearchScheduleHi(schedule, lo + 1, limit, targetMicros) << 1;
+            }
+            final int next = lo + step;
+            if (schedule.getQuick((next << 1) + 1) >= targetMicros) {
+                return binarySearchScheduleHi(schedule, lo + 1, next + 1, targetMicros) << 1;
+            }
+            lo = next;
+            step <<= 1;
+        }
+        return lo << 1;
+    }
+
+    private static void appendCoalescedInterval(LongList dst, int base, long lo, long hi) {
+        final int size = dst.size();
+        if (size > base) {
+            final long prevHi = dst.getQuick(size - 1);
+            // The two-clause check avoids prevHi + 1 wrapping around at Long.MAX_VALUE.
+            if (lo <= prevHi || lo == prevHi + 1) {
+                if (hi > prevHi) {
+                    dst.setQuick(size - 1, hi);
+                }
+                return;
+            }
+        }
+        dst.add(lo, hi);
     }
 
     private static void appendPaddedInt(StringSink sink, int value, int padWidth) {
@@ -2712,6 +2776,18 @@ public final class IntervalUtils {
         }
     }
 
+    private static int binarySearchScheduleHi(LongList schedule, int lo, int hi, long targetMicros) {
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (schedule.getQuick((mid << 1) + 1) < targetMicros) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
     private static void checkEncodedRepeatBudget(
             CairoConfiguration configuration,
             @Nullable SqlExecutionCircuitBreaker circuitBreaker,
@@ -3053,7 +3129,7 @@ public final class IntervalUtils {
             );
         } finally {
             releaseParsedSuffix(suffixPool, listSuffix);
-            mergeRanges.release(compileMergeRange);
+            releaseMergeRange(mergeRanges, compileMergeRange);
             releaseOversizedScratch(tlCompileStaticIntervals, staticIntervals);
         }
     }
@@ -3883,7 +3959,7 @@ public final class IntervalUtils {
                 } finally {
                     releaseBracketCache(bracketCaches, bracketCache);
                     compileMergeRange.copyBudgetStateFrom(mergeRange);
-                    mergeRanges.release(mergeRange);
+                    releaseMergeRange(mergeRanges, mergeRange);
                 }
             } else {
                 compileMergeRange.checkWorkUnit(position);
@@ -5370,7 +5446,7 @@ public final class IntervalUtils {
             }
             return mergeRange.mergedLim;
         } finally {
-            mergeRanges.release(mergeRange);
+            releaseMergeRange(mergeRanges, mergeRange);
         }
     }
 
@@ -5628,7 +5704,7 @@ public final class IntervalUtils {
                                 if (mergeRange.emptyRangeFallbackDay == Numbers.LONG_NULL) {
                                     mergeRange.emptyRangeFallbackDay = rangeMergeRange.emptyRangeFallbackDay;
                                 }
-                                mergeRanges.release(rangeMergeRange);
+                                releaseMergeRange(mergeRanges, rangeMergeRange);
                             }
                             if ((rangeFlags & RANGE_DAY_ITERATED) != 0
                                     && (out.size() != outSizeBeforeRange || hasRangeMergedOuter)) {
@@ -6219,7 +6295,7 @@ public final class IntervalUtils {
             }
         } finally {
             if (tailMergeRange != null) {
-                tlMergeRanges.get().release(tailMergeRange);
+                releaseMergeRange(tailMergeRange);
             }
             releaseBracketCache(tlBracketCaches.get(), listSuffixBracketCache);
             releaseBracketCache(tlBracketCaches.get(), elemBracketCache);
@@ -9744,6 +9820,11 @@ public final class IntervalUtils {
         }
     }
 
+    private static void releaseMergeRange(ObjectStackPool<MergeRange> pool, MergeRange mergeRange) {
+        mergeRange.trimOversizedScratch();
+        pool.release(mergeRange);
+    }
+
     private static void releaseParsedSuffix(
             @Nullable ObjectStackPool<ParsedIntervalSuffix> pool,
             @Nullable ParsedIntervalSuffix suffix
@@ -10065,7 +10146,7 @@ public final class IntervalUtils {
             } finally {
                 releaseBracketCache(bracketCaches, bracketCache);
                 parentMergeRange.copyBudgetStateFrom(mergeRange);
-                mergeRanges.release(mergeRange);
+                releaseMergeRange(mergeRanges, mergeRange);
                 sinks.release(expansionSink);
             }
         } finally {
@@ -10262,12 +10343,12 @@ public final class IntervalUtils {
         }
         assert schedule.size() % 2 == 0 : "odd element count in schedule";
 
-        // intersectInPlace() needs ordered intervals that do not overlap: an interval that lies inside
-        // an earlier one and ends inside a session would end the earlier one's piece of that session
-        // at its own hi. The union sorts the query intervals and joins those that overlap or touch, so
-        // the result depends on the set of the intervals only, including before a post-calendar
-        // duration runs on an empty schedule, where skipping this union would expose internal
-        // incremental-merge boundaries.
+        // The intersection loops below need ordered intervals that do not overlap: an interval that
+        // lies inside an earlier one and ends inside a session would end the earlier one's piece of
+        // that session at its own hi. The union sorts the query intervals and joins those that overlap
+        // or touch, so the result depends on the set of the intervals only, including before a
+        // post-calendar duration runs on an empty schedule, where skipping this union would expose
+        // internal incremental-merge boundaries.
         final int unionCount = queryIntervalCount > 1
                 ? unionAppendedIntervals(out, startIndex, mergedEnd)
                 : 0;
@@ -10297,53 +10378,73 @@ public final class IntervalUtils {
             return unionCount;
         }
 
-        // Intersect in place: query intervals [startIndex, size) with the overlapping portion of
-        // the trading schedule [schedStart, schedEnd). Schedule intervals are [lo, hi] inclusive,
-        // matching the IntervalUtils convention; nanosecond hi bounds get +999 to cover the full
-        // sub-microsecond range of the last inclusive microsecond.
-        if (startIndex == 0) {
-            final int dividerIndex = out.size();
-            for (int i = schedStart; i < schedEnd; i++) {
-                long ts = schedule.getQuick(i);
+        // Intersect query intervals [startIndex, outEnd) with the overlapping trading schedule
+        // [schedStart, schedEnd) directly without copying schedule into out or scratch. Schedule
+        // intervals are [lo, hi] inclusive in microseconds; nanosecond hi bounds add 999 to cover
+        // the full sub-microsecond range of the last inclusive microsecond.
+        assert schedule != out;
+        final int outEnd = out.size();
+        if (outEnd - startIndex == 2) {
+            final long aLo = out.getQuick(startIndex);
+            final long aHi = out.getQuick(startIndex + 1);
+            out.setPos(startIndex);
+            for (int bIdx = schedStart; bIdx < schedEnd; bIdx += 2) {
+                long bLo = schedule.getQuick(bIdx);
+                long bHi = schedule.getQuick(bIdx + 1);
                 if (isNanos) {
-                    ts = ts * 1000L;
-                    if ((i & 1) == 1) {
-                        ts += 999L;
-                    }
+                    bLo *= 1000L;
+                    bHi = bHi * 1000L + 999L;
                 }
-                out.add(ts);
+                final long lo = Math.max(aLo, bLo);
+                final long hi = Math.min(aHi, bHi);
+                if (lo <= hi) {
+                    appendCoalescedInterval(out, startIndex, lo, hi);
+                }
             }
-            intersectInPlace(out, dividerIndex);
-        } else {
-            // Use thread-local temporary list for the intersection to avoid heap allocation
-            // and avoid growing out by the schedule slice before copying into temp.
-            final LongList temp = tlExchangeFilterTemp.get();
-            temp.clear();
-            try {
-                for (int i = startIndex, n = out.size(); i < n; i++) {
-                    temp.add(out.getQuick(i));
+            return unionCount;
+        }
+
+        final LongList temp = tlExchangeFilterTemp.get();
+        temp.clear();
+        try {
+            int aIdx = startIndex;
+            int bIdx = schedStart;
+            while (aIdx < outEnd && bIdx < schedEnd) {
+                final long aLo = out.getQuick(aIdx);
+                final long aHi = out.getQuick(aIdx + 1);
+                long bLo = schedule.getQuick(bIdx);
+                long bHi = schedule.getQuick(bIdx + 1);
+                if (isNanos) {
+                    bLo *= 1000L;
+                    bHi = bHi * 1000L + 999L;
                 }
-                final int tempDivider = temp.size();
-                for (int i = schedStart; i < schedEnd; i++) {
-                    long ts = schedule.getQuick(i);
-                    if (isNanos) {
-                        ts = ts * 1000L;
-                        if ((i & 1) == 1) {
-                            ts += 999L;
+                if (aHi < bLo) {
+                    aIdx += 2;
+                } else if (aLo > bHi) {
+                    bIdx += 2;
+                    if (bIdx < schedEnd) {
+                        final long aLoMicros = isNanos ? Math.floorDiv(aLo, 1000L) : aLo;
+                        if (schedule.getQuick(bIdx + 1) < aLoMicros) {
+                            bIdx = advanceScheduleTo(schedule, bIdx, schedEnd, aLoMicros);
                         }
                     }
-                    temp.add(ts);
+                } else {
+                    final long lo = Math.max(aLo, bLo);
+                    final long hi = Math.min(aHi, bHi);
+                    if (lo <= hi) {
+                        appendCoalescedInterval(temp, 0, lo, hi);
+                    }
+                    if (aHi < bHi) {
+                        aIdx += 2;
+                    } else {
+                        bIdx += 2;
+                    }
                 }
-                intersectInPlace(temp, tempDivider);
-
-                // Copy result back
-                out.setPos(startIndex);
-                for (int i = 0, n = temp.size(); i < n; i++) {
-                    out.add(temp.getQuick(i));
-                }
-            } finally {
-                releaseOversizedScratch(tlExchangeFilterTemp, temp);
             }
+            out.setPos(startIndex);
+            out.add(temp);
+        } finally {
+            releaseOversizedScratch(tlExchangeFilterTemp, temp);
         }
         return unionCount;
     }
@@ -10589,7 +10690,7 @@ public final class IntervalUtils {
     }
 
     static void releaseMergeRange(MergeRange mergeRange) {
-        tlMergeRanges.get().release(mergeRange);
+        releaseMergeRange(tlMergeRanges.get(), mergeRange);
     }
 
     static void replaceHiLoInterval(long lo, long hi, short operation, LongList out) {
@@ -10925,6 +11026,7 @@ public final class IntervalUtils {
         long listDurationMaxTimestamp;
         @Nullable CharSequence listDurationSeq;
         @Nullable LongList listExchangeSchedule;
+        private int cachedMergeThreshold;
         private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
         private CairoConfiguration configuration;
         // Lazily allocated list of unioned intervals dropped by local steps (day filters, DST
@@ -10973,12 +11075,10 @@ public final class IntervalUtils {
         @Override
         public void clear() {
             if (droppedIntervals != null) {
-                if (droppedIntervals.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
-                    droppedIntervals = null;
-                } else {
-                    droppedIntervals.clear();
-                }
+                assert droppedIntervals.capacity() <= MAX_RETAINED_DROPPED_SCRATCH_CAPACITY;
+                droppedIntervals.clear();
             }
+            cachedMergeThreshold = 0;
             canApplyListDurationEarly = false;
             circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
             configuration = null;
@@ -11096,10 +11196,36 @@ public final class IntervalUtils {
         }
 
         void addDropped(long lo, long hi) {
-            if (droppedIntervals == null) {
-                droppedIntervals = new LongList();
+            final long effectiveHi = hi < lo ? lo : hi;
+            LongList dropped = droppedIntervals;
+            if (dropped == null) {
+                dropped = new LongList();
+                droppedIntervals = dropped;
             }
-            droppedIntervals.add(lo, hi < lo ? lo : hi);
+            final int size = dropped.size();
+            if (size == droppedMergedLim) {
+                if (size == 0) {
+                    dropped.add(lo, effectiveHi);
+                    droppedMergedLim = 2;
+                    hasUncheckedDrops = true;
+                    return;
+                }
+                if (lo >= dropped.getQuick(size - 2)) {
+                    final long prevHi = dropped.getQuick(size - 1);
+                    // The two-clause check avoids prevHi + 1 wrapping around at Long.MAX_VALUE.
+                    if (lo <= prevHi || lo == prevHi + 1) {
+                        if (effectiveHi > prevHi) {
+                            dropped.setQuick(size - 1, effectiveHi);
+                        }
+                        return;
+                    }
+                    dropped.add(lo, effectiveHi);
+                    droppedMergedLim = size + 2;
+                    hasUncheckedDrops = true;
+                    return;
+                }
+            }
+            dropped.add(lo, effectiveHi);
             hasUncheckedDrops = true;
         }
 
@@ -11125,6 +11251,7 @@ public final class IntervalUtils {
         ) {
             assert hasUncheckedDrops && droppedIntervals != null && droppedIntervals.size() > 0;
             assert hasIntervalLimitCheck(checks);
+            final int size = droppedIntervals.size();
             final long limit;
             if (knownLimit >= 0) {
                 limit = knownLimit;
@@ -11132,8 +11259,8 @@ public final class IntervalUtils {
             } else if (lastKnownIntervalLimit >= 0) {
                 limit = lastKnownIntervalLimit;
             } else {
-                final int mergeThreshold = incrementalMergeThreshold(configuration);
-                if (!forceCheck && (droppedIntervals.size() - droppedMergedLim) / 2 < mergeThreshold) {
+                final int mergeThreshold = cachedMergeThreshold(configuration);
+                if (!forceCheck && size / 2 < mergeThreshold) {
                     return -1;
                 }
                 limit = effectiveIntervalLimit(configuration, checks);
@@ -11141,8 +11268,15 @@ public final class IntervalUtils {
                 lastKnownIntervalLimit = limit;
             }
             final long maxDropped = DROPPED_INTERVAL_LIMIT_MULTIPLIER * limit;
-            final int mergeThreshold = incrementalMergeThreshold(configuration);
-            if (droppedIntervals.size() >= nextRangeMergeSize(0, droppedMergedLim, mergeThreshold, maxDropped, true)) {
+            if (size == droppedMergedLim) {
+                if (size / 2 > maxDropped) {
+                    return limit;
+                }
+                hasUncheckedDrops = false;
+                return -1;
+            }
+            final int mergeThreshold = cachedMergeThreshold(configuration);
+            if (size >= nextRangeMergeSize(0, droppedMergedLim, mergeThreshold, maxDropped, true)) {
                 unionAppendedIntervals(droppedIntervals, 0, droppedMergedLim);
                 droppedMergedLim = droppedIntervals.size();
                 if (droppedIntervals.size() / 2 > maxDropped) {
@@ -11151,6 +11285,10 @@ public final class IntervalUtils {
             }
             hasUncheckedDrops = false;
             return -1;
+        }
+
+        int droppedIntervalsCapacity() {
+            return droppedIntervals != null ? droppedIntervals.capacity() : 0;
         }
 
         // Every union of the current merge range calls this.
@@ -11166,6 +11304,7 @@ public final class IntervalUtils {
             if (droppedIntervals != null) {
                 droppedIntervals.clear();
             }
+            this.cachedMergeThreshold = 0;
             this.canApplyListDurationEarly = false;
             this.circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
             this.configuration = null;
@@ -11346,6 +11485,12 @@ public final class IntervalUtils {
             return pending >= mergeWorkDebt;
         }
 
+        void trimOversizedScratch() {
+            if (droppedIntervals != null && droppedIntervals.capacity() > MAX_RETAINED_DROPPED_SCRATCH_CAPACITY) {
+                droppedIntervals = null;
+            }
+        }
+
         // Amortizes non-append merge overhead against pending leaves: unionAppendedIntervals()
         // touches or moves existing merged intervals only when new leaves land before the tail.
         // Charging that excess overhead to mergeWorkDebt keeps total merge work O(N) for
@@ -11361,6 +11506,15 @@ public final class IntervalUtils {
             } else if (overCapMergeDebt > 0) {
                 overCapMergeDebt = Math.max(0, overCapMergeDebt - pendingBefore);
             }
+        }
+
+        private int cachedMergeThreshold(CairoConfiguration cfg) {
+            int threshold = cachedMergeThreshold;
+            if (threshold == 0) {
+                threshold = incrementalMergeThreshold(cfg);
+                cachedMergeThreshold = threshold;
+            }
+            return threshold;
         }
     }
 

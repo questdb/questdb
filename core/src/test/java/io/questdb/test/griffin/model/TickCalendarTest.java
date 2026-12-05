@@ -7944,6 +7944,210 @@ public class TickCalendarTest {
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
 
+    @Test
+    public void testDirectTickCalendarIntersectionBoundsScratchAndMatchesOracle() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final LongList xnys57y = new LongList();
+        for (LocalDate d = LocalDate.of(1969, 1, 1); !d.isAfter(LocalDate.of(2026, 12, 31)); d = d.plusDays(1)) {
+            final DayOfWeek dow = d.getDayOfWeek();
+            if (dow != DayOfWeek.SATURDAY && dow != DayOfWeek.SUNDAY) {
+                final long dayUs = d.atStartOfDay(ZoneOffset.UTC).toEpochSecond() * 1_000_000L;
+                xnys57y.add(dayUs + 14L * 3_600_000_000L + 30L * 60_000_000L, dayUs + 21L * 3_600_000_000L - 1L);
+            }
+        }
+        // Custom schedule exercising adjacent sessions, extending overlaps (hi > prevHi),
+        // and contained overlaps (hi <= prevHi) in appendCoalescedInterval().
+        final LongList overlapSchedule = new LongList();
+        final long baseDay = LocalDate.of(2025, 1, 24).atStartOfDay(ZoneOffset.UTC).toEpochSecond() * 1_000_000L;
+        final long hourUs = 3_600_000_000L;
+        overlapSchedule.add(baseDay + 9 * hourUs, baseDay + 12 * hourUs - 1);
+        overlapSchedule.add(baseDay + 10 * hourUs, baseDay + 11 * hourUs - 1); // contained overlap (hi <= prevHi)
+        overlapSchedule.add(baseDay + 11 * hourUs, baseDay + 14 * hourUs - 1); // extending overlap (hi > prevHi)
+        overlapSchedule.add(baseDay + 14 * hourUs, baseDay + 16 * hourUs - 1); // adjacent (lo == prevHi + 1)
+        overlapSchedule.add(baseDay + 18 * hourUs, baseDay + 20 * hourUs - 1); // disjoint
+
+        final TickCalendarService multiYearCalendars = exchange -> {
+            if (Chars.equalsIgnoreCase("XNYS", exchange)) {
+                return xnys57y;
+            }
+            if (Chars.equalsIgnoreCase("X24H", exchange)) {
+                return X24H;
+            }
+            if (Chars.equalsIgnoreCase("XOVLP", exchange)) {
+                return overlapSchedule;
+            }
+            return null;
+        };
+        final FactoryProvider multiYearProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> multiYearCalendars;
+            }
+        };
+        final CairoConfiguration multiYearCfg = new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir")) {
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return multiYearProvider;
+            }
+        };
+        final CairoConfiguration highCapCfg = new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir")) {
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return multiYearProvider;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 5_000;
+            }
+        };
+
+        final TimestampDriver[] drivers = {
+                ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO),
+                ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO)
+        };
+        final String[] expressions = {
+                // Single-interval fast path: 1 day, contiguous ~1000-session range, empty zero-duration
+                "$today#XNYS",
+                "[$today-1400d..$today]#XNYS",
+                "2025-01-24T[15:00;0h]#XNYS",
+                // Multi-interval sparse galloping across 10y, 55y (pre-1970 in micros & nanos), mixed 2-static
+                "[$today-3650d, $today]#XNYS",
+                "[1969-01-02, 1969-01-03, $today-20000d, $today]#XNYS",
+                "[2016-01-04, 2016-01-05, $today-3650d, $today]#XNYS",
+                // Galloping step boundaries: gap=1, gap=2 (exits gallop loop at 1st check), mid-slice gallop,
+                // tail-slice (limit - lo <= step), and query slot landing after last overlapping session
+                "[2025-01-02, 2025-01-06, 2025-01-09, 2025-01-24, 2025-06-02, 2025-12-30, 2025-12-31T22:00]#XNYS",
+                "[2025-12-30T15:00, 2025-12-31T22:00]#XNYS",
+                "[2025-01-02, 2025-01-03T22:00, 2025-01-06, 2025-01-07T01:00, 2025-01-09]#XNYS",
+                // Multi-interval with empty zero-duration element alongside active session
+                "2025-01-[24,27]T[15:00;0h,16:00]#XNYS",
+                // Dense multi-interval range (~714 disjoint sessions)
+                "[$today-1000d..$today]T15:00#XNYS",
+                // Adjacent full-day sessions (X24H) and overlapping/contained sessions (XOVLP)
+                "[2025-01-[01..05], $today]#X24H",
+                "[2025-01-24]#XOVLP",
+                "[2025-01-24, 2025-01-25]#XOVLP"
+        };
+
+        final StringSink localSink = new StringSink();
+        final LongList raw = new LongList();
+        final LongList oracle = new LongList();
+        final LongList actual = new LongList();
+        for (TimestampDriver driver : drivers) {
+            final long now = driver.parseFloorLiteral("2026-01-05T12:00:00.000000Z");
+            for (String expr : expressions) {
+                final int hashIdx = expr.lastIndexOf('#');
+                final String calName = expr.substring(hashIdx + 1);
+                final String withoutCal = expr.substring(0, hashIdx);
+                final LongList schedUs = multiYearCalendars.getSchedule(calName);
+                Assert.assertNotNull(schedUs);
+
+                // Compute independent plain-Java intersection oracle from schedule-free intervals.
+                raw.clear();
+                IntervalUtils.parseTickExpr(driver, multiYearCfg, withoutCal, 0, withoutCal.length(), 0, raw, localSink, now, IntervalUtils.TICK_CHECK_ALL);
+                oracle.clear();
+                final boolean isNanos = ColumnType.isTimestampNano(driver.getTimestampType());
+                for (int i = 0; i < raw.size(); i += 2) {
+                    final long aLo = raw.getQuick(i);
+                    final long aHi = raw.getQuick(i + 1);
+                    if (aLo > aHi) {
+                        continue;
+                    }
+                    for (int j = 0; j < schedUs.size(); j += 2) {
+                        final long bLo = isNanos ? schedUs.getQuick(j) * 1000L : schedUs.getQuick(j);
+                        final long bHi = isNanos ? schedUs.getQuick(j + 1) * 1000L + 999L : schedUs.getQuick(j + 1);
+                        final long lo = Math.max(aLo, bLo);
+                        final long hi = Math.min(aHi, bHi);
+                        if (lo <= hi) {
+                            oracle.add(lo, hi);
+                        }
+                    }
+                }
+                final LongList expectedOracle = union(oracle);
+
+                // Verify both CompiledTickExpression and parseTickExpr with startIndex == 0 and startIndex == 2.
+                final boolean hasDateVar = expr.indexOf('$') >= 0;
+                for (int prefill : new int[]{0, 2}) {
+                    actual.clear();
+                    for (int p = 0; p < prefill; p++) {
+                        actual.add(1_000_000L * (p + 1), 1_000_000L * (p + 1) + 50);
+                    }
+                    IntervalUtils.parseTickExpr(driver, multiYearCfg, expr, 0, expr.length(), 0, actual, localSink, now, IntervalUtils.TICK_CHECK_ALL);
+                    assertPrefixedIntervalsEqual(expr + " parse prefill=" + prefill + " nanos=" + isNanos, actual, prefill * 2, expectedOracle);
+                    Assert.assertTrue(
+                            "tlExchangeFilterTemp exceeded 4096 after " + expr,
+                            IntervalUtils.getExchangeFilterTempCapacityForTesting() <= 4_096
+                    );
+
+                    if (hasDateVar) {
+                        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, multiYearCfg, expr, 0, expr.length(), 0)) {
+                            actual.clear();
+                            for (int p = 0; p < prefill; p++) {
+                                actual.add(1_000_000L * (p + 1), 1_000_000L * (p + 1) + 50);
+                            }
+                            compiled.evaluate(actual, now);
+                            assertPrefixedIntervalsEqual(expr + " compiled prefill=" + prefill + " nanos=" + isNanos, actual, prefill * 2, expectedOracle);
+                            Assert.assertTrue(
+                                    "tlExchangeFilterTemp exceeded 4096 after compiled " + expr,
+                                    IntervalUtils.getExchangeFilterTempCapacityForTesting() <= 4_096
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Deterministic performance property: sparse 55y calendar query never copies schedule into out
+            // even at startIndex == 0.
+            final int[] peakCap = {0};
+            final LongList peakOut = new LongList() {
+                @Override
+                public void checkCapacity(int capacity) {
+                    peakCap[0] = Math.max(peakCap[0], capacity);
+                    super.checkCapacity(capacity);
+                }
+            };
+            final String sparse55y = "[1969-01-02, $today]#XNYS";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, multiYearCfg, sparse55y, 0, sparse55y.length(), 0)) {
+                compiled.evaluate(peakOut, now);
+            }
+            Assert.assertEquals(4, peakOut.size());
+            Assert.assertTrue(
+                    "expected 55y schedule > 20_000 longs",
+                    multiYearCalendars.getSchedule("XNYS").size() > 20_000
+            );
+            // LongGroupSort reserves a 128-long stack at the tail of out; copying the 55y schedule would exceed 20_000.
+            Assert.assertTrue("out should not absorb 55y schedule slice, peak=" + peakCap[0], peakCap[0] <= 256);
+
+            // Oversized multi-interval calendar output (> 4096 longs under high cap) still trims tlExchangeFilterTemp.
+            final String highCapDense = "[$today-3500d..$today]T15:00#XNYS";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, highCapCfg, highCapDense, 0, highCapDense.length(), 0)) {
+                actual.clear();
+                actual.add(10L, 20L);
+                compiled.evaluate(actual, now);
+                Assert.assertTrue("expected > 2048 sessions", (actual.size() - 2) / 2 > 2_048);
+                Assert.assertTrue(
+                        "tlExchangeFilterTemp must trim <= 4096 after oversized output, was " + IntervalUtils.getExchangeFilterTempCapacityForTesting(),
+                        IntervalUtils.getExchangeFilterTempCapacityForTesting() <= 4_096
+                );
+            }
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    private static void assertPrefixedIntervalsEqual(String context, LongList actual, int prefixLongs, LongList expected) {
+        Assert.assertEquals(context + " size", prefixLongs + expected.size(), actual.size());
+        for (int p = 0; p < prefixLongs; p += 2) {
+            final long idx = (p / 2) + 1;
+            Assert.assertEquals(context + " prefix lo", 1_000_000L * idx, actual.getQuick(p));
+            Assert.assertEquals(context + " prefix hi", 1_000_000L * idx + 50, actual.getQuick(p + 1));
+        }
+        for (int i = 0; i < expected.size(); i++) {
+            Assert.assertEquals(context + " idx=" + i, expected.getQuick(i), actual.getQuick(prefixLongs + i));
+        }
+    }
+
     /**
      * Adds the extent of the time slot on the day: its hour, minute or second, or the point in time
      * of a time with a zone, such as 15:00:00Z, 15:00:00UTC or 15:00:00+01:00. A slot with a
