@@ -12,8 +12,8 @@ ir[0]                          header (flags)
 ir[1]                          numericTzOffset
 ir[2]                          element count
 ir[3]                          time override count     (T)
-ir[4]                          duration part count     (D)
-ir[5 .. 5+D)                   duration parts          (D longs)
+ir[4]                          duration word count     (D)
+ir[5 .. 5+D)                   duration section        (D longs: folded fixed runs and raw steps)
 ir[5+D .. 5+D+3T)              time override triples   (T triples, 3 longs each)
 ir[5+D+3T .. end)              elements                (variable-length)
 ```
@@ -104,21 +104,46 @@ Named timezones (e.g. `Europe/London`) are stored separately as a
 `TimeZoneRules` object reference on the `CompiledTickExpression` instance, since
 DST rules cannot be encoded as a single long.
 
-## Duration Parts — `ir[5 .. 5+D)`
+## Duration Section — `ir[5 .. 5+D)`
 
-Each duration part (e.g. the `6h30m` in `;6h30m`) is encoded as one long:
+`compileDurationParts()` folds consecutive fixed-length units (`n`, `u`, `T`,
+`s`, `m`, `h`, `d`, `w`) whose running tick sum stays within
+`[-Long.MAX_VALUE, Long.MAX_VALUE]` into a 4-long `TAG_FIXED_RUN` record, and
+encodes calendar units (`M`, `y`) and overflowing fixed parts as 1-long raw
+steps. When the folded section exceeds `MAX_RETAINED_SCRATCH_CAPACITY` (4096
+longs), `compileTickExpr()` falls back to parse-on-evaluation (`ir == null`) so
+cached IR never pins an oversized array.
+
+### Folded Fixed Run — 4 longs (`entry < 0`, bit 63 = 1)
+
+```
+ir[i + 0] = TAG_FIXED_RUN      (1L << 63)
+ir[i + 1] = minTimestamp       (Long.MIN_VALUE + 1L) - minPrefixSum
+ir[i + 2] = maxTimestamp       Long.MAX_VALUE - maxPrefixSum
+ir[i + 3] = delta              total tick delta of the run
+```
+
+Any timestamp inside `[minTimestamp, maxTimestamp]` stays within timestamp
+bounds across every intermediate part of the run, so applying the run checks
+two bounds and adds `delta`.
+
+### Raw Step — 1 long (`entry >= 0`, bit 63 = 0)
 
 ```
 bit 63                                    bit 0
                    ┤── unit ──┤           ┤──── value ────┤
  [63 .. 48]        [47     32]  [31 .. 0]
-   (unused)          char         int
+   (zero)            char         int
 ```
 
 | Bits    | Field  | Description                              |
 |---------|--------|------------------------------------------|
-| 47 – 32 | `unit` | Duration unit char (`h`, `m`, `s`, `d`, `M`, `y`, etc.) |
+| 47 – 32 | `unit` | Duration unit char (`M`, `y`, or an overflowing fixed unit) |
 | 31 – 0  | `value`| Duration amount (signed int stored as 32-bit pattern) |
+
+`CompiledTickExpression.applyFoldedDuration()` evaluates this format for both
+the IR and `IntervalUtils.ParsedIntervalSuffix`, and `evaluate()` charges
+multi-step unfolded durations against the `maxExpandedLeaves` work budget.
 
 ## Time Override Triples — `ir[5+D .. 5+D+3T)`
 
@@ -224,7 +249,7 @@ Computed once in the constructor from the counts:
 
 ```
 durationOff      = 5
-toOff            = 5 + durationPartCount
+toOff            = 5 + durationWordCount
 elemOff          = toOff + timeOverrideCount * 3
 ```
 

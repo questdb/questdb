@@ -3771,6 +3771,183 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testPostCalendarDurationWorkBudget() throws SqlException {
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final CairoConfiguration tinyLeaves = new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir")) {
+            private final FactoryProvider fp = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                    return () -> CALENDARS;
+                }
+            };
+
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return fp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 8;
+            }
+
+            @Override
+            public int getSqlIntervalMaxExpandedLeaves() {
+                return 100;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 16;
+            }
+        };
+        final String leafError = "error: Interval expansion exceeds maximum leaf count (max 100)";
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final long friNow = driver.parseFloorLiteral("2025-01-17T12:00:00.000000Z");
+
+            // Trading sessions x calendar steps > 100 fails on non-bracketed static (both
+            // imprecise month and single-day), bracketed static, and compiled date-variable paths.
+            final String calDurationOver = "1M-1M".repeat(15);
+            final String calDurationWithin = "1M-1M".repeat(4); // 5 * 8 = 40 <= 100
+            final String nonBracketMonthOver = "2025-01#XNYS;" + calDurationOver;
+            final String nonBracketDayOver = "2025-01-13#XNYS;" + "1M-1M".repeat(51); // 1 * 102 > 100
+            final String bracketOver = "2025-01-[13..17]#XNYS;" + calDurationOver;
+            final String dynamicOver = "[$today-4d..$today]#XNYS;" + calDurationOver;
+            final String dynamicWithin = "[$today-4d..$today]#XNYS;" + calDurationWithin;
+            final String dynamicFixedMany = "[$today-4d..$today]#XNYS;" + "1s".repeat(200);
+
+            // Within budget and folded fixed runs succeed identically between compiled and parsed.
+            for (String okExpr : new String[]{dynamicWithin, dynamicFixedMany}) {
+                final String parsed = parseTickExpr(tinyLeaves, driver, okExpr, friNow, IntervalUtils.TICK_CHECK_ALL);
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, okExpr, 0, okExpr.length(), 0)) {
+                    final LongList eval = new LongList();
+                    compiled.validate(friNow);
+                    compiled.evaluate(eval, friNow);
+                    Assert.assertEquals(okExpr, parsed, intervalToString(driver, eval));
+                }
+            }
+
+            // Non-bracketed and bracketed static post-calendar paths (within & over budget, including
+            // 2-session XHKG lunch-break schedule for mergeRange == null remainingIntervals > 0).
+            Assert.assertFalse(parseTickExpr(configuration, driver, "2025-01#XNYS;1M-1M", friNow, IntervalUtils.TICK_CHECK_ALL).startsWith("error:"));
+            Assert.assertFalse(parseTickExpr(tinyLeaves, driver, "2025-01-13#XNYS", friNow, IntervalUtils.TICK_CHECK_ALL).startsWith("error:"));
+            Assert.assertFalse(parseTickExpr(tinyLeaves, driver, "2025-01-13#XHKG;1M-1M", friNow, IntervalUtils.TICK_CHECK_ALL).startsWith("error:"));
+            Assert.assertFalse(parseTickExpr(tinyLeaves, driver, "2025-01-[13..17]#XNYS;1M-1M", friNow, IntervalUtils.TICK_CHECK_ALL).startsWith("error:"));
+            Assert.assertEquals(leafError, parseTickExpr(tinyLeaves, driver, "2025-01-13#XHKG;" + "1M-1M".repeat(30), friNow, IntervalUtils.TICK_CHECK_ALL));
+            Assert.assertEquals(leafError, parseTickExpr(tinyLeaves, driver, nonBracketMonthOver, friNow, IntervalUtils.TICK_CHECK_ALL));
+            Assert.assertEquals(leafError, parseTickExpr(tinyLeaves, driver, nonBracketDayOver, friNow, IntervalUtils.TICK_CHECK_ALL));
+            Assert.assertEquals(leafError, parseTickExpr(tinyLeaves, driver, bracketOver, friNow, IntervalUtils.TICK_CHECK_ALL));
+            {
+                final LongList out = new LongList();
+                out.add(3L, 4L);
+                try {
+                    IntervalUtils.parseTickExpr(driver, tinyLeaves, nonBracketDayOver, 0, nonBracketDayOver.length(), 11, out, new StringSink(), friNow);
+                    Assert.fail("Expected leaf budget failure on non-bracketed post-calendar duration");
+                } catch (SqlException e) {
+                    Assert.assertEquals(11, e.getPosition());
+                    Assert.assertEquals("Interval expansion exceeds maximum leaf count (max 100)", e.getFlyweightMessage().toString());
+                }
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(3L, out.getQuick(0));
+                Assert.assertEquals(4L, out.getQuick(1));
+            }
+
+            // Pre-intersected static + dynamic var (hasPreIntersectedStatic) and lazy calendar flush
+            // (hasCalendarMergedPrefix && !canApplyCalendarDurationEarly) enforce post-calendar duration budget.
+            final String preIntersectWithin = "[2025-01-13,2025-01-15,$today]#XNYS;1M-1M";
+            final String preIntersectOver = "[2025-01-13,2025-01-15,$today]#XNYS;" + "1M-1M".repeat(20);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, preIntersectWithin, 0, preIntersectWithin.length(), 0)) {
+                Assert.assertTrue(compiled.hasPreIntersectedStaticForTesting());
+                final LongList eval = new LongList();
+                compiled.evaluate(eval, friNow);
+                Assert.assertEquals(parseTickExpr(tinyLeaves, driver, preIntersectWithin, friNow, IntervalUtils.TICK_CHECK_ALL), intervalToString(driver, eval));
+            }
+            Assert.assertEquals(leafError, parseTickExpr(tinyLeaves, driver, preIntersectOver, friNow, IntervalUtils.TICK_CHECK_ALL));
+            assertCompiledStaticDateFails(tinyLeaves, driver, preIntersectOver, friNow, false, leafError);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, preIntersectOver, 0, preIntersectOver.length(), 0)) {
+                final LongList out = new LongList();
+                out.add(1L, 2L);
+                compiled.init(null, tickContext(friNow, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+                compiled.evaluate(out);
+                Assert.assertEquals(2, out.size());
+            }
+
+            // Disjoint time slots > maxIntervals (16) trigger lazy calendar prefix flush (hasCalendarMergedPrefix)
+            // before post-calendar duration; 08:00 falls outside XNYS hours so surviving sessions stay <= 16.
+            final String lazyFlushWithin = "[$today-10d..$today]T[08:00,15:00]#XNYS;1M-1M";
+            final String lazyFlushOver = "[$today-10d..$today]T[08:00,15:00]#XNYS;" + "1M-1M".repeat(7);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, lazyFlushWithin, 0, lazyFlushWithin.length(), 0)) {
+                final LongList eval = new LongList();
+                compiled.validate(friNow);
+                compiled.evaluate(eval, friNow);
+                Assert.assertEquals(parseTickExpr(tinyLeaves, driver, lazyFlushWithin, friNow, IntervalUtils.TICK_CHECK_ALL), intervalToString(driver, eval));
+            }
+            Assert.assertEquals(leafError, parseTickExpr(tinyLeaves, driver, lazyFlushOver, friNow, IntervalUtils.TICK_CHECK_ALL));
+            assertCompiledStaticDateFails(tinyLeaves, driver, lazyFlushOver, friNow, false, leafError);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, lazyFlushOver, 0, lazyFlushOver.length(), 0)) {
+                final LongList out = new LongList();
+                out.add(1L, 2L);
+                compiled.init(null, tickContext(friNow, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+                compiled.evaluate(out);
+                Assert.assertEquals(2, out.size());
+            }
+            // Zero surviving sessions after calendar filter (weekend) skips post-calendar duration work charge.
+            final long satNow = driver.parseFloorLiteral("2025-01-18T12:00:00.000000Z");
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, "$today#XNYS;1M-1M", 0, "$today#XNYS;1M-1M".length(), 0)) {
+                final LongList eval = new LongList();
+                compiled.evaluate(eval, satNow);
+                Assert.assertEquals(0, eval.size());
+            }
+
+            // Point-in-time range with element calendar suffix (with and without duration).
+            final long tradingMid = driver.parseFloorLiteral("2025-01-17T16:00:00.000000Z");
+            Assert.assertFalse(parseTickExpr(tinyLeaves, driver, "[$now-1h..$now#XNYS]", tradingMid, IntervalUtils.TICK_CHECK_ALL).startsWith("error:"));
+            Assert.assertFalse(parseTickExpr(tinyLeaves, driver, "[$now-1h..$now#XNYS];1M-1M", tradingMid, IntervalUtils.TICK_CHECK_ALL).startsWith("error:"));
+            Assert.assertEquals(leafError, parseTickExpr(tinyLeaves, driver, "[$now-1h..$now#XNYS];" + "1M-1M".repeat(51), tradingMid, IntervalUtils.TICK_CHECK_ALL));
+
+            // Own-extent calendar list: unknown unit fails validation; static own-extent overflow hits parseFirst with
+            // normal duration and falls back cleanly with oversized duration.
+            Assert.assertEquals("error: Invalid duration unit: x", parseTickExpr(tinyLeaves, driver, "[2025-01-13,$today]#XNYS;1x", friNow, IntervalUtils.TICK_CHECK_ALL));
+            try {
+                IntervalUtils.compileTickExpr(driver, tinyLeaves, "[2025-01-13,$today]#XNYS;1x", 0, "[2025-01-13,$today]#XNYS;1x".length(), 0);
+                Assert.fail("Expected unknown duration unit error");
+            } catch (SqlException e) {
+                Assert.assertEquals("Invalid duration unit: x", e.getFlyweightMessage().toString());
+            }
+            final String ownExtentNormalOverflow = "[2025-01-[01..25]T09:00,$today]#XNYS;24h";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, ownExtentNormalOverflow, 0, ownExtentNormalOverflow.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+            }
+            final String ownExtentOversized = "[2025-01-[01..25]T09:00,$today]#XNYS;" + "1M-1M".repeat(2_050);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, ownExtentOversized, 0, ownExtentOversized.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+                Assert.assertFalse(compiled.computeProbeBounds(friNow, new Interval()));
+            }
+            // Probe-only with exchange calendar and duration.
+            final String probeCalExpr = "$todayT15:00:00Z#XNYS;1h";
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, probeCalExpr, 0, probeCalExpr.length(), 0)) {
+                Assert.assertTrue(compiled.isParsedOnEvaluation());
+                Assert.assertTrue(compiled.computeProbeBounds(friNow, new Interval()));
+            }
+
+            // Compiled and parsed dynamic post-calendar paths both fail strict and unwind cleanly in lenient mode.
+            Assert.assertEquals(leafError, parseTickExpr(tinyLeaves, driver, dynamicOver, friNow, IntervalUtils.TICK_CHECK_ALL));
+            assertCompiledStaticDateFails(tinyLeaves, driver, dynamicOver, friNow, false, leafError);
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, tinyLeaves, dynamicOver, 0, dynamicOver.length(), 0)) {
+                final LongList out = new LongList();
+                out.add(1L, 2L);
+                compiled.init(null, tickContext(friNow, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+                compiled.evaluate(out);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(1L, out.getQuick(0));
+                Assert.assertEquals(2L, out.getQuick(1));
+            }
+        }
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testDateVariableRangesInAnyOrderWithExchangeFilterAndDuration() throws SqlException {
         // 200 later days first, then the 201 days before them, two 1-minute slots a day: 802 intervals,
         // which merge after each day once there are 256 of them, in front of the later days, before

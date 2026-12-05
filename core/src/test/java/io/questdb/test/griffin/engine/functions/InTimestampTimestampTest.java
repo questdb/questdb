@@ -6199,6 +6199,161 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickExprCalendarDurationWorkBudgetAndProbeBoundsBreaker() throws Exception {
+        assertMemoryLeak(() -> {
+            final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-01-15T12:00:00.000000Z"));
+            execute("""
+                    CREATE TABLE t_cal_dur AS (
+                        SELECT
+                            timestamp_sequence('2025-01-15T00:00:00.000000Z', 3_600_000_000L) ts,
+                            timestamp_sequence('2025-01-15T00:00:00.000000Z', 3_600_000_000L) ts2
+                        FROM long_sequence(24)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            try {
+                // 1. Short rpad() and literal calendar durations exceeding maxExpandedLeaves fail fast with leaf-budget error.
+                assertException(
+                        "SELECT count() FROM t_cal_dur WHERE ts IN rpad('2020-01-[01..28]T[00..23]:[00..59];2d', 100037, '1M-1M')",
+                        42,
+                        "Interval expansion exceeds maximum leaf count"
+                );
+                assertException(
+                        "SELECT count() FROM t_cal_dur WHERE ts IN '[$today..$today+4000000d];5d" + "1M-1M".repeat(2_000) + "'",
+                        42,
+                        "Interval expansion exceeds maximum leaf count"
+                );
+
+                // 2. Mixed calendar + long fixed tail folds fixed run in CompiledTickExpression and succeeds across JIT modes.
+                final String mixedDyn = "[$today..$today+10d];1M" + "1s".repeat(4_000);
+                final int savedJit = sqlExecutionContext.getJitMode();
+                try {
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        assertQuery("SELECT count() FROM t_cal_dur WHERE ts IN '" + mixedDyn + "'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n24\n");
+                        assertQuery("SELECT count() FROM t_cal_dur WHERE ts2 IN '" + mixedDyn + "'")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n24\n");
+                    }
+                } finally {
+                    sqlExecutionContext.setJitMode(savedJit);
+                }
+
+                // 3. Monotonic inversion computeProbeBounds fails closed over budget and respects circuit breaker.
+                final StringBuilder probeOnlyDup = new StringBuilder("[");
+                for (int i = 0; i < 200; i++) {
+                    if (i > 0) {
+                        probeOnlyDup.append(',');
+                    }
+                    probeOnlyDup.append("$today");
+                }
+                probeOnlyDup.append("];").append("1s".repeat(2_000)).append(";1d;2");
+                // Row 0 (2025-01-15T00:00:00 + 1s = 00:00:01) falls inside [00:00:00, 00:33:20).
+                assertQuery("SELECT count() FROM t_cal_dur WHERE dateadd('s', 1, ts) IN '" + probeOnlyDup + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n1\n");
+
+                final AtomicLong clockMillis = new AtomicLong(0);
+                final DefaultSqlExecutionCircuitBreakerConfiguration cbConfig = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                    @Override
+                    public int getCircuitBreakerThrottle() {
+                        return 2_000_000;
+                    }
+
+                    @Override
+                    public MillisecondClock getClock() {
+                        return clockMillis::get;
+                    }
+
+                    @Override
+                    public long getQueryTimeout() {
+                        return 60_000;
+                    }
+                };
+                // Verify JIT serializer calls getMaxIntervalCount(maxCap, circuitBreaker) on an untripped query too.
+                assertQuery("SELECT count() FROM t_cal_dur WHERE ts2 IN '$todayT[00:00,01:00]@America/New_York;1M-1M1h'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n2\n");
+
+                final String zonedJitCalSql = "SELECT count() FROM t_cal_dur WHERE ts2 IN '$todayT[00:00,01:00]@America/New_York;"
+                        + "1M-1M".repeat(1_024) + "'";
+                final String monoProbeCalSql = "SELECT count() FROM t_cal_dur WHERE dateadd('s', 1, ts) IN '$today;"
+                        + "1M-1M".repeat(1_024) + "'";
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 0)) {
+                    // Deferred breaker: lets compileDurationParts() (2 checks for 2048 parts) finish and trips
+                    // inside CompiledFilterIRSerializer -> getMaxIntervalCount() and WhereClauseParser -> computeProbeBounds().
+                    final int[] deferredCalls = new int[1];
+                    final SqlExecutionCircuitBreaker deferredBreaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig) {
+                        @Override
+                        public void statefulThrowExceptionIfTripped() {
+                            if (++deferredCalls[0] >= 3) {
+                                throw CairoException.queryCancelled();
+                            }
+                        }
+
+                        @Override
+                        public void statefulThrowExceptionIfTrippedNoThrottle() {
+                            statefulThrowExceptionIfTripped();
+                        }
+
+                        @Override
+                        public void statefulThrowExceptionIfTrippedTimeThrottled() {
+                            statefulThrowExceptionIfTripped();
+                        }
+                    };
+                    try (NetworkSqlExecutionCircuitBreaker closeable = (NetworkSqlExecutionCircuitBreaker) deferredBreaker) {
+                        ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, closeable);
+                        for (String deferredSql : new String[]{zonedJitCalSql, monoProbeCalSql}) {
+                            deferredCalls[0] = 0;
+                            try {
+                                try (RecordCursorFactory factory = select(deferredSql, ctx)) {
+                                    factory.getCursor(ctx).close();
+                                }
+                                Assert.fail("Expected deferred compile-time interruption for: " + deferredSql);
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.isInterruption());
+                                Assert.assertTrue(e.isCancellation());
+                            }
+                        }
+                    }
+
+                    for (boolean isCancel : new boolean[]{true, false}) {
+                        try (NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig)) {
+                            ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, breaker);
+                            final Runnable armBreaker = () -> {
+                                breaker.clear();
+                                breaker.clearCancelSentinel();
+                                clockMillis.set(0);
+                                breaker.resetTimer();
+                                if (isCancel) {
+                                    breaker.cancel();
+                                } else {
+                                    clockMillis.set(120_000);
+                                }
+                            };
+                            assertQueryInterrupted(zonedJitCalSql, ctx, armBreaker, isCancel);
+                            assertQueryInterrupted(monoProbeCalSql, ctx, armBreaker, isCancel);
+                        }
+                    }
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+            Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+        });
+    }
+
+    @Test
     public void testTickExprOrWithEmptyFirstBranch() throws Exception {
         // A union starts from its first branch. When that branch selects nothing, the union is
         // the rest of the branches. 2024-01-02 is a Tuesday, not a Monday.

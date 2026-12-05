@@ -60,8 +60,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *   ir[1]:                         numericTzOffset (Long.MIN_VALUE if not numeric)
  *   ir[2]:                         element count
  *   ir[3]:                         time override count (T)
- *   ir[4]:                         duration part count (D)
- *   ir[5 .. 5+D):                  duration parts (encoded unit+value)
+ *   ir[4]:                         duration word count (D)
+ *   ir[5 .. 5+D):                  duration section (folded TAG_FIXED_RUN records and encoded parts)
  *   ir[5+D .. 5+D+3T):             time override triples (offset, width, zoneMatch)
  *   ir[5+D+3T .. end):             elements
  * </pre>
@@ -103,6 +103,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public class CompiledTickExpression extends UntypedFunction implements ExpiryPolicyFunction {
     // ---- Element tag (bits 63-62) ----
     static final long RANGE_BD_BIT = 1L << 61;
+    // Header sentinel in folded duration sections (IR and ParsedIntervalSuffix) for a folded
+    // fixed-length run: [TAG_FIXED_RUN, minTs, maxTs, delta]. Encoded raw/calendar steps place the
+    // 16-bit ASCII unit in bits 32..47, so bit 63 is always 0.
+    static final long TAG_FIXED_RUN = 1L << 63;
     static final long TAG_RANGE = 0x8000_0000_0000_0000L;
     static final long TAG_SINGLE_VAR = 0x0000_0000_0000_0000L;
     static final long TAG_STATIC = 0x4000_0000_0000_0000L;
@@ -152,7 +156,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final DateLocale dateLocale;
     private final int dayFilterMask;
     private final int durationOff;
-    private final int durationPartCount;
+    private final int durationStepCount;
+    private final int durationWordCount;
     private final int elemCount;
     private final int elemOff;
     private final LongList exchangeSchedule;
@@ -160,7 +165,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // Precomputed tick delta and inclusive safe-anchor range when every duration part uses a
     // fixed-length unit (n/u/T/s/m/h/d/w) and every per-part delta and running prefix sum stays
     // within [-Long.MAX_VALUE, Long.MAX_VALUE]. applyDuration() uses these fields to avoid
-    // calling DateExpressionEvaluator.safeAdd() per day while preserving intermediate overflow checks.
+    // walking the folded IR duration section per day while preserving intermediate overflow checks.
     private final long fixedDurationDelta;
     private final long fixedDurationMaxTimestamp;
     private final long fixedDurationMinTimestamp;
@@ -169,6 +174,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private final boolean hasFixedDurationDelta;
     private final boolean hasPreIntersectedStatic;
     private final boolean hasPreMergedStaticRun;
+    private final boolean hasVariableLengthDuration;
     // null for an expression without IR, which evaluate() parses
     private final LongList ir;
     // see HDR_BOUND_ONLY_BIT
@@ -274,7 +280,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.parseSink = isParseFirst || isBoundOnly || isProbeOnly ? new StringSink() : null;
         this.elemCount = (int) ir.getQuick(IR_ELEM_COUNT_INDEX);
         this.timeOverrideCount = (int) ir.getQuick(IR_TIME_OVERRIDE_COUNT_INDEX);
-        this.durationPartCount = (int) ir.getQuick(IR_DURATION_COUNT_INDEX);
+        this.durationWordCount = (int) ir.getQuick(IR_DURATION_COUNT_INDEX);
         this.hasDurationWithExchange = (header & HDR_DWE_BIT) != 0;
         this.dayFilterMask = (int) (header & HDR_DAY_MASK);
         // IntervalUtils.compileTickExpr() parses the '#' suffix as a day filter only when it names no
@@ -286,57 +292,65 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 ? new long[]{Long.MAX_VALUE, Long.MIN_VALUE, 0L}
                 : null;
         this.durationOff = IR_PREFIX_SIZE;
-        this.toOff = durationOff + durationPartCount;
+        this.toOff = durationOff + durationWordCount;
         this.elemOff = toOff + timeOverrideCount * 3;
-        boolean hasFixedDelta = false;
-        long fixedDelta = 0L;
-        long minPrefix = 0L;
-        long maxPrefix = 0L;
-        if (!isProbeOnly && durationPartCount > 0) {
-            hasFixedDelta = true;
-            for (int i = 0; i < durationPartCount; i++) {
-                final long encoded = ir.getQuick(durationOff + i);
-                final char unit = (char) ((encoded >>> 32) & 0xFFFF);
-                if (!isFixedDurationUnit(unit)) {
-                    hasFixedDelta = false;
-                    break;
-                }
-                final int value = (int) encoded;
-                final long partDelta = DateExpressionEvaluator.safeAdd(timestampDriver, 0L, unit, value);
-                if (partDelta == Numbers.LONG_NULL) {
-                    hasFixedDelta = false;
-                    break;
-                }
-                fixedDelta = DateExpressionEvaluator.safeAddTicks(fixedDelta, partDelta);
-                if (fixedDelta == Numbers.LONG_NULL) {
-                    hasFixedDelta = false;
-                    break;
-                }
-                if (fixedDelta < minPrefix) {
-                    minPrefix = fixedDelta;
-                }
-                if (fixedDelta > maxPrefix) {
-                    maxPrefix = fixedDelta;
-                }
-            }
-        }
-        this.hasFixedDurationDelta = hasFixedDelta;
-        if (hasFixedDelta) {
-            this.fixedDurationDelta = fixedDelta;
-            this.fixedDurationMinTimestamp = (Long.MIN_VALUE + 1L) - minPrefix;
-            this.fixedDurationMaxTimestamp = Long.MAX_VALUE - maxPrefix;
-        } else {
+        if (durationWordCount == 0) {
+            this.hasFixedDurationDelta = false;
             this.fixedDurationDelta = 0L;
             this.fixedDurationMinTimestamp = 0L;
             this.fixedDurationMaxTimestamp = 0L;
+            this.durationStepCount = 0;
+            this.hasVariableLengthDuration = false;
+        } else if (durationWordCount == 4 && ir.getQuick(durationOff) == TAG_FIXED_RUN) {
+            final long runMin = ir.getQuick(durationOff + 1);
+            final long runMax = ir.getQuick(durationOff + 2);
+            final long runDelta = ir.getQuick(durationOff + 3);
+            this.durationStepCount = 1;
+            this.hasVariableLengthDuration = false;
+            if (!isProbeOnly) {
+                this.hasFixedDurationDelta = true;
+                this.fixedDurationMinTimestamp = runMin;
+                this.fixedDurationMaxTimestamp = runMax;
+                this.fixedDurationDelta = runDelta;
+            } else {
+                this.hasFixedDurationDelta = false;
+                this.fixedDurationDelta = 0L;
+                this.fixedDurationMinTimestamp = 0L;
+                this.fixedDurationMaxTimestamp = 0L;
+            }
+        } else {
+            int steps = 0;
+            boolean isVariableLen = false;
+            for (int i = durationOff, lim = durationOff + durationWordCount; i < lim; ) {
+                final long entry = ir.getQuick(i);
+                steps++;
+                if (entry < 0L) {
+                    assert entry == TAG_FIXED_RUN;
+                    i += 4;
+                } else {
+                    final char unit = (char) ((entry >>> 32) & 0xFFFF);
+                    if (unit == 'M' || unit == 'y') {
+                        isVariableLen = true;
+                    }
+                    i++;
+                }
+            }
+            this.hasFixedDurationDelta = false;
+            this.fixedDurationDelta = 0L;
+            this.fixedDurationMinTimestamp = 0L;
+            this.fixedDurationMaxTimestamp = 0L;
+            this.durationStepCount = steps;
+            this.hasVariableLengthDuration = isVariableLen;
         }
+        // runMin = (Long.MIN_VALUE + 1L) - runMinPrefix where runMinPrefix <= 0L, so
+        // runMin == Long.MIN_VALUE + 1L iff every intermediate prefix sum stayed >= 0L.
         this.canApplyCalendarDurationEarly = hasDurationWithExchange
                 && exchangeSchedule != null
                 && exchangeSchedule.size() > 0
-                && hasFixedDelta
-                && fixedDelta >= 0L
-                && minPrefix >= 0L;
-        if (!isBoundOnly && durationPartCount > 0 && !hasDurationWithExchange && timeOverrideCount > 0) {
+                && hasFixedDurationDelta
+                && fixedDurationDelta >= 0L
+                && fixedDurationMinTimestamp == Long.MIN_VALUE + 1L;
+        if (!isBoundOnly && durationWordCount > 0 && !hasDurationWithExchange && timeOverrideCount > 0) {
             long minOffset = Long.MAX_VALUE;
             long maxOffset = Long.MIN_VALUE;
             for (int j = 0; j < timeOverrideCount; j++) {
@@ -493,13 +507,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.hasFixedDurationDelta = false;
         this.hasPreIntersectedStatic = false;
         this.hasPreMergedStaticRun = false;
+        this.hasVariableLengthDuration = false;
         this.preMergedStatic = null;
         this.preMergedStaticOff = -1;
         this.preMergedStaticCount = 0;
         this.dayFilterMask = 0;
         this.numericTzOffset = Long.MIN_VALUE;
         this.nextDstCache = null;
-        this.durationPartCount = 0;
+        this.durationStepCount = 0;
+        this.durationWordCount = 0;
         this.timeOverrideCount = 0;
         this.elemCount = 0;
         this.durationOff = 0;
@@ -525,6 +541,43 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     @TestOnly
     public static long getValidateCallCountForTesting() {
         return validateCallCount.get();
+    }
+
+    static long applyFoldedDuration(
+            TimestampDriver timestampDriver,
+            LongList parts,
+            int lo,
+            int lim,
+            long timestamp,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        int stepCount = 0;
+        for (int i = lo; i < lim; ) {
+            if ((++stepCount & 0x3FF) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
+            final long entry = parts.getQuick(i);
+            if (entry < 0L) {
+                assert entry == TAG_FIXED_RUN;
+                final long runMin = parts.getQuick(i + 1);
+                final long runMax = parts.getQuick(i + 2);
+                final long runDelta = parts.getQuick(i + 3);
+                if (timestamp < runMin || timestamp > runMax) {
+                    return Numbers.LONG_NULL;
+                }
+                timestamp += runDelta;
+                i += 4;
+            } else {
+                final char unit = (char) ((entry >>> 32) & 0xFFFF);
+                final int value = (int) entry;
+                timestamp = DateExpressionEvaluator.safeAdd(timestampDriver, timestamp, unit, value);
+                if (timestamp == Numbers.LONG_NULL) {
+                    return Numbers.LONG_NULL;
+                }
+                i++;
+            }
+        }
+        return timestamp;
     }
 
     static long encodeDuration(char unit, int value) {
@@ -606,7 +659,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * {@code executionContext} is null). See {@link #computeProbeBounds(long, Interval)}.
      */
     public boolean computeProbeBounds(@Nullable SqlExecutionContext executionContext, Interval out) {
-        return computeProbeBounds(validationNow(executionContext), out);
+        final SqlExecutionCircuitBreaker cb = executionContext != null
+                ? executionContext.getCircuitBreaker()
+                : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        return computeProbeBounds(validationNow(executionContext), out, cb);
     }
 
     /**
@@ -619,118 +675,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * Read-only: does not mutate {@code this.now} or any other instance field. Returns
      * {@code false} for parse-on-evaluation expressions without IR (because this method cannot
      * bound their future offsets, durations, or day alignment statically) and whenever an endpoint,
-     * duration, repeat, timezone, or lookahead step overflows the timestamp range.
+     * duration, repeat, timezone, or lookahead step overflows the timestamp range or exceeds the
+     * leaf work budget.
      */
     public boolean computeProbeBounds(long now, Interval out) {
-        if (ir == null) {
-            return false;
-        }
-        long dynLo = Long.MAX_VALUE;
-        long dynHi = Long.MIN_VALUE;
-        long staticLo = Long.MAX_VALUE;
-        long staticHi = Long.MIN_VALUE;
-        int pos = elemOff;
-        for (int i = 0; i < elemCount; i++) {
-            final long word = ir.getQuick(pos);
-            final long tag = word & TAG_MASK;
-            if (tag == TAG_SINGLE_VAR) {
-                final long ts = DateExpressionEvaluator.evaluateEncoded(timestampDriver, word, now);
-                if (ts == Numbers.LONG_NULL) {
-                    return false;
-                }
-                final boolean ok = DateVariableExpr.isDayLevel(word)
-                        ? expandDayProbeBounds(ts, out)
-                        : expandSpanProbeBounds(ts, ts, out);
-                if (!ok) {
-                    return false;
-                }
-                dynLo = Math.min(dynLo, out.getLo());
-                dynHi = Math.max(dynHi, out.getHi());
-                pos++;
-            } else if (tag == TAG_STATIC) {
-                final long sLo = ir.getQuick(pos + 1);
-                final long sHi = ir.getQuick(pos + 2);
-                if (sLo <= sHi) {
-                    staticLo = Math.min(staticLo, sLo);
-                    staticHi = Math.max(staticHi, sHi);
-                }
-                pos += 3;
-            } else {
-                final long endWord = ir.getQuick(pos + 1);
-                final long start = DateExpressionEvaluator.evaluateEncoded(timestampDriver, word, now);
-                final long end = DateExpressionEvaluator.evaluateEncoded(timestampDriver, endWord, now);
-                if (start == Numbers.LONG_NULL || end == Numbers.LONG_NULL) {
-                    return false;
-                }
-                final boolean isStartDay = DateVariableExpr.isDayLevel(word);
-                final boolean isEndDay = DateVariableExpr.isDayLevel(endWord);
-                if (!isStartDay && !isEndDay) {
-                    if (!expandSpanProbeBounds(Math.min(start, end), Math.max(start, end), out)) {
-                        return false;
-                    }
-                    dynLo = Math.min(dynLo, out.getLo());
-                    dynHi = Math.max(dynHi, out.getHi());
-                } else {
-                    final long startDay = isStartDay ? start : DateExpressionEvaluator.safeStartOfDay(timestampDriver, start, 0);
-                    final long endDay = isEndDay ? end : DateExpressionEvaluator.safeStartOfDay(timestampDriver, end, 0);
-                    if (!expandDayProbeBounds(startDay, out)) {
-                        return false;
-                    }
-                    dynLo = Math.min(dynLo, out.getLo());
-                    dynHi = Math.max(dynHi, out.getHi());
-                    if (endDay != startDay) {
-                        if (!expandDayProbeBounds(endDay, out)) {
-                            return false;
-                        }
-                        dynLo = Math.min(dynLo, out.getLo());
-                        dynHi = Math.max(dynHi, out.getHi());
-                    }
-                }
-                pos += 2;
-            }
-        }
-        // Static entries in IR are already in UTC and do not shift with now; apply timezone
-        // adjustments and day/calendar lookahead only to the dynamic elements.
-        if (dynLo <= dynHi) {
-            if (isProbeOnly) {
-                // Probe-only IR leaves per-slot and ISO time-override offsets unparsed, so widen
-                // symmetrically by 24h plus any global numeric offset to cover both inherited and
-                // overridden zones.
-                long margin = timestampDriver.fromHours(24);
-                if (numericTzOffset != Long.MIN_VALUE) {
-                    margin += Math.abs(numericTzOffset);
-                }
-                dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -margin);
-                dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, margin);
-                if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
-                    return false;
-                }
-            } else {
-                if (numericTzOffset != Long.MIN_VALUE) {
-                    dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -numericTzOffset);
-                    dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, -numericTzOffset);
-                    if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
-                        return false;
-                    }
-                }
-                if (tzRules != null || isBoundOnly) {
-                    final long margin = timestampDriver.fromHours(24);
-                    dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -margin);
-                    dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, margin);
-                    if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
-                        return false;
-                    }
-                }
-            }
-            if (dayFilterMask != 0 || exchangeSchedule != null) {
-                dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, timestampDriver.fromDays(6));
-                if (dynHi == Numbers.LONG_NULL) {
-                    return false;
-                }
-            }
-        }
-        out.of(Math.min(dynLo, staticLo), Math.max(dynHi, staticHi));
-        return true;
+        return computeProbeBounds(now, out, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
     }
 
     @Override
@@ -776,6 +725,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             return;
         }
         final int outStart = outIntervals.size();
+        final int maxExpandedLeaves = maxExpandedLeaves();
         // the end of the intervals that the last merge after a day of a range left merged
         int mergedEnd = outStart;
         hasCalendarMergedPrefix = false;
@@ -784,7 +734,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // steps on them, or on the intervals of each day of a range. The compiler applied the day
         // filter and the time zone to the STATIC entries, so they join the intervals as they are.
         if (hasPreMergedStaticRun) {
-            mergedEnd = emitPreMergedStaticAndVars(outIntervals, outStart);
+            mergedEnd = emitPreMergedStaticAndVars(outIntervals, outStart, maxExpandedLeaves);
             if (mergedEnd < 0) {
                 return;
             }
@@ -797,10 +747,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 long tag = word & TAG_MASK;
                 if (tag == TAG_SINGLE_VAR) {
                     final int elementStart = outIntervals.size();
-                    if (!emitSingleVar(word, outIntervals, outStart)) {
+                    if (!emitSingleVar(word, maxExpandedLeaves, outIntervals, outStart)) {
                         return;
                     }
-                    evaluatedWorkUnits += DateVariableExpr.isDayLevel(word) ? Math.max(1, timeOverrideCount) : 1;
                     hasAppliedDuration = true;
                     applyElementSteps(outIntervals, elementStart);
                     pos++;
@@ -829,9 +778,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     pos += 2;
                 }
             }
-            if (durationPartCount > 0 && !hasDurationWithExchange
+            if (durationWordCount > 0 && !hasDurationWithExchange
                     && !hasAppliedDuration && emptyRangeFallbackDay != Numbers.LONG_NULL
-                    && !validateEmptyDayRangeDuration(emptyRangeFallbackDay, outIntervals, outStart)) {
+                    && !validateEmptyDayRangeDuration(emptyRangeFallbackDay, maxExpandedLeaves, outIntervals, outStart)) {
                 return;
             }
         }
@@ -860,7 +809,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
                     assert recordCalendarUnionIntervalCount(mergeCount);
                 }
-                if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart)) {
+                if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart, maxExpandedLeaves)) {
                     return;
                 }
             } else if (hasCalendarMergedPrefix) {
@@ -885,7 +834,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
                         assert recordCalendarUnionIntervalCount(mergeCount);
                     }
-                    if (!applyDurationToAllIntervals(outIntervals, outStart)) {
+                    if (!applyDurationToAllIntervals(outIntervals, outStart, maxExpandedLeaves)) {
                         return;
                     }
                 }
@@ -898,7 +847,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         mergedEnd
                 );
                 assert recordCalendarUnionIntervalCount(calendarUnionCount);
-                if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart)) {
+                if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart, maxExpandedLeaves)) {
                     return;
                 }
             }
@@ -934,6 +883,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     @TestOnly
     public long getCalendarUnionIntervalCountForTesting() {
         return calendarUnionIntervalCount;
+    }
+
+    /**
+     * Returns the number of folded duration steps in the IR (1 for a single folded fixed-length
+     * run, or 0 when the expression has no duration or no IR).
+     */
+    @TestOnly
+    public int getDurationStepCountForTesting() {
+        return durationStepCount;
     }
 
     /**
@@ -975,7 +933,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             return maxIntervalCount;
         }
         final boolean isContiguousRange = timeOverrideCount == 0
-                && durationPartCount == 0
+                && durationWordCount == 0
                 && dayFilterMask == 0
                 && tzRules == null;
         int dayVarCount = 0;
@@ -1052,7 +1010,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         // when DST repeat bounds inflate maxIntervalCount above dynamicUpper, cut at dynamicUpper so
         // active weekdays and typical hours stay on the lean filter instead of running padded checks.
         final boolean isPartialDayFilter = dayFilterMask != 0 && dayFilterMask != HDR_DAY_MASK;
-        if (isPartialDayFilter || hasVariableOffset || (hasFixedDayBase && hasNowBase) || hasVariableLengthDuration()) {
+        if (isPartialDayFilter || hasVariableOffset || (hasFixedDayBase && hasNowBase) || hasVariableLengthDuration) {
             return dynamicUpper < maxIntervalCount ? (int) dynamicUpper : 1;
         }
         final int refCount = countReferenceIntervals();
@@ -1121,7 +1079,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * An exchange calendar splits intervals into sessions, so it gets no bound.
      */
     public int getMaxIntervalCount(int cap) {
-        return countBoundIntervals(cap, true);
+        return getMaxIntervalCount(cap, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+    }
+
+    public int getMaxIntervalCount(int cap, SqlExecutionCircuitBreaker circuitBreaker) {
+        return countBoundIntervals(cap, true, circuitBreaker);
     }
 
     /**
@@ -1158,7 +1120,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * normal-day interval count while compiling the full worst-case bound alongside a lean filter.
      */
     public int getNormalIntervalCount(int cap) {
-        return countBoundIntervals(cap, false);
+        return countBoundIntervals(cap, false, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
     }
 
     /**
@@ -1329,13 +1291,17 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private long applyDuration(long timestamp) {
+        return applyDuration(timestamp, circuitBreaker);
+    }
+
+    private long applyDuration(long timestamp, SqlExecutionCircuitBreaker cb) {
         if (hasFixedDurationDelta) {
             if (timestamp < fixedDurationMinTimestamp || timestamp > fixedDurationMaxTimestamp) {
                 return Numbers.LONG_NULL;
             }
             return timestamp + fixedDurationDelta;
         }
-        return applyVariableDuration(timestamp);
+        return applyFoldedDuration(timestampDriver, ir, durationOff, durationOff + durationWordCount, timestamp, cb);
     }
 
     private void applyDayFilter(LongList out, int startIndex, @Nullable IntervalUtils.MergeRange dropTarget) {
@@ -1358,7 +1324,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         out.setPos(writeIdx);
     }
 
-    private boolean applyDurationToAllIntervals(LongList out, int startIndex) {
+    private boolean applyDurationToAllIntervals(LongList out, int startIndex, int maxExpandedLeaves) {
+        final int intervalCount = (out.size() - startIndex) / 2;
+        if (durationStepCount > 1 && intervalCount > 0
+                && !chargeWorkUnits((long) intervalCount * (durationStepCount - 1), maxExpandedLeaves, out, startIndex)) {
+            return false;
+        }
         for (int i = startIndex + 1; i < out.size(); i += 2) {
             long hi = out.getQuick(i);
             long extendedHi = applyDuration(hi);
@@ -1391,34 +1362,199 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     private long applyFixedDurationExact(long timestamp) {
+        if (hasFixedDurationDelta) {
+            if (timestamp < fixedDurationMinTimestamp || timestamp > fixedDurationMaxTimestamp) {
+                throw new ArithmeticException("long overflow");
+            }
+            return timestamp + fixedDurationDelta;
+        }
         long result = timestamp;
-        for (int i = 0; i < durationPartCount; i++) {
-            final long encoded = ir.getQuick(durationOff + i);
-            final char unit = (char) ((encoded >>> 32) & 0xFFFF);
-            final int value = (int) encoded;
-            result = addFixedPeriodExact(result, unit, value);
+        for (int i = durationOff, lim = durationOff + durationWordCount; i < lim; ) {
+            final long entry = ir.getQuick(i);
+            if (entry < 0L) {
+                assert entry == TAG_FIXED_RUN;
+                final long runMin = ir.getQuick(i + 1);
+                final long runMax = ir.getQuick(i + 2);
+                final long runDelta = ir.getQuick(i + 3);
+                if (result < runMin || result > runMax) {
+                    throw new ArithmeticException("long overflow");
+                }
+                result += runDelta;
+                i += 4;
+            } else {
+                final char unit = (char) ((entry >>> 32) & 0xFFFF);
+                final int value = (int) entry;
+                result = addFixedPeriodExact(result, unit, value);
+                i++;
+            }
         }
         return result;
     }
 
-    private long applyVariableDuration(long timestamp) {
-        long result = timestamp;
-        for (int i = 0; i < durationPartCount; i++) {
-            if ((i & 0x3FF) == 0 && i > 0) {
+    private boolean chargeWorkUnits(long workUnits, int maxExpandedLeaves, LongList out, int outStart) {
+        assert workUnits > 0;
+        if (workUnits > (long) maxExpandedLeaves - evaluatedWorkUnits) {
+            out.setPos(outStart);
+            if (isLenient) {
+                return false;
+            }
+            throw tickEvaluationException(position)
+                    .put(IntervalUtils.MAX_EXPANDED_LEAVES_ERROR_PREFIX)
+                    .put(" (max ").put(maxExpandedLeaves).put(')');
+        }
+        final int prevWorkUnits = evaluatedWorkUnits;
+        evaluatedWorkUnits = prevWorkUnits + (int) workUnits;
+        if ((prevWorkUnits >>> 10) != (evaluatedWorkUnits >>> 10)) {
+            try {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
-            }
-            final long encoded = ir.getQuick(durationOff + i);
-            final char unit = (char) ((encoded >>> 32) & 0xFFFF);
-            final int value = (int) encoded;
-            result = DateExpressionEvaluator.safeAdd(timestampDriver, result, unit, value);
-            if (result == Numbers.LONG_NULL) {
-                return Numbers.LONG_NULL;
+            } catch (CairoException e) {
+                out.setPos(outStart);
+                throw e;
             }
         }
-        return result;
+        return true;
     }
 
-    private int countBoundIntervals(int cap, boolean includeDstRepeats) {
+    private boolean computeProbeBounds(long now, Interval out, SqlExecutionCircuitBreaker cb) {
+        if (ir == null) {
+            return false;
+        }
+        final long perCallWork = durationWordCount > 0 ? Math.max(1, durationStepCount) : 1L;
+        final long spanCalls = (durationWordCount > 0 && isProbeOnly) ? 2L : 1L;
+        final long dayWork = (long) Math.max(1, timeOverrideCount) * spanCalls * perCallWork;
+        final long pointWork = perCallWork;
+        long remainingWork = maxExpandedLeaves();
+        long dynLo = Long.MAX_VALUE;
+        long dynHi = Long.MIN_VALUE;
+        long staticLo = Long.MAX_VALUE;
+        long staticHi = Long.MIN_VALUE;
+        int pos = elemOff;
+        for (int i = 0; i < elemCount; i++) {
+            if ((i & 0x3FF) == 0 && i > 0) {
+                cb.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
+            final long word = ir.getQuick(pos);
+            final long tag = word & TAG_MASK;
+            if (tag == TAG_SINGLE_VAR) {
+                final boolean isDay = DateVariableExpr.isDayLevel(word);
+                final long elemWork = isDay ? dayWork : pointWork;
+                if (elemWork > remainingWork) {
+                    return false;
+                }
+                remainingWork -= elemWork;
+                final long ts = DateExpressionEvaluator.evaluateEncoded(timestampDriver, word, now);
+                if (ts == Numbers.LONG_NULL) {
+                    return false;
+                }
+                final boolean ok = isDay
+                        ? expandDayProbeBounds(ts, out, cb)
+                        : expandSpanProbeBounds(ts, ts, out, cb);
+                if (!ok) {
+                    return false;
+                }
+                dynLo = Math.min(dynLo, out.getLo());
+                dynHi = Math.max(dynHi, out.getHi());
+                pos++;
+            } else if (tag == TAG_STATIC) {
+                final long sLo = ir.getQuick(pos + 1);
+                final long sHi = ir.getQuick(pos + 2);
+                if (sLo <= sHi) {
+                    staticLo = Math.min(staticLo, sLo);
+                    staticHi = Math.max(staticHi, sHi);
+                }
+                pos += 3;
+            } else {
+                final long endWord = ir.getQuick(pos + 1);
+                final boolean isStartDay = DateVariableExpr.isDayLevel(word);
+                final boolean isEndDay = DateVariableExpr.isDayLevel(endWord);
+                final long start = DateExpressionEvaluator.evaluateEncoded(timestampDriver, word, now);
+                final long end = DateExpressionEvaluator.evaluateEncoded(timestampDriver, endWord, now);
+                if (start == Numbers.LONG_NULL || end == Numbers.LONG_NULL) {
+                    return false;
+                }
+                if (!isStartDay && !isEndDay) {
+                    final long spanWork = start == end ? pointWork : spanCalls * perCallWork;
+                    if (spanWork > remainingWork) {
+                        return false;
+                    }
+                    remainingWork -= spanWork;
+                    if (!expandSpanProbeBounds(Math.min(start, end), Math.max(start, end), out, cb)) {
+                        return false;
+                    }
+                    dynLo = Math.min(dynLo, out.getLo());
+                    dynHi = Math.max(dynHi, out.getHi());
+                } else {
+                    final long startDay = isStartDay ? start : DateExpressionEvaluator.safeStartOfDay(timestampDriver, start, 0);
+                    final long endDay = isEndDay ? end : DateExpressionEvaluator.safeStartOfDay(timestampDriver, end, 0);
+                    if (dayWork > remainingWork) {
+                        return false;
+                    }
+                    remainingWork -= dayWork;
+                    if (!expandDayProbeBounds(startDay, out, cb)) {
+                        return false;
+                    }
+                    dynLo = Math.min(dynLo, out.getLo());
+                    dynHi = Math.max(dynHi, out.getHi());
+                    if (endDay != startDay) {
+                        if (dayWork > remainingWork) {
+                            return false;
+                        }
+                        remainingWork -= dayWork;
+                        if (!expandDayProbeBounds(endDay, out, cb)) {
+                            return false;
+                        }
+                        dynLo = Math.min(dynLo, out.getLo());
+                        dynHi = Math.max(dynHi, out.getHi());
+                    }
+                }
+                pos += 2;
+            }
+        }
+        // Static entries in IR are already in UTC and do not shift with now; apply timezone
+        // adjustments and day/calendar lookahead only to the dynamic elements.
+        if (dynLo <= dynHi) {
+            if (isProbeOnly) {
+                // Probe-only IR leaves per-slot and ISO time-override offsets unparsed, so widen
+                // symmetrically by 24h plus any global numeric offset to cover both inherited and
+                // overridden zones.
+                long margin = timestampDriver.fromHours(24);
+                if (numericTzOffset != Long.MIN_VALUE) {
+                    margin += Math.abs(numericTzOffset);
+                }
+                dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -margin);
+                dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, margin);
+                if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
+                    return false;
+                }
+            } else {
+                if (numericTzOffset != Long.MIN_VALUE) {
+                    dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -numericTzOffset);
+                    dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, -numericTzOffset);
+                    if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
+                        return false;
+                    }
+                }
+                if (tzRules != null || isBoundOnly) {
+                    final long margin = timestampDriver.fromHours(24);
+                    dynLo = DateExpressionEvaluator.safeAddTicks(dynLo, -margin);
+                    dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, margin);
+                    if (dynLo == Numbers.LONG_NULL || dynHi == Numbers.LONG_NULL) {
+                        return false;
+                    }
+                }
+            }
+            if (dayFilterMask != 0 || exchangeSchedule != null) {
+                dynHi = DateExpressionEvaluator.safeAddTicks(dynHi, timestampDriver.fromDays(6));
+                if (dynHi == Numbers.LONG_NULL) {
+                    return false;
+                }
+            }
+        }
+        out.of(Math.min(dynLo, staticLo), Math.max(dynHi, staticHi));
+        return true;
+    }
+
+    private int countBoundIntervals(int cap, boolean includeDstRepeats, SqlExecutionCircuitBreaker cb) {
         if (ir == null || isParseFirst || isProbeOnly || exchangeSchedule != null) {
             return -1;
         }
@@ -1431,7 +1567,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         assert !isBoundOnly || timeOverrideCount > 0;
         final boolean hasDayZoneBounds = hasRepeatedTimes || (includeDstRepeats && isBoundOnly);
         final boolean isContiguousRange = timeOverrideCount == 0
-                && durationPartCount == 0
+                && durationWordCount == 0
                 && dayFilterMask == 0
                 && tzRules == null;
         long count = 0;
@@ -1442,6 +1578,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         LongList staticIntervals = null;
         int pos = elemOff;
         for (int i = 0; i < elemCount; i++) {
+            if ((i & 0x3FF) == 0 && i > 0) {
+                cb.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             final long word = ir.getQuick(pos);
             final long tag = word & TAG_MASK;
             if (tag == TAG_SINGLE_VAR) {
@@ -1453,18 +1592,18 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         count++;
                     } else if (((word >>> DateVariableExpr.VAR_SHIFT) & 0x3) == DateVariableExpr.VAR_NOW) {
                         if (nowElementCount < 0) {
-                            nowElementCount = countPointElementIntervals();
+                            nowElementCount = countPointElementIntervals(cb);
                         }
                         count += nowElementCount;
                     } else {
-                        count += countFixedPointElementIntervals(word);
+                        count += countFixedPointElementIntervals(word, cb);
                     }
                 } else if (!hasDayZoneBounds) {
                     // a zone whose clocks never went back, or normal-day count without DST splits
                     count += perDayCount;
                 } else {
                     if (dayElementCount < 0) {
-                        dayElementCount = countDayElementIntervals(cap);
+                        dayElementCount = countDayElementIntervals(cap, cb);
                     }
                     count += dayElementCount;
                 }
@@ -1503,9 +1642,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // it, so each interval starts and ends at the same times of day on every date. Each time slot
     // uses its own timezone if present (Long.MAX_VALUE marks a fixed numeric offset, which never
     // repeats) and otherwise inherits the global tzRules.
-    private long countDayElementIntervals(int cap) {
+    private long countDayElementIntervals(int cap, SqlExecutionCircuitBreaker cb) {
         if (timeOverrideCount == 0) {
-            if (durationPartCount == 0) {
+            if (durationWordCount == 0) {
                 // a whole day starts at local midnight and ends right before the next one, so it
                 // splits only where a clock change repeats midnight: into two for one clock change,
                 // or three where two can lie within a day of each other
@@ -1515,7 +1654,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 return timestampDriver.fromDays(1) <= tzRules.getMinRepeatGap() ? 2 : 3;
             }
             // the whole day with a duration
-            return countIntervals(0, applyDuration(0), tzRules);
+            return countIntervals(0, applyDuration(0, cb), tzRules);
         }
         long count = 0;
         for (int j = 0; j < timeOverrideCount; j++) {
@@ -1525,7 +1664,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 count++;
             } else {
                 final long offset = ir.getQuick(slot);
-                final long end = durationPartCount > 0 ? applyDuration(offset) : offset + ir.getQuick(slot + 1) + 1;
+                final long end = durationWordCount > 0 ? applyDuration(offset, cb) : offset + ir.getQuick(slot + 1) + 1;
                 count += countIntervals(offset, end, slotRules);
             }
             if (count > cap) {
@@ -1538,9 +1677,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // The intervals that the timezone step makes at most of a fixed-day variable shifted by a
     // sub-day unit ($today + 9h, $yesterday - 30m, ...), which always lands at the same local time
     // of day on every date, see getMaxIntervalCount().
-    private long countFixedPointElementIntervals(long encoded) {
+    private long countFixedPointElementIntervals(long encoded, SqlExecutionCircuitBreaker cb) {
         final long startTod = fixedSubDayTimeOfDay(encoded);
-        final long end = durationPartCount > 0 ? applyDuration(startTod) : startTod + 1;
+        final long end = durationWordCount > 0 ? applyDuration(startTod, cb) : startTod + 1;
         return countIntervals(startTod, end, tzRules);
     }
 
@@ -1564,7 +1703,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final boolean isStartRepeated = rules.isRepeatedTimeOfDay(Math.floorMod(start, day));
         final boolean isEndRepeated = rules.isRepeatedTimeOfDay(Math.floorMod(end, day));
         if (isStartRepeated && isEndRepeated) {
-            return !hasVariableLengthDuration() && Math.abs(end - start) <= rules.getMinRepeatGap() ? 2 : 3;
+            return !hasVariableLengthDuration && Math.abs(end - start) <= rules.getMinRepeatGap() ? 2 : 3;
         }
         return isStartRepeated || isEndRepeated ? 2 : 1;
     }
@@ -1573,15 +1712,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // below a day, which can start and end at any time of day, see getMaxIntervalCount(): two, as one
     // clock change splits it once at most, or three where its ends can fall inside the local times
     // that two clock changes repeat.
-    private long countPointElementIntervals() {
+    private long countPointElementIntervals(SqlExecutionCircuitBreaker cb) {
         // a point in time ends right before the next unit
         long length = 1;
-        if (durationPartCount > 0) {
-            if (hasVariableLengthDuration()) {
+        if (durationWordCount > 0) {
+            if (hasVariableLengthDuration) {
                 // the length of months and years depends on the date
                 return 3;
             }
-            final long end = applyDuration(0);
+            final long end = applyDuration(0, cb);
             final long year = timestampDriver.fromDays(366);
             if (end == Numbers.LONG_NULL || end > year || end < -year) {
                 // the end of a longer duration can overflow on some date
@@ -1615,7 +1754,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 long anchor = dayStart + offset;
                 long lo = anchor;
                 long hi;
-                if (durationPartCount > 0 && !hasDurationWithExchange) {
+                if (durationWordCount > 0 && !hasDurationWithExchange) {
                     long endExclusive = applyDuration(anchor);
                     if (endExclusive == Numbers.LONG_NULL) {
                         return false;
@@ -1627,7 +1766,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 }
                 out.add(lo, hi);
             }
-        } else if (durationPartCount > 0 && !hasDurationWithExchange) {
+        } else if (durationWordCount > 0 && !hasDurationWithExchange) {
             long endExclusive = applyDuration(dayStart);
             if (endExclusive == Numbers.LONG_NULL) {
                 return false;
@@ -1642,7 +1781,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return true;
     }
 
-    private int emitPreMergedStaticAndVars(LongList outIntervals, int outStart) {
+    private int emitPreMergedStaticAndVars(LongList outIntervals, int outStart, int maxExpandedLeaves) {
         final int staticEnd = preMergedStaticOff + preMergedStaticCount * 3;
         if (preMergedStatic != null) {
             if (preMergedStatic.size() > 0) {
@@ -1664,7 +1803,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             final long word = ir.getQuick(pos);
             assert (word & TAG_MASK) == TAG_SINGLE_VAR;
             final int elementStart = outIntervals.size();
-            if (!emitSingleVar(word, outIntervals, outStart)) {
+            if (!emitSingleVar(word, maxExpandedLeaves, outIntervals, outStart)) {
                 return -1;
             }
             applyElementSteps(outIntervals, elementStart);
@@ -1902,7 +2041,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             @Nullable IntervalUtils.MergeRange dropTarget
     ) {
         assert DateExpressionEvaluator.isFullDayInRange(timestampDriver, endDay);
-        final int activeDayWorkUnits = Math.max(1, timeOverrideCount);
+        final long perIntervalWork = (durationWordCount > 0 && !hasDurationWithExchange) ? Math.max(1, durationStepCount) : 1L;
+        final long activeDayWorkUnits = (long) Math.max(1, timeOverrideCount) * perIntervalWork;
         while (currentDay <= endDay) {
             final boolean isSkippedWeekend;
             if (isBusinessDay) {
@@ -1911,25 +2051,9 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             } else {
                 isSkippedWeekend = false;
             }
-            final int dayWorkUnits = isSkippedWeekend ? 1 : activeDayWorkUnits;
-            if (dayWorkUnits > maxExpandedLeaves - evaluatedWorkUnits) {
-                out.setPos(outStart);
-                if (isLenient) {
-                    return Numbers.LONG_NULL;
-                }
-                throw tickEvaluationException(position)
-                        .put(IntervalUtils.MAX_EXPANDED_LEAVES_ERROR_PREFIX)
-                        .put(" (max ").put(maxExpandedLeaves).put(')');
-            }
-            final int prevWorkUnits = evaluatedWorkUnits;
-            evaluatedWorkUnits = prevWorkUnits + dayWorkUnits;
-            if ((prevWorkUnits >>> 10) != (evaluatedWorkUnits >>> 10)) {
-                try {
-                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
-                } catch (CairoException e) {
-                    out.setPos(outStart);
-                    throw e;
-                }
+            final long dayWorkUnits = isSkippedWeekend ? 1L : activeDayWorkUnits;
+            if (!chargeWorkUnits(dayWorkUnits, maxExpandedLeaves, out, outStart)) {
+                return Numbers.LONG_NULL;
             }
             if (isSkippedWeekend) {
                 final long nextDay = timestampDriver.addDays(currentDay, 1);
@@ -1991,7 +2115,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     private void emitReferenceInterval(long anchor, long width, boolean isNamedZone, LongList out) {
         final long lo;
         final long hi;
-        if (durationPartCount > 0) {
+        if (durationWordCount > 0) {
             final long endExclusive = applyFixedDurationExact(anchor);
             lo = IntervalUtils.resolveDurationLo(anchor, endExclusive);
             hi = Math.subtractExact(Math.max(anchor, endExclusive), 1L);
@@ -2004,20 +2128,27 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         }
     }
 
-    private boolean emitSingleVar(long encoded, LongList out, int outStart) {
+    private boolean emitSingleVar(long encoded, int maxExpandedLeaves, LongList out, int outStart) {
         long timestamp = DateExpressionEvaluator.evaluateEncoded(timestampDriver, encoded, now);
         if (timestamp == Numbers.LONG_NULL) {
             return failTimestampOverflow(out, outStart);
         }
 
+        final long perIntervalWork = (durationWordCount > 0 && !hasDurationWithExchange) ? Math.max(1, durationStepCount) : 1L;
         if (DateVariableExpr.isDayLevel(encoded)) {
             if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, timestamp)) {
                 return failFullDayOverflow(out, outStart);
             }
+            if (!chargeWorkUnits((long) Math.max(1, timeOverrideCount) * perIntervalWork, maxExpandedLeaves, out, outStart)) {
+                return false;
+            }
             if (!emitDayInterval(timestamp, out)) {
                 return failTimestampOverflow(out, outStart);
             }
-        } else if (durationPartCount > 0 && !hasDurationWithExchange) {
+        } else if (durationWordCount > 0 && !hasDurationWithExchange) {
+            if (!chargeWorkUnits(perIntervalWork, maxExpandedLeaves, out, outStart)) {
+                return false;
+            }
             long endExclusive = applyDuration(timestamp);
             if (endExclusive == Numbers.LONG_NULL) {
                 return failTimestampOverflow(out, outStart);
@@ -2025,24 +2156,27 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             out.add(IntervalUtils.resolveDurationLo(timestamp, endExclusive),
                     IntervalUtils.resolveDurationHi(timestamp, endExclusive));
         } else {
+            if (!chargeWorkUnits(1L, maxExpandedLeaves, out, outStart)) {
+                return false;
+            }
             out.add(timestamp, timestamp);
         }
         return true;
     }
 
-    private boolean expandDayProbeBounds(long dayStart, Interval out) {
+    private boolean expandDayProbeBounds(long dayStart, Interval out, SqlExecutionCircuitBreaker cb) {
         if (!DateExpressionEvaluator.isFullDayInRange(timestampDriver, dayStart)) {
             return false;
         }
         if (timeOverrideCount == 0) {
-            return expandSpanProbeBounds(dayStart, timestampDriver.endOfDay(dayStart), out);
+            return expandSpanProbeBounds(dayStart, timestampDriver.endOfDay(dayStart), out, cb);
         }
         long lo = Long.MAX_VALUE;
         long hi = Long.MIN_VALUE;
         for (int j = 0; j < timeOverrideCount; j++) {
             final long anchor = DateExpressionEvaluator.safeAddTicks(dayStart, ir.getQuick(toOff + j * 3));
             final long slotEnd = DateExpressionEvaluator.safeAddTicks(anchor, ir.getQuick(toOff + j * 3 + 1));
-            if (slotEnd == Numbers.LONG_NULL || !expandSpanProbeBounds(anchor, slotEnd, out)) {
+            if (slotEnd == Numbers.LONG_NULL || !expandSpanProbeBounds(anchor, slotEnd, out, cb)) {
                 return false;
             }
             lo = Math.min(lo, out.getLo());
@@ -2052,15 +2186,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return true;
     }
 
-    private boolean expandSpanProbeBounds(long spanLo, long spanHi, Interval out) {
+    private boolean expandSpanProbeBounds(long spanLo, long spanHi, Interval out, SqlExecutionCircuitBreaker cb) {
         long lo = spanLo;
         long hi = spanHi;
-        if (durationPartCount > 0) {
+        if (durationWordCount > 0) {
             if (isProbeOnly) {
                 // Probe-only IR leaves time overrides unparsed, so apply the duration from both
                 // ends of the span to bound any time-of-day anchor and either duration sign.
-                final long loEnd = applyDuration(spanLo);
-                final long hiEnd = spanHi == spanLo ? loEnd : applyDuration(spanHi);
+                final long loEnd = applyDuration(spanLo, cb);
+                final long hiEnd = spanHi == spanLo ? loEnd : applyDuration(spanHi, cb);
                 if (loEnd == Numbers.LONG_NULL || hiEnd == Numbers.LONG_NULL) {
                     return false;
                 }
@@ -2068,7 +2202,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 hi = Math.max(hi, Math.max(loEnd, hiEnd));
             } else {
                 final long durBase = hasDurationWithExchange ? spanHi : spanLo;
-                final long durEnd = applyDuration(durBase);
+                final long durEnd = applyDuration(durBase, cb);
                 if (durEnd == Numbers.LONG_NULL) {
                     return false;
                 }
@@ -2303,7 +2437,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
 
     private boolean hasBridgeableStaticIntervals(LongList staticIntervals, int emptyCount, int singleVarCount, int rangeCount) {
         final int runCount = staticIntervals.size() / 2;
-        if (emptyCount > 0 || runCount <= 1 || rangeCount > 0 || durationPartCount > 0) {
+        if (emptyCount > 0 || runCount <= 1 || rangeCount > 0 || durationWordCount > 0) {
             return true;
         }
         final long day = timestampDriver.fromDays(1);
@@ -2327,14 +2461,8 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return true;
     }
 
-    private boolean hasVariableLengthDuration() {
-        for (int i = 0; i < durationPartCount; i++) {
-            final char unit = (char) ((ir.getQuick(durationOff + i) >>> 32) & 0xFFFF);
-            if (unit == 'M' || unit == 'y') {
-                return true;
-            }
-        }
-        return false;
+    private int maxExpandedLeaves() {
+        return IntervalUtils.maxExpandedLeaves(configuration, configuration.getSqlIntervalMaxIntervalsAfterMerge());
     }
 
     /**
@@ -2477,9 +2605,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      * Checks that the list duration does not overflow the timestamp range on an empty day-level
      * range's fallback day. Because {@link DateExpressionEvaluator#safeAdd} preserves timestamp
      * order across every unit, checking {@code minTimeOffset} and {@code maxTimeOffset} covers
-     * every time override in O(durationPartCount).
+     * every time override in O(durationStepCount).
      */
-    private boolean validateEmptyDayRangeDuration(long dayStart, LongList out, int outStart) {
+    private boolean validateEmptyDayRangeDuration(long dayStart, int maxExpandedLeaves, LongList out, int outStart) {
+        final int callCount = timeOverrideCount == 0 || maxTimeOffset == minTimeOffset ? 1 : 2;
+        if (durationStepCount > 1
+                && !chargeWorkUnits((long) callCount * durationStepCount, maxExpandedLeaves, out, outStart)) {
+            return false;
+        }
         if (timeOverrideCount == 0) {
             if (applyDuration(dayStart) == Numbers.LONG_NULL) {
                 return failTimestampOverflow(out, outStart);

@@ -5071,7 +5071,7 @@ public class CompiledFilterIRSerializer implements PostOrderTreeTraversalAlgo.Vi
                     .put(threshold).put("]: ").put(token);
         }
         final int maxCap = threshold > Integer.MAX_VALUE / 3 ? Integer.MAX_VALUE : threshold * 3;
-        final int maxIntervalCount = compiledExpr.getMaxIntervalCount(maxCap);
+        final int maxIntervalCount = compiledExpr.getMaxIntervalCount(maxCap, executionContext.getCircuitBreaker());
         assert maxIntervalCount >= normalIntervalCount
                 : "maxIntervalCount=" + maxIntervalCount + ", normalIntervalCount=" + normalIntervalCount;
 

@@ -117,6 +117,8 @@ public final class IntervalUtils {
     static final int PRE_INTERSECT_SKIPPED = 0;
 
     private static final int COMPILE_BOUND_ONLY = 2;
+    private static final int COMPILE_DURATION_OVERSIZED = -2;
+    private static final int COMPILE_DURATION_UNKNOWN_UNIT = -1;
     private static final int COMPILE_FALLBACK_PARSE = -1;
     private static final int COMPILE_IR = 1;
     private static final int COMPILE_NONE = 0;
@@ -1257,9 +1259,9 @@ public final class IntervalUtils {
                         int semicolon = findDurationSemicolon(wrappedSink, 0, wrappedSink.length());
                         boolean hasExtraSemicolon = semicolon >= 0
                                 && findDurationSemicolon(wrappedSink, semicolon + 1, wrappedSink.length()) >= 0;
-                        applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, wrappedSink,
+                        applyExchangeFilterAndDuration(timestampDriver, configuration, exchangeSchedule, out, outSize, wrappedSink,
                                 semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position, hasExtraSemicolon,
-                                effectiveCircuitBreaker);
+                                null, effectiveCircuitBreaker);
                     }
                     mergeAndValidateIntervals(configuration, checks, out, outSize, position);
                 } catch (SqlException | CairoException e) {
@@ -1392,8 +1394,8 @@ public final class IntervalUtils {
                 }
                 // Tick calendar filter applies AFTER timezone conversion (intersects with UTC trading hours)
                 if (exchangeSchedule != null) {
-                    applyExchangeFilterAndDuration(timestampDriver, exchangeSchedule, out, outSize, effectiveSeq,
-                            semicolonPos >= 0 ? semicolonPos + 1 : -1, effectiveSeqLim, position, true, effectiveCircuitBreaker);
+                    applyExchangeFilterAndDuration(timestampDriver, configuration, exchangeSchedule, out, outSize, effectiveSeq,
+                            semicolonPos >= 0 ? semicolonPos + 1 : -1, effectiveSeqLim, position, true, null, effectiveCircuitBreaker);
                 }
                 // The tick calendar pass can make intervals overlap, e.g. with a duration longer than a
                 // lunch break, and interval scans need a sorted, disjoint list.
@@ -2180,6 +2182,13 @@ public final class IntervalUtils {
         }
     }
 
+    private static void appendFoldedFixedRun(LongList dst, long runMinPrefix, long runMaxPrefix, long runDelta) {
+        dst.add(CompiledTickExpression.TAG_FIXED_RUN);
+        dst.add((Long.MIN_VALUE + 1L) - runMinPrefix);
+        dst.add(Long.MAX_VALUE - runMaxPrefix);
+        dst.add(runDelta);
+    }
+
     /**
      * Applies a day-of-week filter to intervals in the output list.
      * For multi-day intervals, optionally expands them into individual days and filters each day.
@@ -2318,48 +2327,65 @@ public final class IntervalUtils {
      */
     private static void applyDurationToIntervals(
             TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
             LongList out,
             int startIndex,
             CharSequence seq,
             int lo,
             int lim,
             int position,
+            @Nullable MergeRange mergeRange,
             SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable ParsedIntervalSuffix sharedDuration
     ) throws SqlException {
         final int size = out.size();
-        if (sharedDuration != null) {
+        assert startIndex + 1 < size;
+        final int maxExpandedLeaves = mergeRange == null
+                ? maxExpandedLeaves(configuration, configuration.getSqlIntervalMaxIntervalsAfterMerge())
+                : 0;
+        final ObjectStackPool<ParsedIntervalSuffix> suffixPool = sharedDuration == null ? tlParsedSuffixes.get() : null;
+        final ParsedIntervalSuffix parsedDuration = sharedDuration != null ? sharedDuration : suffixPool.next();
+        try {
             int i = startIndex + 1;
-            assert i < size;
-            if (!sharedDuration.isParsed) {
-                long firstHi = out.getQuick(i);
-                out.setQuick(i, sharedDuration.parseAndApplyDuration(timestampDriver, firstHi, seq, lo, lim, position, circuitBreaker));
-                sharedDuration.isParsed = true;
+            final int intervalsToCharge;
+            if (sharedDuration == null || !sharedDuration.isParsed) {
+                final long firstHi = out.getQuick(i);
+                out.setQuick(
+                        i,
+                        parsedDuration.parseAndApplyDuration(
+                                timestampDriver, firstHi, seq, lo, lim, position, mergeRange, maxExpandedLeaves, circuitBreaker
+                        )
+                );
+                if (sharedDuration != null) {
+                    sharedDuration.isParsed = true;
+                }
                 i += 2;
+                intervalsToCharge = (size - startIndex) / 2 - 1;
+            } else {
+                intervalsToCharge = (size - startIndex) / 2;
+            }
+            if (intervalsToCharge > 0 && parsedDuration.variableStepCount > 1) {
+                if (mergeRange != null) {
+                    mergeRange.checkAdditionalWorkUnits((long) intervalsToCharge * (parsedDuration.variableStepCount - 1), position);
+                } else {
+                    final long totalSteps = (long) ((size - startIndex) / 2) * parsedDuration.variableStepCount;
+                    if (totalSteps > maxExpandedLeaves) {
+                        throw SqlException.$(position, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
+                                .put(" (max ").put(maxExpandedLeaves).put(')');
+                    }
+                }
             }
             for (; i < size; i += 2) {
-                long hi = out.getQuick(i);
-                out.setQuick(i, sharedDuration.applyDuration(timestampDriver, hi, position, circuitBreaker));
-            }
-            return;
-        }
-        if (size - startIndex <= 2) {
-            assert startIndex + 1 < size;
-            long hi = out.getQuick(startIndex + 1);
-            out.setQuick(startIndex + 1, addDuration(timestampDriver, hi, seq, lo, lim, position, circuitBreaker));
-            return;
-        }
-        final ObjectStackPool<ParsedIntervalSuffix> suffixPool = tlParsedSuffixes.get();
-        final ParsedIntervalSuffix parsedDuration = suffixPool.next();
-        try {
-            long firstHi = out.getQuick(startIndex + 1);
-            out.setQuick(startIndex + 1, parsedDuration.parseAndApplyDuration(timestampDriver, firstHi, seq, lo, lim, position, circuitBreaker));
-            for (int i = startIndex + 3; i < size; i += 2) {
-                long hi = out.getQuick(i);
+                final long hi = out.getQuick(i);
                 out.setQuick(i, parsedDuration.applyDuration(timestampDriver, hi, position, circuitBreaker));
             }
+        } catch (SqlException | CairoException e) {
+            out.setPos(startIndex);
+            throw e;
         } finally {
-            releaseParsedSuffix(suffixPool, parsedDuration);
+            if (suffixPool != null) {
+                releaseParsedSuffix(suffixPool, parsedDuration);
+            }
         }
     }
 
@@ -2372,6 +2398,7 @@ public final class IntervalUtils {
      */
     private static void applyExchangeFilterAndDuration(
             TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
             LongList exchangeSchedule,
             LongList out,
             int startIndex,
@@ -2380,16 +2407,18 @@ public final class IntervalUtils {
             int durationLim,
             int position,
             boolean validateIfEmpty,
+            @Nullable MergeRange mergeRange,
             SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         applyExchangeFilterAndDuration(
-                timestampDriver, exchangeSchedule, out, startIndex,
-                durationSeq, durationLo, durationLim, position, validateIfEmpty, circuitBreaker, null
+                timestampDriver, configuration, exchangeSchedule, out, startIndex,
+                durationSeq, durationLo, durationLim, position, validateIfEmpty, mergeRange, circuitBreaker, null
         );
     }
 
     private static void applyExchangeFilterAndDuration(
             TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
             LongList exchangeSchedule,
             LongList out,
             int startIndex,
@@ -2398,13 +2427,17 @@ public final class IntervalUtils {
             int durationLim,
             int position,
             boolean validateIfEmpty,
+            @Nullable MergeRange mergeRange,
             SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable ParsedIntervalSuffix sharedDuration
     ) throws SqlException {
         applyTickCalendarFilter(timestampDriver, exchangeSchedule, out, startIndex);
         if (durationLo >= 0) {
             if (startIndex < out.size()) {
-                applyDurationToIntervals(timestampDriver, out, startIndex, durationSeq, durationLo, durationLim, position, circuitBreaker, sharedDuration);
+                applyDurationToIntervals(
+                        timestampDriver, configuration, out, startIndex, durationSeq, durationLo, durationLim,
+                        position, mergeRange, circuitBreaker, sharedDuration
+                );
             } else if (validateIfEmpty) {
                 validateDuration(timestampDriver, durationSeq, durationLo, durationLim, position, circuitBreaker);
             }
@@ -2441,6 +2474,7 @@ public final class IntervalUtils {
                 checks,
                 out,
                 steps,
+                mergeRange,
                 mergeRange != null ? mergeRange.circuitBreaker : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER,
                 errorPos
         );
@@ -2459,6 +2493,7 @@ public final class IntervalUtils {
             int checks,
             LongList out,
             PendingSteps steps,
+            @Nullable MergeRange mergeRange,
             SqlExecutionCircuitBreaker circuitBreaker,
             int errorPos
     ) throws SqlException {
@@ -2469,8 +2504,11 @@ public final class IntervalUtils {
 
         // Tick calendar filter applies AFTER timezone conversion (intersects with UTC trading hours)
         if (steps.exchangeSchedule != null) {
-            applyExchangeFilterAndDuration(timestampDriver, steps.exchangeSchedule, out, lo, steps.durationSeq,
-                    steps.durationLo, steps.durationLim, errorPos, false, circuitBreaker, steps.calendarDurationSuffix);
+            applyExchangeFilterAndDuration(
+                    timestampDriver, configuration, steps.exchangeSchedule, out, lo, steps.durationSeq,
+                    steps.durationLo, steps.durationLim, errorPos, false, mergeRange, circuitBreaker,
+                    steps.calendarDurationSuffix
+            );
         }
     }
 
@@ -3106,11 +3144,15 @@ public final class IntervalUtils {
     }
 
     /**
-     * Parses duration parts (e.g. "6h30m") and appends each (unit, value) encoded
-     * long to irList.
+     * Parses duration parts (e.g. "6h30m"), folds consecutive fixed-length runs into 4-long
+     * {@link CompiledTickExpression#TAG_FIXED_RUN} records, and appends the folded duration section
+     * to {@code irList}.
      *
-     * @return number of duration parts parsed, or -1 when a part has a unit that the timestamp
-     * driver does not add, which {@link #addDuration} rejects
+     * @return number of longs appended to {@code irList}, {@link #COMPILE_DURATION_UNKNOWN_UNIT}
+     * when any part has a unit that the timestamp driver does not add, or
+     * {@link #COMPILE_DURATION_OVERSIZED} when the folded duration section exceeds
+     * {@link #MAX_RETAINED_SCRATCH_CAPACITY} longs (so the expression falls back to
+     * parse-on-evaluation without pinning an oversized IR array)
      */
     private static int compileDurationParts(
             TimestampDriver timestampDriver,
@@ -3121,8 +3163,15 @@ public final class IntervalUtils {
             LongList irList,
             SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
-        int durationPartCount = 0;
+        final int startPos = irList.size();
+        int durationWordCount = 0;
+        int partCount = 0;
         boolean hasUnknownUnit = false;
+        boolean isOversized = false;
+        boolean hasRunParts = false;
+        long runDelta = 0L;
+        long runMinPrefix = 0L;
+        long runMaxPrefix = 0L;
         int numStart = durationLo;
         for (int i = durationLo; i < durationHi; i++) {
             if (((i - durationLo) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > durationLo) {
@@ -3144,19 +3193,76 @@ public final class IntervalUtils {
             } catch (NumericException e) {
                 throw SqlException.$(position, "Duration not a number: ").put(seq, numStart, i);
             }
-            irList.add(CompiledTickExpression.encodeDuration(c, value));
-            durationPartCount++;
-            if ((durationPartCount & ParsedIntervalSuffix.CIRCUIT_BREAKER_PART_MASK) == 0) {
+            if ((++partCount & ParsedIntervalSuffix.CIRCUIT_BREAKER_PART_MASK) == 0) {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             }
             // add() returns LONG_NULL for a unit that the driver does not add, as addDuration() checks
-            hasUnknownUnit |= timestampDriver.add(0, c, 1) == Numbers.LONG_NULL;
+            if (timestampDriver.add(0, c, 1) == Numbers.LONG_NULL) {
+                hasUnknownUnit = true;
+            } else if (!hasUnknownUnit && !isOversized) {
+                boolean isFolded = false;
+                if (CompiledTickExpression.isFixedDurationUnit(c)) {
+                    final long partDelta = DateExpressionEvaluator.safeAdd(timestampDriver, 0L, c, value);
+                    if (partDelta != Numbers.LONG_NULL) {
+                        final long nextDelta = DateExpressionEvaluator.safeAddTicks(runDelta, partDelta);
+                        if (nextDelta != Numbers.LONG_NULL) {
+                            runDelta = nextDelta;
+                            if (runDelta < runMinPrefix) {
+                                runMinPrefix = runDelta;
+                            }
+                            if (runDelta > runMaxPrefix) {
+                                runMaxPrefix = runDelta;
+                            }
+                            hasRunParts = true;
+                            isFolded = true;
+                        }
+                    }
+                }
+                if (!isFolded) {
+                    if (hasRunParts) {
+                        if (durationWordCount + 4 > MAX_RETAINED_SCRATCH_CAPACITY) {
+                            isOversized = true;
+                        } else {
+                            appendFoldedFixedRun(irList, runMinPrefix, runMaxPrefix, runDelta);
+                            durationWordCount += 4;
+                        }
+                        runDelta = 0L;
+                        runMinPrefix = 0L;
+                        runMaxPrefix = 0L;
+                        hasRunParts = false;
+                    }
+                    if (!isOversized) {
+                        if (durationWordCount + 1 > MAX_RETAINED_SCRATCH_CAPACITY) {
+                            isOversized = true;
+                        } else {
+                            irList.add(CompiledTickExpression.encodeDuration(c, value));
+                            durationWordCount++;
+                        }
+                    }
+                }
+            }
             numStart = i + 1;
         }
         if (numStart < durationHi) {
             throw SqlException.$(position, "Missing unit at end of duration");
         }
-        return hasUnknownUnit ? -1 : durationPartCount;
+        if (hasUnknownUnit) {
+            irList.setPos(startPos);
+            return COMPILE_DURATION_UNKNOWN_UNIT;
+        }
+        if (!isOversized && hasRunParts) {
+            if (durationWordCount + 4 > MAX_RETAINED_SCRATCH_CAPACITY) {
+                isOversized = true;
+            } else {
+                appendFoldedFixedRun(irList, runMinPrefix, runMaxPrefix, runDelta);
+                durationWordCount += 4;
+            }
+        }
+        if (isOversized) {
+            irList.setPos(startPos);
+            return COMPILE_DURATION_OVERSIZED;
+        }
+        return durationWordCount;
     }
 
     /**
@@ -3177,7 +3283,7 @@ public final class IntervalUtils {
             int timeHi,
             int irTimeOverridesLo,
             int timeOverrideCount,
-            int durationPartCount,
+            int durationWordCount,
             int tzMarkerPos,
             int durationSemicolon,
             int durationHi,
@@ -3224,33 +3330,25 @@ public final class IntervalUtils {
                         return -1;
                     }
                 }
-                final boolean applyDuration = !isPointInTime && durationPartCount != 0 && exchangeSchedule == null;
-                long fixedDurationDelta = 0;
+                final boolean applyDuration = !isPointInTime && durationWordCount != 0 && exchangeSchedule == null;
+                long fixedDurationMin = Long.MIN_VALUE + 1L;
+                long fixedDurationMax = Long.MAX_VALUE;
+                long fixedDurationDelta = 0L;
                 if (applyDuration) {
-                    if (durationPartCount < 0) {
+                    if (durationWordCount != 4
+                            || irList.getQuick(CompiledTickExpression.IR_PREFIX_SIZE) != CompiledTickExpression.TAG_FIXED_RUN) {
                         return -1;
                     }
-                    for (int d = CompiledTickExpression.IR_PREFIX_SIZE; d < irTimeOverridesLo; d++) {
-                        final long encoded = irList.getQuick(d);
-                        final char unit = (char) ((encoded >>> 32) & 0xFFFF);
-                        if (unit == 'M' || unit == 'y') {
-                            return -1;
-                        }
-                        final int value = (int) encoded;
-                        final long next = DateExpressionEvaluator.safeAdd(timestampDriver, fixedDurationDelta, unit, value);
-                        if (next == Numbers.LONG_NULL) {
-                            return -1;
-                        }
-                        fixedDurationDelta = next;
-                    }
+                    fixedDurationMin = irList.getQuick(CompiledTickExpression.IR_PREFIX_SIZE + 1);
+                    fixedDurationMax = irList.getQuick(CompiledTickExpression.IR_PREFIX_SIZE + 2);
+                    fixedDurationDelta = irList.getQuick(CompiledTickExpression.IR_PREFIX_SIZE + 3);
                 }
                 tmp.clear();
                 for (int j = 0; j < timeOverrideCount; j++) {
                     final int slot = irTimeOverridesLo + j * 3;
                     final long offset = irList.getQuick(slot);
                     if (applyDuration) {
-                        if ((fixedDurationDelta > 0 && offset > Long.MAX_VALUE - fixedDurationDelta)
-                                || (fixedDurationDelta < 0 && offset < Long.MIN_VALUE + 1 - fixedDurationDelta)) {
+                        if (offset < fixedDurationMin || offset > fixedDurationMax) {
                             return -1;
                         }
                         final long endExclusive = offset + fixedDurationDelta;
@@ -3442,7 +3540,7 @@ public final class IntervalUtils {
                     parseIntervalWithSuffix(
                             timestampDriver, parseSink, 0, parseSink.length(), position,
                             staticIntervals, IntervalOperation.INTERSECT, DURATION_APPLY,
-                            listSuffix, compileMergeRange.circuitBreaker
+                            listSuffix, compileMergeRange, compileMergeRange.circuitBreaker
                     );
                     assert decodePeriodType(staticIntervals, staticIntervals.size() - 4) == PeriodType.NONE;
                     applyLastEncodedInterval(timestampDriver, staticIntervals);
@@ -3709,6 +3807,7 @@ public final class IntervalUtils {
                         IntervalOperation.INTERSECT,
                         isStaticOwnExtent ? (isDurationValidated ? DURATION_SKIP : DURATION_VALIDATE_ONLY) : DURATION_APPLY,
                         activeSuffix,
+                        compileMergeRange,
                         compileMergeRange.circuitBreaker
                 );
                 final int idx = tmp.size() - 4;
@@ -3945,14 +4044,14 @@ public final class IntervalUtils {
         final boolean isBoundOnlyTimeList = mode == COMPILE_BOUND_ONLY;
 
         // Build IR using LongList — no manual capacity management, no shift hack.
-        // Layout: [header, numericTz, elemCount, timeOverrideCount, durationPartCount,
-        //          durationParts..., timeOverrides..., elements...]
+        // Layout: [header, numericTz, elemCount, timeOverrideCount, durationWordCount,
+        //          durationWords..., timeOverrides..., elements...]
         LongList irList = new LongList(64);
         irList.add(0L);               // [0] header placeholder
         irList.add(numericTzOffset);   // [1] numeric timezone offset
         irList.add(0L);               // [2] element count placeholder
         irList.add(0L);               // [3] time override count placeholder
-        irList.add(0L);               // [4] duration part count placeholder
+        irList.add(0L);               // [4] duration word count placeholder
         assert irList.size() == CompiledTickExpression.IR_PREFIX_SIZE;
 
         // A list with a tick calendar whose only ';' starts its duration compiles fixed dates with
@@ -3967,7 +4066,7 @@ public final class IntervalUtils {
         // Second sink for parsing (sink may be effectiveSeq)
         StringSink parseSink = (effectiveSeq == sink) ? tlCompileSink2.get() : sink;
 
-        int durationPartCount = 0;
+        int durationWordCount = 0;
         boolean hasDurationWithExchange;
         int timeOverrideCount = 0;
         final int irElementsLo;
@@ -3980,9 +4079,9 @@ public final class IntervalUtils {
         try {
             // 3c: Duration parts
             if (durationSemicolon >= 0) {
-                durationPartCount = compileDurationParts(timestampDriver, effectiveSeq, durationSemicolon + 1, durationHi, position, irList, effectiveCircuitBreaker);
+                durationWordCount = compileDurationParts(timestampDriver, effectiveSeq, durationSemicolon + 1, durationHi, position, irList, effectiveCircuitBreaker);
             }
-            hasDurationWithExchange = exchangeSchedule != null && durationPartCount > 0;
+            hasDurationWithExchange = exchangeSchedule != null && durationWordCount > 0;
 
             // 3d: Time overrides
             parseSink.clear();
@@ -4029,7 +4128,7 @@ public final class IntervalUtils {
             assert durationSemicolon < 0 || compileFindCharOrNeg1(effectiveSeq, durationSemicolon + 1, effectiveSeqLim, ';') < 0;
             irElementsLo = irList.size();
             if (isOwnExtentCalendarList) {
-                final boolean isDurationValidated = durationPartCount >= 0;
+                final boolean isDurationValidated = durationWordCount != COMPILE_DURATION_UNKNOWN_UNIT;
                 elemCount = compileBracketListElements(
                         timestampDriver, configuration, effectiveSeq,
                         elemListLo, elemListHi,
@@ -4037,7 +4136,7 @@ public final class IntervalUtils {
                         dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
                         position, irList, parseSink, tmp, true, true, isDurationValidated, circuitBreaker
                 );
-                if (elemCount == COMPILE_OWN_EXTENT_OVERFLOW) {
+                if (elemCount == COMPILE_OWN_EXTENT_OVERFLOW && durationWordCount >= 0) {
                     // Any unknown duration unit already failed on the first valid leaf above.
                     assert isDurationValidated;
                     // Compact irList if a multi-segment own-extent pass flushed many STATIC entries
@@ -4075,7 +4174,7 @@ public final class IntervalUtils {
                 elemCount = compileElements(
                         timestampDriver, configuration, effectiveSeq,
                         elemListLo, elemListHi, isBareVar, isBoundOnlyTimeList,
-                        timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationPartCount,
+                        timeLo, timeHi, irTimeOverridesLo, timeOverrideCount, durationWordCount,
                         tzMarkerPos, durationSemicolon, durationHi, tzContentHi,
                         dayFilterMask, exchangeSchedule, numericTzOffset, tzRules,
                         position, irList, parseSink, tmp, circuitBreaker
@@ -4088,10 +4187,11 @@ public final class IntervalUtils {
             throw e;
         }
 
-        if (durationPartCount < 0 || elemCount < 0) {
+        if (durationWordCount < 0 || elemCount < 0) {
             // Fall back to parse-on-evaluation when an offset/duration unit is unknown to the
-            // timestamp driver or static segments split by date variable ranges exceed the
-            // interval cap together, once building the IR checked the rest of the expression.
+            // timestamp driver, the folded duration exceeds the retained IR cap, or static segments
+            // split by date variable ranges exceed the interval cap together, once building the IR
+            // checked the rest of the expression.
             return new CompiledTickExpression(timestampDriver, configuration, seq.subSequence(lo, lim), position);
         }
 
@@ -4101,7 +4201,7 @@ public final class IntervalUtils {
         irList.setQuick(CompiledTickExpression.IR_HEADER_INDEX, header);
         irList.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, elemCount);
         irList.setQuick(CompiledTickExpression.IR_TIME_OVERRIDE_COUNT_INDEX, timeOverrideCount);
-        irList.setQuick(CompiledTickExpression.IR_DURATION_COUNT_INDEX, durationPartCount);
+        irList.setQuick(CompiledTickExpression.IR_DURATION_COUNT_INDEX, durationWordCount);
 
         // Phase 6: Mark time lists with per-slot timezones so evaluate() parses them as bind
         // variables (running per-slot DST conversion and day filtering) while the IR supplies the
@@ -4259,18 +4359,18 @@ public final class IntervalUtils {
         irList.add(numericTzOffset);  // [1] numeric timezone offset
         irList.add(0L);               // [2] element count placeholder
         irList.add(0L);               // [3] time override count (0: full-day probe bounds)
-        irList.add(0L);               // [4] duration part count placeholder
+        irList.add(0L);               // [4] duration word count placeholder
 
-        int durationPartCount = 0;
+        int durationWordCount = 0;
         long probeRepeatEncoded = 0L;
         try {
             if (durationSemicolon >= 0) {
                 final int secondSemicolon = compileFindCharOrNeg1(effectiveSeq, durationSemicolon + 1, durationHi, ';');
                 if (secondSemicolon < 0) {
-                    durationPartCount = compileDurationParts(
+                    durationWordCount = compileDurationParts(
                             timestampDriver, effectiveSeq, durationSemicolon + 1, durationHi, position, irList, circuitBreaker
                     );
-                    if (durationPartCount < 0) {
+                    if (durationWordCount < 0) {
                         return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
                     }
                 } else {
@@ -4280,10 +4380,10 @@ public final class IntervalUtils {
                             || thirdSemicolon - secondSemicolon < 2) {
                         return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
                     }
-                    durationPartCount = compileDurationParts(
+                    durationWordCount = compileDurationParts(
                             timestampDriver, effectiveSeq, durationSemicolon + 1, secondSemicolon, position, irList, circuitBreaker
                     );
-                    if (durationPartCount < 0) {
+                    if (durationWordCount < 0) {
                         return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
                     }
                     final char periodType = effectiveSeq.charAt(thirdSemicolon - 1);
@@ -4306,19 +4406,19 @@ public final class IntervalUtils {
             }
 
             final int elemCount = compileProbeOnlyVarElements(
-                    timestampDriver, effectiveSeq, elemListLo, elemListHi, isBareVar, position, irList
+                    timestampDriver, configuration, effectiveSeq, elemListLo, elemListHi, isBareVar, position, irList, circuitBreaker
             );
             if (elemCount <= 0) {
                 return new CompiledTickExpression(timestampDriver, configuration, rawSeq.subSequence(rawLo, rawLim), position);
             }
 
-            final boolean hasDurationWithExchange = exchangeSchedule != null && durationPartCount > 0;
+            final boolean hasDurationWithExchange = exchangeSchedule != null && durationWordCount > 0;
             final long header = CompiledTickExpression.HDR_PROBE_ONLY_BIT
                     | CompiledTickExpression.encodeHeader(hasDurationWithExchange, dayFilterMask);
             irList.setQuick(CompiledTickExpression.IR_HEADER_INDEX, header);
             irList.setQuick(CompiledTickExpression.IR_ELEM_COUNT_INDEX, elemCount);
             irList.setQuick(CompiledTickExpression.IR_TIME_OVERRIDE_COUNT_INDEX, 0);
-            irList.setQuick(CompiledTickExpression.IR_DURATION_COUNT_INDEX, durationPartCount);
+            irList.setQuick(CompiledTickExpression.IR_DURATION_COUNT_INDEX, durationWordCount);
             return new CompiledTickExpression(
                     timestampDriver,
                     configuration,
@@ -4338,19 +4438,28 @@ public final class IntervalUtils {
 
     private static int compileProbeOnlyVarElements(
             TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
             CharSequence effectiveSeq,
             int elemListLo,
             int elemListHi,
             boolean isBareVar,
             int position,
-            LongList irList
+            LongList irList,
+            SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         if (isBareVar) {
             return compileVarElement(timestampDriver, effectiveSeq, elemListLo, elemListHi, position, irList) ? 1 : -1;
         }
+        final LongLongHashSet dateVarElements = tlCompileDateVarElements.get();
+        dateVarElements.clear();
+        final int maxIntervalsAfterMerge = configuration.getSqlIntervalMaxIntervalsAfterMerge();
         int elemCount = 0;
+        int parsedCount = 0;
         int elementStart = elemListLo;
         for (int i = elemListLo; i <= elemListHi; i++) {
+            if (((i - elemListLo) & ParsedIntervalSuffix.CIRCUIT_BREAKER_CHAR_MASK) == 0 && i > elemListLo) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
             final char c = i < elemListHi ? effectiveSeq.charAt(i) : ',';
             if (c == '[' || c == '#' || c == '@' || c == ';') {
                 return -1;
@@ -4364,12 +4473,25 @@ public final class IntervalUtils {
                 while (ee > es && Chars.isAsciiWhitespace(effectiveSeq.charAt(ee - 1))) {
                     ee--;
                 }
+                final int elementLo = irList.size();
                 if (es >= ee
                         || effectiveSeq.charAt(es) != '$'
                         || !compileVarElement(timestampDriver, effectiveSeq, es, ee, position, irList)) {
                     return -1;
                 }
-                elemCount++;
+                if ((++parsedCount & ParsedIntervalSuffix.CIRCUIT_BREAKER_PART_MASK) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
+                final boolean isRange = irList.size() - elementLo > 1;
+                final long firstWord = irList.getQuick(elementLo);
+                final long secondWord = isRange ? irList.getQuick(elementLo + 1) : 0L;
+                if (dateVarElements.add(firstWord, secondWord)) {
+                    if (++elemCount > maxIntervalsAfterMerge) {
+                        return -1;
+                    }
+                } else {
+                    irList.setPos(elementLo);
+                }
                 elementStart = i + 1;
             }
         }
@@ -5144,6 +5266,7 @@ public final class IntervalUtils {
             if (listExchangeSchedule != null) {
                 finishListCalendarFilter(
                         timestampDriver,
+                        configuration,
                         listExchangeSchedule,
                         out,
                         outSizeBeforeExpansion,
@@ -5935,11 +6058,25 @@ public final class IntervalUtils {
                         && !isDurationAfterCalendar
                         && isSingleDuration) {
                     // No active non-calendar element applied the single list duration, and at least
-                    // one non-calendar day-level range was empty; run addDuration() against its
-                    // fallback day so both malformed units and timestamp-range overflows fail
-                    // identically to active days.
+                    // one non-calendar day-level range was empty; evaluate the duration against its
+                    // fallback day through ParsedIntervalSuffix so malformed units, timestamp-range
+                    // overflows, and calendar-step work budgets fail identically to active days.
                     assert mergeRange.emptyRangeFallbackDay != Numbers.LONG_NULL;
-                    addDuration(timestampDriver, mergeRange.emptyRangeFallbackDay, seq, globalDurationSemicolon + 1, lim, errorPos, mergeRange.circuitBreaker);
+                    assert listSuffix != null;
+                    listSuffix.parseAndApplyDuration(
+                            timestampDriver,
+                            mergeRange.emptyRangeFallbackDay,
+                            seq,
+                            globalDurationSemicolon + 1,
+                            lim,
+                            errorPos,
+                            mergeRange,
+                            0,
+                            mergeRange.circuitBreaker
+                    );
+                    if (listSuffix.variableStepCount > 1) {
+                        mergeRange.checkWorkUnit(errorPos);
+                    }
                 } else if (!suffixDurationUsed
                         || (hasUnappliedCalendarDuration && !hasAppliedCalendarDuration && (!hasAppliedDuration || !isSingleDuration))) {
                     // Every element either skipped the list duration or dropped all intervals under
@@ -6220,9 +6357,11 @@ public final class IntervalUtils {
             // duration of the list, which the range otherwise ignores, as for a day of a range of days
             int flags = (elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0) | RANGE_SUFFIX_DURATION_USED;
             if (elemExchangeSchedule != null) {
-                applyExchangeFilterAndDuration(timestampDriver, elemExchangeSchedule, out, outSizeBeforeInterval, seq,
-                        durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos, false, mergeRange.circuitBreaker,
-                        calendarDurationSuffix);
+                applyExchangeFilterAndDuration(
+                        timestampDriver, configuration, elemExchangeSchedule, out, outSizeBeforeInterval, seq,
+                        durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos, false, mergeRange,
+                        mergeRange.circuitBreaker, calendarDurationSuffix
+                );
                 if (durationSemicolon >= 0) {
                     if (out.size() > outSizeBeforeInterval) {
                         flags |= RANGE_CALENDAR_DURATION_APPLIED;
@@ -7589,6 +7728,7 @@ public final class IntervalUtils {
 
     private static void finishListCalendarFilter(
             TimestampDriver timestampDriver,
+            CairoConfiguration configuration,
             LongList exchangeSchedule,
             LongList out,
             int outSize,
@@ -7602,6 +7742,7 @@ public final class IntervalUtils {
         if (!mergeRange.hasCalendarMergedPrefix) {
             applyExchangeFilterAndDuration(
                     timestampDriver,
+                    configuration,
                     exchangeSchedule,
                     out,
                     outSize,
@@ -7610,6 +7751,7 @@ public final class IntervalUtils {
                     durationLim,
                     position,
                     validateIfEmpty,
+                    mergeRange,
                     mergeRange.circuitBreaker
             );
             return;
@@ -7629,7 +7771,10 @@ public final class IntervalUtils {
                     unionAppendedIntervals(out, outSize, mergedEnd);
                 }
                 if (outSize < out.size()) {
-                    applyDurationToIntervals(timestampDriver, out, outSize, durationSeq, durationLo, durationLim, position, mergeRange.circuitBreaker, null);
+                    applyDurationToIntervals(
+                            timestampDriver, configuration, out, outSize, durationSeq, durationLo, durationLim,
+                            position, mergeRange, mergeRange.circuitBreaker, null
+                    );
                 } else if (validateIfEmpty) {
                     validateDuration(timestampDriver, durationSeq, durationLo, durationLim, position, mergeRange.circuitBreaker);
                 }
@@ -8573,6 +8718,7 @@ public final class IntervalUtils {
                 IntervalOperation.INTERSECT,
                 durationMode,
                 parsedSuffix,
+                mergeRange,
                 mergeRange.circuitBreaker
         )) {
             mergeRange.isDurationValidated = true;
@@ -8759,6 +8905,7 @@ public final class IntervalUtils {
             short operation,
             int durationMode,
             @Nullable ParsedIntervalSuffix parsedSuffix,
+            MergeRange mergeRange,
             SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         if (parsedSuffix == null) {
@@ -8776,7 +8923,7 @@ public final class IntervalUtils {
             parseRangeWithSuffix(
                     timestampDriver, dateSeq, dateLo, dateLim,
                     null, 0, 0,
-                    position, operation, out, DURATION_APPLY, parsedSuffix, true, circuitBreaker
+                    position, operation, out, DURATION_APPLY, parsedSuffix, true, mergeRange, circuitBreaker
             );
             if (parsedSuffix.periodType != PeriodType.NONE) {
                 final long low = decodeIntervalLo(out, writeIndex);
@@ -8791,7 +8938,7 @@ public final class IntervalUtils {
             parseRangeWithSuffix(
                     timestampDriver, dateSeq, dateLo, dateLim,
                     parsedSuffix.seq, parsedSuffix.semicolonPos + 1, parsedSuffix.lim,
-                    position, operation, out, DURATION_APPLY, parsedSuffix, false, circuitBreaker
+                    position, operation, out, DURATION_APPLY, parsedSuffix, false, mergeRange, circuitBreaker
             );
             final long low = decodeIntervalLo(out, writeIndex);
             final long hi = decodeIntervalHi(out, writeIndex);
@@ -8830,7 +8977,7 @@ public final class IntervalUtils {
                 final boolean isValidated = parseRangeWithSuffix(
                         timestampDriver, dateSeq, dateLo, dateLim,
                         sufSeq, pos0 + 1, sufLim,
-                        position, operation, out, durationMode, parsedSuffix, false, circuitBreaker
+                        position, operation, out, durationMode, parsedSuffix, false, mergeRange, circuitBreaker
                 );
                 if (durationMode == DURATION_APPLY) {
                     parsedSuffix.periodType = PeriodType.NONE;
@@ -8860,7 +9007,7 @@ public final class IntervalUtils {
                 parseRangeWithSuffix(
                         timestampDriver, dateSeq, dateLo, dateLim,
                         sufSeq, pos0 + 1, pos1,
-                        position, operation, out, DURATION_APPLY, parsedSuffix, false, circuitBreaker
+                        position, operation, out, DURATION_APPLY, parsedSuffix, false, mergeRange, circuitBreaker
                 );
                 final char type = sufSeq.charAt(pos2 - 1);
                 final long low = decodeIntervalLo(out, writeIndex);
@@ -8989,6 +9136,7 @@ public final class IntervalUtils {
             int durationMode,
             ParsedIntervalSuffix parsedSuffix,
             boolean isApplyParsed,
+            MergeRange mergeRange,
             SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         assert durationMode == DURATION_APPLY || durationMode == DURATION_VALIDATE_ONLY;
@@ -8999,9 +9147,16 @@ public final class IntervalUtils {
                 final long low = decodeIntervalLo(out, index);
                 final long endExclusive;
                 try {
-                    endExclusive = isApplyParsed
-                            ? parsedSuffix.applyDuration(timestampDriver, low, position, circuitBreaker)
-                            : parsedSuffix.parseAndApplyDuration(timestampDriver, low, durSeq, durLo, durLim, position, circuitBreaker);
+                    if (isApplyParsed) {
+                        if (parsedSuffix.variableStepCount > 1) {
+                            mergeRange.checkAdditionalWorkUnits(parsedSuffix.variableStepCount - 1, position);
+                        }
+                        endExclusive = parsedSuffix.applyDuration(timestampDriver, low, position, circuitBreaker);
+                    } else {
+                        endExclusive = parsedSuffix.parseAndApplyDuration(
+                                timestampDriver, low, durSeq, durLo, durLim, position, mergeRange, 0, circuitBreaker
+                        );
+                    }
                 } catch (SqlException | CairoException e) {
                     out.setPos(index);
                     throw e;
@@ -9022,9 +9177,17 @@ public final class IntervalUtils {
         try {
             final long loMicros = timestampDriver.parseAnyFormat(dateSeq, dateLo, dateLim);
             if (durationMode == DURATION_APPLY) {
-                final long endExclusive = isApplyParsed
-                        ? parsedSuffix.applyDuration(timestampDriver, loMicros, position, circuitBreaker)
-                        : parsedSuffix.parseAndApplyDuration(timestampDriver, loMicros, durSeq, durLo, durLim, position, circuitBreaker);
+                final long endExclusive;
+                if (isApplyParsed) {
+                    if (parsedSuffix.variableStepCount > 1) {
+                        mergeRange.checkAdditionalWorkUnits(parsedSuffix.variableStepCount - 1, position);
+                    }
+                    endExclusive = parsedSuffix.applyDuration(timestampDriver, loMicros, position, circuitBreaker);
+                } else {
+                    endExclusive = parsedSuffix.parseAndApplyDuration(
+                            timestampDriver, loMicros, durSeq, durLo, durLim, position, mergeRange, 0, circuitBreaker
+                    );
+                }
                 encodeInterval(resolveDurationLo(loMicros, endExclusive), resolveDurationHi(loMicros, endExclusive), operation, out);
                 return false;
             }
@@ -10679,21 +10842,21 @@ public final class IntervalUtils {
             rangeMaxIntervals = -1L;
         }
 
-        void checkAdditionalWorkUnits(int extraUnits, int errorPos) throws SqlException {
-            if (extraUnits > maxExpandedLeaves - leafCount) {
+        void checkAdditionalWorkUnits(long extraUnits, int errorPos) throws SqlException {
+            if (extraUnits > (long) maxExpandedLeaves - leafCount) {
                 // Lazily enforce the maxIntervalsAfterMerge floor only on the slow path so
                 // expressions under the leaf budget never add extra configuration getter calls.
                 if (!isMaxExpandedLeavesClampedToCap) {
                     maxExpandedLeaves = Math.max(maxExpandedLeaves, configuration.getSqlIntervalMaxIntervalsAfterMerge());
                     isMaxExpandedLeavesClampedToCap = true;
                 }
-                if (extraUnits > maxExpandedLeaves - leafCount) {
+                if (extraUnits > (long) maxExpandedLeaves - leafCount) {
                     throw SqlException.$(errorPos, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
                             .put(" (max ").put(maxExpandedLeaves).put(')');
                 }
             }
             final int prev = leafCount;
-            leafCount = prev + extraUnits;
+            leafCount = prev + (int) extraUnits;
             if ((prev >>> 10) != (leafCount >>> 10)) {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             }
@@ -10993,9 +11156,6 @@ public final class IntervalUtils {
     private static final class ParsedIntervalSuffix implements Mutable {
         private static final int CIRCUIT_BREAKER_CHAR_MASK = 0x3FFF;
         private static final int CIRCUIT_BREAKER_PART_MASK = 0x3FF;
-        // Header sentinel in variableParts for a folded fixed-length run: [TAG_FIXED_RUN, minTs, maxTs, delta].
-        // Encoded calendar/raw steps place the 16-bit ASCII unit in bits 32..47, so bit 63 is always 0.
-        private static final long TAG_FIXED_RUN = 1L << 63;
         private static final int TAIL_COUNT = 2;
         private static final int TAIL_PERIOD_COUNT = 1;
         private static final int TAIL_RAW = 3;
@@ -11018,6 +11178,7 @@ public final class IntervalUtils {
         int tailPeriod;
         char tailPeriodType = PeriodType.NONE;
         @Nullable LongList variableParts;
+        int variableStepCount;
 
         @Override
         public void clear() {
@@ -11044,6 +11205,7 @@ public final class IntervalUtils {
             tailKind = TAIL_UNPARSED;
             tailPeriod = 0;
             tailPeriodType = PeriodType.NONE;
+            variableStepCount = 0;
         }
 
         /**
@@ -11076,33 +11238,13 @@ public final class IntervalUtils {
             }
             final LongList parts = variableParts;
             assert parts != null;
-            int stepCount = 0;
-            for (int i = 0, n = parts.size(); i < n; ) {
-                if ((++stepCount & CIRCUIT_BREAKER_PART_MASK) == 0) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
-                }
-                final long entry = parts.getQuick(i);
-                if (entry < 0L) {
-                    assert entry == TAG_FIXED_RUN;
-                    final long runMin = parts.getQuick(i + 1);
-                    final long runMax = parts.getQuick(i + 2);
-                    final long runDelta = parts.getQuick(i + 3);
-                    if (timestamp < runMin || timestamp > runMax) {
-                        throw SqlException.$(position, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
-                    }
-                    timestamp += runDelta;
-                    i += 4;
-                } else {
-                    final char unit = (char) ((entry >>> 32) & 0xFFFF);
-                    final int value = (int) entry;
-                    timestamp = DateExpressionEvaluator.safeAdd(timestampDriver, timestamp, unit, value);
-                    if (timestamp == Numbers.LONG_NULL) {
-                        throw SqlException.$(position, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
-                    }
-                    i++;
-                }
+            final long result = CompiledTickExpression.applyFoldedDuration(
+                    timestampDriver, parts, 0, parts.size(), timestamp, circuitBreaker
+            );
+            if (result == Numbers.LONG_NULL) {
+                throw SqlException.$(position, DateExpressionEvaluator.timestampRangeErrorMessage(timestampDriver));
             }
-            return timestamp;
+            return result;
         }
 
         void ensureTailParsed(SqlExecutionCircuitBreaker circuitBreaker) {
@@ -11188,11 +11330,14 @@ public final class IntervalUtils {
                 int lo,
                 int lim,
                 int position,
+                @Nullable MergeRange mergeRange,
+                int maxExpandedLeaves,
                 SqlExecutionCircuitBreaker circuitBreaker
         ) throws SqlException {
             if (variableParts != null) {
                 variableParts.clear();
             }
+            variableStepCount = 0;
             boolean isAllFixed = true;
             boolean hasRunParts = false;
             long runDelta = 0L;
@@ -11253,13 +11398,13 @@ public final class IntervalUtils {
                 if (!isFolded) {
                     isAllFixed = false;
                     if (hasRunParts) {
-                        appendFixedRun(runMinPrefix, runMaxPrefix, runDelta);
+                        appendFixedRun(runMinPrefix, runMaxPrefix, runDelta, position, mergeRange, maxExpandedLeaves);
                         runDelta = 0L;
                         runMinPrefix = 0L;
                         runMaxPrefix = 0L;
                         hasRunParts = false;
                     }
-                    appendRawPart(c, partValue);
+                    appendRawPart(c, partValue, position, mergeRange, maxExpandedLeaves);
                 }
                 numStart = i + 1;
             }
@@ -11271,24 +11416,36 @@ public final class IntervalUtils {
                 fixedDelta = runDelta;
                 minTimestamp = (Long.MIN_VALUE + 1L) - runMinPrefix;
                 maxTimestamp = Long.MAX_VALUE - runMaxPrefix;
+                variableStepCount = partCount > 0 ? 1 : 0;
             } else {
                 hasFixedDelta = false;
                 if (hasRunParts) {
-                    appendFixedRun(runMinPrefix, runMaxPrefix, runDelta);
+                    appendFixedRun(runMinPrefix, runMaxPrefix, runDelta, position, mergeRange, maxExpandedLeaves);
                 }
             }
             return timestamp;
         }
 
-        private void appendFixedRun(long runMinPrefix, long runMaxPrefix, long runDelta) {
-            final LongList parts = ensureVariableParts();
-            parts.add(TAG_FIXED_RUN);
-            parts.add((Long.MIN_VALUE + 1L) - runMinPrefix);
-            parts.add(Long.MAX_VALUE - runMaxPrefix);
-            parts.add(runDelta);
+        private void appendFixedRun(
+                long runMinPrefix,
+                long runMaxPrefix,
+                long runDelta,
+                int position,
+                @Nullable MergeRange mergeRange,
+                int maxExpandedLeaves
+        ) throws SqlException {
+            recordVariableStep(position, mergeRange, maxExpandedLeaves);
+            appendFoldedFixedRun(ensureVariableParts(), runMinPrefix, runMaxPrefix, runDelta);
         }
 
-        private void appendRawPart(char unit, int value) {
+        private void appendRawPart(
+                char unit,
+                int value,
+                int position,
+                @Nullable MergeRange mergeRange,
+                int maxExpandedLeaves
+        ) throws SqlException {
+            recordVariableStep(position, mergeRange, maxExpandedLeaves);
             ensureVariableParts().add(CompiledTickExpression.encodeDuration(unit, value));
         }
 
@@ -11297,6 +11454,21 @@ public final class IntervalUtils {
                 variableParts = new LongList(8);
             }
             return variableParts;
+        }
+
+        private void recordVariableStep(
+                int position,
+                @Nullable MergeRange mergeRange,
+                int maxExpandedLeaves
+        ) throws SqlException {
+            if (++variableStepCount > 1) {
+                if (mergeRange != null) {
+                    mergeRange.checkWorkUnit(position);
+                } else if (variableStepCount > maxExpandedLeaves) {
+                    throw SqlException.$(position, MAX_EXPANDED_LEAVES_ERROR_PREFIX)
+                            .put(" (max ").put(maxExpandedLeaves).put(')');
+                }
+            }
         }
     }
 
