@@ -28,6 +28,7 @@ import io.questdb.client.cutlass.qwp.client.ColumnView;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 import io.questdb.client.cutlass.qwp.client.RowView;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.std.Long256Impl;
@@ -45,6 +46,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -100,6 +102,129 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
                 }
                 Assert.assertEquals(3, rows[0]);
                 Assert.assertEquals(9, nullCount[0]);
+            }
+        });
+    }
+
+    @Test
+    public void testArrayDimensionality() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                // The schema names the dimensions of an array column's type, which no
+                // value tells when every one is NULL, or when there is none.
+                serverMain.execute("""
+                        CREATE TABLE t(
+                            a1 DOUBLE[],
+                            a2 DOUBLE[][],
+                            a3 DOUBLE[][][],
+                            n2 DOUBLE[][],
+                            part_ts TIMESTAMP
+                        ) TIMESTAMP(part_ts) PARTITION BY DAY WAL
+                        """);
+                serverMain.execute("""
+                        INSERT INTO t VALUES
+                            (ARRAY[1.0], ARRAY[[1.0, 2.0]], ARRAY[[[3.0]]], NULL, 1::TIMESTAMP),
+                            (NULL, NULL, NULL, NULL, 2::TIMESTAMP)
+                        """);
+                serverMain.awaitTable("t");
+
+                final String schema = "a1:DOUBLE_ARRAY[1]|a2:DOUBLE_ARRAY[2]|a3:DOUBLE_ARRAY[3]|n2:DOUBLE_ARRAY[2]";
+                // a table scan, ascending and descending
+                Assert.assertEquals(List.of(schema), collectSchemas("SELECT a1, a2, a3, n2 FROM t"));
+                Assert.assertEquals(List.of(schema), collectSchemas("SELECT a1, a2, a3, n2 FROM t ORDER BY part_ts DESC"));
+                // no rows at all
+                Assert.assertEquals(List.of(schema), collectSchemas("SELECT a1, a2, a3, n2 FROM t WHERE part_ts > 3::TIMESTAMP"));
+                // computed arrays
+                Assert.assertEquals(
+                        List.of("x:DOUBLE_ARRAY[2]|y:DOUBLE_ARRAY[1]"),
+                        collectSchemas("SELECT ARRAY[[1.0, 2.0]] x, NULL::DOUBLE[] y")
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testArrayOfManyDimensions() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                // An array type keeps its dimension count in the bits of the column
+                // type that also hold the GEOHASH flag, which 5 to 8 dimensions set,
+                // and 4 and 9 do not.
+                serverMain.execute("""
+                        CREATE TABLE t(
+                            a4 DOUBLE[][][][],
+                            a5 DOUBLE[][][][][],
+                            a8 DOUBLE[][][][][][][][],
+                            a9 DOUBLE[][][][][][][][][],
+                            part_ts TIMESTAMP
+                        ) TIMESTAMP(part_ts) PARTITION BY DAY WAL
+                        """);
+                serverMain.execute("""
+                        INSERT INTO t VALUES
+                            (
+                                ARRAY[[[[1.0]]]],
+                                ARRAY[[[[[2.0, 3.0]]]]],
+                                ARRAY[[[[[[[[4.0]]]]]]]],
+                                ARRAY[[[[[[[[[5.0]]]]]]]]],
+                                1::TIMESTAMP
+                            ),
+                            (NULL, NULL, NULL, NULL, 2::TIMESTAMP)
+                        """);
+                serverMain.awaitTable("t");
+
+                final int[] dimensions = {4, 5, 8, 9};
+                final double[][] elements = {{1.0}, {2.0, 3.0}, {4.0}, {5.0}};
+                final List<String> schemas = new ArrayList<>();
+                final int[] rows = {0};
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    client.execute("SELECT a4, a5, a8, a9 FROM t", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            schemas.add(schemaOf(batch));
+                            for (int r = 0; r < batch.getRowCount(); r++, rows[0]++) {
+                                for (int c = 0; c < dimensions.length; c++) {
+                                    if (rows[0] == 0) {
+                                        Assert.assertEquals(dimensions[c], batch.getArrayNDims(c, r));
+                                        Assert.assertArrayEquals(elements[c], batch.getDoubleArrayElements(c, r), 0.0);
+                                    } else {
+                                        Assert.assertTrue(batch.isNull(c, r));
+                                    }
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            Assert.fail(message);
+                        }
+                    });
+                }
+                Assert.assertEquals(2, rows[0]);
+                Assert.assertEquals(
+                        List.of("a4:DOUBLE_ARRAY[4]|a5:DOUBLE_ARRAY[5]|a8:DOUBLE_ARRAY[8]|a9:DOUBLE_ARRAY[9]"),
+                        schemas
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testArrayOfOpenDimensions() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // An array bind variable the request leaves unset takes the array
+                // type of the function signature, which leaves the dimensions open,
+                // and so does the arithmetic on it: the schema says 0. The
+                // dimensions of the operand that has them do not decide them.
+                Assert.assertEquals(
+                        List.of("x:DOUBLE_ARRAY[0]|y:DOUBLE_ARRAY[0]"),
+                        collectSchemas("SELECT ARRAY[1.0, 2.0] + $1 x, ARRAY[[3.0]] * $1 y")
+                );
             }
         });
     }
@@ -586,6 +711,52 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
                 Assert.assertEquals(-12_345_678L, rawValues.getQuick(1));
                 Assert.assertEquals(0L, rawValues.getQuick(2));
                 Assert.assertTrue(nulls.get(3));
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalPrecision() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                // The schema names each DECIMAL column's precision, at the bounds of
+                // each storage width; the wire widens DECIMAL8/16/32 to DECIMAL64.
+                serverMain.execute("""
+                        CREATE TABLE t(
+                            d1 DECIMAL(1, 0),
+                            d2 DECIMAL(2, 1),
+                            d4 DECIMAL(4, 2),
+                            d9 DECIMAL(9, 3),
+                            d10 DECIMAL(10, 2),
+                            d18 DECIMAL(18, 4),
+                            d19 DECIMAL(19, 0),
+                            d38 DECIMAL(38, 6),
+                            d39 DECIMAL(39, 0),
+                            d76 DECIMAL(76, 10),
+                            part_ts TIMESTAMP
+                        ) TIMESTAMP(part_ts) PARTITION BY DAY WAL
+                        """);
+                serverMain.execute("""
+                        INSERT INTO t VALUES
+                            (1m, 1.5m, 12.34m, 123456.789m, 12345678.12m, 1.2345m, 7m, 1.5m, 9m, 1.5m, 1::TIMESTAMP),
+                            (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 2::TIMESTAMP)
+                        """);
+                serverMain.awaitTable("t");
+
+                final String schema = "d1:DECIMAL64(1,0)|d2:DECIMAL64(2,1)|d4:DECIMAL64(4,2)|d9:DECIMAL64(9,3)"
+                        + "|d10:DECIMAL64(10,2)|d18:DECIMAL64(18,4)|d19:DECIMAL128(19,0)|d38:DECIMAL128(38,6)"
+                        + "|d39:DECIMAL256(39,0)|d76:DECIMAL256(76,10)";
+                final String columns = "d1, d2, d4, d9, d10, d18, d19, d38, d39, d76";
+                Assert.assertEquals(List.of(schema), collectSchemas("SELECT " + columns + " FROM t"));
+                Assert.assertEquals(List.of(schema), collectSchemas("SELECT " + columns + " FROM t ORDER BY part_ts DESC"));
+                // no rows, and only NULLs
+                Assert.assertEquals(List.of(schema), collectSchemas("SELECT " + columns + " FROM t WHERE part_ts > 3::TIMESTAMP"));
+                Assert.assertEquals(List.of(schema), collectSchemas("SELECT " + columns + " FROM t WHERE d1 IS NULL"));
+                // computed decimals
+                Assert.assertEquals(
+                        List.of("x:DECIMAL64(3,1)|y:DECIMAL128(20,5)|z:DECIMAL256(50,0)"),
+                        collectSchemas("SELECT 1.5::DECIMAL(3, 1) x, NULL::DECIMAL(20, 5) y, 7::DECIMAL(50, 0) z")
+                );
             }
         });
     }
@@ -1159,6 +1330,88 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     }
 
     @Test
+    public void testIntervalBoundsAndUnits() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                List<String> cells = collectCells("""
+                        SELECT
+                            interval('2024-01-01T00:00:00.000000Z'::TIMESTAMP, '2024-01-01T23:59:59.999999Z'::TIMESTAMP) micros,
+                            interval('1969-12-31T23:59:59.999999999Z'::TIMESTAMP_NS, '2024-01-01T00:00:00.000001500Z'::TIMESTAMP_NS) nanos,
+                            1:3 raw,
+                            interval(NULL::TIMESTAMP, '2024-01-01'::TIMESTAMP) no_bound,
+                            NULL::INTERVAL typed_null
+                        """, null);
+                Assert.assertEquals(List.of(
+                        // the schema: one type and, for an INTERVAL, its unit per column
+                        "INTERVAL MICROS|INTERVAL NANOS|INTERVAL RAW|INTERVAL MICROS|INTERVAL MICROS",
+                        "[" + micros("2024-01-01T00:00:00Z") + ", " + (micros("2024-01-01T00:00:00Z") + 86_399_999_999L) + "]"
+                                + "|[-1, " + nanos("2024-01-01T00:00:00.000001500Z") + "]"
+                                + "|[1, 3]|NULL|NULL"
+                ), cells);
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalManyBatchesWithNulls() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // More rows than one batch carries, every third interval NULL.
+                final int rowCount = 40_000;
+                List<String> cells = collectCells("""
+                        SELECT x, interval(
+                            CASE WHEN x % 3 = 0 THEN NULL ELSE (x * 1_000)::TIMESTAMP END,
+                            (x * 1_000 + 999)::TIMESTAMP
+                        ) i
+                        FROM long_sequence(40_000)
+                        """, null);
+                Assert.assertEquals(rowCount + 1, cells.size());
+                Assert.assertEquals("LONG|INTERVAL MICROS", cells.get(0));
+                for (int x = 1; x <= rowCount; x++) {
+                    String interval = x % 3 == 0 ? "NULL" : "[" + x * 1_000L + ", " + (x * 1_000L + 999) + "]";
+                    Assert.assertEquals(x + "|" + interval, cells.get(x));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalOfToday() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                final long[] bounds = new long[2];
+                final byte[] unit = {-1};
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    client.execute("SELECT today() t", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            Assert.assertEquals(QwpConstants.TYPE_INTERVAL, batch.getColumnWireType(0));
+                            unit[0] = batch.getIntervalUnit(0);
+                            bounds[0] = batch.getIntervalLo(0, 0);
+                            bounds[1] = batch.getIntervalHi(0, 0);
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                            Assert.assertEquals(1, totalRows);
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            Assert.fail(message);
+                        }
+                    });
+                }
+                Assert.assertEquals(QwpConstants.INTERVAL_UNIT_MICROS, unit[0]);
+                // a whole UTC day, both ends included
+                Assert.assertEquals(0, bounds[0] % 86_400_000_000L);
+                Assert.assertEquals(bounds[0] + 86_399_999_999L, bounds[1]);
+            }
+        });
+    }
+
+    @Test
     public void testLong() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startEgressServer()) {
@@ -1297,6 +1550,114 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     }
 
     @Test
+    public void testNullAndIntervalEmptyResult() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // the schema still arrives, with the unit of the INTERVAL
+                List<String> cells = collectCells(
+                        "SELECT NULL n, interval(0::TIMESTAMP_NS, 1::TIMESTAMP_NS) i FROM long_sequence(0)",
+                        null
+                );
+                Assert.assertEquals(List.of("NULL|INTERVAL NANOS"), cells);
+            }
+        });
+    }
+
+    @Test
+    public void testNullAndIntervalInRowWindow() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                List<String> cells = collectCells(
+                        "SELECT x, NULL n, interval(x::TIMESTAMP, (x + 1)::TIMESTAMP) i FROM long_sequence(100)",
+                        new QwpQueryOptions().skipRows(10).maxRows(3)
+                );
+                Assert.assertEquals(List.of(
+                        "LONG|NULL|INTERVAL MICROS",
+                        "11|NULL|[11, 12]",
+                        "12|NULL|[12, 13]",
+                        "13|NULL|[13, 14]"
+                ), cells);
+            }
+        });
+    }
+
+    @Test
+    public void testNullColumns() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // The NULL and NaN literals and a CASE whose every branch is NULL
+                // are untyped NULLs, around a column whose values must survive
+                // them, over more rows than one batch carries.
+                final int rowCount = 40_000;
+                List<String> cells = collectCells("""
+                        SELECT NULL a, x, NaN b, CASE WHEN x > 0 THEN NULL END c
+                        FROM long_sequence(40_000)
+                        """, null);
+                Assert.assertEquals(rowCount + 1, cells.size());
+                Assert.assertEquals("NULL|LONG|NULL|NULL", cells.get(0));
+                for (int x = 1; x <= rowCount; x++) {
+                    Assert.assertEquals("NULL|" + x + "|NULL|NULL", cells.get(x));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNullColumnsThroughViews() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                final int[] rows = {0};
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    client.execute("SELECT NULL n, x FROM long_sequence(3)", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            Assert.assertEquals("n", batch.getColumnName(0));
+                            Assert.assertEquals(QwpConstants.TYPE_NULL, batch.getColumnWireType(0));
+                            Assert.assertEquals(0, batch.nonNullCount(0));
+                            ColumnView column = batch.column(0);
+                            Assert.assertNotEquals(0, column.nullBitmapAddr());
+                            batch.forEachRow(row -> {
+                                Assert.assertTrue(row.isNull(0));
+                                Assert.assertNull(row.getString(0));
+                                Assert.assertTrue(column.isNull(row.getRowIndex()));
+                                Assert.assertEquals(row.getRowIndex() + 1, row.getLongValue(1));
+                                rows[0]++;
+                            });
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                            Assert.assertEquals(3, totalRows);
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            Assert.fail(message);
+                        }
+                    });
+                }
+                Assert.assertEquals(3, rows[0]);
+            }
+        });
+    }
+
+    @Test
+    public void testNullColumnsWithUnionAndCte() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                List<String> cells = collectCells("""
+                        WITH t AS (SELECT NULL n, x FROM long_sequence(2))
+                        SELECT n, x FROM t
+                        UNION ALL
+                        SELECT NULL, 3L FROM long_sequence(1)
+                        """, null);
+                Assert.assertEquals(List.of("NULL|LONG", "NULL|1", "NULL|2", "NULL|3"), cells);
+            }
+        });
+    }
+
+    @Test
     public void testShort() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startEgressServer()) {
@@ -1363,8 +1724,8 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
                         }
                     });
                 }
-                // Egress advertises VARCHAR for both QuestDB STRING and VARCHAR columns.
-                Assert.assertEquals(QwpConstants.TYPE_VARCHAR, wireType[0]);
+                // The client speaks version 3, which keeps the STRING type apart from VARCHAR.
+                Assert.assertEquals(QwpConstants.TYPE_STRING, wireType[0]);
                 Assert.assertEquals("", values.get(0));
                 Assert.assertEquals("hello", values.get(1));
                 Assert.assertEquals("héllo wörld", values.get(2));
@@ -1372,6 +1733,42 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
                 Assert.assertEquals("a string of moderate length to exercise heap growth", values.get(4));
                 Assert.assertNull(values.get(5));
                 Assert.assertTrue(nullSeen[5]);
+            }
+        });
+    }
+
+    @Test
+    public void testStringAndVarcharKeepTheirTypes() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                // STRING and VARCHAR columns side by side, read from a table scan in
+                // either direction and from the record cursor of computed columns.
+                serverMain.execute("CREATE TABLE t(s STRING, v VARCHAR, part_ts TIMESTAMP) "
+                        + "TIMESTAMP(part_ts) PARTITION BY DAY WAL");
+                serverMain.execute("""
+                        INSERT INTO t VALUES
+                            ('a', 'b', 1::TIMESTAMP),
+                            (NULL, NULL, 2::TIMESTAMP),
+                            ('', '', 3::TIMESTAMP),
+                            ('héllo', 'wörld', 4::TIMESTAMP)
+                        """);
+                serverMain.awaitTable("t");
+
+                final List<String> rows = List.of("a|b", "NULL|NULL", "|", "héllo|wörld");
+                Assert.assertEquals(
+                        List.of("s:STRING|v:VARCHAR"),
+                        collectSchemas("SELECT s, v FROM t")
+                );
+                Assert.assertEquals(rows, collectStrings("SELECT s, v FROM t"));
+                Assert.assertEquals(
+                        List.of(rows.get(3), rows.get(2), rows.get(1), rows.get(0)),
+                        collectStrings("SELECT s, v FROM t ORDER BY part_ts DESC")
+                );
+                Assert.assertEquals(
+                        List.of("x:STRING|y:VARCHAR|z:STRING"),
+                        collectSchemas("SELECT 'x'::STRING x, 'y'::VARCHAR y, NULL::STRING z")
+                );
+                Assert.assertEquals(List.of("x|y|NULL"), collectStrings("SELECT 'x'::STRING x, 'y'::VARCHAR y, NULL::STRING z"));
             }
         });
     }
@@ -1709,6 +2106,52 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     }
 
     @Test
+    public void testTypeDetailsInEveryBatch() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // Only the first batch of a result carries the schema; every batch
+                // reads the type details, and the values that follow them.
+                final int rowCount = 20_000;
+                final List<String> schemas = new ArrayList<>();
+                final long[] rows = {0};
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    client.execute(
+                            "SELECT x::DECIMAL(12, 3) d, ARRAY[[x::DOUBLE]] a, x::STRING s FROM long_sequence(" + rowCount + ")",
+                            new QwpColumnBatchHandler() {
+                                @Override
+                                public void onBatch(QwpColumnBatch batch) {
+                                    schemas.add(schemaOf(batch));
+                                    for (int r = 0; r < batch.getRowCount(); r++) {
+                                        final long x = ++rows[0];
+                                        Assert.assertEquals(x * 1_000, batch.getLongValue(0, r));
+                                        Assert.assertEquals(2, batch.getArrayNDims(1, r));
+                                        Assert.assertArrayEquals(new double[]{x}, batch.getDoubleArrayElements(1, r), 0.0);
+                                        Assert.assertEquals(Long.toString(x), batch.getString(2, r));
+                                    }
+                                }
+
+                                @Override
+                                public void onEnd(long totalRows) {
+                                }
+
+                                @Override
+                                public void onError(byte status, String message) {
+                                    Assert.fail(message);
+                                }
+                            }
+                    );
+                }
+                Assert.assertEquals(rowCount, rows[0]);
+                Assert.assertTrue("batches: " + schemas.size(), schemas.size() > 1);
+                for (String schema : schemas) {
+                    Assert.assertEquals("d:DECIMAL64(12,3)|a:DOUBLE_ARRAY[2]|s:STRING", schema);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUuid() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startEgressServer()) {
@@ -1920,6 +2363,172 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
         for (int r = 0; r < expected.length; r++) {
             Assert.assertArrayEquals("row " + r, expected[r], rows.get(r));
         }
+    }
+
+    /**
+     * Runs {@code sql} and returns its cells as text: first the schema, the wire
+     * type of each column and, for an INTERVAL, its unit; then each row, a LONG
+     * as its value, an INTERVAL as {@code [lo, hi]}, and a NULL as {@code NULL}.
+     * Columns are separated by {@code |}.
+     */
+    private static List<String> collectCells(String sql, QwpQueryOptions options) {
+        final List<String> cells = new ArrayList<>();
+        final StringSink sink = new StringSink();
+        try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+            client.connect();
+            QwpColumnBatchHandler handler = new QwpColumnBatchHandler() {
+                @Override
+                public void onBatch(QwpColumnBatch batch) {
+                    final int columnCount = batch.getColumnCount();
+                    if (cells.isEmpty()) {
+                        sink.clear();
+                        for (int c = 0; c < columnCount; c++) {
+                            if (c > 0) sink.put('|');
+                            byte wireType = batch.getColumnWireType(c);
+                            sink.put(QwpConstants.getTypeName(wireType));
+                            if (wireType == QwpConstants.TYPE_INTERVAL) {
+                                sink.put(' ').put(intervalUnitName(batch.getIntervalUnit(c)));
+                            }
+                        }
+                        cells.add(sink.toString());
+                    }
+                    for (int r = 0; r < batch.getRowCount(); r++) {
+                        sink.clear();
+                        for (int c = 0; c < columnCount; c++) {
+                            if (c > 0) sink.put('|');
+                            if (batch.isNull(c, r)) {
+                                sink.put("NULL");
+                            } else if (batch.getColumnWireType(c) == QwpConstants.TYPE_INTERVAL) {
+                                sink.put('[').put(batch.getIntervalLo(c, r)).put(", ").put(batch.getIntervalHi(c, r)).put(']');
+                            } else {
+                                sink.put(batch.getLongValue(c, r));
+                            }
+                        }
+                        cells.add(sink.toString());
+                    }
+                }
+
+                @Override
+                public void onEnd(long totalRows) {
+                }
+
+                @Override
+                public void onError(byte status, String message) {
+                    Assert.fail("egress query error: " + message);
+                }
+            };
+            if (options != null) {
+                client.execute(sql, handler, options);
+            } else {
+                client.execute(sql, handler);
+            }
+        }
+        return cells;
+    }
+
+    /**
+     * Runs {@code sql} and returns the schema each batch reads, one line per
+     * batch, see {@link #schemaOf}.
+     */
+    private static List<String> collectSchemas(String sql) {
+        final List<String> schemas = new ArrayList<>();
+        try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+            client.connect();
+            client.execute(sql, new QwpColumnBatchHandler() {
+                @Override
+                public void onBatch(QwpColumnBatch batch) {
+                    schemas.add(schemaOf(batch));
+                }
+
+                @Override
+                public void onEnd(long totalRows) {
+                }
+
+                @Override
+                public void onError(byte status, String message) {
+                    Assert.fail("egress query error: " + message);
+                }
+            });
+        }
+        return schemas;
+    }
+
+    /**
+     * Runs {@code sql}, whose columns are all STRING or VARCHAR, and returns
+     * its rows, the columns separated by {@code |}, a NULL as {@code NULL}.
+     */
+    private static List<String> collectStrings(String sql) {
+        final List<String> rows = new ArrayList<>();
+        try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+            client.connect();
+            client.execute(sql, new QwpColumnBatchHandler() {
+                @Override
+                public void onBatch(QwpColumnBatch batch) {
+                    for (int r = 0; r < batch.getRowCount(); r++) {
+                        StringBuilder row = new StringBuilder();
+                        for (int c = 0; c < batch.getColumnCount(); c++) {
+                            if (c > 0) row.append('|');
+                            row.append(batch.isNull(c, r) ? "NULL" : batch.getString(c, r));
+                        }
+                        rows.add(row.toString());
+                    }
+                }
+
+                @Override
+                public void onEnd(long totalRows) {
+                }
+
+                @Override
+                public void onError(byte status, String message) {
+                    Assert.fail("egress query error: " + message);
+                }
+            });
+        }
+        return rows;
+    }
+
+    private static String intervalUnitName(byte unit) {
+        return switch (unit) {
+            case QwpConstants.INTERVAL_UNIT_RAW -> "RAW";
+            case QwpConstants.INTERVAL_UNIT_MICROS -> "MICROS";
+            case QwpConstants.INTERVAL_UNIT_NANOS -> "NANOS";
+            default -> "UNKNOWN(" + unit + ")";
+        };
+    }
+
+    private static long micros(String instant) {
+        Instant parsed = Instant.parse(instant);
+        return parsed.getEpochSecond() * 1_000_000L + parsed.getNano() / 1_000;
+    }
+
+    private static long nanos(String instant) {
+        Instant parsed = Instant.parse(instant);
+        return parsed.getEpochSecond() * 1_000_000_000L + parsed.getNano();
+    }
+
+    /**
+     * The schema the batch reads, as {@code name:TYPE} per column, separated by
+     * {@code |}: a DECIMAL column with its precision and scale, as
+     * {@code DECIMAL64(10,2)}, an array column with its dimensions, as
+     * {@code DOUBLE_ARRAY[2]}.
+     */
+    private static String schemaOf(QwpColumnBatch batch) {
+        final StringBuilder schema = new StringBuilder();
+        for (int c = 0; c < batch.getColumnCount(); c++) {
+            if (c > 0) schema.append('|');
+            final byte wireType = batch.getColumnWireType(c);
+            schema.append(batch.getColumnName(c)).append(':').append(QwpConstants.getTypeName(wireType));
+            switch (wireType) {
+                case QwpConstants.TYPE_DECIMAL64, QwpConstants.TYPE_DECIMAL128, QwpConstants.TYPE_DECIMAL256 -> schema
+                        .append('(').append(batch.getDecimalPrecision(c))
+                        .append(',').append(batch.getDecimalScale(c)).append(')');
+                case QwpConstants.TYPE_DOUBLE_ARRAY, QwpConstants.TYPE_LONG_ARRAY ->
+                        schema.append('[').append(batch.getArrayDimensionality(c)).append(']');
+                default -> {
+                }
+            }
+        }
+        return schema.toString();
     }
 
     /**
