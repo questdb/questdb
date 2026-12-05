@@ -214,6 +214,11 @@ public final class IntervalUtils {
     // getDateVarRangeMergeIntervalCountForTesting(). Tests read it on the thread that parsed or
     // evaluated and assert on deltas, so a plain static suffices.
     private static long dateVarRangeMergeIntervalCount;
+    // Test-only observability: the number of intervals passed to LongGroupSort in the final merge
+    // of parseTickExpr() (mergeAndValidateIntervals() and the top-level bracket/time-list path),
+    // see getFinalMergeSortedIntervalCountForTesting(). Tests read it on the thread that parsed
+    // and assert on deltas, so a plain static suffices.
+    private static long finalMergeSortedIntervalCount;
     // Test-only observability: the intervals that the merges of the own extents of the dates of a list
     // with a tick calendar and a duration sorted, merged, moved or compared, see
     // getStaticOwnExtentMergeIntervalCountForTesting(). Tests read it on the thread that compiled or
@@ -504,6 +509,16 @@ public final class IntervalUtils {
     @TestOnly
     public static long getDurationValidateCallCountForTesting() {
         return durationValidateCallCount.get();
+    }
+
+    /**
+     * Returns the number of intervals passed to {@link LongGroupSort} by the final merge of
+     * {@link #parseTickExpr} since class load. Capture it before a parse on the same thread and
+     * assert on the delta afterwards.
+     */
+    @TestOnly
+    public static long getFinalMergeSortedIntervalCountForTesting() {
+        return finalMergeSortedIntervalCount;
     }
 
     /**
@@ -1102,7 +1117,7 @@ public final class IntervalUtils {
                 // The own extents of such a list stay apart where the windows of its IR merged, so each
                 // element merges the intervals that it adds into those merged so far, as
                 // compileStaticElement() merges the own extents of a fixed date
-                expandDateList(
+                final int mergedLim = expandDateList(
                         timestampDriver,
                         configuration,
                         checks,
@@ -1125,7 +1140,7 @@ public final class IntervalUtils {
                         effectiveCircuitBreaker
                 );
                 // Union all bracket-expanded intervals and validate count
-                mergeAndValidateIntervals(configuration, checks, out, outSize, position);
+                mergeAndValidateIntervals(configuration, checks, out, outSize, mergedLim, position);
             } catch (SqlException | CairoException e) {
                 out.setPos(outSize);
                 throw e;
@@ -1188,7 +1203,7 @@ public final class IntervalUtils {
                         && findDurationSemicolon(wrappedSink, semicolon + 1, wrappedSink.length()) < 0;
             }
             try {
-                expandDateList(
+                final int mergedLim = expandDateList(
                         timestampDriver,
                         configuration,
                         checks,
@@ -1210,7 +1225,7 @@ public final class IntervalUtils {
                         !isDurationAfterCalendar,
                         effectiveCircuitBreaker
                 );
-                mergeAndValidateIntervals(configuration, checks, out, outSize, position);
+                mergeAndValidateIntervals(configuration, checks, out, outSize, mergedLim, position);
             } catch (SqlException | CairoException e) {
                 out.setPos(outSize);
                 throw e;
@@ -1249,7 +1264,7 @@ public final class IntervalUtils {
                 wrappedSink.putAscii(']');
                 wrappedSink.put(effectiveSeq, suffixSplitPos, effectiveSeqLim);
                 try {
-                    expandDateList(
+                    int mergedLim = expandDateList(
                             timestampDriver, configuration, checks, wrappedSink, 0, wrappedSink.length(),
                             position, out, dateSink, outSize,
                             dayFilterMask, nowTimestamp, false, false,
@@ -1259,11 +1274,25 @@ public final class IntervalUtils {
                         int semicolon = findDurationSemicolon(wrappedSink, 0, wrappedSink.length());
                         boolean hasExtraSemicolon = semicolon >= 0
                                 && findDurationSemicolon(wrappedSink, semicolon + 1, wrappedSink.length()) >= 0;
-                        applyExchangeFilterAndDuration(timestampDriver, configuration, exchangeSchedule, out, outSize, wrappedSink,
-                                semicolon >= 0 ? semicolon + 1 : -1, wrappedSink.length(), position, hasExtraSemicolon,
-                                null, effectiveCircuitBreaker);
+                        applyExchangeFilterAndDuration(
+                                timestampDriver,
+                                configuration,
+                                exchangeSchedule,
+                                out,
+                                outSize,
+                                mergedLim,
+                                wrappedSink,
+                                semicolon >= 0 ? semicolon + 1 : -1,
+                                wrappedSink.length(),
+                                position,
+                                hasExtraSemicolon,
+                                null,
+                                effectiveCircuitBreaker,
+                                null
+                        );
+                        mergedLim = outSize;
                     }
-                    mergeAndValidateIntervals(configuration, checks, out, outSize, position);
+                    mergeAndValidateIntervals(configuration, checks, out, outSize, mergedLim, position);
                 } catch (SqlException | CairoException e) {
                     out.setPos(outSize);
                     throw e;
@@ -1486,18 +1515,12 @@ public final class IntervalUtils {
                 // validate the shadowed timezone so an invalid one still fails the expression.
                 applyTimezoneToIntervals(timestampDriver, configuration, out, out.size(), effectiveSeq, tzLo, tzHi, position);
             }
-            // Union all bracket-expanded intervals with each other
-            // (they were added without union during expansion)
-            if (out.size() > outSize + 2) {
-                unionBracketExpandedIntervals(out, outSize);
-                // Check final interval count against limit
-                int intervalCount = (out.size() - outSize) / 2;
-                final long intervalLimit = effectiveIntervalLimit(configuration, checks);
-                if (intervalLimit >= 0 && intervalCount > intervalLimit) {
-                    throw SqlException.$(position, "Bracket expansion produces too many intervals (max ")
-                            .put(intervalLimit).put(')');
-                }
-            }
+            // Union all bracket-expanded intervals using the incremental-merge watermark whenever
+            // deferred steps did not rewrite [outSize, mergedLim).
+            final int finalMergedLim = expressionSteps.isLocalDeferred() || exchangeSchedule != null
+                    ? outSize
+                    : mergeRange.mergedLim;
+            mergeAndValidateIntervals(configuration, checks, out, outSize, finalMergedLim, position);
         } catch (SqlException | CairoException e) {
             // Unwind output on error
             out.setPos(outSize);
@@ -2411,8 +2434,20 @@ public final class IntervalUtils {
             SqlExecutionCircuitBreaker circuitBreaker
     ) throws SqlException {
         applyExchangeFilterAndDuration(
-                timestampDriver, configuration, exchangeSchedule, out, startIndex,
-                durationSeq, durationLo, durationLim, position, validateIfEmpty, mergeRange, circuitBreaker, null
+                timestampDriver,
+                configuration,
+                exchangeSchedule,
+                out,
+                startIndex,
+                startIndex,
+                durationSeq,
+                durationLo,
+                durationLim,
+                position,
+                validateIfEmpty,
+                mergeRange,
+                circuitBreaker,
+                null
         );
     }
 
@@ -2422,6 +2457,7 @@ public final class IntervalUtils {
             LongList exchangeSchedule,
             LongList out,
             int startIndex,
+            int mergedEnd,
             CharSequence durationSeq,
             int durationLo,
             int durationLim,
@@ -2431,7 +2467,7 @@ public final class IntervalUtils {
             SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable ParsedIntervalSuffix sharedDuration
     ) throws SqlException {
-        applyTickCalendarFilter(timestampDriver, exchangeSchedule, out, startIndex);
+        applyTickCalendarFilter(timestampDriver, exchangeSchedule, out, startIndex, mergedEnd);
         if (durationLo >= 0) {
             if (startIndex < out.size()) {
                 applyDurationToIntervals(
@@ -2468,6 +2504,9 @@ public final class IntervalUtils {
                 mergeRange.checkDroppedIntervals(configuration, checks, knownLimit, forceDroppedCheck, errorPos, expansion);
             }
         }
+        final int calendarMergedEnd = !steps.isLocalDeferred() && mergeRange != null && mergeRange.mergeBase == steps.deferredLo
+                ? mergeRange.mergedLim
+                : steps.deferredLo;
         applyDeferredSteps(
                 timestampDriver,
                 configuration,
@@ -2475,6 +2514,7 @@ public final class IntervalUtils {
                 out,
                 steps,
                 mergeRange,
+                calendarMergedEnd,
                 mergeRange != null ? mergeRange.circuitBreaker : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER,
                 errorPos
         );
@@ -2494,6 +2534,7 @@ public final class IntervalUtils {
             LongList out,
             PendingSteps steps,
             @Nullable MergeRange mergeRange,
+            int calendarMergedEnd,
             SqlExecutionCircuitBreaker circuitBreaker,
             int errorPos
     ) throws SqlException {
@@ -2505,8 +2546,19 @@ public final class IntervalUtils {
         // Tick calendar filter applies AFTER timezone conversion (intersects with UTC trading hours)
         if (steps.exchangeSchedule != null) {
             applyExchangeFilterAndDuration(
-                    timestampDriver, configuration, steps.exchangeSchedule, out, lo, steps.durationSeq,
-                    steps.durationLo, steps.durationLim, errorPos, false, mergeRange, circuitBreaker,
+                    timestampDriver,
+                    configuration,
+                    steps.exchangeSchedule,
+                    out,
+                    lo,
+                    calendarMergedEnd,
+                    steps.durationSeq,
+                    steps.durationLo,
+                    steps.durationLim,
+                    errorPos,
+                    false,
+                    mergeRange,
+                    circuitBreaker,
                     steps.calendarDurationSuffix
             );
         }
@@ -3357,7 +3409,7 @@ public final class IntervalUtils {
                         tmp.add(offset, offset + irList.getQuick(slot + 1));
                     }
                 }
-                mergeAndValidateIntervals(configuration, TICK_CHECK_INTERVAL_LIMIT, tmp, 0, position);
+                mergeAndValidateIntervals(configuration, TICK_CHECK_INTERVAL_LIMIT, tmp, 0, 0, position);
                 tmp.clear();
             }
             return 1;
@@ -5195,10 +5247,9 @@ public final class IntervalUtils {
         if (isMergeRangeRoot
                 && !isDatePreciseDayFilterPending(pendingSteps)
                 && !mergeRange.isInRangeTimeListSlot
-                && out.size() > mergeRange.mergedLim
-                && (out.size() - mergeRange.mergeBase) / 2 >= incrementalMergeThreshold(configuration)
                 && (mergeRange.rangeMaxIntervals < 0
-                || (out.size() - mergeRange.mergeBase) / 2 > mergeRange.rangeMaxIntervals)) {
+                || (out.size() - mergeRange.mergeBase) / 2 > mergeRange.rangeMaxIntervals)
+                && mergeRange.shouldFlushRangeEnd(configuration, checks, out, 0, isAppendedUnion(pendingSteps))) {
             mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
         }
 
@@ -5229,7 +5280,7 @@ public final class IntervalUtils {
      *                                since the last merge of its range into those merged, see
      *                                {@link PendingSteps#isAppendedUnion}
      */
-    private static void expandDateList(
+    private static int expandDateList(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
             int checks,
@@ -5264,7 +5315,7 @@ public final class IntervalUtils {
                     isAppendedUnion, mergeRange
             );
             if (listExchangeSchedule != null) {
-                finishListCalendarFilter(
+                return finishListCalendarFilter(
                         timestampDriver,
                         configuration,
                         listExchangeSchedule,
@@ -5278,6 +5329,7 @@ public final class IntervalUtils {
                         validateEmptyListDuration
                 );
             }
+            return mergeRange.mergedLim;
         } finally {
             mergeRanges.release(mergeRange);
         }
@@ -5482,6 +5534,7 @@ public final class IntervalUtils {
                             rangeMergeRange.copyListCalendarFrom(mergeRange);
                             rangeMergeRange.mergedLim = mergeRange.mergedLim;
                             rangeMergeRange.mergeWorkDebt = mergeRange.mergeWorkDebt;
+                            rangeMergeRange.overCapMergeDebt = mergeRange.overCapMergeDebt;
                             rangeMergeRange.isDurationValidated = mergeRange.isDurationValidated;
                             int rangeFlags;
                             try {
@@ -5520,6 +5573,7 @@ public final class IntervalUtils {
                                 mergeRange.copyListCalendarFrom(rangeMergeRange);
                                 mergeRange.mergedLim = rangeMergeRange.mergedLim;
                                 mergeRange.mergeWorkDebt = rangeMergeRange.mergeWorkDebt;
+                                mergeRange.overCapMergeDebt = rangeMergeRange.overCapMergeDebt;
                                 mergeRange.isDurationValidated = rangeMergeRange.isDurationValidated;
                                 if (mergeRange.emptyRangeFallbackDay == Numbers.LONG_NULL) {
                                     mergeRange.emptyRangeFallbackDay = rangeMergeRange.emptyRangeFallbackDay;
@@ -5877,6 +5931,7 @@ public final class IntervalUtils {
                                     || (activeDayFilterMask != 0 && !elementSteps.isMultiDayIgnored);
                             final int listMergedLim = mergeRange.mergedLim;
                             final int listMergeWorkDebt = mergeRange.mergeWorkDebt;
+                            final int listOverCapMergeDebt = mergeRange.overCapMergeDebt;
                             if (hasOwnMergeRange) {
                                 mergeRange.openMergeRange(outSizeBeforeElement);
                             }
@@ -5929,7 +5984,7 @@ public final class IntervalUtils {
                             } finally {
                                 sinks.release(expansionSink);
                                 if (hasOwnMergeRange) {
-                                    mergeRange.restoreMergeRange(outSizeBeforeExpansion, listMergedLim, listMergeWorkDebt);
+                                    mergeRange.restoreMergeRange(outSizeBeforeExpansion, listMergedLim, listMergeWorkDebt, listOverCapMergeDebt);
                                 }
                             }
                             // Time list brackets have run the day filter and TZ of the element on their
@@ -6358,7 +6413,7 @@ public final class IntervalUtils {
             int flags = (elemTzMarker < 0 && globalTzMarker >= 0 ? RANGE_GLOBAL_TZ_USED : 0) | RANGE_SUFFIX_DURATION_USED;
             if (elemExchangeSchedule != null) {
                 applyExchangeFilterAndDuration(
-                        timestampDriver, configuration, elemExchangeSchedule, out, outSizeBeforeInterval, seq,
+                        timestampDriver, configuration, elemExchangeSchedule, out, outSizeBeforeInterval, outSizeBeforeInterval, seq,
                         durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos, false, mergeRange,
                         mergeRange.circuitBreaker, calendarDurationSuffix
                 );
@@ -6587,6 +6642,7 @@ public final class IntervalUtils {
                             || mergeRange.listExchangeSchedule != null;
                     final int listMergedLim = mergeRange.mergedLim;
                     final int listMergeWorkDebt = mergeRange.mergeWorkDebt;
+                    final int listOverCapMergeDebt = mergeRange.overCapMergeDebt;
                     if (hasOwnMergeRange) {
                         mergeRange.openMergeRange(outSizeBeforeElement);
                     } else {
@@ -6638,7 +6694,7 @@ public final class IntervalUtils {
                         }
                         sinks.release(expansionSink);
                         if (hasOwnMergeRange) {
-                            mergeRange.restoreMergeRange(outSizeBeforeExpansion, listMergedLim, listMergeWorkDebt);
+                            mergeRange.restoreMergeRange(outSizeBeforeExpansion, listMergedLim, listMergeWorkDebt, listOverCapMergeDebt);
                         } else {
                             mergeRange.rangeMaxIntervals = -1;
                         }
@@ -6998,6 +7054,7 @@ public final class IntervalUtils {
         final int savedMergeBase = mergeRange.mergeBase;
         final int savedMergedLim = mergeRange.mergedLim;
         final int savedMergeWorkDebt = mergeRange.mergeWorkDebt;
+        final int savedOverCapMergeDebt = mergeRange.overCapMergeDebt;
         final long savedRangeMaxIntervals = mergeRange.rangeMaxIntervals;
         final boolean savedInRangeTimeListSlot = mergeRange.isInRangeTimeListSlot;
         if (hasOwnScope) {
@@ -7020,6 +7077,7 @@ public final class IntervalUtils {
                         savedMergeBase,
                         savedMergedLim,
                         savedMergeWorkDebt,
+                        savedOverCapMergeDebt,
                         savedRangeMaxIntervals,
                         savedInRangeTimeListSlot
                 );
@@ -7428,6 +7486,7 @@ public final class IntervalUtils {
                     final int enclosingMergeBase = mergeRange.mergeBase;
                     final int enclosingMergedLim = mergeRange.mergedLim;
                     final int enclosingMergeWorkDebt = mergeRange.mergeWorkDebt;
+                    final int enclosingOverCapMergeDebt = mergeRange.overCapMergeDebt;
                     final long enclosingRangeMaxIntervals = mergeRange.rangeMaxIntervals;
                     final boolean enclosingInRangeTimeListSlot = mergeRange.isInRangeTimeListSlot;
                     if (slotTzLo >= 0) {
@@ -7463,6 +7522,7 @@ public final class IntervalUtils {
                                     enclosingMergeBase,
                                     enclosingMergedLim,
                                     enclosingMergeWorkDebt,
+                                    enclosingOverCapMergeDebt,
                                     enclosingRangeMaxIntervals,
                                     enclosingInRangeTimeListSlot
                             );
@@ -7520,12 +7580,13 @@ public final class IntervalUtils {
             // checks and compact IR). A value without bracketed suffixes adds the one interval
             // it spells out.
             if (expandSuffixBrackets || mergeRange.isDiscardOnly) {
-                if (mergeRange.shouldMerge(configuration, out, isAppendedUnion(pendingSteps))
+                final boolean isFixedThreshold = isAppendedUnion(pendingSteps);
+                final int slotLeaves = mergeRange.leafCount - leafCountBeforeSlot;
+                if (mergeRange.shouldMerge(configuration, out, isFixedThreshold)
                         || (expandSuffixBrackets
                         && mergeRange.rangeMaxIntervals < 0
-                        && out.size() > mergeRange.mergedLim
-                        && mergeRange.leafCount - leafCountBeforeSlot >= incrementalMergeThreshold(configuration)
-                        && (out.size() - mergeRange.mergeBase) / 2 >= incrementalMergeThreshold(configuration))) {
+                        && slotLeaves >= incrementalMergeThreshold(configuration)
+                        && mergeRange.shouldFlushRangeEnd(configuration, checks, out, slotLeaves, isFixedThreshold))) {
                     mergeIncrementally(timestampDriver, configuration, checks, out, pendingSteps, mergeRange, errorPos);
                 }
             }
@@ -7726,7 +7787,7 @@ public final class IntervalUtils {
         return -1;
     }
 
-    private static void finishListCalendarFilter(
+    private static int finishListCalendarFilter(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
             LongList exchangeSchedule,
@@ -7746,15 +7807,17 @@ public final class IntervalUtils {
                     exchangeSchedule,
                     out,
                     outSize,
+                    mergeRange.mergedLim,
                     durationSeq,
                     durationLo,
                     durationLim,
                     position,
                     validateIfEmpty,
                     mergeRange,
-                    mergeRange.circuitBreaker
+                    mergeRange.circuitBreaker,
+                    null
             );
-            return;
+            return outSize;
         }
         final int mergedEnd = mergeRange.mergedLim;
         if (out.size() > mergedEnd) {
@@ -7778,10 +7841,15 @@ public final class IntervalUtils {
                 } else if (validateIfEmpty) {
                     validateDuration(timestampDriver, durationSeq, durationLo, durationLim, position, mergeRange.circuitBreaker);
                 }
+                return outSize;
             } else if (out.size() == outSize && validateIfEmpty) {
                 validateDuration(timestampDriver, durationSeq, durationLo, durationLim, position, mergeRange.circuitBreaker);
             }
         }
+        if (mergedEnd > outSize && out.size() > mergedEnd) {
+            unionAppendedIntervals(out, outSize, mergedEnd);
+        }
+        return outSize;
     }
 
     // evaluate() applies neither the day filter nor the time zone to STATIC entries, so this applies
@@ -7844,6 +7912,7 @@ public final class IntervalUtils {
             boolean isDateVarRange
     ) throws SqlException {
         final int mergedEnd = mergeRange.mergedLim;
+        final int totalBefore = (out.size() - outStart) / 2;
         final int pendingBefore = (out.size() - mergedEnd) / 2;
         int mergedCount = 0;
         if (out.size() > mergedEnd + 2) {
@@ -7871,19 +7940,17 @@ public final class IntervalUtils {
         mergeRange.merged(out);
         mergeRange.hasCalendarMergedPrefix = true;
         final int intervalCount = (out.size() - outStart) / 2;
-        if (isDateVarRange) {
-            mergeRange.clampWorkDebt(intervalCount);
-        } else if (!isAppendedUnion) {
-            final int overhead = Math.max(0, mergedCount - pendingBefore);
-            final long nextDebt = (long) mergeRange.mergeWorkDebt + overhead - pendingBefore;
-            mergeRange.mergeWorkDebt = nextDebt <= 0 ? 0 : (int) Math.min(nextDebt, intervalCount);
-        }
         if (intervalLimit >= 0) {
             mergeRange.lastKnownIntervalLimit = intervalLimit;
             if (intervalCount > intervalLimit) {
                 throw SqlException.$(errorPos, expansion).put(" produces too many intervals (max ")
                         .put(intervalLimit).put(')');
             }
+        }
+        if (isDateVarRange) {
+            mergeRange.clampWorkDebt(intervalCount);
+        } else if (!isAppendedUnion) {
+            mergeRange.updateWorkDebt(mergedCount, pendingBefore, intervalCount, intervalLimit >= 0 && totalBefore > intervalLimit);
         }
     }
 
@@ -8450,14 +8517,23 @@ public final class IntervalUtils {
     }
 
     /**
-     * Unions intervals in the range [startIndex, end) with each other.
+     * Unions intervals in the range [startIndex, end) where [startIndex, mergedEnd) already holds
+     * the untouched sorted, disjoint, non-adjacent output of an earlier union, and checks the
+     * resulting interval count against the configured cap.
      * Pre-existing intervals at [0, startIndex) are preserved unchanged.
-     * Bracket values may be in any order (e.g., [20,10,15]), so we sort first.
      * This operates in-place without allocations.
      */
-    private static void mergeAndValidateIntervals(CairoConfiguration configuration, int checks, LongList out, int startIndex, int errorPos) throws SqlException {
+    private static void mergeAndValidateIntervals(
+            CairoConfiguration configuration,
+            int checks,
+            LongList out,
+            int startIndex,
+            int mergedEnd,
+            int errorPos
+    ) throws SqlException {
         if (out.size() > startIndex + 2) {
-            unionBracketExpandedIntervals(out, startIndex);
+            finalMergeSortedIntervalCount += (out.size() - mergedEnd) / 2;
+            unionAppendedIntervals(out, startIndex, mergedEnd);
             int intervalCount = (out.size() - startIndex) / 2;
             final long intervalLimit = effectiveIntervalLimit(configuration, checks);
             if (intervalLimit >= 0 && intervalCount > intervalLimit) {
@@ -9550,6 +9626,7 @@ public final class IntervalUtils {
             );
             return;
         }
+        final int totalBefore = (out.size() - mergeBase) / 2;
         final int pendingBefore = (out.size() - mergeRange.mergedLim) / 2;
         int mergedCount = 0;
         // the steps may drop every new interval, and the union needs at least two intervals
@@ -9562,15 +9639,6 @@ public final class IntervalUtils {
         }
         mergeRange.merged(out);
         final int intervalCount = (out.size() - mergeBase) / 2;
-        if (!isAppendedUnion) {
-            // Amortize non-append work against pending leaves: unionAppendedIntervals() touches
-            // or moves existing merged intervals only when new leaves land before the tail.
-            // Charging that excess overhead to mergeWorkDebt keeps total merge work O(N) for
-            // descending and ping-pong inputs without changing cadence for ascending streams.
-            final int overhead = Math.max(0, mergedCount - pendingBefore);
-            final long nextDebt = (long) mergeRange.mergeWorkDebt + overhead - pendingBefore;
-            mergeRange.mergeWorkDebt = nextDebt <= 0 ? 0 : (int) Math.min(nextDebt, intervalCount);
-        }
         final long intervalLimit = effectiveIntervalLimit(configuration, checks);
         if (intervalLimit >= 0) {
             mergeRange.lastKnownIntervalLimit = intervalLimit;
@@ -9578,6 +9646,9 @@ public final class IntervalUtils {
                 throw SqlException.$(errorPos, expansion).put(" produces too many intervals (max ")
                         .put(intervalLimit).put(')');
             }
+        }
+        if (!isAppendedUnion) {
+            mergeRange.updateWorkDebt(mergedCount, pendingBefore, intervalCount, intervalLimit >= 0 && totalBefore > intervalLimit);
         }
     }
 
@@ -10798,6 +10869,10 @@ public final class IntervalUtils {
         private int mergeWorkDebt;
         // out.size() after the last union of the current merge range, or the start of the range
         private int mergedLim;
+        // Unpaid non-append overhead from over-cap flushes that shrank back within the cap, so
+        // first-time over-cap elements still flush for early cap checks while repeated at-cap
+        // overlaps stay O(N).
+        private int overCapMergeDebt;
         // Nesting depth of openMergeRange() scopes; when > 0, unionRange() operates on an
         // element/slot's own raw merge range rather than the list's calendar-filtered prefix.
         private int ownMergeRangeDepth;
@@ -10838,6 +10913,7 @@ public final class IntervalUtils {
             mergeBase = 0;
             mergeWorkDebt = 0;
             mergedLim = 0;
+            overCapMergeDebt = 0;
             ownMergeRangeDepth = 0;
             rangeMaxIntervals = -1L;
         }
@@ -10883,6 +10959,9 @@ public final class IntervalUtils {
         void clampWorkDebt(int intervalCount) {
             if (mergeWorkDebt > intervalCount) {
                 mergeWorkDebt = intervalCount;
+            }
+            if (overCapMergeDebt > intervalCount) {
+                overCapMergeDebt = intervalCount;
             }
         }
 
@@ -11020,6 +11099,7 @@ public final class IntervalUtils {
             this.mergeBase = base;
             this.mergeWorkDebt = 0;
             this.mergedLim = base;
+            this.overCapMergeDebt = 0;
             this.ownMergeRangeDepth = 0;
             this.rangeMaxIntervals = -1L;
             return this;
@@ -11050,6 +11130,7 @@ public final class IntervalUtils {
             this.mergeBase = base;
             this.mergeWorkDebt = 0;
             this.mergedLim = base;
+            this.overCapMergeDebt = 0;
             this.ownMergeRangeDepth++;
             this.rangeMaxIntervals = -1L;
         }
@@ -11116,19 +11197,41 @@ public final class IntervalUtils {
         }
 
         // Closes a nested merge range and restores the enclosing one.
-        void restoreMergeRange(int mergeBase, int mergedLim, int mergeWorkDebt) {
-            restoreMergeRange(mergeBase, mergedLim, mergeWorkDebt, -1L, false);
+        void restoreMergeRange(int mergeBase, int mergedLim, int mergeWorkDebt, int overCapMergeDebt) {
+            restoreMergeRange(mergeBase, mergedLim, mergeWorkDebt, overCapMergeDebt, -1L, false);
         }
 
         // Closes a nested merge range and restores the enclosing range-day state.
-        void restoreMergeRange(int mergeBase, int mergedLim, int mergeWorkDebt, long rangeMaxIntervals, boolean isInRangeTimeListSlot) {
+        void restoreMergeRange(int mergeBase, int mergedLim, int mergeWorkDebt, int overCapMergeDebt, long rangeMaxIntervals, boolean isInRangeTimeListSlot) {
             assert this.ownMergeRangeDepth > 0;
             this.ownMergeRangeDepth--;
             this.mergeBase = mergeBase;
             this.mergedLim = mergedLim;
             this.mergeWorkDebt = mergeWorkDebt;
+            this.overCapMergeDebt = overCapMergeDebt;
             this.rangeMaxIntervals = rangeMaxIntervals;
             this.isInRangeTimeListSlot = isInRangeTimeListSlot;
+        }
+
+        boolean shouldFlushRangeEnd(CairoConfiguration configuration, int checks, LongList out, int creditLeaves, boolean isFixedThreshold) {
+            if (out.size() <= mergedLim) {
+                return false;
+            }
+            final int total = (out.size() - mergeBase) / 2;
+            if (total < incrementalMergeThreshold(configuration)) {
+                return false;
+            }
+            final int pending = (out.size() - mergedLim) / 2;
+            if (isFixedThreshold || Math.max(pending, creditLeaves) >= mergeWorkDebt) {
+                return true;
+            }
+            if (!hasIntervalLimitCheck(checks)) {
+                return false;
+            }
+            // pending < mergeWorkDebt implies mergeWorkDebt > 0, so an earlier unionRange() or
+            // flushListCalendarTail() on this range already cached lastKnownIntervalLimit.
+            assert lastKnownIntervalLimit >= 0;
+            return total > lastKnownIntervalLimit && pending >= overCapMergeDebt;
         }
 
         boolean shouldMerge(CairoConfiguration configuration, LongList out, boolean isFixedThreshold) {
@@ -11142,6 +11245,23 @@ public final class IntervalUtils {
                 return false;
             }
             return isFixedThreshold || pending >= mergeWorkDebt;
+        }
+
+        // Amortizes non-append merge overhead against pending leaves: unionAppendedIntervals()
+        // touches or moves existing merged intervals only when new leaves land before the tail.
+        // Charging that excess overhead to mergeWorkDebt keeps total merge work O(N) for
+        // descending and ping-pong inputs without changing cadence for ascending streams.
+        void updateWorkDebt(int mergedCount, int pendingBefore, int intervalCount, boolean isOverCap) {
+            final int overhead = Math.max(0, mergedCount - pendingBefore);
+            final boolean isOverCapBypass = isOverCap && pendingBefore < mergeWorkDebt;
+            final long nextDebt = (long) mergeWorkDebt + overhead - pendingBefore;
+            mergeWorkDebt = nextDebt <= 0 ? 0 : (int) Math.min(nextDebt, intervalCount);
+            if (isOverCapBypass) {
+                final long nextOverCapDebt = (long) overCapMergeDebt + overhead - pendingBefore;
+                overCapMergeDebt = nextOverCapDebt <= 0 ? 0 : (int) Math.min(nextOverCapDebt, intervalCount);
+            } else if (overCapMergeDebt > 0) {
+                overCapMergeDebt = Math.max(0, overCapMergeDebt - pendingBefore);
+            }
         }
     }
 

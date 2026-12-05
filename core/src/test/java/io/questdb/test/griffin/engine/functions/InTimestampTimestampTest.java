@@ -3072,6 +3072,123 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickDateListAndNestedTimeListIncrementalFinalMerge() throws Exception {
+        // Descending bracketed date lists and shuffled nested time lists reuse the incremental
+        // merge watermark for the final union and amortize bracket-element merges with mergeWorkDebt
+        // across SQL literals, bind variables (re-executed twice), NOT IN, and string columns.
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD, 16);
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 1_024);
+
+        final StringSink descDatesBrk = new StringSink();
+        descDatesBrk.put('[');
+        final LocalDate baseDay = LocalDate.of(2025, 1, 1);
+        final int dateCount = 120;
+        for (int i = dateCount - 1; i >= 0; i--) {
+            if (i < dateCount - 1) {
+                descDatesBrk.put(',');
+            }
+            descDatesBrk.put(baseDay.plusDays(i * 2L).toString());
+        }
+        descDatesBrk.put("]T[09,11]:00");
+        final String dateListExpr = descDatesBrk.toString();
+
+        // 24 shuffled hours x 6 non-adjacent minutes = 144 intervals (merges every 16 -> small tail)
+        final String nestedTimeListExpr = "2025-01-01T[23:,02:,18:,05:,14:,00:,11:,20:,07:,16:,03:,09:,22:,01:,13:,06:,19:,04:,15:,08:,21:,10:,17:,12:][50:00,10:00,30:00,00:00,40:00,20:00]";
+
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t (ts TIMESTAMP, expr STRING) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2025-01-01T09:00:00.500000Z', 'match'),
+                    ('2025-01-01T10:15:00.000000Z', 'miss'),
+                    ('2025-01-01T11:00:00.500000Z', 'match'),
+                    ('2025-01-02T09:00:00.500000Z', 'miss'),
+                    ('2025-01-03T09:00:00.500000Z', 'match')
+                    """);
+            execute("CREATE TABLE exprs (ts TIMESTAMP, expr STRING)");
+            execute("INSERT INTO exprs VALUES "
+                    + "('2025-01-01T09:00:00.500000Z', '" + dateListExpr + "'),"
+                    + "('2025-01-01T10:15:00.000000Z', '" + dateListExpr + "'),"
+                    + "('2025-01-01T11:00:00.500000Z', '" + nestedTimeListExpr + "'),"
+                    + "('2025-01-01T11:05:00.500000Z', '" + nestedTimeListExpr + "')");
+
+            try {
+                // Constant literal IN and NOT IN for both expressions
+                final long unionBefore = IntervalUtils.getUnionRangeMergeIntervalCountForTesting();
+                final long finalBefore = IntervalUtils.getFinalMergeSortedIntervalCountForTesting();
+                assertQuery("SELECT ts FROM t WHERE ts IN '" + dateListExpr + "'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts
+                                2025-01-01T09:00:00.500000Z
+                                2025-01-01T11:00:00.500000Z
+                                2025-01-03T09:00:00.500000Z
+                                """);
+                final long unionOps = IntervalUtils.getUnionRangeMergeIntervalCountForTesting() - unionBefore;
+                final long finalSorted = IntervalUtils.getFinalMergeSortedIntervalCountForTesting() - finalBefore;
+                Assert.assertTrue("expected bounded unionRange ops (<= 1,500), got " + unionOps, unionOps <= 1_500L);
+                Assert.assertTrue("expected tail-only final sort (< 240), got " + finalSorted, finalSorted < 240L);
+
+                assertQuery("SELECT ts FROM t WHERE ts NOT IN '" + dateListExpr + "'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts
+                                2025-01-01T10:15:00.000000Z
+                                2025-01-02T09:00:00.500000Z
+                                """);
+
+                final long ntlFinalBefore = IntervalUtils.getFinalMergeSortedIntervalCountForTesting();
+                assertQuery("SELECT ts FROM t WHERE ts IN '" + nestedTimeListExpr + "'")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts
+                                2025-01-01T09:00:00.500000Z
+                                2025-01-01T11:00:00.500000Z
+                                """);
+                final long ntlFinalSorted = IntervalUtils.getFinalMergeSortedIntervalCountForTesting() - ntlFinalBefore;
+                Assert.assertTrue("expected tail-only nested time-list sort (< 144), got " + ntlFinalSorted, ntlFinalSorted < 144L);
+
+                // Bind variable executed twice on the same compiled factory
+                bindVariableService.clear();
+                bindVariableService.setStr(0, dateListExpr);
+                try (RecordCursorFactory factory = select("SELECT ts FROM t WHERE ts IN $1")) {
+                    for (int pass = 0; pass < 2; pass++) {
+                        assertFactory(factory)
+                                .withContext(sqlExecutionContext)
+                                .timestamp("ts")
+                                .returns("""
+                                        ts
+                                        2025-01-01T09:00:00.500000Z
+                                        2025-01-01T11:00:00.500000Z
+                                        2025-01-03T09:00:00.500000Z
+                                        """);
+                    }
+                }
+
+                // String column filter (ts IN expr) with JIT off and on
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    assertQuery("SELECT ts FROM exprs WHERE ts IN expr")
+                            .noLeakCheck()
+                            .returns("""
+                                    ts
+                                    2025-01-01T09:00:00.500000Z
+                                    2025-01-01T11:00:00.500000Z
+                                    """);
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            }
+        });
+    }
+
+    @Test
     public void testLongTickDateRangeOverIntervalLimitFailsAsQueryCompilesAndRuns() throws Exception {
         // 10 later days, then the 7 days before them up to "now", with a merge after every 8
         // intervals and a limit of 16. At 08:00 the range holds 16 intervals, as 09:00 today is still
