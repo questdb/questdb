@@ -37,6 +37,7 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.auth.AuthUtils;
 import io.questdb.cutlass.http.BrowserAllowedOrigins;
@@ -544,6 +545,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean posthogEnabled;
     private final int postingIndexAdaptiveDeltaAtOrAbove;
     private final boolean postingIndexAutoIncludeTimestamp;
+    private final int postingIndexDirectKeyFloor;
     private final byte postingIndexRowIdEncoding;
     private final long postingIndexerSpillBytesMax;
     private final int postingSealGenThreshold;
@@ -1982,6 +1984,7 @@ public class PropServerConfiguration implements ServerConfiguration {
                 default -> PostingIndexUtils.ENCODING_ADAPTIVE;
             };
             this.postingIndexAdaptiveDeltaAtOrAbove = getInt(properties, env, PropertyKey.CAIRO_POSTING_INDEX_ADAPTIVE_DELTA_AT_OR_ABOVE, 2000);
+            this.postingIndexDirectKeyFloor = getInt(properties, env, PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, PostingIndexWriter.DIRECT_KEY_FLOOR);
             this.postingIndexerSpillBytesMax = getLongSize(properties, env, PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256L << 20);
             this.postingSealGenThreshold = getInt(properties, env, PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 16);
             this.postingSealPurgeOutboxMax = getInt(properties, env, PropertyKey.CAIRO_POSTING_SEAL_PURGE_OUTBOX_MAX, 8192);
@@ -5753,6 +5756,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getPostingIndexAdaptiveDeltaAtOrAbove() {
             return postingIndexAdaptiveDeltaAtOrAbove;
+        }
+
+        @Override
+        public int getPostingIndexDirectKeyFloor() {
+            return postingIndexDirectKeyFloor;
         }
 
         @Override
