@@ -8136,6 +8136,79 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTickExprFallBackUpperBoundOverflowSql() throws Exception {
+        // A fall-back start (2024-11-03T01:30@America/New_York, slowOffset=-4h) whose duration
+        // lands in (Long.MAX_VALUE - 4h, Long.MAX_VALUE) must keep both UTC pieces and clamp the
+        // upper bound to Long.MAX_VALUE instead of wrapping hi - slowOffset past Long.MAX_VALUE.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tn (id INT, ts TIMESTAMP_NS, ts2 TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tn VALUES
+                        (1, '2024-11-03T05:29:59.999999999Z', '2024-11-03T05:29:59.999999999Z'),
+                        (2, '2024-11-03T05:30:00.000000000Z', '2024-11-03T05:30:00.000000000Z'),
+                        (3, '2024-11-03T05:59:59.999999999Z', '2024-11-03T05:59:59.999999999Z'),
+                        (4, '2024-11-03T06:00:00.000000000Z', '2024-11-03T06:00:00.000000000Z'),
+                        (5, '2024-11-03T06:29:59.999999999Z', '2024-11-03T06:29:59.999999999Z'),
+                        (6, '2024-11-03T06:30:00.000000000Z', '2024-11-03T06:30:00.000000000Z'),
+                        (7, '2261-12-31T23:59:59.999999999Z', 9_223_372_036_854_775_807L::TIMESTAMP_NS)
+                    """);
+            execute("CREATE TABLE tm (id INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tm VALUES
+                        (1, '2024-11-03T05:29:59.999999Z', '2024-11-03T05:29:59.999999Z'),
+                        (2, '2024-11-03T05:30:00.000000Z', '2024-11-03T05:30:00.000000Z'),
+                        (3, '2024-11-03T05:59:59.999999Z', '2024-11-03T05:59:59.999999Z'),
+                        (4, '2024-11-03T06:00:00.000000Z', '2024-11-03T06:00:00.000000Z'),
+                        (5, '2024-11-03T06:29:59.999999Z', '2024-11-03T06:29:59.999999Z'),
+                        (6, '2024-11-03T06:30:00.000000Z', '2024-11-03T06:30:00.000000Z'),
+                        (7, '9999-12-31T23:59:59.999999Z', 9_223_372_036_854_775_807L::TIMESTAMP)
+                    """);
+
+            final String expected = """
+                    id
+                    2
+                    3
+                    6
+                    7
+                    """;
+            final long fallDayNoon = MicrosFormatUtils.parseTimestamp("2024-11-03T12:00:00.000000Z");
+            final int savedJitMode = sqlExecutionContext.getJitMode();
+            setCurrentMicros(fallDayNoon);
+            try {
+                final String[][] cases = {
+                        {"tn", "2024-11-03T01:30@America/New_York;237y5M8d21h", "$todayT01:30@America/New_York;237y5M8d21h"},
+                        {"tm", "2024-11-03T01:30@America/New_York;292222y2M7d2h", "$todayT01:30@America/New_York;292222y2M7d2h"}
+                };
+                for (String[] c : cases) {
+                    final String table = c[0];
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        for (int e = 1; e <= 2; e++) {
+                            final String expr = c[e];
+                            for (String col : new String[]{"ts", "ts2"}) {
+                                assertQuery("SELECT id FROM " + table + " WHERE " + col + " IN '" + expr + "'")
+                                        .noLeakCheck().returns(expected);
+                            }
+                            for (boolean isVarchar : new boolean[]{false, true}) {
+                                setTickExprBindVariable(expr, isVarchar);
+                                for (String col : new String[]{"ts", "ts2"}) {
+                                    assertQuery("SELECT id FROM " + table + " WHERE " + col + " IN $1")
+                                            .noLeakCheck().returns(expected);
+                                }
+                            }
+                            bindVariableService.clear();
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJitMode);
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     private static void addTickExprBindCase(ObjList<BindVarTuple> cases, String tickExpr, String expectedRow) {
         cases.add(BindVarTuple.ok(
                 tickExpr,

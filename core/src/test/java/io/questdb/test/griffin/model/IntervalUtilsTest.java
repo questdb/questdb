@@ -627,8 +627,8 @@ public class IntervalUtilsTest {
         intervals.add(jan15, jul15); // wide straddling spring DST
         assertLocalIntervalsToUtcMatchesUncached(newYork, intervals, 0);
 
-        // Single interval where lo resolves with negative slowOffset (-5h) and hi overflows hi - slowOffset:
-        // the slowOffset reuse guard skips subtraction and the fallback clamps end to Long.MAX_VALUE.
+        // Single interval whose transition-free lo resolves from cachedOffset (-5h) while
+        // hi overflows hi - offset and clamps end to Long.MAX_VALUE.
         intervals.clear();
         intervals.add(jan15, Long.MAX_VALUE - 10);
         IntervalUtils.localIntervalsToUtc(newYork, intervals, 0);
@@ -1124,16 +1124,33 @@ public class IntervalUtilsTest {
         Assert.assertTrue(nyOffsetNs < 0);
         Assert.assertTrue(nyOffsetUs < 0);
         final long[][] negSpecs = {
-                {nyOffsetNs, Nanos.SECOND_NANOS, Nanos.HOUR_NANOS, Nanos.toNanos(2024, false, 1, 10, 9, 0)},
-                {nyOffsetUs, Micros.SECOND_MICROS, Micros.HOUR_MICROS, MicrosTimestampDriver.floor("2024-01-10T09:00:00.000000Z")}
+                {
+                        nyOffsetNs,
+                        Nanos.SECOND_NANOS,
+                        Nanos.MINUTE_NANOS,
+                        Nanos.HOUR_NANOS,
+                        Nanos.toNanos(2024, true, 1, 10, 9, 0),
+                        Nanos.toNanos(2024, true, 11, 3, 0, 0)
+                },
+                {
+                        nyOffsetUs,
+                        Micros.SECOND_MICROS,
+                        Micros.MINUTE_MICROS,
+                        Micros.HOUR_MICROS,
+                        MicrosTimestampDriver.floor("2024-01-10T09:00:00.000000Z"),
+                        MicrosTimestampDriver.floor("2024-11-03T00:00:00.000000Z")
+                }
         };
         final TimeZoneRules[] negRules = {nyNs, nyUs};
+        final long[] rangeBuf = new long[3];
         for (int k = 0; k < negRules.length; k++) {
             final TimeZoneRules rules = negRules[k];
             final long offset = negSpecs[k][0];
             final long sec = negSpecs[k][1];
-            final long hour = negSpecs[k][2];
-            final long winter2024 = negSpecs[k][3];
+            final long minute = negSpecs[k][2];
+            final long hour = negSpecs[k][3];
+            final long winter2024 = negSpecs[k][4];
+            final long fall2024 = negSpecs[k][5];
             final long maxValidLocal = Long.MAX_VALUE + offset;
 
             // Exact maxValidLocal converts without clamping.
@@ -1144,12 +1161,69 @@ public class IntervalUtilsTest {
             expected.add(Long.MAX_VALUE - 10L * sec, Long.MAX_VALUE);
             TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
 
-            // Straddling maxValidLocal clamps end to Long.MAX_VALUE (also exercises hasLoTransition hi overflow check).
+            // Straddling maxValidLocal clamps end to Long.MAX_VALUE.
             intervals.clear();
             intervals.add(maxValidLocal - 10L * sec, maxValidLocal + 1L);
             IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
             expected.clear();
             expected.add(Long.MAX_VALUE - 10L * sec, Long.MAX_VALUE);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Fall-back lo (2024-11-03T01:30@America/New_York) bypasses getLocalTransitionFreeRange()
+            // and enters convertLocalIntervalToUtcSlow() with hasLoTransition=true and slowOffset=-4h.
+            // When hi > Long.MAX_VALUE + slowOffset, the guard skips hi - slowOffset so it does not
+            // wrap below nextTransition, and the fallback clamps end to Long.MAX_VALUE.
+            final long fallBackLo = fall2024 + hour + 30L * minute;
+            final long fallBackSlowOffset = -4L * hour;
+            Assert.assertFalse(rules.getLocalTransitionFreeRange(fallBackLo, rangeBuf));
+            Assert.assertEquals(fallBackSlowOffset, rules.getLocalOffset(fallBackLo));
+            final long fallFirstLo = fall2024 + 5L * hour + 30L * minute;
+            final long fallFirstHi = fall2024 + 6L * hour - 1L;
+            final long fallSecondLo = fall2024 + 6L * hour + 30L * minute;
+
+            for (long hi : new long[]{
+                    Long.MAX_VALUE + fallBackSlowOffset + 1L,
+                    Long.MAX_VALUE - 1L,
+                    Long.MAX_VALUE + fallBackSlowOffset
+            }) {
+                intervals.clear();
+                intervals.add(fallBackLo, hi);
+                IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+                expected.clear();
+                expected.add(fallFirstLo, fallFirstHi);
+                expected.add(fallSecondLo, Long.MAX_VALUE);
+                TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+            }
+
+            // Fall-back lo with hi below maxValidLocal preserves the exact non-clamped upper bound.
+            intervals.clear();
+            intervals.add(fallBackLo, maxValidLocal - 10L * sec);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(fallFirstLo, fallFirstHi);
+            expected.add(fallSecondLo, Long.MAX_VALUE - 10L * sec);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Multi-interval batch: pre-warmed winter cache before a fall-back lo with overflowing hi.
+            intervals.clear();
+            intervals.add(winter2024, winter2024 + hour - 1L);
+            intervals.add(fallBackLo, Long.MAX_VALUE + fallBackSlowOffset + 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(winter2024 + 5L * hour, winter2024 + 6L * hour - 1L);
+            expected.add(fallFirstLo, fallFirstHi);
+            expected.add(fallSecondLo, Long.MAX_VALUE);
+            TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
+
+            // Exact maxValidLocal as lo also bypasses getLocalTransitionFreeRange() (safeHi is exclusive)
+            // and enters convertLocalIntervalToUtcSlow() with nextTransition == Long.MAX_VALUE;
+            // hi = maxValidLocal + 1L triggers the hi <= Long.MAX_VALUE + slowOffset overflow guard.
+            Assert.assertFalse(rules.getLocalTransitionFreeRange(maxValidLocal, rangeBuf));
+            intervals.clear();
+            intervals.add(maxValidLocal, maxValidLocal + 1L);
+            IntervalUtils.localIntervalsToUtc(rules, intervals, 0);
+            expected.clear();
+            expected.add(Long.MAX_VALUE, Long.MAX_VALUE);
             TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
 
             intervals.clear();
@@ -1200,6 +1274,20 @@ public class IntervalUtilsTest {
             expected.add(winter2024 + 7L * hour, winter2024 + 8L * hour - 1L);
             TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
         }
+
+        // SlowOnlyTimeZoneRules with winter EST lo (-5h) and April 2262 EDT hi (-4h) where
+        // hi > Long.MAX_VALUE + slowOffset (-5h) overflows hi - slowOffset even though hi itself
+        // converts cleanly below Long.MAX_VALUE without clamping.
+        final TimeZoneRules slowNyNs = new SlowOnlyTimeZoneRules(nyNs);
+        final long winterNs = Nanos.toNanos(2024, true, 1, 10, 9, 0);
+        final long nonClampingOverflowHi = Long.MAX_VALUE - 4L * Nanos.HOUR_NANOS - 10L * Nanos.SECOND_NANOS;
+        Assert.assertTrue(nonClampingOverflowHi > Long.MAX_VALUE - 5L * Nanos.HOUR_NANOS);
+        intervals.clear();
+        intervals.add(winterNs, nonClampingOverflowHi);
+        IntervalUtils.localIntervalsToUtc(slowNyNs, intervals, 0);
+        expected.clear();
+        expected.add(winterNs + 5L * Nanos.HOUR_NANOS, Long.MAX_VALUE - 10L * Nanos.SECOND_NANOS);
+        TestUtils.assertEquals(toIntervalString(expected, 0), toIntervalString(intervals, 0));
     }
 
     @Test

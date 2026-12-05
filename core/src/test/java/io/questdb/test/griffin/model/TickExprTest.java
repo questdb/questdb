@@ -17906,6 +17906,57 @@ public class TickExprTest {
     }
 
     @Test
+    public void testTimezoneDstFallBackUpperBoundOverflow() throws SqlException {
+        // A fall-back start (2024-11-03T01:30@America/New_York, slowOffset=-4h) with a duration
+        // landing in (Long.MAX_VALUE - 4h, Long.MAX_VALUE) triggers the hi <= Long.MAX_VALUE + slowOffset
+        // overflow guard in convertLocalIntervalToUtcSlow() and clamps the second piece to Long.MAX_VALUE.
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String duration = isNano ? "237y5M8d21h" : "292222y2M7d2h";
+        final String staticExpr = "2024-11-03T01:30@America/New_York;" + duration;
+        final String dynamicExpr = "$todayT01:30@America/New_York;" + duration;
+        final long now = timestampDriver.parseFloorLiteral("2024-11-03T12:00:00.000000Z");
+
+        final long expectedFirstLo = timestampDriver.parseFloorLiteral("2024-11-03T05:30:00.000000Z");
+        final long expectedFirstHi = timestampDriver.parseFloorLiteral("2024-11-03T06:00:00.000000Z") - 1L;
+        final long expectedSecondLo = timestampDriver.parseFloorLiteral("2024-11-03T06:30:00.000000Z");
+        final String expectedStr = isNano
+                ? "[{lo=2024-11-03T05:30:00.000000000Z, hi=2024-11-03T05:59:59.999999999Z},{lo=2024-11-03T06:30:00.000000000Z, hi=2262-04-11T23:47:16.854775807Z}]"
+                : "[{lo=2024-11-03T05:30:00.000000Z, hi=2024-11-03T05:59:59.999999Z},{lo=2024-11-03T06:30:00.000000Z, hi=294247-01-10T04:00:54.775807Z}]";
+
+        out.clear();
+        parseTickExpr(timestampDriver, staticExpr, 0, staticExpr.length(), 0, out);
+        Assert.assertEquals(4, out.size());
+        Assert.assertEquals(expectedFirstLo, out.getQuick(0));
+        Assert.assertEquals(expectedFirstHi, out.getQuick(1));
+        Assert.assertEquals(expectedSecondLo, out.getQuick(2));
+        Assert.assertEquals(Long.MAX_VALUE, out.getQuick(3));
+        TestUtils.assertEquals(expectedStr, intervalToString(timestampDriver, out));
+
+        out.clear();
+        parseTickExprWithNow(timestampDriver, dynamicExpr, 0, dynamicExpr.length(), 0, out, now);
+        Assert.assertEquals(4, out.size());
+        Assert.assertEquals(expectedFirstLo, out.getQuick(0));
+        Assert.assertEquals(expectedFirstHi, out.getQuick(1));
+        Assert.assertEquals(expectedSecondLo, out.getQuick(2));
+        Assert.assertEquals(Long.MAX_VALUE, out.getQuick(3));
+        TestUtils.assertEquals(expectedStr, intervalToString(timestampDriver, out));
+
+        out.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                timestampDriver, configuration, dynamicExpr, 0, dynamicExpr.length(), 0)) {
+            compiled.validate(now);
+            compiled.evaluate(out, now);
+        }
+        Assert.assertEquals(4, out.size());
+        Assert.assertEquals(expectedFirstLo, out.getQuick(0));
+        Assert.assertEquals(expectedFirstHi, out.getQuick(1));
+        Assert.assertEquals(expectedSecondLo, out.getQuick(2));
+        Assert.assertEquals(Long.MAX_VALUE, out.getQuick(3));
+        TestUtils.assertEquals(expectedStr, intervalToString(timestampDriver, out));
+    }
+
+    @Test
     public void testTimezoneDstOverlapZeroDurationDropsInterval() throws SqlException {
         // Zero-duration expressions inside a DST fall-back repeat must drop to [] just like @UTC
         // and non-fall-back dates, instead of splitting into two inverted UTC intervals.
