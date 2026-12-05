@@ -955,7 +955,9 @@ public class TickExprTest {
         expected.clear();
         expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
         expected.addAll(futureDates);
-        assertDateRangeMergeCount(configuration, beforeTail1023, now, expected, 1_024);
+        // The 1,023 static dates are pre-merged at compile time (mergedEnd = 2046), so all 10,001
+        // contiguous range days coalesce in place in the single slot at mergedEnd (0 mid-range merges).
+        assertDateRangeMergeCount(configuration, beforeTail1023, now, expected, 0);
 
         long parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
         parsed.clear();
@@ -986,7 +988,25 @@ public class TickExprTest {
         expected.addAll(pastDates500);
         expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
         expected.addAll(futureDates523);
-        assertDateRangeMergeCount(configuration, middle1023, now, expected, 1_024);
+        assertDateRangeMergeCount(configuration, middle1023, now, expected, 0);
+
+        // 2b. Middle-landing 1,024 static dates (Day 0 overlaps 2026-06-01 in the middle of the
+        // pre-merged prefix): forces Day 0 merge at maxIntervals and exercises both binary-search
+        // branches of findIntervalIndex() plus coalesceIdx deferral on Days 1..10,000.
+        final StringBuilder midOverlapSb = new StringBuilder("[");
+        for (int idx = 0; idx < 500; idx++) {
+            if (idx > 0) {
+                midOverlapSb.append(',');
+            }
+            midOverlapSb.append(LocalDate.of(2000, 1, 1).plusDays(2L * idx));
+        }
+        midOverlapSb.append(",2026-06-01");
+        for (int idx = 0; idx < 523; idx++) {
+            midOverlapSb.append(',').append(LocalDate.of(2200, 1, 1).plusDays(2L * idx));
+        }
+        // 1 comparison against tail + 10 binary-search steps + 3 merged groups (landing-1, landing, appended) = 14
+        final String middleOverlap1024 = midOverlapSb + ",$today..$today+10000d]";
+        assertDateRangeMergeCount(configuration, middleOverlap1024, now, expected, 14);
 
         // 3. Control: 1,023 disjoint dates from 2000-01-01 (range lands at tail)
         final StringBuilder tailSb = new StringBuilder("[");
@@ -1003,7 +1023,7 @@ public class TickExprTest {
         expected.clear();
         expected.addAll(pastDates);
         expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
-        assertDateRangeMergeCount(configuration, afterTail1023, now, expected, 1_024);
+        assertDateRangeMergeCount(configuration, afterTail1023, now, expected, 0);
         parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
         parsed.clear();
         IntervalUtils.parseTickExpr(driver, configuration, afterTail1023, 0, afterTail1023.length(), 0, parsed, parseSink, now);
@@ -1011,12 +1031,14 @@ public class TickExprTest {
         Assert.assertEquals(expected, parsed);
         Assert.assertTrue("expected bounded tail parse merge ops, got " + parseOps, parseOps <= 300);
 
-        // 4. 1,024 static dates where Day 0 overlaps the earliest date (stays at maxIntervals)
+        // 4. 1,024 static dates where Day 0 overlaps the earliest date (stays at maxIntervals):
+        // Day 0 binary-searches into the 1,024 pre-merged static dates (13 ops, 0 trailing shifts),
+        // then Days 1..10,000 coalesce in place via coalesceIdx.
         final String overlap1024 = "[2026-06-01," + beforeTail1023.substring(1);
         expected.clear();
         expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
         expected.addAll(futureDates);
-        assertDateRangeMergeCount(configuration, overlap1024, now, expected, 1_025);
+        assertDateRangeMergeCount(configuration, overlap1024, now, expected, 13);
         parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
         parsed.clear();
         IntervalUtils.parseTickExpr(driver, configuration, overlap1024, 0, overlap1024.length(), 0, parsed, parseSink, now);
@@ -1037,7 +1059,7 @@ public class TickExprTest {
         expected.clear();
         expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
         expected.addAll(futureDates1022);
-        assertDateRangeMergeCount(configuration, neighborExpr, now, expected, 1_024);
+        assertDateRangeMergeCount(configuration, neighborExpr, now, expected, 0);
         parseBefore = IntervalUtils.getDateVarRangeMergeIntervalCountForTesting();
         parsed.clear();
         IntervalUtils.parseTickExpr(driver, configuration, neighborExpr, 0, neighborExpr.length(), 0, parsed, parseSink, now);
@@ -1055,7 +1077,7 @@ public class TickExprTest {
         for (String expr : variantExprs) {
             final LongList oracle = new LongList();
             IntervalUtils.parseTickExpr(driver, unmergedConfiguration, expr, 0, expr.length(), 0, oracle, parseSink, now);
-            assertDateRangeMergeCount(configuration, expr, now, oracle, 1_024);
+            assertDateRangeMergeCount(configuration, expr, now, oracle, 0);
         }
 
         // 7. Non-zero outStart prefix remains untouched across deferred merge
@@ -1064,7 +1086,7 @@ public class TickExprTest {
             out.add(10L, 20L);
             final long mBefore = compiled.getRangeMergeIntervalCountForTesting();
             compiled.evaluate(out, now);
-            Assert.assertEquals(1_024, compiled.getRangeMergeIntervalCountForTesting() - mBefore);
+            Assert.assertEquals(0, compiled.getRangeMergeIntervalCountForTesting() - mBefore);
             Assert.assertEquals(10L, out.getQuick(0));
             Assert.assertEquals(20L, out.getQuick(1));
             Assert.assertEquals(2 + 2 * 1_024, out.size());
@@ -1562,6 +1584,179 @@ public class TickExprTest {
     }
 
     @Test
+    public void testCompiledStaticSegmentsWithDateRangesNonCalendar() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long monday = driver.parseFloorLiteral("2025-01-27T12:00:00.000000Z");
+        final StringSink parseSink = new StringSink();
+        final LongList parsed = new LongList();
+        final LongList compiledOut = new LongList();
+
+        final StringBuilder later1000 = new StringBuilder();
+        for (int i = 0; i < 1_000; i++) {
+            if (i > 0) {
+                later1000.append(", ");
+            }
+            later1000.append(LocalDate.of(2200, 1, 1).plusDays(2L * i));
+        }
+        final StringBuilder contig500 = new StringBuilder();
+        for (int i = 0; i < 500; i++) {
+            if (i > 0) {
+                contig500.append(", ");
+            }
+            contig500.append(LocalDate.of(2023, 1, 1).plusDays(i));
+        }
+        final StringBuilder past500Desc = new StringBuilder();
+        for (int i = 499; i >= 0; i--) {
+            if (i < 499) {
+                past500Desc.append(", ");
+            }
+            past500Desc.append(LocalDate.of(2020, 1, 1).plusDays(2L * i));
+        }
+
+        // 1. Leading sorted static + range (Case N1): pre-merged without copying IR to a new list;
+        //    rangeMerge == 0 and unsortedMerge == 0 (previously sorted all 1,001 intervals on day 1).
+        final String leadLater = "[" + later1000 + ", $today-1d..$today]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, leadLater, 0, leadLater.length(), 0)) {
+            Assert.assertFalse(compiled.isParsedOnEvaluation());
+            Assert.assertEquals(-1, compiled.getPreMergedStaticIntervalCountForTesting());
+            parsed.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, leadLater, 0, leadLater.length(), 0, parsed, parseSink, monday);
+            final long rmBefore = compiled.getRangeMergeIntervalCountForTesting();
+            final long unsrtBefore = compiled.getUnsortedMergeCountForTesting();
+            compiledOut.clear();
+            compiled.evaluate(compiledOut, monday);
+            Assert.assertEquals(parsed, compiledOut);
+            Assert.assertEquals(0L, compiled.getRangeMergeIntervalCountForTesting() - rmBefore);
+            Assert.assertEquals(0L, compiled.getUnsortedMergeCountForTesting() - unsrtBefore);
+        }
+
+        // 2. Leading contiguous static + range (Case N1): collapses 500 days to 1 interval once at compile time.
+        final String leadContig = "[" + contig500 + ", $today-1d..$today]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, leadContig, 0, leadContig.length(), 0)) {
+            Assert.assertEquals(1, compiled.getPreMergedStaticIntervalCountForTesting());
+            parsed.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, leadContig, 0, leadContig.length(), 0, parsed, parseSink, monday);
+            final long rmBefore = compiled.getRangeMergeIntervalCountForTesting();
+            compiledOut.clear();
+            compiled.evaluate(compiledOut, monday);
+            Assert.assertEquals(parsed, compiledOut);
+            Assert.assertEquals(0L, compiled.getRangeMergeIntervalCountForTesting() - rmBefore);
+        }
+
+        // 3. Leading descending static + range (Case N1): sorted once at compile time; zero unsorted merges at runtime.
+        final String leadDesc = "[" + past500Desc + ", $today-1d..$today]";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, leadDesc, 0, leadDesc.length(), 0)) {
+            Assert.assertEquals(500, compiled.getPreMergedStaticIntervalCountForTesting());
+            parsed.clear();
+            IntervalUtils.parseTickExpr(driver, configuration, leadDesc, 0, leadDesc.length(), 0, parsed, parseSink, monday);
+            final long rmBefore = compiled.getRangeMergeIntervalCountForTesting();
+            final long unsrtBefore = compiled.getUnsortedMergeCountForTesting();
+            compiledOut.clear();
+            compiled.evaluate(compiledOut, monday);
+            Assert.assertEquals(parsed, compiledOut);
+            Assert.assertEquals(0L, compiled.getRangeMergeIntervalCountForTesting() - rmBefore);
+            Assert.assertEquals(0L, compiled.getUnsortedMergeCountForTesting() - unsrtBefore);
+        }
+
+        // 4. Trailing static after small range (Case N2 prepend via arrayCopy) and single-var / point-in-time range.
+        for (Object[] c : new Object[][]{
+                {"[$today-1d..$today, " + later1000 + "]", true, 1_050L},
+                {"[$today-1d..$today, " + past500Desc + "]", true, 20L},
+                // contig500 pre-merges to 1 interval (< 2 unmerged range days), so final union touches <= 3 intervals
+                {"[$today-1d..$today, " + contig500 + "]", false, 3L},
+                {"[$today-5d, " + later1000 + ", $today-1d..$today]", true, 1_050L},
+                {"[" + later1000 + ", $now-1h..$now]", true, 1_050L},
+                {"[" + contig500 + ", $now-1h..$now]", true, 20L}
+        }) {
+            final String expr = (String) c[0];
+            final boolean isZeroUnsortedExpected = (Boolean) c[1];
+            final long maxFinalUnion = (Long) c[2];
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                parsed.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, parsed, parseSink, monday);
+                final long unsrtBefore = compiled.getUnsortedMergeCountForTesting();
+                final long finalBefore = compiled.getFinalUnionIntervalCountForTesting();
+                compiledOut.clear();
+                compiledOut.add(11L, 12L);
+                compiled.evaluate(compiledOut, monday);
+                Assert.assertEquals(11L, compiledOut.getQuick(0));
+                Assert.assertEquals(12L, compiledOut.getQuick(1));
+                final LongList tail = new LongList();
+                for (int k = 2; k < compiledOut.size(); k++) {
+                    tail.add(compiledOut.getQuick(k));
+                }
+                Assert.assertEquals(expr, parsed, tail);
+                if (isZeroUnsortedExpected) {
+                    Assert.assertEquals(expr + " unsortedMerge", 0L, compiled.getUnsortedMergeCountForTesting() - unsrtBefore);
+                }
+                Assert.assertTrue(
+                        expr + " finalUnion=" + (compiled.getFinalUnionIntervalCountForTesting() - finalBefore),
+                        compiled.getFinalUnionIntervalCountForTesting() - finalBefore <= maxFinalUnion
+                );
+            }
+        }
+
+        // 5. Multiple interleaved static segments [S1, R1, S2, R2, S3] (Case N3), single-entry static
+        //    mixed with multi-entry static, clipped/zoned ranges, empty static (;0s), Long.MAX_VALUE
+        //    endpoint, lenient non-calendar overflow, and empty range fallback.
+        final String maxTsLit = timestampType == TestTimestampType.NANO
+                ? "2262-04-11T23:47:16.854775807"
+                : "9999-12-31T23:59:59.999999";
+        for (String expr : new String[]{
+                "[2024-01-01, 2024-01-02, $today-2d..$today, 2023-01-01, 2023-01-02, 2023-01-03, $today-5d..$today-4d, " + past500Desc + "]",
+                "[2024-01-01, $today-1d..$today, 2023-01-01, 2023-01-02, $today+1d..$today, 2022-01-01, 2022-01-02]",
+                "[2024-01-01, 2024-01-02, $today+1d..$today, 2023-01-01, 2023-01-02, 2023-01-03]",
+                "[2025-01-24, 2025-01-25, $now..$today+1d]",
+                "[2025-01-24, 2025-01-25, $today-1d..$now]",
+                "[2025-01-24, 2025-01-25, $today-1d..$today]@UTC",
+                "[" + maxTsLit + ", " + maxTsLit + ", $today..$today]",
+                "[" + maxTsLit + ", " + maxTsLit + ", $today]",
+                "[2025-01-24, 2025-01-25, $today-1d..$today];0s",
+                "[2025-01-24, 2025-01-25, $today+1d..$today];1h",
+                "[2025-01-24, 2025-01-25, $today-1d..$today, 2025-01-26;0s, 2025-01-27;0s]",
+                "[$now..$today+1d]",
+                "[$today-1d..$now]",
+                "[$today-1d..$today]@UTC",
+                "[$today-1d..$today];1h",
+                "[$today+1d..$today];1h"
+        }) {
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expr, 0, expr.length(), 0)) {
+                if (expr.contains("$today+1d..$today")) {
+                    compiledOut.clear();
+                    compiled.validate(monday, compiledOut);
+                    parsed.clear();
+                    IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, parsed, parseSink, monday, IntervalUtils.TICK_CHECK_INTERVAL_LIMIT);
+                    Assert.assertEquals(expr, parsed, compiledOut);
+                    continue;
+                }
+                parsed.clear();
+                IntervalUtils.parseTickExpr(driver, configuration, expr, 0, expr.length(), 0, parsed, parseSink, monday);
+                compiledOut.clear();
+                compiled.evaluate(compiledOut, monday);
+                Assert.assertEquals(expr, parsed, compiledOut);
+            }
+        }
+        // Lenient non-calendar range exceeding maxIntervals on Tier 3 (staticSegments) and empty-range
+        // duration overflow on Tier 2 (evaluatePlain).
+        final CairoConfiguration smallNonCal = intervalLimitConfiguration(4, 8);
+        final String lenientNonCal = "[2025-01-01, 2025-01-03, $today..$today+20d]T09:00";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, smallNonCal, lenientNonCal, 0, lenientNonCal.length(), 0)) {
+            compiledOut.clear();
+            compiled.init(null, tickContext(monday, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+            compiled.evaluate(compiledOut);
+            Assert.assertEquals(2 * 23, compiledOut.size());
+        }
+        final String emptyRangeDurOv = "[$today+1d..$today];200000000d";
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, emptyRangeDurOv, 0, emptyRangeDurOv.length(), 0)) {
+            compiledOut.clear();
+            compiledOut.add(1L, 2L);
+            compiled.init(null, tickContext(monday, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+            compiled.evaluate(compiledOut);
+            Assert.assertEquals(2, compiledOut.size());
+        }
+    }
+
+    @Test
     public void testGetLeanIntervalCount() throws SqlException {
         final TimestampDriver driver = timestampType.getDriver();
         final boolean isMicros = timestampType.getTimestampType() == ColumnType.TIMESTAMP_MICRO;
@@ -1889,10 +2084,9 @@ public class TickExprTest {
         addDayIntervals(expected, today.minusDays(500), today.plusDays(500), null, nine, nine - 1);
         assertDateRangeMergeCount(configuration, "[$today+1d..$today+500d, $today-500d..$today]T09:00;0h", now, expected, reachBackCount);
 
-        // 1,000 static dates from 2200, then 10,001 days from today that merge into one interval: a
-        // union of all 1,001 intervals after the first day; the second day starts before the last
-        // static date, so it waits for the next merge, and each day after it extends it, so that
-        // merge never comes
+        // 1,000 static dates from 2200, then 10,001 days from today that merge into one interval:
+        // the 1,000 static dates are already pre-merged at compile time, so all 10,001 range days
+        // coalesce in place in the single slot after mergedEnd without triggering a mid-range merge
         final StringBuilder hostile = new StringBuilder("[");
         final LongList staticDays = new LongList();
         for (LocalDate day = LocalDate.of(2200, 1, 1), last = day.plusDays(1998); !day.isAfter(last); day = day.plusDays(2)) {
@@ -1905,7 +2099,7 @@ public class TickExprTest {
         expected.clear();
         expected.add(driver.fromDays((int) today.toEpochDay()), driver.fromDays((int) today.plusDays(10_001).toEpochDay()) - 1);
         expected.addAll(staticDays);
-        assertDateRangeMergeCount(configuration, hostile.toString(), now, expected, 1001);
+        assertDateRangeMergeCount(configuration, hostile.toString(), now, expected, 0);
 
         // a later day first: a union of it and the first 255 days, then the next 256 days land before
         // it, as a binary search of 8 steps finds after one comparison, merge with the merged day

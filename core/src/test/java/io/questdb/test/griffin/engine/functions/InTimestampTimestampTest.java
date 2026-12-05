@@ -5434,6 +5434,67 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMixedStaticAndRangeTickCalendarSql() throws Exception {
+        // Exercises pre-merged and pre-intersected static segments alongside date ranges end-to-end
+        // through SQL interval scans and non-designated row filters (with JIT on/off), bind-variable
+        // parity, and both AND orders (outStart == 0 and outStart > 0) on TIMESTAMP and TIMESTAMP_NS.
+        useTickCalendar();
+        assertMemoryLeak(() -> {
+            createMinuteTables();
+            setCurrentMicros(MONDAY_NOON);
+            try {
+                final String[][] cases = {
+                        // Leading and trailing carried-780 (all out-of-session) + 2-day range -> Mon 14:30..21:00 (391 rows)
+                        {"[2025-01-24T[00..12]:[00..59]:00, $today-1d..$today]#XNYS;1m", "391", "2025-01-27T14:30", "2025-01-27T21:00"},
+                        {"[$today-1d..$today, 2025-01-24T[00..12]:[00..59]:00]#XNYS;1m", "391", "2025-01-27T14:30", "2025-01-27T21:00"},
+                        // Leading and trailing carried-1020 (150 in-session Friday slots + Mon session) -> 542 rows
+                        {"[2025-01-24T[00..16]:[00..59]:00, $today-1d..$today]#XNYS;1m", "542", "2025-01-24T14:30", "2025-01-27T21:00"},
+                        {"[$today-1d..$today, 2025-01-24T[00..16]:[00..59]:00]#XNYS;1m", "542", "2025-01-24T14:30", "2025-01-27T21:00"},
+                        // 1,024 leading Saturday slots (triggers L3-a raw cap overflow on day 1) and
+                        // 1,020 trailing Saturday slots (within 1,024 bracket cap with 2-day range) -> Mon 14:30..21:59 (450 rows)
+                        {"[2025-01-25T[00..15]:[00..15]:[00,15,30,45], $today-1d..$today]#XNYS;1h", "450", "2025-01-27T14:30", "2025-01-27T21:59"},
+                        {"[$today-1d..$today, 2025-01-25T[00..16]:[00..59]:00]#XNYS;1h", "450", "2025-01-27T14:30", "2025-01-27T21:59"},
+                        // Multi-segment [S1, R, S2] with negative duration: adjacent Fri 15..16 union to 15:00..16:59 then -30m -> 90 + Mon 360 = 450
+                        {"[2025-01-24T[15,16], $today-1d..$today, 2025-01-22T[00..05]:[00..59]:00]#XNYS;-30m", "450", "2025-01-24T15:00", "2025-01-27T20:29"},
+                        // Non-calendar leading and trailing static + range -> Fri 2025-01-24 (1440) + Sun 2025-01-26 (1440) + Mon 2025-01-27 (1440) = 4320
+                        {"[2024-01-01, 2024-01-02, 2025-01-24, $today-1d..$today]", "4320", "2025-01-24T00:00", "2025-01-27T23:59"},
+                        {"[$today-1d..$today, 2025-01-24, 2024-01-02, 2024-01-01]", "4320", "2025-01-24T00:00", "2025-01-27T23:59"}
+                };
+                for (String[] c : cases) {
+                    final String tickExpr = c[0];
+                    final String cond = "ts IN '" + tickExpr + "'";
+                    for (String[] table : new String[][]{{"m", ":00.000000Z"}, {"mn", ":00.000000000Z"}}) {
+                        final String expected = "count\tmin\tmax\n" + c[1] + '\t' + c[2] + table[1] + '\t' + c[3] + table[1] + '\n';
+                        for (String where : new String[]{
+                                cond,
+                                cond + " AND ts >= '2025-01-24'",
+                                "ts >= '2025-01-24' AND " + cond
+                        }) {
+                            assertQuery("SELECT count(), min(ts), max(ts) FROM " + table[0] + " WHERE " + where)
+                                    .noLeakCheck()
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .withPlanContaining("Interval forward scan")
+                                    .returns(expected);
+                        }
+                        // Bind variable parity
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, tickExpr);
+                        assertQuery("SELECT count(), min(ts), max(ts) FROM " + table[0] + " WHERE ts IN $1")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns(expected);
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testStaticDateTickCalendarOverflowAfterOtherCondition() throws Exception {
         // The interval scan applies the conditions of an AND from the last one: it evaluates a literal
         // listed first into the intervals of the condition after it, and a literal listed last into no

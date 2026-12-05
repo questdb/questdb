@@ -39,6 +39,7 @@ import io.questdb.std.Interval;
 import io.questdb.std.LongGroupSort;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateLocale;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
@@ -138,6 +139,12 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // ---- Header (ir[0]) bit layout ----
     private static final long HDR_DAY_MASK = 0x7FL;
     private static final long HDR_DWE_BIT = 1L << 23;
+    // Caps compile-time calendar pre-intersection calls across interleaved static segments.
+    private static final int MAX_PRE_INTERSECT_SEGMENTS = 64;
+    // Sentinel returned by emitRange() when pending pre-intersected static segments overlap an
+    // overflowing day range and evaluateWithStaticSegments() must re-run evaluatePlain() so the
+    // raw interval limit matches IntervalUtils.parseTickExpr().
+    private static final int RANGE_FALLBACK_RAW = -2;
 
     private static final int SATURDAY = 6;
     private static final long TAG_MASK = 0xC000_0000_0000_0000L;
@@ -203,6 +210,10 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // Total repeating stride encoded as (unit << 32) | (totalOffset & 0xFFFFFFFFL) for probe-only
     // repeating expressions (e.g. ';1h;1d;3' encodes +2d), or 0 when absent.
     private final long probeRepeatEncoded;
+    // Non-null when an IR contains day-level ranges (or non-contiguous static runs) alongside at
+    // least one contiguous run of > 1 non-empty TAG_STATIC entries. Holds each run's pre-merged
+    // (or calendar pre-intersected) intervals in ascending irOff order without mutating ir.
+    private final @Nullable ObjList<StaticSegment> staticSegments;
     private final int timeOverrideCount;
     private final TimestampDriver timestampDriver;
     private final int toOff;
@@ -221,6 +232,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // final unionAndCheckLimit() across evaluations of this expression.
     private long finalUnionIntervalCount;
     private boolean hasCalendarMergedPrefix;
+    private boolean hasPendingStaticOverlap;
     private boolean hasRangeAppliedDuration;
     // see setExpiryPolicy()
     private boolean isExpiryPolicy;
@@ -228,6 +240,14 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     // resolves to no interval there instead of failing
     private boolean isLenient;
     private long now;
+    // Per-evaluation range [pendingSegStart, pendingSegEnd) over staticSegments holding
+    // pre-intersected calendar segments deferred until a calendar flush or Phase 4, together with
+    // the raw unioned count and bounding endpoints used to match parseTickExpr()'s mid-range cap.
+    private int pendingRawStaticCount;
+    private long pendingRawMaxHi;
+    private long pendingRawMinLo;
+    private int pendingSegEnd;
+    private int pendingSegStart;
     // the intervals that the days of date ranges sorted for their merges, and that the merges sorted,
     // merged, moved or compared, over all evaluations of this expression
     private long rangeMergeIntervalCount;
@@ -369,107 +389,119 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             this.maxTimeOffset = 0L;
         }
 
-        boolean hasRange = false;
-        boolean hasEmptyStatic = false;
-        boolean staticContiguous = true;
-        boolean staticMerged = true;
-        boolean inStatic = false;
-        int staticStart = -1;
-        int staticCount = 0;
-        long prevHi = Long.MIN_VALUE;
+        // Scan elements to identify contiguous runs of non-empty TAG_STATIC entries and count
+        // day-level date ranges. Point-in-time TAG_RANGE elements ($now-1h..$now) emit a single
+        // interval without mid-range merges, so they share the single-run fast path when all
+        // static entries form one contiguous run.
+        int dayRangeCount = 0;
+        int totalStaticRuns = 0;
+        int qualifyingStaticRuns = 0;
+        int firstRunStart = -1;
+        int firstRunCount = 0;
+        boolean isFirstRunSortedDisjoint = true;
         if (!isBoundOnly && !isParseFirst && !isProbeOnly) {
             int p = elemOff;
+            int runStart = -1;
+            int runCount = 0;
+            boolean hasRunEmpty = false;
+            boolean isRunSortedDisjoint = true;
+            long prevHi = Long.MIN_VALUE;
             for (int i = 0; i < elemCount; i++) {
                 final long word = ir.getQuick(p);
                 final long tag = word & TAG_MASK;
                 if (tag == TAG_STATIC) {
-                    if (staticStart < 0) {
-                        staticStart = p;
-                    } else if (!inStatic) {
-                        staticContiguous = false;
+                    if (runStart < 0) {
+                        runStart = p;
+                        runCount = 0;
+                        hasRunEmpty = false;
+                        isRunSortedDisjoint = true;
+                        prevHi = Long.MIN_VALUE;
+                        totalStaticRuns++;
                     }
-                    inStatic = true;
                     final long lo = ir.getQuick(p + 1);
                     final long hi = ir.getQuick(p + 2);
                     if (lo > hi) {
-                        hasEmptyStatic = true;
-                        staticMerged = false;
-                    } else if (staticCount > 0 && (prevHi == Long.MAX_VALUE || lo <= prevHi + 1)) {
-                        staticMerged = false;
+                        hasRunEmpty = true;
+                        isRunSortedDisjoint = false;
+                    } else if (runCount > 0 && (prevHi == Long.MAX_VALUE || lo <= prevHi + 1)) {
+                        isRunSortedDisjoint = false;
                     }
                     prevHi = hi;
-                    staticCount++;
+                    runCount++;
                     p += 3;
                 } else {
-                    inStatic = false;
+                    if (runStart >= 0) {
+                        if (runCount > 1 && !hasRunEmpty) {
+                            qualifyingStaticRuns++;
+                            if (firstRunStart < 0) {
+                                firstRunStart = runStart;
+                                firstRunCount = runCount;
+                                isFirstRunSortedDisjoint = isRunSortedDisjoint;
+                            }
+                        }
+                        runStart = -1;
+                    }
                     if (tag == TAG_SINGLE_VAR) {
                         p++;
                     } else {
-                        hasRange = true;
-                        break;
+                        final long endWord = ir.getQuick(p + 1);
+                        if (DateVariableExpr.isDayLevel(word) || DateVariableExpr.isDayLevel(endWord)) {
+                            dayRangeCount++;
+                        }
+                        p += 2;
                     }
+                }
+            }
+            if (runStart >= 0 && runCount > 1 && !hasRunEmpty) {
+                qualifyingStaticRuns++;
+                if (firstRunStart < 0) {
+                    firstRunStart = runStart;
+                    firstRunCount = runCount;
+                    isFirstRunSortedDisjoint = isRunSortedDisjoint;
                 }
             }
         }
-        if (!hasRange && staticCount > 1 && staticContiguous && !hasEmptyStatic) {
-            this.hasPreMergedStaticRun = true;
-            this.preMergedStaticOff = staticStart;
-            this.preMergedStaticCount = staticCount;
+        if (dayRangeCount == 0 && qualifyingStaticRuns == 1) {
+            // compileTickExpr() only flushes static runs before day-level ranges and at end of list,
+            // so a day-range-free IR never has more than one static run.
+            assert totalStaticRuns == 1;
             final boolean hasCalendar = exchangeSchedule != null && exchangeSchedule.size() > 0;
-            if (staticMerged && !hasCalendar) {
-                this.hasPreIntersectedStatic = false;
-                this.preMergedStatic = null;
-            } else {
-                scratch.clear();
-                final int staticEnd = staticStart + staticCount * 3;
-                for (int p = staticStart; p < staticEnd; p += 3) {
-                    scratch.add(ir.getQuick(p + 1), ir.getQuick(p + 2));
+            final StaticSegment seg = buildStaticSegment(
+                    firstRunStart,
+                    firstRunCount,
+                    isFirstRunSortedDisjoint,
+                    hasCalendar,
+                    hasCalendar ? configuration.getSqlIntervalMaxIntervalsAfterMerge() : 0,
+                    scratch
+            );
+            this.hasPreMergedStaticRun = true;
+            this.hasPreIntersectedStatic = seg.isPreIntersected;
+            this.preMergedStaticOff = firstRunStart;
+            this.preMergedStaticCount = firstRunCount;
+            this.preMergedStatic = seg.intervals;
+            this.staticSegments = null;
+        } else if (qualifyingStaticRuns > 0) {
+            final ObjList<StaticSegment> segments = buildStaticSegments(qualifyingStaticRuns, scratch);
+            boolean hasAnyPreIntersected = false;
+            for (int i = 0, n = segments.size(); i < n; i++) {
+                if (segments.getQuick(i).isPreIntersected) {
+                    hasAnyPreIntersected = true;
+                    break;
                 }
-                if (!staticMerged) {
-                    IntervalUtils.unionBracketExpandedIntervals(scratch, 0);
-                }
-                final int preIntersectStatus = hasCalendar
-                        ? IntervalUtils.tryPreIntersectTickCalendar(
-                        timestampDriver,
-                        exchangeSchedule,
-                        scratch,
-                        configuration.getSqlIntervalMaxIntervalsAfterMerge()
-                )
-                        : IntervalUtils.PRE_INTERSECT_SKIPPED;
-                if (preIntersectStatus == IntervalUtils.PRE_INTERSECT_OK) {
-                    this.hasPreIntersectedStatic = true;
-                    if (scratch.size() == 0) {
-                        this.preMergedStatic = EMPTY_INTERVALS;
-                    } else {
-                        final LongList merged = new LongList(scratch.size());
-                        merged.add(scratch);
-                        this.preMergedStatic = merged;
-                    }
-                } else {
-                    this.hasPreIntersectedStatic = false;
-                    if (staticMerged) {
-                        this.preMergedStatic = null;
-                    } else {
-                        if (preIntersectStatus == IntervalUtils.PRE_INTERSECT_OVERFLOW) {
-                            scratch.clear();
-                            for (int p = staticStart; p < staticEnd; p += 3) {
-                                scratch.add(ir.getQuick(p + 1), ir.getQuick(p + 2));
-                            }
-                            IntervalUtils.unionBracketExpandedIntervals(scratch, 0);
-                        }
-                        final LongList merged = new LongList(scratch.size());
-                        merged.add(scratch);
-                        this.preMergedStatic = merged;
-                    }
-                }
-                scratch.clear();
             }
+            this.hasPreMergedStaticRun = false;
+            this.hasPreIntersectedStatic = hasAnyPreIntersected;
+            this.preMergedStaticOff = -1;
+            this.preMergedStaticCount = 0;
+            this.preMergedStatic = null;
+            this.staticSegments = segments;
         } else {
             this.hasPreIntersectedStatic = false;
             this.hasPreMergedStaticRun = false;
             this.preMergedStaticOff = -1;
             this.preMergedStaticCount = 0;
             this.preMergedStatic = null;
+            this.staticSegments = null;
         }
     }
 
@@ -511,6 +543,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         this.preMergedStatic = null;
         this.preMergedStaticOff = -1;
         this.preMergedStaticCount = 0;
+        this.staticSegments = null;
         this.dayFilterMask = 0;
         this.numericTzOffset = Long.MIN_VALUE;
         this.nextDstCache = null;
@@ -653,6 +686,24 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return unit != 'M' && unit != 'y';
     }
 
+    // Returns true when inclusive non-empty intervals [aLo, aHi] and [bLo, bHi] neither overlap
+    // nor touch (hi + 1 == lo), without signed overflow at Long.MIN_VALUE or Long.MAX_VALUE.
+    private static boolean isSeparatedByGap(long aLo, long aHi, long bLo, long bHi) {
+        return (aHi < bLo && aHi != bLo - 1) || (bHi < aLo && bHi != aLo - 1);
+    }
+
+    private static int prependIntervals(LongList out, int outStart, LongList intervals) {
+        final int dynLen = out.size() - outStart;
+        final int staticLen = intervals.size();
+        assert staticLen > 0;
+        out.setPos(outStart + staticLen + dynLen);
+        out.arrayCopy(outStart, outStart + staticLen, dynLen);
+        for (int i = 0; i < staticLen; i++) {
+            out.setQuick(outStart + i, intervals.getQuick(i));
+        }
+        return outStart + staticLen;
+    }
+
     /**
      * Computes a bounding interval {@code [minLo, maxHi]} of this expression at the current clock
      * of {@code executionContext} (falling back to the configuration clock when
@@ -727,74 +778,37 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final int outStart = outIntervals.size();
         final int maxExpandedLeaves = maxExpandedLeaves();
         // the end of the intervals that the last merge after a day of a range left merged
-        int mergedEnd = outStart;
+        int mergedEnd;
         hasCalendarMergedPrefix = false;
+        pendingSegStart = 0;
+        pendingSegEnd = 0;
+        pendingRawStaticCount = 0;
+        hasPendingStaticOverlap = false;
 
         // Emit the intervals of each date variable element, and run its day filter and timezone
         // steps on them, or on the intervals of each day of a range. The compiler applied the day
         // filter and the time zone to the STATIC entries, so they join the intervals as they are.
         if (hasPreMergedStaticRun) {
             mergedEnd = emitPreMergedStaticAndVars(outIntervals, outStart, maxExpandedLeaves);
-            if (mergedEnd < 0) {
-                return;
-            }
+        } else if (staticSegments != null) {
+            mergedEnd = evaluateWithStaticSegments(outIntervals, outStart, maxExpandedLeaves);
         } else {
-            int pos = elemOff;
-            boolean hasAppliedDuration = false;
-            emptyRangeFallbackDay = Numbers.LONG_NULL;
-            for (int i = 0; i < elemCount; i++) {
-                long word = ir.getQuick(pos);
-                long tag = word & TAG_MASK;
-                if (tag == TAG_SINGLE_VAR) {
-                    final int elementStart = outIntervals.size();
-                    if (!emitSingleVar(word, maxExpandedLeaves, outIntervals, outStart)) {
-                        return;
-                    }
-                    hasAppliedDuration = true;
-                    applyElementSteps(outIntervals, elementStart);
-                    pos++;
-                } else if (tag == TAG_STATIC) {
-                    outIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
-                    hasAppliedDuration = true;
-                    pos += 3;
-                } else {
-                    hasRangeAppliedDuration = false;
-                    final long endWord = ir.getQuick(pos + 1);
-                    final IntervalUtils.MergeRange dropTarget = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0
-                            && (hasElementSteps || !DateVariableExpr.isDayLevel(word) || !DateVariableExpr.isDayLevel(endWord))
-                            ? IntervalUtils.acquireMergeRange()
-                            : null;
-                    try {
-                        mergedEnd = emitRange(word, endWord, outIntervals, outStart, mergedEnd, dropTarget);
-                    } finally {
-                        if (dropTarget != null) {
-                            IntervalUtils.releaseMergeRange(dropTarget);
-                        }
-                    }
-                    if (mergedEnd < 0) {
-                        return;
-                    }
-                    hasAppliedDuration |= hasRangeAppliedDuration;
-                    pos += 2;
-                }
-            }
-            if (durationWordCount > 0 && !hasDurationWithExchange
-                    && !hasAppliedDuration && emptyRangeFallbackDay != Numbers.LONG_NULL
-                    && !validateEmptyDayRangeDuration(emptyRangeFallbackDay, maxExpandedLeaves, outIntervals, outStart)) {
-                return;
-            }
+            mergedEnd = evaluatePlain(outIntervals, outStart, maxExpandedLeaves);
+        }
+        if (mergedEnd < 0) {
+            return;
         }
 
         // The tick calendar filter and its duration apply to the whole result, in UTC. Own extents
         // can hold one another, as a day holds a minute of a static date, and the filter unions
-        // them before it intersects them. When preMergedStatic already holds (S intersect E), or
-        // emitRange() already calendar-filtered [outStart, mergedEnd) (and applied a monotone
-        // forward fixed duration when canApplyCalendarDurationEarly holds), evaluate() processes
-        // only the appended tail [mergedEnd, size) because ((A union B) intersect E) equals
-        // ((A intersect E) union (B intersect E)) on integer timestamps, and a monotone non-shrinking
-        // fixed duration with non-negative intermediate prefix sums commutes with union.
+        // them before it intersects them. When preMergedStatic or pending staticSegments already
+        // hold (S intersect E), or emitRange() already calendar-filtered [outStart, mergedEnd)
+        // (and applied a monotone forward fixed duration when canApplyCalendarDurationEarly holds),
+        // evaluate() intersects only the unmerged dynamic intervals because ((A union B) intersect E)
+        // equals ((A intersect E) union (B intersect E)) on integer timestamps, and a monotone
+        // non-shrinking fixed duration with non-negative intermediate prefix sums commutes with union.
         if (exchangeSchedule != null) {
-            if (hasPreIntersectedStatic) {
+            if (hasPreMergedStaticRun && hasPreIntersectedStatic) {
                 if (outIntervals.size() > mergedEnd) {
                     final int calendarUnionCount = IntervalUtils.applyTickCalendarFilter(
                             timestampDriver,
@@ -829,6 +843,23 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         return;
                     }
                 }
+                if (pendingSegStart < pendingSegEnd) {
+                    if (mergedEnd > outStart && outIntervals.size() > mergedEnd) {
+                        final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
+                        assert recordCalendarUnionIntervalCount(mergeCount);
+                    }
+                    mergedEnd = foldPendingPreIntersectedSegments(
+                            outIntervals,
+                            outStart,
+                            outIntervals.size(),
+                            canApplyCalendarDurationEarly,
+                            !hasDurationWithExchange || canApplyCalendarDurationEarly,
+                            false
+                    );
+                    if (mergedEnd < 0) {
+                        return;
+                    }
+                }
                 if (hasDurationWithExchange && !canApplyCalendarDurationEarly) {
                     if (mergedEnd > outStart && outIntervals.size() > mergedEnd) {
                         final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
@@ -839,14 +870,28 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                     }
                 }
             } else {
-                final int calendarUnionCount = IntervalUtils.applyTickCalendarFilter(
-                        timestampDriver,
-                        exchangeSchedule,
-                        outIntervals,
-                        outStart,
-                        mergedEnd
-                );
-                assert recordCalendarUnionIntervalCount(calendarUnionCount);
+                if (outIntervals.size() > outStart) {
+                    final int calendarUnionCount = IntervalUtils.applyTickCalendarFilter(
+                            timestampDriver,
+                            exchangeSchedule,
+                            outIntervals,
+                            outStart,
+                            mergedEnd
+                    );
+                    assert recordCalendarUnionIntervalCount(calendarUnionCount);
+                }
+                mergedEnd = outIntervals.size();
+                if (pendingSegStart < pendingSegEnd) {
+                    mergedEnd = foldPendingPreIntersectedSegments(
+                            outIntervals,
+                            outStart,
+                            mergedEnd,
+                            false,
+                            !hasDurationWithExchange,
+                            false
+                    );
+                    assert mergedEnd >= outStart;
+                }
                 if (hasDurationWithExchange && !applyDurationToAllIntervals(outIntervals, outStart, maxExpandedLeaves)) {
                     return;
                 }
@@ -1087,12 +1132,27 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
     }
 
     /**
-     * Returns the number of intervals stored in {@code preMergedStatic}, or {@code -1} when this
-     * expression has no materialized {@code preMergedStatic} list.
+     * Returns the number of intervals stored in {@code preMergedStatic} (or across materialized
+     * {@code staticSegments}), or {@code -1} when this expression has no materialized static list.
      */
     @TestOnly
     public int getPreMergedStaticIntervalCountForTesting() {
-        return preMergedStatic != null ? preMergedStatic.size() / 2 : -1;
+        if (preMergedStatic != null) {
+            return preMergedStatic.size() / 2;
+        }
+        if (staticSegments != null) {
+            int total = 0;
+            boolean hasMaterialized = false;
+            for (int i = 0, n = staticSegments.size(); i < n; i++) {
+                final LongList intervals = staticSegments.getQuick(i).intervals;
+                if (intervals != null) {
+                    hasMaterialized = true;
+                    total += intervals.size() / 2;
+                }
+            }
+            return hasMaterialized ? total : -1;
+        }
+        return -1;
     }
 
     /**
@@ -1389,6 +1449,145 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         }
         return result;
+    }
+
+    private void appendStaticSegment(LongList out, StaticSegment seg) {
+        if (seg.intervals != null) {
+            assert seg.intervals.size() > 0;
+            out.add(seg.intervals);
+        } else {
+            for (int p = seg.irOff, end = seg.irOff + seg.irCount * 3; p < end; p += 3) {
+                out.add(ir.getQuick(p + 1), ir.getQuick(p + 2));
+            }
+        }
+    }
+
+    private StaticSegment buildStaticSegment(
+            int runStart,
+            int runCount,
+            boolean isSortedDisjoint,
+            boolean isCalendarPreIntersectEnabled,
+            int preIntersectBudget,
+            LongList scratch
+    ) {
+        final int runEnd = runStart + runCount * 3;
+        if (isSortedDisjoint && !isCalendarPreIntersectEnabled) {
+            return new StaticSegment(
+                    runStart,
+                    runCount,
+                    false,
+                    null,
+                    runCount,
+                    ir.getQuick(runStart + 1),
+                    ir.getQuick(runEnd - 1)
+            );
+        }
+        scratch.clear();
+        for (int p = runStart; p < runEnd; p += 3) {
+            scratch.add(ir.getQuick(p + 1), ir.getQuick(p + 2));
+        }
+        if (!isSortedDisjoint) {
+            IntervalUtils.unionBracketExpandedIntervals(scratch, 0);
+        }
+        final int rawMergedCount = scratch.size() / 2;
+        final long rawMinLo = scratch.getQuick(0);
+        final long rawMaxHi = scratch.getQuick(scratch.size() - 1);
+        final int preIntersectStatus = isCalendarPreIntersectEnabled
+                ? IntervalUtils.tryPreIntersectTickCalendar(
+                timestampDriver,
+                exchangeSchedule,
+                scratch,
+                preIntersectBudget
+        )
+                : IntervalUtils.PRE_INTERSECT_SKIPPED;
+        final boolean isPreIntersected;
+        final LongList intervals;
+        if (preIntersectStatus == IntervalUtils.PRE_INTERSECT_OK) {
+            isPreIntersected = true;
+            if (scratch.size() == 0) {
+                intervals = EMPTY_INTERVALS;
+            } else {
+                intervals = new LongList(scratch.size());
+                intervals.add(scratch);
+            }
+        } else {
+            isPreIntersected = false;
+            if (isSortedDisjoint) {
+                intervals = null;
+            } else {
+                if (preIntersectStatus == IntervalUtils.PRE_INTERSECT_OVERFLOW) {
+                    scratch.clear();
+                    for (int p = runStart; p < runEnd; p += 3) {
+                        scratch.add(ir.getQuick(p + 1), ir.getQuick(p + 2));
+                    }
+                    IntervalUtils.unionBracketExpandedIntervals(scratch, 0);
+                }
+                intervals = new LongList(scratch.size());
+                intervals.add(scratch);
+            }
+        }
+        scratch.clear();
+        return new StaticSegment(runStart, runCount, isPreIntersected, intervals, rawMergedCount, rawMinLo, rawMaxHi);
+    }
+
+    private ObjList<StaticSegment> buildStaticSegments(int qualifyingStaticRuns, LongList scratch) {
+        final boolean hasCalendar = exchangeSchedule != null && exchangeSchedule.size() > 0;
+        int remainingPreIntersectBudget = hasCalendar ? configuration.getSqlIntervalMaxIntervalsAfterMerge() : 0;
+        int remainingPreIntersectSegments = hasCalendar ? MAX_PRE_INTERSECT_SEGMENTS : 0;
+        final ObjList<StaticSegment> segments = new ObjList<>(qualifyingStaticRuns);
+        int p = elemOff;
+        int runStart = -1;
+        int runCount = 0;
+        boolean hasRunEmpty = false;
+        boolean isRunSortedDisjoint = true;
+        long prevHi = Long.MIN_VALUE;
+        for (int i = 0; i <= elemCount; i++) {
+            final long tag = i < elemCount ? (ir.getQuick(p) & TAG_MASK) : -1L;
+            if (tag == TAG_STATIC) {
+                if (runStart < 0) {
+                    runStart = p;
+                    runCount = 0;
+                    hasRunEmpty = false;
+                    isRunSortedDisjoint = true;
+                    prevHi = Long.MIN_VALUE;
+                }
+                final long lo = ir.getQuick(p + 1);
+                final long hi = ir.getQuick(p + 2);
+                if (lo > hi) {
+                    hasRunEmpty = true;
+                    isRunSortedDisjoint = false;
+                } else if (runCount > 0 && (prevHi == Long.MAX_VALUE || lo <= prevHi + 1)) {
+                    isRunSortedDisjoint = false;
+                }
+                prevHi = hi;
+                runCount++;
+                p += 3;
+            } else {
+                if (runStart >= 0) {
+                    if (runCount > 1 && !hasRunEmpty) {
+                        final StaticSegment seg = buildStaticSegment(
+                                runStart,
+                                runCount,
+                                isRunSortedDisjoint,
+                                hasCalendar && remainingPreIntersectSegments > 0,
+                                remainingPreIntersectBudget,
+                                scratch
+                        );
+                        segments.add(seg);
+                        if (seg.isPreIntersected) {
+                            remainingPreIntersectSegments--;
+                            remainingPreIntersectBudget -= seg.intervals.size() / 2;
+                        }
+                    }
+                    runStart = -1;
+                }
+                if (i < elemCount) {
+                    p += tag == TAG_SINGLE_VAR ? 1 : 2;
+                }
+            }
+        }
+        assert segments.size() == qualifyingStaticRuns;
+        return segments;
     }
 
     private boolean chargeWorkUnits(long workUnits, int maxExpandedLeaves, LongList out, int outStart) {
@@ -1801,13 +2000,23 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 continue;
             }
             final long word = ir.getQuick(pos);
-            assert (word & TAG_MASK) == TAG_SINGLE_VAR;
-            final int elementStart = outIntervals.size();
-            if (!emitSingleVar(word, maxExpandedLeaves, outIntervals, outStart)) {
-                return -1;
+            final long tag = word & TAG_MASK;
+            if (tag == TAG_SINGLE_VAR) {
+                final int elementStart = outIntervals.size();
+                if (!emitSingleVar(word, maxExpandedLeaves, outIntervals, outStart)) {
+                    return -1;
+                }
+                applyElementSteps(outIntervals, elementStart);
+                pos++;
+            } else {
+                assert tag == TAG_RANGE;
+                final long endWord = ir.getQuick(pos + 1);
+                assert !DateVariableExpr.isDayLevel(word) && !DateVariableExpr.isDayLevel(endWord);
+                if (emitRange(word, endWord, outIntervals, outStart, mergedEnd, null) < 0) {
+                    return -1;
+                }
+                pos += 2;
             }
-            applyElementSteps(outIntervals, elementStart);
-            pos++;
         }
         return mergedEnd;
     }
@@ -1922,10 +2131,11 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         final boolean isLimitChecked = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0;
         final boolean isCalendarRange = exchangeSchedule != null && exchangeSchedule.size() > 0;
         // below the threshold, the days only append their intervals
-        final long mergeThresholdSize = outStart + 2L * mergeThreshold;
-        long mergeSize = IntervalUtils.nextRangeMergeSize(
-                outStart, mergedEnd, mergeThreshold, maxIntervals, !hasCalendarMergedPrefix && isLimitChecked
-        );
+        assert pendingRawStaticCount <= maxIntervals;
+        long mergeThresholdSize = outStart + 2L * Math.max(0, mergeThreshold - pendingRawStaticCount);
+        long mergeSize = hasCalendarMergedPrefix
+                ? IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, false) - 2L * pendingRawStaticCount
+                : IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, (long) maxIntervals - pendingRawStaticCount, isLimitChecked);
         int coalesceIdx = -1;
         long currentDay = startDay;
         while (currentDay <= endDay) {
@@ -1972,27 +2182,42 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 if (mergedEnd < 0) {
                     return -1;
                 }
+                mergeThresholdSize = outStart + 2L * mergeThreshold;
                 mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, false);
             } else {
+                assert out.size() > outStart;
                 final long lastLo = out.getQuick(out.size() - 2);
                 rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(out, outStart, mergedEnd);
-                if ((out.size() - outStart) / 2 > maxIntervals) {
+                if ((out.size() - outStart) / 2 + (long) pendingRawStaticCount > maxIntervals) {
                     if (isCalendarRange) {
                         // Lazy calendar flush: raw range intervals exceeded maxIntervals, so
                         // intersect the already-unioned prefix with the tick calendar (and fold
                         // any monotone forward fixed duration) before enforcing the cap.
-                        mergedEnd = flushCalendarPrefix(out, outStart);
+                        if (pendingRawStaticCount > 0) {
+                            assert out.size() > outStart;
+                            if (isLimitChecked
+                                    && (hasPendingStaticOverlap
+                                    || !isSeparatedByGap(out.getQuick(outStart), out.getQuick(out.size() - 1), pendingRawMinLo, pendingRawMaxHi))) {
+                                return RANGE_FALLBACK_RAW;
+                            }
+                            mergedEnd = flushCalendarPrefixWithPendingStatic(out, outStart);
+                        } else {
+                            mergedEnd = flushCalendarPrefix(out, outStart);
+                        }
                         if (mergedEnd < 0) {
                             return -1;
                         }
                         hasCalendarMergedPrefix = true;
                         coalesceIdx = -1;
+                        mergeThresholdSize = outStart + 2L * mergeThreshold;
                         mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, false);
                     } else if (isLimitChecked) {
+                        assert pendingRawStaticCount == 0;
                         out.setPos(outStart);
                         throw tickEvaluationException(position)
                                 .put("Date range expansion produces too many intervals (max ").put(maxIntervals).put(')');
                     } else {
+                        assert pendingRawStaticCount == 0;
                         mergedEnd = out.size();
                         assert mergedEnd > outStart;
                         mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, false);
@@ -2001,7 +2226,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 } else {
                     mergedEnd = out.size();
                     assert mergedEnd > outStart;
-                    mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, maxIntervals, isLimitChecked);
+                    mergeSize = IntervalUtils.nextRangeMergeSize(outStart, mergedEnd, mergeThreshold, (long) maxIntervals - pendingRawStaticCount, isLimitChecked);
                     coalesceIdx = mergeSize == mergedEnd + 2
                             ? IntervalUtils.findIntervalIndex(out, outStart, mergedEnd, lastLo)
                             : -1;
@@ -2011,7 +2236,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             assert nextDay > currentDay : "Date range iteration wrapped";
             currentDay = nextDay;
         }
-        if (hasCalendarMergedPrefix && out.size() > mergedEnd) {
+        if (hasCalendarMergedPrefix && (out.size() > mergedEnd || pendingSegStart < pendingSegEnd)) {
             mergedEnd = flushCalendarRangeBatch(out, outStart, mergedEnd);
             if (mergedEnd < 0) {
                 return -1;
@@ -2361,6 +2586,150 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return addFixedPeriodExact(base, offsetUnit, offsetValue);
     }
 
+    private int evaluatePlain(LongList outIntervals, int outStart, int maxExpandedLeaves) {
+        int mergedEnd = outStart;
+        int pos = elemOff;
+        boolean hasAppliedDuration = false;
+        emptyRangeFallbackDay = Numbers.LONG_NULL;
+        for (int i = 0; i < elemCount; i++) {
+            final long word = ir.getQuick(pos);
+            final long tag = word & TAG_MASK;
+            if (tag == TAG_SINGLE_VAR) {
+                final int elementStart = outIntervals.size();
+                if (!emitSingleVar(word, maxExpandedLeaves, outIntervals, outStart)) {
+                    return -1;
+                }
+                hasAppliedDuration = true;
+                applyElementSteps(outIntervals, elementStart);
+                pos++;
+            } else if (tag == TAG_STATIC) {
+                outIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
+                hasAppliedDuration = true;
+                pos += 3;
+            } else {
+                hasRangeAppliedDuration = false;
+                final long endWord = ir.getQuick(pos + 1);
+                final IntervalUtils.MergeRange dropTarget = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0
+                        && (hasElementSteps || !DateVariableExpr.isDayLevel(word) || !DateVariableExpr.isDayLevel(endWord))
+                        ? IntervalUtils.acquireMergeRange()
+                        : null;
+                try {
+                    mergedEnd = emitRange(word, endWord, outIntervals, outStart, mergedEnd, dropTarget);
+                } finally {
+                    if (dropTarget != null) {
+                        IntervalUtils.releaseMergeRange(dropTarget);
+                    }
+                }
+                if (mergedEnd < 0) {
+                    return -1;
+                }
+                hasAppliedDuration |= hasRangeAppliedDuration;
+                pos += 2;
+            }
+        }
+        if (durationWordCount > 0 && !hasDurationWithExchange
+                && !hasAppliedDuration && emptyRangeFallbackDay != Numbers.LONG_NULL
+                && !validateEmptyDayRangeDuration(emptyRangeFallbackDay, maxExpandedLeaves, outIntervals, outStart)) {
+            return -1;
+        }
+        return mergedEnd;
+    }
+
+    private int evaluateWithStaticSegments(LongList outIntervals, int outStart, int maxExpandedLeaves) {
+        assert staticSegments != null;
+        int mergedEnd = outStart;
+        int pos = elemOff;
+        int nextSegIdx = 0;
+        final int segCount = staticSegments.size();
+        StaticSegment nextSeg = staticSegments.getQuick(0);
+        emptyRangeFallbackDay = Numbers.LONG_NULL;
+        for (int i = 0; i < elemCount; i++) {
+            if (nextSeg != null && pos == nextSeg.irOff) {
+                final StaticSegment seg = nextSeg;
+                final int segIdx = nextSegIdx;
+                nextSegIdx++;
+                nextSeg = nextSegIdx < segCount ? staticSegments.getQuick(nextSegIdx) : null;
+                pos += seg.irCount * 3;
+                i += seg.irCount - 1;
+                if (seg.isPreIntersected) {
+                    if (pendingSegStart == pendingSegEnd) {
+                        pendingSegStart = segIdx;
+                        pendingRawMinLo = seg.rawMinLo;
+                        pendingRawMaxHi = seg.rawMaxHi;
+                        hasPendingStaticOverlap = false;
+                    } else {
+                        if (!isSeparatedByGap(pendingRawMinLo, pendingRawMaxHi, seg.rawMinLo, seg.rawMaxHi)) {
+                            hasPendingStaticOverlap = true;
+                        }
+                        pendingRawMinLo = Math.min(pendingRawMinLo, seg.rawMinLo);
+                        pendingRawMaxHi = Math.max(pendingRawMaxHi, seg.rawMaxHi);
+                    }
+                    pendingSegEnd = segIdx + 1;
+                    pendingRawStaticCount += seg.rawMergedCount;
+                } else if (hasCalendarMergedPrefix) {
+                    appendStaticSegment(outIntervals, seg);
+                } else if (outIntervals.size() == outStart) {
+                    appendStaticSegment(outIntervals, seg);
+                    mergedEnd = outIntervals.size();
+                } else if (mergedEnd == outStart && seg.rawMergedCount > (outIntervals.size() - outStart) / 2) {
+                    mergedEnd = prependStaticSegment(outIntervals, outStart, seg);
+                } else {
+                    if (mergedEnd > outStart
+                            && outIntervals.size() > mergedEnd
+                            && seg.rawMergedCount > (outIntervals.size() - mergedEnd) / 2) {
+                        rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
+                        mergedEnd = outIntervals.size();
+                    }
+                    appendStaticSegment(outIntervals, seg);
+                }
+                continue;
+            }
+            final long word = ir.getQuick(pos);
+            final long tag = word & TAG_MASK;
+            if (tag == TAG_SINGLE_VAR) {
+                final int elementStart = outIntervals.size();
+                if (!emitSingleVar(word, maxExpandedLeaves, outIntervals, outStart)) {
+                    return -1;
+                }
+                applyElementSteps(outIntervals, elementStart);
+                pos++;
+            } else if (tag == TAG_STATIC) {
+                outIntervals.add(ir.getQuick(pos + 1), ir.getQuick(pos + 2));
+                pos += 3;
+            } else {
+                final long endWord = ir.getQuick(pos + 1);
+                final IntervalUtils.MergeRange dropTarget = (checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0
+                        && (hasElementSteps || !DateVariableExpr.isDayLevel(word) || !DateVariableExpr.isDayLevel(endWord))
+                        ? IntervalUtils.acquireMergeRange()
+                        : null;
+                try {
+                    mergedEnd = emitRange(word, endWord, outIntervals, outStart, mergedEnd, dropTarget);
+                } finally {
+                    if (dropTarget != null) {
+                        IntervalUtils.releaseMergeRange(dropTarget);
+                    }
+                }
+                if (mergedEnd == RANGE_FALLBACK_RAW) {
+                    outIntervals.setPos(outStart);
+                    evaluatedWorkUnits = 0;
+                    hasCalendarMergedPrefix = false;
+                    emptyRangeFallbackDay = Numbers.LONG_NULL;
+                    pendingSegStart = 0;
+                    pendingSegEnd = 0;
+                    pendingRawStaticCount = 0;
+                    hasPendingStaticOverlap = false;
+                    return evaluatePlain(outIntervals, outStart, maxExpandedLeaves);
+                }
+                if (mergedEnd < 0) {
+                    return -1;
+                }
+                pos += 2;
+            }
+        }
+        assert nextSegIdx == segCount;
+        return mergedEnd;
+    }
+
     private long fixedSubDayTimeOfDay(long encoded) {
         final char unit = (char) ((encoded >>> DateVariableExpr.UNIT_SHIFT) & 0xFFFF);
         final int offsetValue = (int) (encoded & DateVariableExpr.OFFSET_MASK);
@@ -2403,6 +2772,33 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         return out.size();
     }
 
+    private int flushCalendarPrefixWithPendingStatic(LongList out, int outStart) {
+        assert out.size() > outStart;
+        final int calUnion = IntervalUtils.applyTickCalendarFilter(
+                timestampDriver,
+                exchangeSchedule,
+                out,
+                outStart,
+                out.size()
+        );
+        assert recordCalendarUnionIntervalCount(calUnion);
+        final int mergedEnd = foldPendingPreIntersectedSegments(out, outStart, out.size(), false, false, true);
+        assert mergedEnd >= outStart;
+        if (canApplyCalendarDurationEarly
+                && mergedEnd > outStart
+                && !IntervalUtils.applyMonotoneForwardFixedDuration(out, outStart, fixedDurationDelta, fixedDurationMaxTimestamp)) {
+            failTimestampOverflow(out, outStart);
+            return -1;
+        }
+        final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
+        if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
+            out.setPos(outStart);
+            throw tickEvaluationException(position)
+                    .put("Date range expansion produces too many intervals (max ").put(maxIntervals).put(')');
+        }
+        return out.size();
+    }
+
     private int flushCalendarRangeBatch(LongList out, int outStart, int mergedEnd) {
         if (out.size() > mergedEnd + 2) {
             rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(out, mergedEnd, mergedEnd);
@@ -2426,13 +2822,91 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         if (mergedEnd > outStart && out.size() > mergedEnd) {
             rangeMergeIntervalCount += IntervalUtils.unionAppendedIntervals(out, outStart, mergedEnd);
         }
+        mergedEnd = out.size();
+        if (pendingSegStart < pendingSegEnd) {
+            mergedEnd = foldPendingPreIntersectedSegments(out, outStart, mergedEnd, canApplyCalendarDurationEarly, false, true);
+            if (mergedEnd < 0) {
+                return -1;
+            }
+        }
         final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
         if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
             out.setPos(outStart);
             throw tickEvaluationException(position)
                     .put("Date range expansion produces too many intervals (max ").put(maxIntervals).put(')');
         }
-        return out.size();
+        return mergedEnd;
+    }
+
+    private int foldPendingPreIntersectedSegments(
+            LongList out,
+            int outStart,
+            int mergedEnd,
+            boolean isEarlyDurationApplied,
+            boolean isLastMergeDeferred,
+            boolean isRecordedAsRangeMerge
+    ) {
+        assert staticSegments != null;
+        assert out.size() == mergedEnd;
+        int lastNonEmpty = -1;
+        if (isLastMergeDeferred) {
+            for (int s = pendingSegEnd - 1; s >= pendingSegStart; s--) {
+                final StaticSegment seg = staticSegments.getQuick(s);
+                if (seg.isPreIntersected && seg.intervals.size() > 0) {
+                    lastNonEmpty = s;
+                    break;
+                }
+            }
+        }
+        for (int s = pendingSegStart; s < pendingSegEnd; s++) {
+            final StaticSegment seg = staticSegments.getQuick(s);
+            if (!seg.isPreIntersected) {
+                continue;
+            }
+            final LongList segIntervals = seg.intervals;
+            assert segIntervals != null;
+            final int segSize = segIntervals.size();
+            if (segSize == 0) {
+                continue;
+            }
+            if (mergedEnd == outStart) {
+                out.add(segIntervals);
+                if (isEarlyDurationApplied
+                        && !IntervalUtils.applyMonotoneForwardFixedDuration(out, outStart, fixedDurationDelta, fixedDurationMaxTimestamp)) {
+                    failTimestampOverflow(out, outStart);
+                    return -1;
+                }
+                mergedEnd = out.size();
+                continue;
+            }
+            final int mergeBoundary;
+            if (!isEarlyDurationApplied && segSize > mergedEnd - outStart) {
+                mergeBoundary = prependIntervals(out, outStart, segIntervals);
+            } else {
+                mergeBoundary = mergedEnd;
+                out.add(segIntervals);
+                if (isEarlyDurationApplied
+                        && !IntervalUtils.applyMonotoneForwardFixedDuration(out, mergeBoundary, fixedDurationDelta, fixedDurationMaxTimestamp)) {
+                    failTimestampOverflow(out, outStart);
+                    return -1;
+                }
+            }
+            if (s == lastNonEmpty) {
+                mergedEnd = mergeBoundary;
+                break;
+            }
+            final int mergeCount = IntervalUtils.unionAppendedIntervals(out, outStart, mergeBoundary);
+            if (isRecordedAsRangeMerge) {
+                rangeMergeIntervalCount += mergeCount;
+            } else {
+                assert recordCalendarUnionIntervalCount(mergeCount);
+            }
+            mergedEnd = out.size();
+        }
+        pendingSegStart = pendingSegEnd;
+        pendingRawStaticCount = 0;
+        hasPendingStaticOverlap = false;
+        return mergedEnd;
     }
 
     private boolean hasBridgeableStaticIntervals(LongList staticIntervals, int emptyCount, int singleVarCount, int rangeCount) {
@@ -2535,6 +3009,24 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
         }
     }
 
+    private int prependStaticSegment(LongList out, int outStart, StaticSegment seg) {
+        if (seg.intervals != null) {
+            return prependIntervals(out, outStart, seg.intervals);
+        }
+        final int dynLen = out.size() - outStart;
+        final int staticLen = seg.rawMergedCount * 2;
+        assert staticLen == seg.irCount * 2;
+        out.setPos(outStart + staticLen + dynLen);
+        out.arrayCopy(outStart, outStart + staticLen, dynLen);
+        int dst = outStart;
+        for (int p = seg.irOff, end = seg.irOff + seg.irCount * 3; p < end; p += 3) {
+            out.setQuick(dst++, ir.getQuick(p + 1));
+            out.setQuick(dst++, ir.getQuick(p + 2));
+        }
+        assert dst == outStart + staticLen;
+        return outStart + staticLen;
+    }
+
     private boolean recordCalendarUnionIntervalCount(int count) {
         calendarUnionIntervalCount += count;
         return true;
@@ -2634,5 +3126,33 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             return isNano ? executionContext.getNanosecondTimestamp() : executionContext.getMicrosecondTimestamp();
         }
         return isNano ? configuration.getNanosecondClock().getTicks() : configuration.getMicrosecondClock().getTicks();
+    }
+
+    private static final class StaticSegment {
+        final @Nullable LongList intervals;
+        final int irCount;
+        final int irOff;
+        final boolean isPreIntersected;
+        final long rawMaxHi;
+        final long rawMinLo;
+        final int rawMergedCount;
+
+        StaticSegment(
+                int irOff,
+                int irCount,
+                boolean isPreIntersected,
+                @Nullable LongList intervals,
+                int rawMergedCount,
+                long rawMinLo,
+                long rawMaxHi
+        ) {
+            this.irOff = irOff;
+            this.irCount = irCount;
+            this.isPreIntersected = isPreIntersected;
+            this.intervals = intervals;
+            this.rawMergedCount = rawMergedCount;
+            this.rawMinLo = rawMinLo;
+            this.rawMaxHi = rawMaxHi;
+        }
     }
 }
