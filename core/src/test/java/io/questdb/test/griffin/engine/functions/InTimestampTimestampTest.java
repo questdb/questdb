@@ -59,6 +59,7 @@ import io.questdb.mp.WorkerPool;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.LPSZ;
@@ -2404,6 +2405,111 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                             42,
                             "Date range expansion produces too many intervals (max 1024)"
                     );
+                } finally {
+                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                    bindVariableService.clear();
+                    setCurrentMicros(-1);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDateVariableRangeWithTickCalendarLazyFlushTailNonEarlyDuration() throws Exception {
+        // Verifies end-to-end SQL execution for lazy-calendar ranges followed by trailing elements
+        // under non-early durations: negative-duration pre-duration union preserves touching rows
+        // (count = 4, not 2), and multi-year ';1M' lists enforce identical pre-duration caps for
+        // literals, bind variables, and element orders while keeping ';30d' and whole-day ';1M' working.
+        final LongList multiYearSchedule = new LongList();
+        for (LocalDate d = LocalDate.of(2022, 1, 1); !d.isAfter(LocalDate.of(2026, 12, 31)); d = d.plusDays(1)) {
+            if (d.getDayOfWeek() != DayOfWeek.SATURDAY && d.getDayOfWeek() != DayOfWeek.SUNDAY) {
+                final long dayStart = d.toEpochDay() * Micros.DAY_MICROS;
+                multiYearSchedule.add(
+                        dayStart + 14 * Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS,
+                        dayStart + 21 * Micros.HOUR_MICROS - 1
+                );
+            }
+        }
+        factoryProvider = new DefaultFactoryProvider() {
+            @Override
+            public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                return () -> exchange -> Chars.equalsIgnoreCase("XMULTI", exchange)
+                        ? multiYearSchedule
+                        : TestTickCalendarService.INSTANCE.getSchedule(exchange);
+            }
+        };
+        assertMemoryLeak(() -> {
+            for (String tsType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                execute("DROP TABLE IF EXISTS cal_neg");
+                execute("CREATE TABLE cal_neg (ts " + tsType + ", ts_nd " + tsType + ") TIMESTAMP(ts) PARTITION BY MONTH");
+                execute("""
+                        INSERT INTO cal_neg VALUES
+                        ('2025-12-26T15:00:10.000000Z', '2025-12-26T15:00:10.000000Z'),
+                        ('2025-12-26T15:00:45.000000Z', '2025-12-26T15:00:45.000000Z'),
+                        ('2025-12-26T15:00:55.000000Z', '2025-12-26T15:00:55.000000Z'),
+                        ('2025-12-26T15:01:10.000000Z', '2025-12-26T15:01:10.000000Z')
+                        """);
+                execute("DROP TABLE IF EXISTS cal_cap");
+                execute("CREATE TABLE cal_cap (ts " + tsType + ", ts_nd " + tsType + ") TIMESTAMP(ts) PARTITION BY YEAR");
+                execute("""
+                        INSERT INTO cal_cap VALUES
+                        ('2024-06-03T15:00:00.000000Z', '2024-06-03T15:00:00.000000Z'),
+                        ('2026-06-03T15:00:00.000000Z', '2026-06-03T15:00:00.000000Z')
+                        """);
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2025-12-31T12:00:00.000000Z"));
+                try {
+                    final String negExpr = "[$today-200d..$today, $today - 6299m..$today - 6298m]T[01:00,02:00,03:00,04:00,05:00,06:00,15:00]#XNYS;-30s";
+                    final String capBracketFwd = "[$today-1200d..$today, 2026-[01..12]-[01..28]]T15:00#XMULTI;1M";
+                    final String capBracketRev = "[2026-[01..12]-[01..28], $today-1200d..$today]T15:00#XMULTI;1M";
+                    final String capDynamicFwd = "[$today-1433d..$today, $today+2d]T15:00#XMULTI;1M";
+                    final String capDynamicRev = "[$today+2d, $today-1433d..$today]T15:00#XMULTI;1M";
+                    final String earlyOkFwd = "[$today-1200d..$today, 2026-[01..12]-[01..28]]T15:00#XMULTI;30d";
+                    final String wholeDayOk = "[$today-1500d..$today]#XMULTI;1M";
+
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        for (String col : new String[]{"ts", "ts_nd"}) {
+                            // Touching interval under negative duration preserves all 4 rows.
+                            assertQuery("SELECT count() FROM cal_neg WHERE " + col + " IN '" + negExpr + "'")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns("count\n4\n");
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, negExpr);
+                            assertQuery("SELECT count() FROM cal_neg WHERE " + col + " IN $1")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns("count\n4\n");
+
+                            // Over-cap non-early ';1M' fails consistently for literal and bind $1.
+                            for (String expr : new String[]{capBracketFwd, capDynamicFwd}) {
+                                final String litSql = "SELECT count() FROM cal_cap WHERE " + col + " IN '" + expr + "'";
+                                assertException(litSql, litSql.indexOf('\''), "Bracket expansion produces too many intervals (max 1024)");
+                                bindVariableService.clear();
+                                bindVariableService.setStr(0, expr);
+                                final String bindSql = "SELECT count() FROM cal_cap WHERE " + col + " IN $1";
+                                assertException(bindSql, bindSql.indexOf("$1"), "Bracket expansion produces too many intervals (max 1024)");
+                            }
+                            for (String expr : new String[]{capBracketRev, capDynamicRev}) {
+                                final String litSql = "SELECT count() FROM cal_cap WHERE " + col + " IN '" + expr + "'";
+                                assertException(litSql, litSql.indexOf('\''), "Date range expansion produces too many intervals (max 1024)");
+                                bindVariableService.clear();
+                                bindVariableService.setStr(0, expr);
+                                final String bindSql = "SELECT count() FROM cal_cap WHERE " + col + " IN $1";
+                                assertException(bindSql, bindSql.indexOf("$1"), "Date range expansion produces too many intervals (max 1024)");
+                            }
+
+                            // Non-regression: early-eligible ';30d' and whole-day ';1M' keep succeeding.
+                            assertQuery("SELECT count() FROM cal_cap WHERE " + col + " IN '" + earlyOkFwd + "'")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, earlyOkFwd);
+                            assertQuery("SELECT count() FROM cal_cap WHERE " + col + " IN $1")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+                            assertQuery("SELECT count() FROM cal_cap WHERE " + col + " IN '" + wholeDayOk + "'")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, wholeDayOk);
+                            assertQuery("SELECT count() FROM cal_cap WHERE " + col + " IN $1")
+                                    .noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+                        }
+                    }
                 } finally {
                     sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
                     bindVariableService.clear();

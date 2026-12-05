@@ -3925,6 +3925,286 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testDateVariableRangeWithTickCalendarLazyFlushTailNonEarlyDuration() throws SqlException {
+        // Exercises lazy-calendar prefix + trailing elements with non-early durations (negative,
+        // non-monotone fixed, and calendar-unit): verifies pre-duration union preserves touching
+        // intervals under shrinking durations, enforces pre-duration cap parity across compiled IR,
+        // bind-variable parsing, and element orders (including empty-prefix, trailing static
+        // segments, and lenient mode), and preserves caller out[] on lenient timestamp overflow.
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final ZoneId nyZone = ZoneId.of("America/New_York");
+        final CairoConfiguration smallLimits = calendarConfiguration(8, 16);
+
+        // Multi-year weekday schedule spanning 2022-2026 (14:30-21:00 UTC) so range + 2026 tail
+        // exceeds the default 1,024 post-calendar cap while each part fits on its own.
+        final LongList multiYearSchedule = new LongList();
+        for (LocalDate d = LocalDate.of(2022, 1, 1); !d.isAfter(LocalDate.of(2026, 12, 31)); d = d.plusDays(1)) {
+            if (d.getDayOfWeek() != DayOfWeek.SATURDAY && d.getDayOfWeek() != DayOfWeek.SUNDAY) {
+                final long dayStart = d.toEpochDay() * Micros.DAY_MICROS;
+                multiYearSchedule.add(
+                        dayStart + 14 * Micros.HOUR_MICROS + 30 * Micros.MINUTE_MICROS,
+                        dayStart + 21 * Micros.HOUR_MICROS - 1
+                );
+            }
+        }
+        final CairoConfiguration multiYearConfig = new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir")) {
+            private final FactoryProvider fp = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                    return () -> exchange -> Chars.equalsIgnoreCase("XMULTI", exchange) ? multiYearSchedule : CALENDARS.getSchedule(exchange);
+                }
+            };
+
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return fp;
+            }
+        };
+
+        final String bracketError1024 = "error: Bracket expansion produces too many intervals (max 1024)";
+        final String rangeError1024 = "error: Date range expansion produces too many intervals (max 1024)";
+        final String bracketError16 = "error: Bracket expansion produces too many intervals (max 16)";
+
+        for (int timestampType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final String context = " [" + ColumnType.nameOf(timestampType) + ']';
+            final long yearEnd = driver.parseFloorLiteral("2025-12-31T12:00:00.000000Z");
+            final LongList xnysSessions = sessions(driver, "XNYS");
+            final long oneMinMinusTick = driver.fromMinutes(1) - 1;
+
+            // 1. Negative duration (';-30s') after a lazy-flushed range + touching point-in-time
+            //    tail ($today - 6299m..$today - 6298m = 2025-12-26T15:01..15:02Z, directly adjacent
+            //    to 2025-12-26T15:00..15:00:59.999999Z). Pre-duration union joins them into
+            //    [15:00:00, 15:02:00] so ';-30s' yields [15:00:00, 15:01:30] without opening a
+            //    30-second gap at [15:00:30, 15:00:59.999999].
+            final LongList negRaw = new LongList();
+            final int[] negHours = {1, 2, 3, 4, 5, 6, 15};
+            for (LocalDate day = LocalDate.of(2025, 12, 31).minusDays(200); !day.isAfter(LocalDate.of(2025, 12, 31)); day = day.plusDays(1)) {
+                final long dayStart = driver.fromDays((int) day.toEpochDay());
+                for (int h : negHours) {
+                    final long lo = dayStart + driver.fromHours(h);
+                    negRaw.add(lo, lo + oneMinMinusTick);
+                }
+            }
+            final long todayStart = driver.startOfDay(yearEnd, 0);
+            negRaw.add(todayStart - driver.fromMinutes(6_299), todayStart - driver.fromMinutes(6_298));
+            final LongList negKept = union(intersect(union(negRaw), xnysSessions));
+            final LongList negExpected = new LongList();
+            for (int i = 0, n = negKept.size(); i < n; i += 2) {
+                negExpected.add(negKept.getQuick(i), negKept.getQuick(i + 1) - driver.fromSeconds(30));
+            }
+            final String negExpr = "[$today-200d..$today, $today - 6299m..$today - 6298m]T[01:00,02:00,03:00,04:00,05:00,06:00,15:00]#XNYS;-30s";
+            assertCompiledStaticDate(configuration, driver, negExpr, yearEnd, intervalToString(driver, union(negExpected)), true);
+
+            // 2. Calendar-unit (';1M') and non-monotone fixed (';-1h+2h') durations after a
+            //    lazy-flushed range + trailing date variable.
+            final LongList nyRaw = new LongList();
+            final int[][] nyTimes = {{9, 30}, {12, 0}, {15, 30}};
+            for (LocalDate day = LocalDate.of(2024, 12, 31); !day.isAfter(LocalDate.of(2025, 12, 31)); day = day.plusDays(1)) {
+                for (int[] hm : nyTimes) {
+                    final long lo = driver.fromSeconds(day.atTime(hm[0], hm[1]).atZone(nyZone).toEpochSecond());
+                    nyRaw.add(lo, lo + oneMinMinusTick);
+                }
+            }
+            final LongList nyKept = union(intersect(union(nyRaw), xnysSessions));
+            final LongList nyPlus1M = new LongList();
+            final LongList nyNet1h = new LongList();
+            for (int i = 0, n = nyKept.size(); i < n; i += 2) {
+                nyPlus1M.add(nyKept.getQuick(i), driver.addMonths(nyKept.getQuick(i + 1), 1));
+                nyNet1h.add(nyKept.getQuick(i), nyKept.getQuick(i + 1) + driver.fromHours(1));
+            }
+            final String nyTail1M = "[$today-1y..$today, $today-9d]T[09:30,12:00,15:30]@America/New_York#XNYS;1M";
+            final String nyTailNonMono = "[$today-1y..$today, $today-9d]T[09:30,12:00,15:30]@America/New_York#XNYS;-1h+2h";
+            assertCompiledStaticDate(configuration, driver, nyTail1M, yearEnd, intervalToString(driver, union(nyPlus1M)), true);
+            assertCompiledStaticDate(configuration, driver, nyTailNonMono, yearEnd, intervalToString(driver, union(nyNet1h)), true);
+
+            // 3. Pre-duration cap parity across compiled IR, bind-variable parse, and element order
+            //    when lazy calendar flush combines a <= 1,024-session range with a trailing element
+            //    under a non-early duration (';1M').
+            //    - 1200d range = 858 weekdays; 2026-[01..12]-[01..28] = 240 weekdays -> 1,098 > 1,024
+            //    - 1433d range = 1,024 weekdays; $today+2d / 2026-01-02 / 2026-01-[02] = +1 -> 1,025 > 1,024
+            final String[] overCapForward = {
+                    "[$today-1200d..$today, 2026-[01..12]-[01..28]]T15:00#XMULTI;1M",
+                    "[$today-1200d..$today, $today+2d, 2026-[01..12]-[01..28]]T15:00#XMULTI;1M",
+                    "[$today-1433d..$today, 2026-01-[02]]T15:00#XMULTI;1M",
+                    "[$today-1433d..$today, 2026-01-02]T15:00#XMULTI;1M",
+                    "[$today-1433d..$today, $today+2d]T15:00#XMULTI;1M"
+            };
+            final String[] overCapReversed = {
+                    "[2026-[01..12]-[01..28], $today-1200d..$today]T15:00#XMULTI;1M",
+                    "[2026-01-[02], $today-1433d..$today]T15:00#XMULTI;1M",
+                    "[2026-01-02, $today-1433d..$today]T15:00#XMULTI;1M",
+                    "[$today+2d, $today-1433d..$today]T15:00#XMULTI;1M"
+            };
+            for (String expr : overCapForward) {
+                assertCompiledStaticDateFails(multiYearConfig, driver, expr, yearEnd, false, bracketError1024);
+                Assert.assertEquals(expr + context, bracketError1024, parseTickExpr(multiYearConfig, driver, expr, yearEnd, IntervalUtils.TICK_CHECK_ALL));
+            }
+            for (String expr : overCapReversed) {
+                assertCompiledStaticDateFails(multiYearConfig, driver, expr, yearEnd, false, rangeError1024);
+                Assert.assertEquals(expr + context, rangeError1024, parseTickExpr(multiYearConfig, driver, expr, yearEnd, IntervalUtils.TICK_CHECK_ALL));
+            }
+
+            // Pre-existing caller intervals in out[] stay intact on failure, and lenient mode succeeds.
+            for (String expr : new String[]{overCapForward[0], overCapForward[4]}) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, multiYearConfig, expr, 0, expr.length(), 17)) {
+                    final LongList out = new LongList();
+                    out.add(3L, 4L);
+                    try {
+                        compiled.evaluate(out, yearEnd);
+                        Assert.fail("expected over-cap error for " + expr + context);
+                    } catch (CairoException e) {
+                        Assert.assertEquals(expr + context, 17, e.getPosition());
+                        Assert.assertEquals(expr + context, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage().toString());
+                        Assert.assertEquals(expr + context, 2, out.size());
+                        Assert.assertEquals(expr + context, 3L, out.getQuick(0));
+                        Assert.assertEquals(expr + context, 4L, out.getQuick(1));
+                    }
+                    // Lenient mode (checks == 0) skips the interval cap and collapses via ';1M'.
+                    compiled.init(null, tickContext(yearEnd, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+                    compiled.evaluate(out);
+                    Assert.assertTrue(expr + context, out.size() > 2);
+                    Assert.assertEquals(expr + context, 3L, out.getQuick(0));
+                    Assert.assertEquals(expr + context, 4L, out.getQuick(1));
+                }
+                final LongList parsedOut = new LongList();
+                parsedOut.add(5L, 6L);
+                try {
+                    IntervalUtils.parseTickExpr(driver, multiYearConfig, expr, 0, expr.length(), 19, parsedOut, new StringSink(), yearEnd, IntervalUtils.TICK_CHECK_ALL, null);
+                    Assert.fail("expected parse over-cap error for " + expr + context);
+                } catch (SqlException e) {
+                    Assert.assertEquals(expr + context, 19, e.getPosition());
+                    Assert.assertEquals(expr + context, "Bracket expansion produces too many intervals (max 1024)", e.getFlyweightMessage().toString());
+                    Assert.assertEquals(expr + context, 2, parsedOut.size());
+                    Assert.assertEquals(expr + context, 5L, parsedOut.getQuick(0));
+                    Assert.assertEquals(expr + context, 6L, parsedOut.getQuick(1));
+                }
+                // Lenient parseTickExpr (checks == 0) skips the interval cap too.
+                IntervalUtils.parseTickExpr(driver, multiYearConfig, expr, 0, expr.length(), 0, parsedOut, new StringSink(), yearEnd, 0, null);
+                Assert.assertTrue(expr + context, parsedOut.size() > 2);
+            }
+            // Lenient parseTickExpr (checks == 0) past geometric merge threshold still sets
+            // hasCalendarMergedPrefix and bypasses the pre-duration cap in finishListCalendarFilter().
+            final String lenientLargeRange = "[$today-2100d..$today, $today+2d]T15:00#XMULTI;1M";
+            final LongList lenientParsedOut = new LongList();
+            IntervalUtils.parseTickExpr(driver, multiYearConfig, lenientLargeRange, 0, lenientLargeRange.length(), 0, lenientParsedOut, new StringSink(), yearEnd, 0, null);
+            Assert.assertEquals(
+                    lenientLargeRange + context,
+                    expectedIntervals(timestampType, "2022-01-03T15:00:00.000000", "2026-02-02T15:00:59.999999"),
+                    intervalToString(driver, lenientParsedOut)
+            );
+
+            // 4. Empty lazy-flushed range prefix (2024 range yields 0 XNYS sessions, mergedEnd ==
+            //    outStart) + over-cap 2025 tail (9 static + 8 dynamic = 17 sessions > 16) enforces
+            //    the pre-duration cap in both compiled IR and bind-variable parse.
+            final String emptyPrefixOverCap = "[$today-400d..$today-380d, 2025-01-[02..15], $today, $today-1d, $today-2d, $today-5d, $today-7d, $today-8d, $today-9d, $today-12d]T15:00#XNYS;1M";
+            assertCompiledStaticDateFails(smallLimits, driver, emptyPrefixOverCap, yearEnd, false, bracketError16);
+            Assert.assertEquals(emptyPrefixOverCap + context, bracketError16, parseTickExpr(smallLimits, driver, emptyPrefixOverCap, yearEnd, IntervalUtils.TICK_CHECK_ALL));
+
+            // 5. At-cap range (1,024 weekdays) + overlapping duplicate tail ($today-5d = 2025-12-26)
+            //    deduplicates to 1,024 <= 1,024 after pre-duration union -> succeeds on both paths.
+            final String atCapOverlap = "[$today-1433d..$today, $today-5d]T15:00#XMULTI;1M";
+            final String atCapExpected = expectedIntervals(
+                    timestampType,
+                    "2022-01-28T15:00:00.000000", "2026-01-31T15:00:59.999999"
+            );
+            assertCompiledStaticDate(multiYearConfig, driver, atCapOverlap, yearEnd, atCapExpected, true);
+
+            // 6. Non-regression guards: early-eligible ';30d' still succeeds in both orders, and
+            //    whole-day / multi-year static lists (which never trigger lazy range flush) still
+            //    succeed under ';1M'.
+            final String earlyFwd = "[$today-1200d..$today, 2026-[01..12]-[01..28]]T15:00#XMULTI;30d";
+            final String earlyRev = "[2026-[01..12]-[01..28], $today-1200d..$today]T15:00#XMULTI;30d";
+            final String earlyExpected = expectedIntervals(
+                    timestampType,
+                    "2022-09-19T15:00:00.000000", "2027-01-27T15:00:59.999999"
+            );
+            assertCompiledStaticDate(multiYearConfig, driver, earlyFwd, yearEnd, earlyExpected, true);
+            assertCompiledStaticDate(multiYearConfig, driver, earlyRev, yearEnd, earlyExpected, true);
+
+            final String wholeDayRange = "[$today-1500d..$today]#XMULTI;1M";
+            final String wholeDayExpected = expectedIntervals(
+                    timestampType,
+                    "2022-01-03T14:30:00.000000", "2026-01-31T20:59:59.999999"
+            );
+            assertCompiledStaticDate(multiYearConfig, driver, wholeDayRange, yearEnd, wholeDayExpected, true);
+
+            final String multiYearStatic = "[2022, 2023, 2024, 2025, 2026]#XMULTI;1M";
+            final String multiYearStaticExpected = expectedIntervals(
+                    timestampType,
+                    "2022-01-03T14:30:00.000000", "2027-01-31T20:59:59.999999"
+            );
+            Assert.assertEquals(
+                    multiYearStatic + context,
+                    multiYearStaticExpected,
+                    parseTickExpr(multiYearConfig, driver, multiYearStatic, yearEnd, IntervalUtils.TICK_CHECK_ALL)
+            );
+        }
+
+        // 7. Lenient timestamp-overflow exit on lazy-calendar non-early duration (';1M' in
+        //    TIMESTAMP_NS near 2262-04-11) throws and rolls back out[] in strict mode and unwinds
+        //    cleanly in lenient mode.
+        final TimestampDriver nanos = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO);
+        final long maxWholeDayNanos = nanos.parseFloorLiteral("2262-04-10T00:00:00.000000000Z");
+        final long maxWholeDayMicros = Micros.toMicros(2262, 4, 10, 0, 0);
+        final LongList nearMaxSchedule = new LongList();
+        for (int i = 9; i >= 0; i--) {
+            final long d = maxWholeDayMicros - i * Micros.DAY_MICROS;
+            nearMaxSchedule.add(d + 14 * Micros.HOUR_MICROS, d + 21 * Micros.HOUR_MICROS - 1);
+        }
+        final CairoConfiguration nearMaxConfig = new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir")) {
+            private final FactoryProvider fp = new DefaultFactoryProvider() {
+                @Override
+                public @NotNull TickCalendarServiceFactory getTickCalendarServiceFactory() {
+                    return () -> exchange -> Chars.equalsIgnoreCase("XMAX", exchange) ? nearMaxSchedule : null;
+                }
+            };
+
+            @Override
+            public @NotNull FactoryProvider getFactoryProvider() {
+                return fp;
+            }
+
+            @Override
+            public int getSqlIntervalIncrementalMergeThreshold() {
+                return 8;
+            }
+
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 16;
+            }
+        };
+        final String lenientOverflowExpr = "[$today-20d..$today, $today-1d]T[09:00,15:00]#XMAX;1M";
+        final String overflowMsg = "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]";
+        Assert.assertEquals(
+                "error: " + overflowMsg,
+                parseTickExpr(nearMaxConfig, nanos, lenientOverflowExpr, maxWholeDayNanos, IntervalUtils.TICK_CHECK_ALL)
+        );
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, nearMaxConfig, lenientOverflowExpr, 0, lenientOverflowExpr.length(), 23)) {
+            final LongList out = new LongList();
+            out.add(7L, 8L);
+            try {
+                compiled.evaluate(out, maxWholeDayNanos);
+                Assert.fail("expected timestamp overflow on lazy-calendar non-early ';1M'");
+            } catch (CairoException e) {
+                Assert.assertEquals(23, e.getPosition());
+                Assert.assertEquals(overflowMsg, e.getFlyweightMessage().toString());
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(7L, out.getQuick(0));
+                Assert.assertEquals(8L, out.getQuick(1));
+            }
+            compiled.init(null, tickContext(maxWholeDayNanos, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+            compiled.evaluate(out);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(7L, out.getQuick(0));
+            Assert.assertEquals(8L, out.getQuick(1));
+        }
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testPostCalendarDurationWorkBudget() throws SqlException {
         final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
         final CairoConfiguration tinyLeaves = new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir")) {

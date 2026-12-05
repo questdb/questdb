@@ -941,6 +941,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                         final int mergeCount = IntervalUtils.unionAppendedIntervals(outIntervals, outStart, mergedEnd);
                         assert recordCalendarUnionIntervalCount(mergeCount);
                     }
+                    checkIntervalLimit(outIntervals, outStart, "Bracket expansion");
                     if (!applyDurationToAllIntervals(outIntervals, outStart, maxExpandedLeaves)) {
                         return;
                     }
@@ -1685,6 +1686,15 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             }
         }
         return true;
+    }
+
+    private void checkIntervalLimit(LongList out, int outStart, String expansion) {
+        final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
+        if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
+            out.setPos(outStart);
+            throw tickEvaluationException(position)
+                    .put(expansion).put(" produces too many intervals (max ").put(maxIntervals).put(')');
+        }
     }
 
     private boolean computeProbeBounds(long now, Interval out, SqlExecutionCircuitBreaker cb) {
@@ -2936,12 +2946,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             failTimestampOverflow(out, outStart);
             return -1;
         }
-        final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
-        if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
-            out.setPos(outStart);
-            throw tickEvaluationException(position)
-                    .put("Date range expansion produces too many intervals (max ").put(maxIntervals).put(')');
-        }
+        checkIntervalLimit(out, outStart, "Date range expansion");
         return out.size();
     }
 
@@ -2963,12 +2968,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
             failTimestampOverflow(out, outStart);
             return -1;
         }
-        final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
-        if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
-            out.setPos(outStart);
-            throw tickEvaluationException(position)
-                    .put("Date range expansion produces too many intervals (max ").put(maxIntervals).put(')');
-        }
+        checkIntervalLimit(out, outStart, "Date range expansion");
         return out.size();
     }
 
@@ -3002,12 +3002,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
                 return -1;
             }
         }
-        final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
-        if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
-            out.setPos(outStart);
-            throw tickEvaluationException(position)
-                    .put("Date range expansion produces too many intervals (max ").put(maxIntervals).put(')');
-        }
+        checkIntervalLimit(out, outStart, "Date range expansion");
         return mergedEnd;
     }
 
@@ -3229,12 +3224,7 @@ public class CompiledTickExpression extends UntypedFunction implements ExpiryPol
      */
     private int unionAndCheckLimit(LongList out, int outStart, int mergedEnd, String expansion) {
         final int mergeCount = IntervalUtils.unionAppendedIntervals(out, outStart, mergedEnd);
-        final int maxIntervals = configuration.getSqlIntervalMaxIntervalsAfterMerge();
-        if ((checks & IntervalUtils.TICK_CHECK_INTERVAL_LIMIT) != 0 && (out.size() - outStart) / 2 > maxIntervals) {
-            out.setPos(outStart);
-            throw tickEvaluationException(position)
-                    .put(expansion).put(" produces too many intervals (max ").put(maxIntervals).put(')');
-        }
+        checkIntervalLimit(out, outStart, expansion);
         return mergeCount;
     }
 

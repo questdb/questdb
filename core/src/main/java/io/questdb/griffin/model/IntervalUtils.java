@@ -5403,6 +5403,7 @@ public final class IntervalUtils {
                 return finishListCalendarFilter(
                         timestampDriver,
                         configuration,
+                        checks,
                         listExchangeSchedule,
                         out,
                         outSizeBeforeExpansion,
@@ -7910,6 +7911,7 @@ public final class IntervalUtils {
     private static int finishListCalendarFilter(
             TimestampDriver timestampDriver,
             CairoConfiguration configuration,
+            int checks,
             LongList exchangeSchedule,
             LongList out,
             int outSize,
@@ -7952,6 +7954,10 @@ public final class IntervalUtils {
             if (!mergeRange.canApplyListDurationEarly) {
                 if (mergedEnd > outSize && out.size() > mergedEnd) {
                     unionAppendedIntervals(out, outSize, mergedEnd);
+                }
+                final long intervalLimit = effectiveIntervalLimit(configuration, checks);
+                if (intervalLimit >= 0 && (out.size() - outSize) / 2 > intervalLimit) {
+                    throw tooManyIntervalsException(position, "Bracket expansion", intervalLimit);
                 }
                 if (outSize < out.size()) {
                     applyDurationToIntervals(
