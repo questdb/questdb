@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
 import io.questdb.cairo.sql.StatefulAtom;
@@ -96,6 +97,9 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // keep reducing so a LIMIT satisfied by earlier frames does not fail depending on worker scheduling.
     private final AtomicInteger firstFailedTaskIndex = new AtomicInteger(Integer.MAX_VALUE);
     private final LongList frameRowCounts = new LongList();
+    // When true, every frame is a task of its own, so the dispatch limit bounds the number of frames
+    // in flight, not just the number of tasks; see buildAddressCache().
+    private final boolean isFramePerTask;
     // The rows a worker reduces along a lane before it leaves the next task to the owner, see PageFrameReduceJob.
     private final long laneRowBudget;
     private final PageFrameReduceTaskFactory localTaskFactory;
@@ -168,7 +172,6 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     // so once the owner sees the lane free, a task still staged is the owner's: it publishes the task, reduces it itself
     // when it may not publish, or ends it without reducing it when it stops, see ownedStagedTask().
     private int[] stagedTasks = new int[0];
-    private long startTime;
     // Number of tasks (row-group runs) to dispatch; the unit of the dispatch/collect protocol.
     private int taskCount;
     private boolean uninterruptible;
@@ -188,6 +191,29 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             int sharedQueryWorkerCount,
             byte taskType
     ) {
+        this(engine, configuration, messageBus, atom, reducer, localTaskFactory, sharedQueryWorkerCount, taskType, false);
+    }
+
+    /**
+     * Constructs a page frame sequence instance. The returned instance takes ownership of the input atom.
+     *
+     * @param isFramePerTask when true, every frame becomes a task of its own. Without it, the sequence
+     *                       groups the sub-frames of a custom-decode row group into a single task, so
+     *                       the frames in flight can outnumber the tasks that the dispatch limit
+     *                       bounds. A caller that sizes per-frame state by the dispatch limit sets it
+     */
+    public PageFrameSequence(
+            CairoEngine engine,
+            CairoConfiguration configuration,
+            MessageBus messageBus,
+            T atom,
+            PageFrameReducer reducer,
+            PageFrameReduceTaskFactory localTaskFactory,
+            int sharedQueryWorkerCount,
+            byte taskType,
+            boolean isFramePerTask
+    ) {
+        this.isFramePerTask = isFramePerTask;
         try {
             this.atom = atom;
             this.frameAddressCache = new PageFrameAddressCache();
@@ -386,6 +412,71 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         finalizeHeldTask(cursor, forceCollect);
     }
 
+    /**
+     * Publishes further tasks (not count-only) to the reduce queue while the number of tasks in
+     * flight stays below {@code dispatchLimit} and the queue has room. Tasks in flight are those
+     * dispatched but not yet collected by the owner, including the one the owner currently holds.
+     * The method never collects, runs, or steals a task and never waits, so its only cost to the
+     * owner is the publication itself. A task is either one frame or a run of sub-frames that
+     * {@link #buildAddressCache()} groups together, unless the sequence makes every frame a task of
+     * its own.
+     * <p>
+     * {@link #next(int, boolean)} publishes tasks only when none is ready to collect. When the owner
+     * spends about as long reading a frame as a worker spends reducing one, the window drains and
+     * the owner then waits for a whole task on every refill. To avoid that, such an owner calls
+     * this method after next() returns a frame, so the workers reduce the following tasks while the
+     * owner reads the current one. Passing the same limit as to next(), or a smaller one, keeps the
+     * tasks in flight within what next() would allow.
+     * <p>
+     * Publishes nothing if the sequence is cancelled or the fiber dispatcher refuses the
+     * publication, and stops early once the queue is full or another publisher takes the slot. In
+     * those cases, the next call to next() dispatches, steals, reduces locally or cancels, as usual.
+     * This method is not thread safe; only the query owner thread calls it, as it does next().
+     * Only a sequence with a collect subscriber calls it: a completion-tracked sequence dispatches
+     * ahead within next() on its own.
+     *
+     * @param dispatchLimit the maximum number of tasks in flight, including the one the owner holds
+     */
+    public void dispatchAhead(int dispatchLimit) {
+        assert !isCompletionTracked : "a completion-tracked sequence dispatches ahead within next()";
+        if (dispatchStartTaskIndex >= taskCount
+                || dispatchStartTaskIndex - (collectedTaskIndex + 1) >= dispatchLimit
+                || !isActive()) {
+            return;
+        }
+        final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
+        if (dispatcher != null && !dispatcher.tryAcquirePublication()) {
+            return;
+        }
+        try {
+            final MPSequence reducePubSeq = messageBus.getPageFrameReducePubSeq(shard);
+            while (dispatchStartTaskIndex < taskCount
+                    && dispatchStartTaskIndex - (collectedTaskIndex + 1) < dispatchLimit) {
+                final long cursor = reducePubSeq.next();
+                if (cursor < 0) {
+                    // The queue is full (-1) or another publisher took the slot (-2). The owner
+                    // publishes again when it takes its next frame, and next() steals or waits
+                    // as usual.
+                    break;
+                }
+                reduceQueue.get(cursor).of(this, dispatchStartTaskIndex, false);
+                reducePubSeq.done(cursor);
+                LOG.debug()
+                        .$("dispatched ahead [shard=").$(shard)
+                        .$(", id=").$(id)
+                        .$(", taskIndex=").$(dispatchStartTaskIndex)
+                        .$(", taskCount=").$(taskCount)
+                        .$(", cursor=").$(cursor)
+                        .I$();
+                dispatchStartTaskIndex++;
+            }
+        } finally {
+            if (dispatcher != null) {
+                dispatcher.releasePublication();
+            }
+        }
+    }
+
     public T getAtom() {
         return atom;
     }
@@ -394,6 +485,15 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     @Override
     public SqlExecutionCircuitBreaker getCircuitBreaker() {
         return sqlExecutionContext.getCircuitBreaker();
+    }
+
+    /**
+     * Returns the number of frames the sequence handed out since it was bound or rewound, either
+     * published to the reduce queue or reduced locally, whether or not their tasks have run yet.
+     * A task hands out all frames of its run at once.
+     */
+    public int getDispatchedFrameCount() {
+        return dispatchStartTaskIndex < taskCount ? runFirstFrames.getQuick(dispatchStartTaskIndex) : frameCount;
     }
 
     // The tasks handed to the reducers: the dispatched ones but those still staged, which no thread took yet.
@@ -462,10 +562,6 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     @TestOnly
     public int getStagedTask(int lane) {
         return Unsafe.arrayGetVolatile(stagedTasks, lane);
-    }
-
-    public long getStartTime() {
-        return startTime;
     }
 
     public SymbolTableSource getSymbolTableSource() {
@@ -612,6 +708,9 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
     }
 
     /**
+     * Opens the base factory's page frame cursor in the given order and binds the sequence to it;
+     * see {@link #of(PageFrameCursor, RecordMetadata, SqlExecutionContext, SCSequence)}.
+     * <p>
      * Prepares the sequence for a query. With a collect subscriber, the owner collects tasks in order from the shard's
      * queue. Without one, the sequence is completion-tracked: its tasks reduce into its own result slots, and the
      * owner never holds the queue. Either way the owner drives it through next(), getTask() and collect().
@@ -622,56 +721,41 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             @Nullable SCSequence collectSubSeq,
             int order
     ) throws SqlException {
-        sqlExecutionContext = executionContext;
-        memoryTracker = executionContext.getMemoryTracker();
-        startTime = clock.getTicks();
-        uninterruptible = executionContext.isUninterruptible();
+        // Capture the memory tracker and start time before opening the cursor: opening the query's
+        // outermost factory registers the query, which may bind a tracker of its own.
+        final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
+        final long startTime = clock.getTicks();
+        return of0(
+                base.getPageFrameCursor(executionContext, order),
+                base.getMetadata(),
+                executionContext,
+                collectSubSeq,
+                memoryTracker,
+                startTime
+        );
+    }
 
-        if (localRecord == null) {
-            localRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
-        }
-
-        final Rnd rnd = executionContext.getAsyncRandom();
-        try {
-            assert frameCursor == null;
-            frameCursor = base.getPageFrameCursor(executionContext, order);
-
-            // pass one to cache page addresses
-            // this has to be separate pass to ensure there no cache reads
-            // while cache might be resizing
-            frameAddressCache.of(base.getMetadata(), frameCursor);
-
-            this.collectSubSeq = collectSubSeq;
-            isCompletionTracked = collectSubSeq == null;
-            errorState.clear();
-            firstFailedTaskIndex.set(Integer.MAX_VALUE);
-            id = ID_SEQ.incrementAndGet();
-            done = false;
-            resetCancellation();
-            reduceFinishedCounter.set(0);
-            reduceStartedCounter.set(0);
-            localReduceCount = 0;
-            workStealingStrategy.of(reduceStartedCounter);
-            shard = rnd.nextInt(messageBus.getPageFrameReduceShardCount());
-            reduceQueue = messageBus.getPageFrameReduceQueue(shard);
-
-            // It is essential to init the atom after we prepared sequence for dispatch.
-            // If atom is to fail, we will be releasing whatever we prepared.
-            atom.init(frameCursor, executionContext);
-            if (UNTRACKED_SCOPE_DEPTH.get()[0] == 0) {
-                executionContext.registerPageFrameSequence(this);
-                registeredContext = executionContext;
-            }
-        } catch (TableReferenceOutOfDateException e) {
-            frameCursor = Misc.freeIfCloseable(frameCursor);
-            throw e;
-        } catch (Throwable th) {
-            // Log the OG exception as the below frame cursor close call may throw.
-            LOG.error().$("could not initialize page frame sequence [error=").$(th).I$();
-            frameCursor = Misc.free(frameCursor);
-            throw th;
-        }
-        return this;
+    /**
+     * Binds the sequence to an execution over a page frame cursor that the caller has already
+     * opened, and initializes the atom. The sequence dispatches and collects frames in the cursor's
+     * scan order.
+     * <p>
+     * The sequence takes ownership of the cursor whether this method returns or throws: on failure
+     * it closes the cursor right away, otherwise {@link #reset()} closes it. Callers that need to
+     * inspect a cursor before deciding its role use this overload; for example, a hash join opens
+     * its inputs' cursors to compare their sizes and then picks the build side.
+     *
+     * @param frameCursor   the open page frame cursor; the sequence takes ownership of it
+     * @param metadata      the metadata of the factory that opened the cursor
+     * @param collectSubSeq the subscriber sequence through which the owner collects reduced frames
+     */
+    public PageFrameSequence<T> of(
+            PageFrameCursor frameCursor,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            SCSequence collectSubSeq
+    ) throws SqlException {
+        return of0(frameCursor, metadata, executionContext, collectSubSeq, executionContext.getMemoryTracker(), clock.getTicks());
     }
 
     /**
@@ -790,6 +874,17 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         Arrays.fill(stagedTasks, STAGED_NONE);
         ownerStagedTasks = new int[laneCount];
         Arrays.fill(ownerStagedTasks, STAGED_NONE);
+    }
+
+    /**
+     * Lowers the maximum number of rows in the native frames that {@link #prepareForDispatch()}
+     * reads from the bound page frame cursor; see {@link PageFrameCursor#setPageFrameMaxRows(long)}.
+     * Call it before {@link #prepareForDispatch()}; the frames that method counts stay fixed for
+     * the rest of the execution.
+     */
+    public void setPageFrameMaxRows(long maxRows) {
+        assert !readyToDispatch : "the frames are counted already";
+        frameCursor.setPageFrameMaxRows(maxRows);
     }
 
     // An owner that may not publish, such as a fiber that holds a CPU-limited grant, reduces the tasks itself. Tests
@@ -1015,14 +1110,16 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         while ((frame = frameCursor.next()) != null) {
             // Only custom-decode sub-frames of one row group join one task, so the decoder prepares the
             // row group's window once. Other frames stay single-frame tasks: the collector reads their
-            // reduce output and never decodes them again.
+            // reduce output and never decodes them again. With isFramePerTask set, no frames are
+            // grouped.
             final int rowGroup = frame.getParquetRowGroup();
             final int partitionIndex = frame.getPartitionIndex();
             final boolean customDecode = rowGroup >= 0
                     && frame.getPartitionFrameState() != 0
                     && PartitionFrameState.requiresMaterialization(frame.getPartitionFrameState(), rowGroup);
             // Stream GROUP BY has one result slot per in-flight frame and keeps each frame as a task.
-            final boolean isSameRun = taskType != PageFrameReduceTask.TYPE_GROUP_BY
+            final boolean isSameRun = !isFramePerTask
+                    && taskType != PageFrameReduceTask.TYPE_GROUP_BY
                     && frameCount > 0
                     && customDecode
                     && prevCustomDecode
@@ -1441,6 +1538,67 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             }
         }
         return STAGED_NONE;
+    }
+
+    private PageFrameSequence<T> of0(
+            PageFrameCursor frameCursor,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            @Nullable SCSequence collectSubSeq,
+            MemoryTracker memoryTracker,
+            long startTime
+    ) throws SqlException {
+        assert this.frameCursor == null : "reset() the sequence before binding it again";
+        this.frameCursor = frameCursor;
+        sqlExecutionContext = executionContext;
+        this.memoryTracker = memoryTracker;
+        setStartTime(startTime);
+        uninterruptible = executionContext.isUninterruptible();
+
+        final Rnd rnd = executionContext.getAsyncRandom();
+        try {
+            if (localRecord == null) {
+                localRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+            }
+
+            // pass one to cache page addresses
+            // this has to be separate pass to ensure there no cache reads
+            // while cache might be resizing
+            frameAddressCache.of(metadata, frameCursor);
+
+            this.collectSubSeq = collectSubSeq;
+            isCompletionTracked = collectSubSeq == null;
+            errorState.clear();
+            firstFailedTaskIndex.set(Integer.MAX_VALUE);
+            id = ID_SEQ.incrementAndGet();
+            done = false;
+            resetCancellation();
+            reduceFinishedCounter.set(0);
+            reduceStartedCounter.set(0);
+            localReduceCount = 0;
+            workStealingStrategy.of(reduceStartedCounter);
+            shard = rnd.nextInt(messageBus.getPageFrameReduceShardCount());
+            reduceQueue = messageBus.getPageFrameReduceQueue(shard);
+
+            // It is essential to init the atom after we prepared sequence for dispatch.
+            // If atom is to fail, we will be releasing whatever we prepared.
+            atom.init(frameCursor, executionContext);
+            if (UNTRACKED_SCOPE_DEPTH.get()[0] == 0) {
+                executionContext.registerPageFrameSequence(this);
+                registeredContext = executionContext;
+            }
+        } catch (TableReferenceOutOfDateException e) {
+            this.frameCursor = null;
+            Misc.freeIfCloseable(frameCursor);
+            throw e;
+        } catch (Throwable th) {
+            // Log the OG exception as the below frame cursor close call may throw.
+            LOG.error().$("could not initialize page frame sequence [error=").$(th).I$();
+            this.frameCursor = null;
+            Misc.free(frameCursor);
+            throw th;
+        }
+        return this;
     }
 
     private void recordPerFrameError(int taskIndex) {

@@ -559,6 +559,15 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     }
 
     /**
+     * Returns true when the scan's record cursor yields every row of its frames in frame order,
+     * rather than only the rows an index selects. Only such a cursor reports its frames' total row
+     * count as its size.
+     */
+    public boolean isEntityScan() {
+        return rowCursorFactory.isEntity();
+    }
+
+    /**
      * Reports, without opening anything, whether
      * {@link #getCursorInTimestampRangeForwardIndexed(SqlExecutionContext, long, long, int, IntList)}
      * accepts this column. It is the same predicate as

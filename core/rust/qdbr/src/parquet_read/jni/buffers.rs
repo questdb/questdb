@@ -65,7 +65,8 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
     // Java serialises mutation of one instance.
     let buffers = unsafe { &mut *buffers };
     if let Err(error) = buffers.install_external_views(column_offset as usize, views) {
-        CairoException::new(error.to_string()).throw::<()>(&mut env);
+        // keeps the out-of-memory flag of a breached memory limit
+        error.into_cairo_exception().throw::<()>(&mut env);
     }
 }
 
