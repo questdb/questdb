@@ -46,8 +46,10 @@ public final class Micros {
     public static final long FIRST_CENTURY_MICROS = -62135596800000000L;
     public static final long HOUR_MICROS = 3600000000L;
     public static final long HOUR_SECONDS = 3600L;
+    public static final int MAX_YEAR = 294_247;
     public static final long MICRO_NANOS = 1000L;
     public static final long MILLI_MICROS = 1000L;
+    public static final int MIN_YEAR = -290_308;
     public static final long MINUTE_MICROS = 60000000L;
     public static final long MINUTE_SECONDS = 60L;
     public static final long MONTH_MICROS_APPROX = 30 * DAY_MICROS;
@@ -110,7 +112,7 @@ public final class Micros {
                 _y += 1;
             }
         }
-        if (_y < -290_308) {
+        if (_y < MIN_YEAR) {
             return Long.MIN_VALUE;
         }
         int _d = getDayOfMonth(micros, y, m, l);
@@ -119,7 +121,7 @@ public final class Micros {
             _d = maxDay;
         }
         long res = toMicros(_y, _m, _d) + getTimeMicros(micros);
-        return _y == -290_308 && res >= 0 ? Long.MIN_VALUE : res;
+        return _y == MIN_YEAR && res >= 0 ? Long.MIN_VALUE : res;
     }
 
     public static long addNanos(long micros, int nanos) {
@@ -157,7 +159,7 @@ public final class Micros {
 
         int y = getYear(micros);
         long targetYear = (long) y + years;
-        if (targetYear < -290_308) {
+        if (targetYear < MIN_YEAR) {
             return Long.MIN_VALUE;
         }
         int ny = (int) targetYear;
@@ -173,7 +175,7 @@ public final class Micros {
                 + monthOfYearMicros(m, leap2)
                 + (d - 1) * DAY_MICROS
                 + getTimeMicros(micros);
-        return ny == -290_308 && res >= 0 ? Long.MIN_VALUE : res;
+        return ny == MIN_YEAR && res >= 0 ? Long.MIN_VALUE : res;
     }
 
     public static long ceilDD(long micros) {
@@ -426,11 +428,14 @@ public final class Micros {
         final long mdiff = 12L * (y0 - EPOCH_YEAR_0) + (m0 - 1);
 
         final long m = Math.floorDiv(mdiff, stride) * stride;
-        final int y = EPOCH_YEAR_0 + (int) Math.floorDiv(m, 12);
+        final long y = EPOCH_YEAR_0 + Math.floorDiv(m, 12);
+        if (y <= MIN_YEAR) {
+            return Long.MIN_VALUE;
+        }
+        final int yi = (int) y;
         final int mm = Math.floorMod(m, 12);
-        final boolean l = CommonUtils.isLeapYear(y);
-        final long monthStart = yearMicrosRaw(y, l) + (mm > 0 ? monthOfYearMicros(mm + 1, l) : 0);
-        return micros < 0 && monthStart > 0 ? Long.MIN_VALUE : monthStart;
+        final boolean l = CommonUtils.isLeapYear(yi);
+        return yearMicrosRaw(yi, l) + (mm > 0 ? monthOfYearMicros(mm + 1, l) : 0);
     }
 
     public static long floorMS(long micros) {
@@ -563,8 +568,8 @@ public final class Micros {
     }
 
     public static long floorYYYY(long micros, int stride) {
-        final int y = EPOCH_YEAR_0 + Math.floorDiv(getYear(micros) - EPOCH_YEAR_0, stride) * stride;
-        return yearMicros(y, CommonUtils.isLeapYear(y));
+        final long y = EPOCH_YEAR_0 + (long) Math.floorDiv(getYear(micros) - EPOCH_YEAR_0, stride) * stride;
+        return y <= MIN_YEAR ? Long.MIN_VALUE : yearMicrosRaw((int) y, CommonUtils.isLeapYear((int) y));
     }
 
     @SuppressWarnings("unused")
@@ -1059,6 +1064,13 @@ public final class Micros {
                 + micros;
     }
 
+    /**
+     * Returns the unclamped 64-bit modular microsecond timestamp for the given date, clamping {@code day}
+     * to the length of {@code month}. For boundary years {@link #MIN_YEAR} and {@link #MAX_YEAR}, the
+     * result wraps modulo 2^64 so callers that add an in-year offset obtain the exact instant by
+     * two's-complement arithmetic. Callers that need out-of-range dates saturated to
+     * {@code [Long.MIN_VALUE, Long.MAX_VALUE]} should call {@link #toMicrosClamped(long, int, int, long)}.
+     */
     public static long toMicros(
             int y,
             boolean leap,
@@ -1072,6 +1084,30 @@ public final class Micros {
     public static long toMicros(int y, int m, int d) {
         boolean l = CommonUtils.isLeapYear(y);
         return yearMicrosRaw(y, l) + monthOfYearMicros(m, l) + (d - 1) * DAY_MICROS;
+    }
+
+    /**
+     * Converts a calendar date plus a sub-year {@code offset} (such as a time-of-day or timezone offset
+     * within +/-9 days) to epoch microseconds. This method clamps {@code day} to the length of {@code month}
+     * and saturates out-of-range instants to {@link Long#MIN_VALUE} or {@link Long#MAX_VALUE}.
+     */
+    public static long toMicrosClamped(long year, int month, int day, long offset) {
+        if (Long.compareUnsigned(year - (MIN_YEAR + 1L), (MAX_YEAR - 1L) - (MIN_YEAR + 1L)) <= 0) {
+            final int y = (int) year;
+            return toMicros(y, CommonUtils.isLeapYear(y), month, day) + offset;
+        }
+        if (year < MIN_YEAR) {
+            return Long.MIN_VALUE;
+        }
+        if (year > MAX_YEAR) {
+            return Long.MAX_VALUE;
+        }
+        final int y = (int) year;
+        final long ts = toMicros(y, CommonUtils.isLeapYear(y), month, day) + offset;
+        if (y == MIN_YEAR) {
+            return ts >= 0 ? Long.MIN_VALUE : ts;
+        }
+        return ts <= 0 ? Long.MAX_VALUE : ts;
     }
 
     public static String toString(long micros) {
@@ -1147,12 +1183,10 @@ public final class Micros {
      * @return epoch offset in micros.
      */
     public static long yearMicros(int year, boolean leap) {
-        long days = yearEpochDays(year, leap);
-        long micros = days * DAY_MICROS;
-        if (days < 0 & micros > 0) {
+        if (year <= MIN_YEAR) {
             return Long.MIN_VALUE;
         }
-        return micros;
+        return yearMicrosRaw(year, leap);
     }
 
     /**

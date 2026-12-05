@@ -269,6 +269,57 @@ public class NanosTest {
         Assert.assertEquals(Long.MIN_VALUE, Nanos.floorQuarter(sep21));
         Assert.assertEquals(Long.MIN_VALUE, Nanos.floorYYYY(oct15));
         Assert.assertEquals(Long.MIN_VALUE, Nanos.yearNanos(1677, false));
+        // Multi-wrap years (e.g. 1370 wraps modulo 2^64 back to negative 1954-07-22) must also clamp to Long.MIN_VALUE.
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.yearNanos(1370, false));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.yearNanos(0, true));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.yearNanos(-1_000_000, true));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorYYYY(-1L, 600));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorYYYY(-1L, Integer.MAX_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorMM(-1L, 7_200));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.floorMM(-1L, Integer.MAX_VALUE));
+
+        // toNanosClamped() saturates out-of-range dates and offsets while preserving representable boundary instants.
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(Long.MIN_VALUE, 1, 1, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1676, 12, 31, Nanos.HOUR_NANOS));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1677, 1, 1, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1677, 9, 21, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1677, 9, 21, 12 * Nanos.MINUTE_NANOS));
+        Assert.assertEquals(sep21, Nanos.toNanosClamped(1677, 9, 21, 13 * Nanos.MINUTE_NANOS + 10 * Nanos.SECOND_NANOS));
+        Assert.assertEquals(
+                Instant.parse("1677-09-21T23:00:00Z").getEpochSecond() * Nanos.SECOND_NANOS,
+                Nanos.toNanosClamped(1677, 9, 22, -Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(Long.MIN_VALUE, Nanos.toNanosClamped(1677, 9, 22, -Nanos.DAY_NANOS));
+        Assert.assertEquals(
+                parseNSecUTC("2023-02-28T01:00:00.000000000Z"),
+                Nanos.toNanosClamped(2023, 2, 29, Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(
+                parseNSecUTC("2024-02-29T01:00:00.000000000Z"),
+                Nanos.toNanosClamped(2024, 2, 29, Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(
+                parseNSecUTC("2262-04-11T23:00:00.000000000Z"),
+                Nanos.toNanosClamped(2262, 4, 11, 23 * Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(
+                parseNSecUTC("2262-04-11T23:00:00.000000000Z"),
+                Nanos.toNanosClamped(2262, 4, 12, -Nanos.HOUR_NANOS)
+        );
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.toNanosClamped(2262, 4, 11, Nanos.DAY_NANOS));
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.toNanosClamped(2262, 4, 12, 0));
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.toNanosClamped(2263, 1, 1, -Nanos.HOUR_NANOS));
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.toNanosClamped(Long.MAX_VALUE, 1, 1, 0));
+        try {
+            Nanos.validateParsedNanos(2262, -1L);
+            Assert.fail();
+        } catch (NumericException ignored) {
+        }
+        try {
+            Nanos.validateParsedNanos(2263, 1L);
+            Assert.fail();
+        } catch (NumericException ignored) {
+        }
 
         // NanosFormatUtils parses representable 1677 and 2262 instants and rejects out-of-range ones.
         Assert.assertEquals(Long.MIN_VALUE + 1, NanosFormatUtils.parseNanos("1677-09-21T00:12:43.145224193Z"));

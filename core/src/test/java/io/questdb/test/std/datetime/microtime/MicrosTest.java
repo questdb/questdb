@@ -256,6 +256,39 @@ public class MicrosTest {
         Assert.assertEquals(nextDec22, Micros.floorYYYY(nextDec22 + Micros.DAY_MICROS, 1, dec22));
         Assert.assertEquals(Long.MIN_VALUE, Micros.floorYYYY(minPlus1));
         Assert.assertEquals(Long.MIN_VALUE, Micros.yearMicros(-290_308, true));
+        // Multi-wrap years (e.g. -600_000 wraps modulo 2^64 back to negative) must also clamp to Long.MIN_VALUE.
+        Assert.assertEquals(Long.MIN_VALUE, Micros.yearMicros(-600_000, true));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorYYYY(-1L, 600_000));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorYYYY(-1L, Integer.MAX_VALUE));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorMM(-1L, 7_200_000));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.floorMM(-1L, Integer.MAX_VALUE));
+
+        // toMicrosClamped() saturates out-of-range dates and offsets while preserving representable boundary instants.
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(Long.MIN_VALUE, 1, 1, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(-290_309, 12, 31, Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(-290_308, 1, 1, 0));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(-290_308, 12, 21, 19 * Micros.HOUR_MICROS));
+        Assert.assertEquals(
+                LocalDate.of(-290_308, 12, 21).toEpochDay() * Micros.DAY_MICROS + 20 * Micros.HOUR_MICROS,
+                Micros.toMicrosClamped(-290_308, 12, 21, 20 * Micros.HOUR_MICROS)
+        );
+        Assert.assertEquals(dec22 - Micros.HOUR_MICROS, Micros.toMicrosClamped(-290_308, 12, 22, -Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MIN_VALUE, Micros.toMicrosClamped(-290_308, 12, 22, -Micros.DAY_MICROS));
+        Assert.assertEquals(
+                MicrosFormatUtils.parseTimestamp("2023-02-28T01:00:00.000000Z"),
+                Micros.toMicrosClamped(2023, 2, 29, Micros.HOUR_MICROS)
+        );
+        Assert.assertEquals(
+                MicrosFormatUtils.parseTimestamp("2024-02-29T01:00:00.000000Z"),
+                Micros.toMicrosClamped(2024, 2, 29, Micros.HOUR_MICROS)
+        );
+        final long maxJan10 = LocalDate.of(294_247, 1, 10).toEpochDay() * Micros.DAY_MICROS;
+        Assert.assertEquals(maxJan10 + 4 * Micros.HOUR_MICROS, Micros.toMicrosClamped(294_247, 1, 10, 4 * Micros.HOUR_MICROS));
+        Assert.assertEquals(maxJan10 + 3 * Micros.HOUR_MICROS, Micros.toMicrosClamped(294_247, 1, 11, -21 * Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.toMicrosClamped(294_247, 1, 10, 5 * Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.toMicrosClamped(294_247, 1, 11, 0));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.toMicrosClamped(294_248, 1, 1, -Micros.HOUR_MICROS));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.toMicrosClamped(Long.MAX_VALUE, 1, 1, 0));
     }
 
     @Test

@@ -11236,6 +11236,37 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByCalendarMinYear() throws Exception {
+        assertMemoryLeak(() -> {
+            final long usMinDec25 = Long.MIN_VALUE + 4L * Micros.DAY_MICROS;
+            final long usNextJan01 = Micros.toMicros(-290_307, 1, 1);
+            final long usNextJan15 = Micros.toMicros(-290_307, 1, 15);
+            execute("CREATE TABLE t_us (ts TIMESTAMP, v DOUBLE)");
+            execute("INSERT INTO t_us VALUES (" + usMinDec25 + "::TIMESTAMP, 10.0), ("
+                    + usNextJan01 + "::TIMESTAMP, 20.0), (" + usNextJan15 + "::TIMESTAMP, 30.0)");
+
+            final String expected = """
+                    ts\tc\ts
+                    \t1\t10.0
+                    -290307-01-01T00:00:00.000000Z\t2\t50.0
+                    """;
+            for (String stride : new String[]{"1y", "1M", "6M"}) {
+                assertSampleByCursorDst(
+                        "SELECT ts, count() c, sum(v) s FROM (SELECT ts, v FROM t_us ORDER BY ts) TIMESTAMP(ts) SAMPLE BY " + stride + " FILL(NULL)",
+                        "fill: null\n",
+                        expected
+                );
+                assertQuery("SELECT ts, count() c, sum(v) s FROM t_us TIMESTAMP(ts) SAMPLE BY " + stride + " FILL(LINEAR)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .withPlanContaining("Sample By\n", "fill: linear\n")
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
     public void testSampleByNegativeTimestampOnBucketBoundary() throws Exception {
         // A query can designate a column that holds timestamps before 1970. The sampler rounded such a
         // timestamp one bucket down when it fell exactly on a bucket boundary of a grid with an offset:
