@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -49,7 +50,9 @@ public class CastVarcharToTimestampFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new Func(args.getQuick(0), args.getQuick(1).getType());
+        final Function result = new Func(args.getQuick(0), args.getQuick(1).getType());
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     public static class Func extends AbstractCastToTimestampFunction {

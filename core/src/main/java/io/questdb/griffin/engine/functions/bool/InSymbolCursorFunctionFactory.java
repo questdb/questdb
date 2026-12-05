@@ -75,9 +75,11 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
                 : ColumnType.NULL;
         if (ColumnType.isNull(zeroColumnType)) {
             if (valueFunction.isNullConstant()) {
+                Misc.freeObjList(args);
                 return BooleanConstant.TRUE;
             }
             final SymbolFunction symbolFunction = (SymbolFunction) args.getQuick(0);
+            Misc.free(cursorFunction);
             if (symbolFunction.isSymbolTableStatic()) {
                 return new SymbolInNullCursorFunc(symbolFunction);
             }
@@ -95,6 +97,7 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
         };
 
         if (valueFunction.isNullConstant()) {
+            Misc.free(valueFunction);
             return new StrInCursorFunc(NullConstant.NULL, cursorFunction, func);
         }
 
