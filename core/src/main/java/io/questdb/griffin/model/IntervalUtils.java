@@ -569,6 +569,21 @@ public final class IntervalUtils {
     }
 
     /**
+     * Returns the maximum backing capacity (in longs) of {@code droppedIntervals} across all idle
+     * slots of the current thread/fiber's {@code tlMergeRanges} pool, or {@code 0} when no idle
+     * slot holds a dropped-interval buffer.
+     */
+    @TestOnly
+    public static int getMaxRetainedDroppedIntervalsCapacityForTesting() {
+        final ObjectStackPool<MergeRange> pool = tlMergeRanges.get();
+        int maxCap = 0;
+        for (int i = 0, n = pool.getSize(); i < n; i++) {
+            maxCap = Math.max(maxCap, pool.peekForTesting(i).droppedIntervalsCapacity());
+        }
+        return maxCap;
+    }
+
+    /**
      * Returns the number of pooled objects - expansion sinks, merge ranges and pending steps - that
      * the tick expressions of the calling thread or fiber took from their pools and have not returned.
      * A parse, compile or evaluation returns every object it takes, also when it fails, so the count
@@ -1575,7 +1590,7 @@ public final class IntervalUtils {
         } finally {
             releaseBracketCache(bracketCaches, bracketCache);
             releaseParsedSuffix(suffixPool, parsedSuffix);
-            releaseMergeRange(mergeRanges, mergeRange);
+            mergeRanges.release(mergeRange);
             stepsPool.release(expressionSteps);
         }
     }
@@ -3093,7 +3108,7 @@ public final class IntervalUtils {
             );
         } finally {
             releaseParsedSuffix(suffixPool, listSuffix);
-            releaseMergeRange(mergeRanges, compileMergeRange);
+            mergeRanges.release(compileMergeRange);
             releaseOversizedScratch(tlCompileStaticIntervals, staticIntervals);
         }
     }
@@ -3923,7 +3938,7 @@ public final class IntervalUtils {
                 } finally {
                     releaseBracketCache(bracketCaches, bracketCache);
                     compileMergeRange.copyBudgetStateFrom(mergeRange);
-                    releaseMergeRange(mergeRanges, mergeRange);
+                    mergeRanges.release(mergeRange);
                 }
             } else {
                 compileMergeRange.checkWorkUnit(position);
@@ -5400,7 +5415,7 @@ public final class IntervalUtils {
             }
             return mergeRange.mergedLim;
         } finally {
-            releaseMergeRange(mergeRanges, mergeRange);
+            mergeRanges.release(mergeRange);
         }
     }
 
@@ -5658,14 +5673,15 @@ public final class IntervalUtils {
                                 if (mergeRange.emptyRangeFallbackDay == Numbers.LONG_NULL) {
                                     mergeRange.emptyRangeFallbackDay = rangeMergeRange.emptyRangeFallbackDay;
                                 }
-                                releaseMergeRange(mergeRanges, rangeMergeRange);
+                                mergeRanges.release(rangeMergeRange);
                             }
                             if ((rangeFlags & RANGE_DAY_ITERATED) != 0
                                     && (out.size() != outSizeBeforeRange || hasRangeMergedOuter)) {
                                 if (tailMergeRange == null) {
-                                    tailMergeRange = mergeRanges.next();
+                                    tailMergeRange = mergeRanges.next().ofChild(out.size(), mergeRange);
+                                } else {
+                                    tailMergeRange.resetChild(out.size(), mergeRange);
                                 }
-                                tailMergeRange.ofChild(out.size(), mergeRange);
                             }
                             globalTzUsed |= (rangeFlags & RANGE_GLOBAL_TZ_USED) != 0;
                             suffixTimeUsed |= (rangeFlags & RANGE_SUFFIX_TIME_USED) != 0;
@@ -6120,7 +6136,7 @@ public final class IntervalUtils {
                     // range's deferred intervals do not trigger a premature "Bracket expansion" cap error
                     // before a list tick calendar, a covering trailing range, or a subsequent date range.
                     if (tailMergeRange != null && mergeRange.outerMergeCount != outerMergeCountBeforeElement) {
-                        tailMergeRange.ofChild(mergeRange.mergedLim, mergeRange);
+                        tailMergeRange.resetChild(mergeRange.mergedLim, mergeRange);
                     }
                     assert tailMergeRange == null || (tailMergeRange.mergeBase >= mergeRange.mergedLim && out.size() >= tailMergeRange.mergeBase);
                     final MergeRange postElementMergeRange = tailMergeRange != null ? tailMergeRange : mergeRange;
@@ -6249,7 +6265,7 @@ public final class IntervalUtils {
             }
         } finally {
             if (tailMergeRange != null) {
-                releaseMergeRange(tailMergeRange);
+                tlMergeRanges.get().release(tailMergeRange);
             }
             releaseBracketCache(tlBracketCaches.get(), listSuffixBracketCache);
             releaseBracketCache(tlBracketCaches.get(), elemBracketCache);
@@ -7670,7 +7686,9 @@ public final class IntervalUtils {
                     }
                 }
             } finally {
-                tlPendingSteps.get().release(slotSteps);
+                if (slotSteps != null) {
+                    tlPendingSteps.get().release(slotSteps);
+                }
             }
 
             // A value with bracketed suffixes may add many intervals, more so when its suffix
@@ -8137,10 +8155,15 @@ public final class IntervalUtils {
      */
     @Nullable
     private static LongList getExchangeSchedule(CairoConfiguration configuration, CharSequence seq, int lo, int hi) {
-        return configuration.getFactoryProvider()
-                .getTickCalendarServiceFactory()
-                .getInstance()
-                .getSchedule(tlExchangeCs.get().of(seq, lo, hi - lo));
+        final FlyweightCharSequence cs = tlExchangeCs.get();
+        try {
+            return configuration.getFactoryProvider()
+                    .getTickCalendarServiceFactory()
+                    .getInstance()
+                    .getSchedule(cs.of(seq, lo, hi - lo));
+        } finally {
+            cs.of(null, 0, 0);
+        }
     }
 
     /**
@@ -9760,14 +9783,8 @@ public final class IntervalUtils {
     ) {
         if (cache != null) {
             assert pool != null;
-            cache.clear();
             pool.release(cache);
         }
-    }
-
-    private static void releaseMergeRange(ObjectStackPool<MergeRange> pool, MergeRange mergeRange) {
-        mergeRange.trimOversizedScratch();
-        pool.release(mergeRange);
     }
 
     private static void releaseParsedSuffix(
@@ -9776,7 +9793,6 @@ public final class IntervalUtils {
     ) {
         if (suffix != null) {
             assert pool != null;
-            suffix.clear();
             pool.release(suffix);
         }
     }
@@ -10091,7 +10107,7 @@ public final class IntervalUtils {
             } finally {
                 releaseBracketCache(bracketCaches, bracketCache);
                 parentMergeRange.copyBudgetStateFrom(mergeRange);
-                releaseMergeRange(mergeRanges, mergeRange);
+                mergeRanges.release(mergeRange);
                 sinks.release(expansionSink);
             }
         } finally {
@@ -10671,7 +10687,7 @@ public final class IntervalUtils {
     }
 
     static void releaseMergeRange(MergeRange mergeRange) {
-        releaseMergeRange(tlMergeRanges.get(), mergeRange);
+        tlMergeRanges.get().release(mergeRange);
     }
 
     static void replaceHiLoInterval(long lo, long hi, short operation, LongList out) {
@@ -11002,8 +11018,8 @@ public final class IntervalUtils {
         boolean hasCalendarMergedPrefix;
         boolean hasUncheckedDrops;
         long listDurationDelta;
-        int listDurationLim;
-        int listDurationLo;
+        int listDurationLim = -1;
+        int listDurationLo = -1;
         long listDurationMaxTimestamp;
         @Nullable CharSequence listDurationSeq;
         @Nullable LongList listExchangeSchedule;
@@ -11056,8 +11072,11 @@ public final class IntervalUtils {
         @Override
         public void clear() {
             if (droppedIntervals != null) {
-                assert droppedIntervals.capacity() <= MAX_RETAINED_DROPPED_SCRATCH_CAPACITY;
-                droppedIntervals.clear();
+                if (droppedIntervals.capacity() > MAX_RETAINED_DROPPED_SCRATCH_CAPACITY) {
+                    droppedIntervals = null;
+                } else {
+                    droppedIntervals.clear();
+                }
             }
             cachedMergeThreshold = 0;
             canApplyListDurationEarly = false;
@@ -11281,39 +11300,19 @@ public final class IntervalUtils {
         }
 
         // Starts a drop-only merge range (used by CompiledTickExpression for dropped-interval tracking).
+        // Callers acquire a fresh instance from tlMergeRanges (already cleared in fill/release);
+        // callers reusing an acquired instance call resetChild().
         MergeRange of(int base) {
-            if (droppedIntervals != null) {
-                droppedIntervals.clear();
-            }
-            this.cachedMergeThreshold = 0;
-            this.canApplyListDurationEarly = false;
-            this.circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
-            this.configuration = null;
-            this.droppedMergedLim = 0;
-            this.emptyRangeFallbackDay = Numbers.LONG_NULL;
-            this.hasCalendarMergedPrefix = false;
-            this.hasUncheckedDrops = false;
-            this.isAnyFormatDateOnly = false;
-            this.isDiscardOnly = false;
-            this.isDurationValidated = false;
-            this.isInRangeTimeListSlot = false;
-            this.isMaxExpandedLeavesClampedToCap = false;
-            this.lastKnownIntervalLimit = LIMIT_UNREAD;
-            this.leafCount = 0;
-            this.listDurationDelta = 0L;
-            this.listDurationLim = -1;
-            this.listDurationLo = -1;
-            this.listDurationMaxTimestamp = 0L;
-            this.listDurationSeq = null;
-            this.listExchangeSchedule = null;
-            this.maxExpandedLeaves = Integer.MAX_VALUE;
+            assert cachedMergeThreshold == 0;
+            assert configuration == null;
+            assert circuitBreaker == SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+            assert listDurationSeq == null;
+            assert listExchangeSchedule == null;
+            assert droppedIntervals == null || droppedIntervals.size() == 0;
+            assert leafCount == 0;
+            assert outerMergeCount == 0;
             this.mergeBase = base;
-            this.mergeWorkDebt = 0;
             this.mergedLim = base;
-            this.outerMergeCount = 0;
-            this.overCapMergeDebt = 0;
-            this.ownMergeRangeDepth = 0;
-            this.rangeMaxIntervals = -1L;
             return this;
         }
 
@@ -11345,6 +11344,12 @@ public final class IntervalUtils {
             this.overCapMergeDebt = 0;
             this.ownMergeRangeDepth++;
             this.rangeMaxIntervals = -1L;
+        }
+
+        // Clears and reinitializes an already-acquired child merge range (used for tailMergeRange reuse).
+        MergeRange resetChild(int base, MergeRange parent) {
+            clear();
+            return ofChild(base, parent);
         }
 
         // Resets the merge watermark and debt after flushing a compiled static segment.
@@ -11464,12 +11469,6 @@ public final class IntervalUtils {
                 return false;
             }
             return pending >= mergeWorkDebt;
-        }
-
-        void trimOversizedScratch() {
-            if (droppedIntervals != null && droppedIntervals.capacity() > MAX_RETAINED_DROPPED_SCRATCH_CAPACITY) {
-                droppedIntervals = null;
-            }
         }
 
         // Amortizes non-append merge overhead against pending leaves: unionAppendedIntervals()
@@ -11844,7 +11843,7 @@ public final class IntervalUtils {
         // which the incremental merges leave in place, see isLocalDeferred()
         int deferredLo;
         int durationLim;
-        int durationLo;
+        int durationLo = -1;
         CharSequence durationSeq;
         LongList exchangeSchedule;
         boolean hasParsedTz;
@@ -11878,8 +11877,8 @@ public final class IntervalUtils {
         @Nullable long[] nextDstCache;
         long numericTzOffset = Long.MIN_VALUE;
         PendingSteps parent;
-        int tzHi;
-        int tzLo;
+        int tzHi = -1;
+        int tzLo = -1;
         TimeZoneRules tzRules;
         CharSequence tzSeq;
 

@@ -27,18 +27,24 @@ package io.questdb.test.griffin.engine.functions;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TickCalendarService;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -56,6 +62,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
@@ -71,12 +78,14 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.lang.ref.WeakReference;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class InTimestampTimestampTest extends AbstractCairoTest {
     // a Friday that XNYS trades on from 14:30 to 21:00Z
@@ -7909,6 +7918,56 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPooledTickScratchReleasesEngineReaderAndQueryStrings() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Closed CairoEngine + NetworkSqlExecutionCircuitBreaker must not remain pinned in
+            //    buried tlMergeRanges slots >= 1 (compileStaticElement, expandDateVariableRange,
+            //    validateTimeSuffix, tailMergeRange).
+            runOnCleanThread(() -> {
+                final String[] sqlCases = {
+                        "SELECT 1 FROM long_sequence(1) WHERE '2024-01-01T09:00:00.000000Z'::timestamp IN '[2024-01-[01,02],$today]T09:00'",
+                        "SELECT 1 FROM long_sequence(1) WHERE '2024-01-01T09:00:00.000000Z'::timestamp IN '[2024-01-01#Tue]T[09,10]:00'",
+                        "SELECT 1 FROM long_sequence(1) WHERE '2024-01-01T09:00:00.000000Z'::timestamp IN '[$today..$today+1d, 2024-01-01, $today..$today+2d]T09:00'"
+                };
+                for (int i = 0; i < sqlCases.length; i++) {
+                    final WeakReference<?>[] refs = executeTickWithNetworkBreakerAndCloseEngine(
+                            temp.newFolder("tick_eng_" + i).getAbsolutePath(),
+                            sqlCases[i]
+                    );
+                    overwriteTickPoolSlot0(new DefaultCairoConfiguration(temp.newFolder("tick_eng_s0_" + i).getAbsolutePath()));
+                    Assert.assertTrue("Closed CairoEngine must be collectible [case=" + i + ']', waitUntilCollected(refs[0]));
+                    Assert.assertTrue("Closed NetworkSqlExecutionCircuitBreaker must be collectible [case=" + i + ']', waitUntilCollected(refs[1]));
+                }
+            });
+
+            // 2. Dropped-table TableReader must not remain pinned via DirectString in buried
+            //    tlPendingSteps slots >= 1 or tlExchangeCs after WHERE ts IN str_col.
+            runOnCleanThread(() -> {
+                final CairoConfiguration cfg = new DefaultCairoConfiguration(temp.newFolder("tick_reader").getAbsolutePath());
+                try (CairoEngine localEngine = new CairoEngine(cfg)) {
+                    final String[] readerExprs = {"2024-01-01T[09:00,10:00@UTC];1h", "2024-01-01#Mon"};
+                    for (int i = 0; i < readerExprs.length; i++) {
+                        final String expr = readerExprs[i];
+                        final WeakReference<TableReader> readerRef = runWhereInStrColAndDropTable(localEngine, expr);
+                        overwriteTickPoolSlot0(new DefaultCairoConfiguration(temp.newFolder("tick_reader_s0_" + i).getAbsolutePath()));
+                        Assert.assertTrue("Dropped TableReader must be collectible [expr=" + expr + ']', waitUntilCollected(readerRef));
+                    }
+                }
+            });
+
+            // 3. 1.5 MB SQL query string must not remain pinned via GenericLexer.FloatingSequence
+            //    in buried tlPendingSteps slots >= 1.
+            runOnCleanThread(() -> {
+                final WeakReference<String> sqlRef = runLargeTickLiteralSqlAndCloseEngine(
+                        temp.newFolder("tick_big_sql").getAbsolutePath()
+                );
+                overwriteTickPoolSlot0(new DefaultCairoConfiguration(temp.newFolder("tick_big_sql_s0").getAbsolutePath()));
+                Assert.assertTrue("1.5 MB SQL string must be collectible", waitUntilCollected(sqlRef));
+            });
+        });
+    }
+
+    @Test
     public void testPointInTimeRangeMalformedSpaceSeparatedHeadSuffixFailsSql() throws Exception {
         // Point-in-time TICK date-variable ranges with whitespace-separated trailing text after ']'
         // must fail with SqlException across designated timestamps, non-designated timestamps,
@@ -9073,6 +9132,142 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         } catch (CairoException e) {
             Assert.assertTrue(sql + ": expected interruption, got: " + e.getFlyweightMessage(), e.isInterruption());
             Assert.assertEquals(sql + ": isCancellation mismatch", isCancel, e.isCancellation());
+        }
+    }
+
+    private static void overwriteTickPoolSlot0(CairoConfiguration freshCfg) throws SqlException {
+        final LongList out = new LongList();
+        final StringSink sink = new StringSink();
+        final long monday = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+        final String depth1 = "2024-01-[01,02]";
+        IntervalUtils.parseTickExpr(MicrosTimestampDriver.INSTANCE, freshCfg, depth1, 0, depth1.length(), 0, out, sink, monday);
+    }
+
+    private static void runOnCleanThread(TestUtils.CheckedRunnable action) throws Exception {
+        final AtomicReference<Throwable> err = new AtomicReference<>();
+        final Thread t = new Thread(() -> {
+            try {
+                action.run();
+            } catch (Throwable th) {
+                err.set(th);
+            } finally {
+                Path.clearThreadLocals();
+            }
+        }, "tick-pool-gc-test");
+        t.start();
+        t.join();
+        if (err.get() != null) {
+            if (err.get() instanceof Exception ex) {
+                throw ex;
+            }
+            if (err.get() instanceof Error e) {
+                throw e;
+            }
+            throw new AssertionError(err.get());
+        }
+    }
+
+    private static boolean waitUntilCollected(WeakReference<?> ref) {
+        for (int i = 0; i < 15; i++) {
+            if (ref.get() == null) {
+                return true;
+            }
+            byte[][] pressure = new byte[32][];
+            for (int j = 0; j < pressure.length; j++) {
+                pressure[j] = new byte[64 * 1024];
+            }
+            System.gc();
+            try {
+                Thread.sleep(15);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return ref.get() == null;
+    }
+
+    private WeakReference<?>[] executeTickWithNetworkBreakerAndCloseEngine(String rootPath, String sql) throws Exception {
+        final CairoConfiguration cfg = new DefaultCairoConfiguration(rootPath);
+        final CairoEngine localEngine = new CairoEngine(cfg);
+        final NetworkSqlExecutionCircuitBreaker cb = new NetworkSqlExecutionCircuitBreaker(
+                localEngine,
+                new DefaultSqlExecutionCircuitBreakerConfiguration()
+        );
+        final WeakReference<CairoEngine> engineRef = new WeakReference<>(localEngine);
+        final WeakReference<NetworkSqlExecutionCircuitBreaker> cbRef = new WeakReference<>(cb);
+        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(localEngine, 1)) {
+            ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, cb);
+            try (SqlCompiler compiler = localEngine.getSqlCompiler()) {
+                final CompiledQuery cq = compiler.compile(sql, ctx);
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(ctx)) {
+                    while (cursor.hasNext()) {
+                        cursor.getRecord().getInt(0);
+                    }
+                }
+            }
+        } finally {
+            cb.close();
+            localEngine.close();
+        }
+        return new WeakReference<?>[]{engineRef, cbRef};
+    }
+
+    private WeakReference<String> runLargeTickLiteralSqlAndCloseEngine(String rootPath) throws Exception {
+        final CairoConfiguration cfg = new DefaultCairoConfiguration(rootPath);
+        try (CairoEngine localEngine = new CairoEngine(cfg);
+             SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(localEngine, 1)) {
+            ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+            localEngine.execute("CREATE TABLE t_big (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            final StringBuilder sb = new StringBuilder(1_600_000);
+            sb.append("SELECT /* ");
+            for (int i = 0; i < 1_500_000; i++) {
+                sb.append('x');
+            }
+            sb.append(" */ ts FROM t_big WHERE ts IN '2024-01-01T[09:00,10:00@UTC];1h'");
+            final String bigSql = sb.toString();
+            final WeakReference<String> sqlRef = new WeakReference<>(bigSql);
+            try (SqlCompiler compiler = localEngine.getSqlCompiler()) {
+                final CompiledQuery cq = compiler.compile(bigSql, ctx);
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(ctx)) {
+                    while (cursor.hasNext()) {
+                        cursor.getRecord().getTimestamp(0);
+                    }
+                }
+            }
+            return sqlRef;
+        }
+    }
+
+    private WeakReference<TableReader> runWhereInStrColAndDropTable(CairoEngine localEngine, String tickExpr) throws Exception {
+        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(localEngine, 1)) {
+            ctx.with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+            localEngine.execute("CREATE TABLE drop_me (ts TIMESTAMP, str_col STRING) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            localEngine.execute("INSERT INTO drop_me VALUES ('2024-01-01T09:30:00.000000Z', '" + tickExpr + "')", ctx);
+            final WeakReference<TableReader> readerRef;
+            try (TableReader reader = localEngine.getReader("drop_me")) {
+                readerRef = new WeakReference<>(reader);
+            }
+            try (SqlCompiler compiler = localEngine.getSqlCompiler()) {
+                final CompiledQuery sel = compiler.compile("SELECT ts FROM drop_me WHERE ts IN str_col", ctx);
+                int rows = 0;
+                try (RecordCursorFactory factory = sel.getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(ctx)) {
+                    while (cursor.hasNext()) {
+                        Assert.assertEquals(
+                                MicrosFormatUtils.parseTimestamp("2024-01-01T09:30:00.000000Z"),
+                                cursor.getRecord().getTimestamp(0)
+                        );
+                        rows++;
+                    }
+                }
+                Assert.assertEquals(1, rows);
+            }
+            localEngine.execute("DROP TABLE drop_me", ctx);
+            localEngine.releaseAllReaders();
+            return readerRef;
         }
     }
 

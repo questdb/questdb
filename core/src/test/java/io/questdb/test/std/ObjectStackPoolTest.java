@@ -32,6 +32,8 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.lang.ref.WeakReference;
+
 import static org.junit.Assert.*;
 
 /**
@@ -361,9 +363,125 @@ public class ObjectStackPoolTest {
         assertEquals("Size should be initial capacity after resetCapacity", INITIAL_CAPACITY - 1, pool.getSize());
     }
 
+    @Test
+    public void testNextAfterClearWithZeroOutiesRecovers() {
+        ObjectStackPool<TestMutable> smallPool = new ObjectStackPool<>(factory, 2);
+        assertEquals(0, smallPool.getOutieCount());
+
+        smallPool.clear();
+        assertEquals(0, smallPool.getSize());
+
+        TestMutable obj = smallPool.next();
+        assertNotNull(obj);
+        assertTrue(obj.isCleared());
+        assertEquals(1, smallPool.getOutieCount());
+        assertEquals(smallPool.getInitialCapacity() - 1, smallPool.getSize());
+    }
+
+    @Test
+    public void testReleaseClearExceptionDoesNotLeakOutieOrPoisonStack() {
+        final boolean[] shouldThrow = {false};
+        ObjectStackPool<ThrowingMutable> throwingPool = new ObjectStackPool<>(() -> new ThrowingMutable(shouldThrow), 1);
+
+        ThrowingMutable first = throwingPool.next();
+        assertEquals(0, throwingPool.getSize());
+        assertEquals(1, throwingPool.getOutieCount());
+
+        shouldThrow[0] = true;
+        try {
+            throwingPool.release(first);
+            fail("Expected RuntimeException from clear()");
+        } catch (RuntimeException expected) {
+            assertEquals("clear failed", expected.getMessage());
+        }
+
+        // outieCount was decremented and the failed object was not pushed back
+        assertEquals(0, throwingPool.getOutieCount());
+        assertEquals(0, throwingPool.getSize());
+
+        // Subsequent next() recovers via expand() even though outieCount == 0
+        shouldThrow[0] = false;
+        ThrowingMutable recovered = throwingPool.next();
+        assertNotNull(recovered);
+        assertNotSame(first, recovered);
+        assertEquals(1, throwingPool.getOutieCount());
+    }
+
+    @Test
+    public void testReleaseClearsImmediatelyIncludingBuriedSlots() {
+        ObjectStackPool<PayloadMutable> payloadPool = new ObjectStackPool<>(PayloadMutable::new, 4);
+
+        PayloadMutable slot0 = payloadPool.next();
+        PayloadMutable slot1 = payloadPool.next();
+        PayloadMutable slot2 = payloadPool.next();
+
+        Object payload1 = new byte[64 * 1024];
+        Object payload2 = new byte[64 * 1024];
+        WeakReference<Object> ref1 = new WeakReference<>(payload1);
+        WeakReference<Object> ref2 = new WeakReference<>(payload2);
+        slot0.payload = new byte[64 * 1024];
+        slot1.payload = payload1;
+        slot2.payload = payload2;
+        payload1 = null;
+        payload2 = null;
+
+        // LIFO release buries slot2 and slot1 below slot0
+        payloadPool.release(slot2);
+        payloadPool.release(slot1);
+        payloadPool.release(slot0);
+
+        assertNull(slot0.payload);
+        assertNull(slot1.payload);
+        assertNull(slot2.payload);
+
+        // Reuse only slot 0 to prove buried slots >= 1 are already clean without being popped
+        PayloadMutable reused = payloadPool.next();
+        assertSame(slot0, reused);
+        payloadPool.release(reused);
+
+        for (int i = 0; i < 3; i++) {
+            assertNull(payloadPool.peekForTesting(i).payload);
+        }
+
+        for (int i = 0; i < 12 && (ref1.get() != null || ref2.get() != null); i++) {
+            System.gc();
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        assertNull("Buried slot 1 payload must be collectible after release", ref1.get());
+        assertNull("Buried slot 2 payload must be collectible after release", ref2.get());
+    }
+
     /**
      * Simple implementation of Mutable for testing
      */
+    private static class PayloadMutable implements Mutable {
+        Object payload;
+
+        @Override
+        public void clear() {
+            payload = null;
+        }
+    }
+
+    private static class ThrowingMutable implements Mutable {
+        private final boolean[] shouldThrow;
+
+        ThrowingMutable(boolean[] shouldThrow) {
+            this.shouldThrow = shouldThrow;
+        }
+
+        @Override
+        public void clear() {
+            if (shouldThrow[0]) {
+                throw new RuntimeException("clear failed");
+            }
+        }
+    }
+
     private static class TestMutable implements Mutable {
         private boolean cleared = false;
 

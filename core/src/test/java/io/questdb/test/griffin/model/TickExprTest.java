@@ -72,6 +72,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Proxy;
 import java.math.BigInteger;
 import java.text.DateFormatSymbols;
@@ -22968,6 +22969,106 @@ public class TickExprTest {
     }
 
     @Test
+    public void testPooledScratchClearedOnReleaseInBuriedSlots() throws Exception {
+        final TimestampDriver driver = timestampType.getDriver();
+        final long monday = driver.parseFloorLiteral("2024-01-01T00:00:00.000000Z");
+        final int pooledBefore = IntervalUtils.getPooledObjectsInUseCountForTesting();
+        final LongList parseOut = new LongList();
+        final StringSink sink = new StringSink();
+
+        // 1. Strict high-cap depth-2 date-variable range drops > 32,768 longs into buried rangeMergeRange
+        //    (slot 1); overwriting slot 0 with a depth-1 expression must leave no slot holding > 32,768 longs.
+        final CairoConfiguration highCapCfg = new DefaultCairoConfiguration(".") {
+            @Override
+            public int getSqlIntervalMaxIntervalsAfterMerge() {
+                return 2_000;
+            }
+        };
+        final String strictDropExpr = "[$today..$today+5000d]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00]#Tue;1m";
+        try {
+            IntervalUtils.parseTickExpr(driver, highCapCfg, strictDropExpr, 0, strictDropExpr.length(), 0, parseOut, sink, monday);
+            Assert.fail("Expected strict dropped-interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 2000)");
+        }
+        parseOut.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, "2024-01-[01,02]", 0, "2024-01-[01,02]".length(), 0, parseOut, sink, monday);
+        Assert.assertTrue(
+                "strict droppedIntervals retained > 32768 longs in pool: " + IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting(),
+                IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting() <= 32_768
+        );
+
+        // 2. Lenient depth-2 date-variable range drops ~196,608 longs into buried rangeMergeRange (slot 1).
+        final String lenientDropExpr = "[$today..$today+20000d]T[01:00,02:00,03:00,04:00,05:00,06:00,07:00,08:00,09:00,10:00]#Tue;1m";
+        parseOut.clear();
+        try {
+            IntervalUtils.parseTickExpr(
+                    driver,
+                    configuration,
+                    lenientDropExpr,
+                    0,
+                    lenientDropExpr.length(),
+                    0,
+                    parseOut,
+                    sink,
+                    monday,
+                    IntervalUtils.TICK_CHECK_LENIENT_INTERVAL_LIMIT
+            );
+            Assert.fail("Expected lenient dropped-interval limit error");
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "Date range expansion produces too many intervals (max 8192)");
+        }
+        parseOut.clear();
+        IntervalUtils.parseTickExpr(driver, configuration, "2024-01-[01,02]", 0, "2024-01-[01,02]".length(), 0, parseOut, sink, monday);
+        Assert.assertTrue(
+                "lenient droppedIntervals retained > 32768 longs in pool: " + IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting(),
+                IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting() <= 32_768
+        );
+
+        // 3. CompiledTickExpression.evaluate() acquires a dropTarget MergeRange via acquireMergeRange()
+        //    and releases via releaseMergeRange(); verify it trims oversized droppedIntervals on release.
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(
+                driver, highCapCfg, strictDropExpr, 0, strictDropExpr.length(), 0
+        )) {
+            parseOut.clear();
+            try {
+                compiled.evaluate(parseOut, monday);
+                Assert.fail("Expected compiled dropped-interval limit error");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "produces too many intervals (max 2000)");
+            }
+        }
+        Assert.assertTrue(
+                "compiled droppedIntervals retained > 32768 longs in pool: " + IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting(),
+                IntervalUtils.getMaxRetainedDroppedIntervalsCapacityForTesting() <= 32_768
+        );
+
+        // 4. Multi-range date list reuses tailMergeRange across consecutive ranges and outer-merge resyncs
+        //    (exercising MergeRange.resetChild() on both reuse paths).
+        final CairoConfiguration smallMergeCfg = leafLimitConfiguration(4, 64, 1_000);
+        final String multiRangeExpr = "[$today..$today+1d, 2024-02-[01..06], 2024-03-01, $today+10d..$today+11d, 2024-04-01]";
+        parseOut.clear();
+        IntervalUtils.parseTickExpr(driver, smallMergeCfg, multiRangeExpr, 0, multiRangeExpr.length(), 0, parseOut, sink, monday);
+        final LongList expectedMulti = new LongList();
+        expectedMulti.add(driver.parseFloorLiteral("2024-01-01T00:00:00.000000Z"), driver.endOfDay(driver.parseFloorLiteral("2024-01-02T00:00:00.000000Z")));
+        expectedMulti.add(driver.parseFloorLiteral("2024-01-11T00:00:00.000000Z"), driver.endOfDay(driver.parseFloorLiteral("2024-01-12T00:00:00.000000Z")));
+        expectedMulti.add(driver.parseFloorLiteral("2024-02-01T00:00:00.000000Z"), driver.endOfDay(driver.parseFloorLiteral("2024-02-06T00:00:00.000000Z")));
+        expectedMulti.add(driver.parseFloorLiteral("2024-03-01T00:00:00.000000Z"), driver.endOfDay(driver.parseFloorLiteral("2024-03-01T00:00:00.000000Z")));
+        expectedMulti.add(driver.parseFloorLiteral("2024-04-01T00:00:00.000000Z"), driver.endOfDay(driver.parseFloorLiteral("2024-04-01T00:00:00.000000Z")));
+        Assert.assertEquals(expectedMulti, parseOut);
+
+        // 5. tlExchangeCs must not pin input CharSequence after '#' lookup (both valid and invalid).
+        final WeakReference<CharSequence> hashRef = runHashDayFilterLookup(driver, monday);
+        for (int i = 0; i < 15 && hashRef.get() != null; i++) {
+            System.gc();
+            Thread.sleep(10);
+        }
+        Assert.assertNull("tlExchangeCs must not retain input CharSequence after '#' lookup", hashRef.get());
+
+        Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
+    }
+
+    @Test
     public void testBracketCacheEdgeCasesAndCoverage() throws SqlException {
         final TimestampDriver driver = timestampType.getDriver();
         final long now = driver.parseFloorLiteral("2025-01-15T16:00:00.000000Z");
@@ -25455,6 +25556,16 @@ public class TickExprTest {
 
     private void parseTickExprAtMonday(CairoConfiguration cfg, LongList intervals, String interval) throws SqlException {
         IntervalUtils.parseTickExpr(timestampType.getDriver(), cfg, interval, 0, interval.length(), 0, intervals, new StringSink(), mondayNow());
+    }
+
+    private WeakReference<CharSequence> runHashDayFilterLookup(TimestampDriver driver, long monday) throws SqlException {
+        final StringSink wrapped = new StringSink();
+        wrapped.put("2024-01-01#Mon");
+        final WeakReference<CharSequence> ref = new WeakReference<>(wrapped);
+        final LongList parseOut = new LongList();
+        IntervalUtils.parseTickExpr(driver, configuration, wrapped, 0, wrapped.length(), 0, parseOut, new StringSink(), monday);
+        Assert.assertEquals(2, parseOut.size());
+        return ref;
     }
 
     // The union of the weekend days of the years in the zone, each day converted on its own
