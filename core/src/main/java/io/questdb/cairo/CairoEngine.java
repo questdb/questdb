@@ -2416,7 +2416,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public void finishDeltaTableSwitch(TableToken tableToken) {
-        TableToken current = verifyAndGetTableToken(tableToken);
+        TableToken current = verifyTableToken(tableToken);
         TableToken delta = current.isDelta() ? current : current.withDelta();
         if (!isDeltaTableSupported()) {
             throw CairoException.nonCritical().put("Delta table writer is not available");
@@ -2655,7 +2655,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public TableReader getReader(TableToken tableToken) {
-        tableToken = verifyAndGetTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         try {
             return readerPool.get(tableToken);
         } catch (CairoException e) {
@@ -2665,7 +2665,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public TableReader getReader(TableToken tableToken, @Nullable ResourcePoolSupervisor<TableReader> readerPoolSupervisor) {
-        tableToken = verifyAndGetTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         try {
             return readerPool.get(tableToken, readerPoolSupervisor);
         } catch (CairoException e) {
@@ -2675,7 +2675,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public TableReader getReader(TableToken tableToken, long metadataVersion, @Nullable ResourcePoolSupervisor<TableReader> readerPoolSupervisor) {
-        tableToken = verifyAndGetTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         TableReader reader;
         try {
             reader = readerPool.get(tableToken, readerPoolSupervisor);
@@ -2936,7 +2936,7 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
-        tableToken = verifyAndGetTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
@@ -3070,7 +3070,7 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public @NotNull WalWriter getWalWriterUnsafe(TableToken tableToken) {
         throwIfDurabilityFailed();
-        tableToken = verifyAndGetTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         if (tableToken.isDelta()) {
             throw CairoException.nonCritical().put("WAL writers are not supported for Delta tables");
         }
@@ -3440,11 +3440,11 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public boolean isDeltaTable(TableToken tableToken) {
-        return verifyAndGetTableToken(tableToken).isDelta();
+        return verifyTableToken(tableToken).isDelta();
     }
 
     public boolean isDeltaTableSwitchComplete(TableToken tableToken, long switchTxn) {
-        TableToken current = verifyAndGetTableToken(tableToken);
+        TableToken current = verifyTableToken(tableToken);
         return current.isDelta() && tableSequencerAPI.getPendingDeltaTableSwitch(current) < 0
                 && (switchTxn < 0 || tableSequencerAPI.getTxnTracker(current).getWriterTxn() >= switchTxn);
     }
@@ -4480,7 +4480,7 @@ public class CairoEngine implements Closeable, WriterSource {
      * Returns the applied structure version, which the sequencer matches when no schema change is pending.
      */
     public long validateDeltaTableSwitch(TableToken tableToken) {
-        TableToken current = verifyAndGetTableToken(tableToken);
+        TableToken current = verifyTableToken(tableToken);
         if (isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
@@ -4548,8 +4548,16 @@ public class CairoEngine implements Closeable, WriterSource {
         return verifyTableName(sink);
     }
 
-    public void verifyTableToken(TableToken tableToken) {
-        verifyAndGetTableToken(tableToken);
+    /**
+     * Returns the registry's token for the table, which can carry a newer write mode than {@code tableToken}.
+     */
+    @NotNull
+    public TableToken verifyTableToken(TableToken tableToken) {
+        TableToken currentToken = tableNameRegistry.getTableToken(tableToken.getTableName());
+        if (!isTableTokenCurrent(tableToken, currentToken)) {
+            throw TableReferenceOutOfDateException.of(tableToken, tableToken.getTableId(), currentToken.getTableId(), currentToken.getTableId(), -1);
+        }
+        return currentToken;
     }
 
     public void verifyViewToken(TableToken tableToken, long expectedTxn) {
@@ -6319,15 +6327,6 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     @NotNull
-    private TableToken verifyAndGetTableToken(TableToken tableToken) {
-        TableToken currentToken = tableNameRegistry.getTableToken(tableToken.getTableName());
-        if (!isTableTokenCurrent(tableToken, currentToken)) {
-            throw TableReferenceOutOfDateException.of(tableToken, tableToken.getTableId(), currentToken.getTableId(), currentToken.getTableId(), -1);
-        }
-        return currentToken;
-    }
-
-    @NotNull
     private TableToken verifyTableNameForRead(CharSequence tableName) {
         TableToken token = getTableTokenIfExists(tableName);
         if (token == null || TableNameRegistry.isLocked(token)) {
@@ -6360,7 +6359,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 // Unlike a direct pool lookup, this applies the engine's WAL writer checks.
                 return getWalWriter(token);
             } catch (CairoException refusal) {
-                final TableToken current = verifyAndGetTableToken(token);
+                final TableToken current = verifyTableToken(token);
                 if (!current.isDelta() && tableSequencerAPI.getPendingDeltaTableSwitch(current) <= 0) {
                     throw refusal;
                 }
@@ -6389,7 +6388,7 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             Os.sleep(1);
         }
-        return verifyAndGetTableToken(token);
+        return verifyTableToken(token);
     }
 
     protected void clearDdlListener() {

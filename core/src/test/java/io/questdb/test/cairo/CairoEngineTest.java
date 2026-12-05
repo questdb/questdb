@@ -809,13 +809,13 @@ public class CairoEngineTest extends AbstractCairoTest {
 
         try (CairoEngine testEngine = new CairoEngine(testConfig) {
             @Override
-            public void verifyTableToken(TableToken tableToken) {
+            public TableToken verifyTableToken(TableToken tableToken) {
                 // counts the calls that throw too: a call after the pause throws once the table is
                 // renamed, and must still fail the count check below
                 final boolean isPauseCall = Thread.currentThread() == armedThread.get()
                         && tableToken.getTableName().equals("t")
                         && verifyCalls.incrementAndGet() == open.verifyCallsBeforeFileOpen;
-                super.verifyTableToken(tableToken);
+                final TableToken currentToken = super.verifyTableToken(tableToken);
                 if (isPauseCall) {
                     verified.countDown();
                     try {
@@ -825,6 +825,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                         throw new RuntimeException(e);
                     }
                 }
+                return currentToken;
             }
         }) {
             testEngine.execute("CREATE TABLE t (a INT)");
