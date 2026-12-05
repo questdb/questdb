@@ -1918,13 +1918,22 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 "SELECT expire_clause FROM materialized_views() WHERE view_name = '%s'"
         };
         final StringSink expected = new StringSink();
-        final StringSink actual = new StringSink();
-        for (String query : queries) {
-            printSql(query.formatted("mv"), expected);
-            printSql(query.formatted("mv_replay"), actual);
-            TestUtils.assertEquals(ddl + ' ' + context, expected, actual);
+        try {
+            // a static context: the builder of AbstractCairoTest.assertQuery() without its no-op prepare hook
+            for (String query : queries) {
+                printSql(query.formatted("mv"), expected);
+                new QueryAssertion(engine, sqlExecutionContext, null, query.formatted("mv_replay"))
+                        .noRandomAccess()
+                        .noLeakCheck()
+                        .returns(expected);
+            }
+            new QueryAssertion(engine, sqlExecutionContext, null, "SHOW CREATE MATERIALIZED VIEW mv_replay")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("ddl\n" + replayDdl + '\n');
+        } catch (AssertionError e) {
+            throw new AssertionError(ddl + ' ' + context, e);
         }
-        TestUtils.assertEquals(ddl + ' ' + context, ddl, showCreateOperationsFuzzView("mv_replay").replace("'mv_replay'", "'mv'"));
         execute("DROP MATERIALIZED VIEW mv_replay");
     }
 
@@ -3093,7 +3102,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             TreeSet<String> hours,
             TreeSet<String> aggregates,
             String context
-    ) throws SqlException {
+    ) throws Exception {
         final String[] viewRows = printAlterAsFuzzHours(actualSql, hours, false).split("\n");
         final ObjList<String[]> aggregateRows = new ObjList<>();
         for (String aggregate : aggregates) {
@@ -3104,11 +3113,20 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     false
             ).split("\n"));
         }
-        TestUtils.assertEquals(
-                "buckets outside the hours with base rows after ALTER ... AS " + context,
-                printAlterAsFuzzKeys(aggregateRows.getQuick(0)),
-                printAlterAsFuzzKeys(viewRows)
-        );
+        // The view's keys outside the hours are the first aggregate's, in its order, so the value check below compares
+        // viewRows with the aggregates' rows by index. A filter leaves the cursor's size unknown.
+        final String keysSql = "SELECT ts, sym FROM mv" + (hours.isEmpty() ? "" : " WHERE NOT (" + alterAsFuzzHourFilter(hours) + ")")
+                + " ORDER BY ts, sym";
+        try {
+            new QueryAssertion(engine, sqlExecutionContext, null, keysSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize(hours.isEmpty())
+                    .withPlanContaining("Frame forward scan on: mv")
+                    .returns("ts\tsym\n" + printAlterAsFuzzKeys(aggregateRows.getQuick(0)));
+        } catch (AssertionError e) {
+            throw new AssertionError("buckets outside the hours with base rows after ALTER ... AS " + context, e);
+        }
         // the rows after the header
         for (int i = 1; i < viewRows.length; i++) {
             boolean isAggregateFound = false;
@@ -3157,8 +3175,27 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         LOG.info().$("fuzz: checking the hours with base rows after the last ALTER ... AS [count=").$(hours.size())
                 .$(", aggregates=").$(aggregates.toString())
                 .I$();
-        TestUtils.assertEquals(context, printAlterAsFuzzHours(expectedSql, hours, true), printAlterAsFuzzHours(actualSql, hours, true));
+        // no hour, no row to compare
+        if (!hours.isEmpty()) {
+            final String hoursSql = "SELECT ts, sym, price, qty FROM mv WHERE " + alterAsFuzzHourFilter(hours) + " ORDER BY ts, sym, price, qty";
+            try {
+                new QueryAssertion(engine, sqlExecutionContext, null, hoursSql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: mv")
+                        .returns(printAlterAsFuzzHours(expectedSql, hours, true));
+            } catch (AssertionError e) {
+                throw new AssertionError(context, e);
+            }
+        }
         assertAlterAsFuzzOtherHours(actualSql, hours, aggregates, context);
+    }
+
+    // Selects the rows whose printed timestamp starts with one of the hours, see printAlterAsFuzzHours(). to_str() keeps
+    // the view's full scan that printing its rows takes: the where-clause analysis turns timestamp_floor('1h', ts) IN
+    // of a single hour into an interval scan.
+    private static String alterAsFuzzHourFilter(TreeSet<String> hours) {
+        return "to_str(ts, 'yyyy-MM-ddTHH') IN ('" + String.join("', '", hours) + "')";
     }
 
     // The rows of the query in the hours, or outside them when isInHours is false, after the header. The hour is the

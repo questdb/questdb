@@ -2197,15 +2197,11 @@ public class MatViewTest extends AbstractCairoTest {
                     );""";
 
             // without the hint it does use Fast (=default)
-            sink.clear();
-            printSql("EXPLAIN " + mvWithoutHint);
-            TestUtils.assertContains(sink, "Filtered AsOf Join Fast");
+            assertQuery(mvWithoutHint).noLeakCheck().assertsPlanContaining("Filtered AsOf Join Fast");
 
             // LINEAR hint -> does NOT use Fast
-            sink.clear();
-            printSql("EXPLAIN " + mvWithLinearHint);
-            TestUtils.assertContains(sink, "AsOf Join");
-            TestUtils.assertNotContains(sink, "Fast");
+            assertQuery(mvWithLinearHint).noLeakCheck().assertsPlanContaining("AsOf Join");
+            assertQuery(mvWithLinearHint).noLeakCheck().assertsPlanNotContaining("Fast");
 
             // ok, now the real data: first try the view without the hint
             execute(mvWithoutHint);
@@ -2371,8 +2367,11 @@ public class MatViewTest extends AbstractCairoTest {
             drainQueues();
             execute(ddl);
             drainQueues();
-            printSql("select view_sql from materialized_views where view_name = 'mv0'");
-            Assert.assertEquals(queries[0][2], sink.toString().substring("view_sql\n".length()).trim());
+            // The re-created view stores the line breaks around the query that SHOW CREATE prints.
+            assertQuery("select view_sql from materialized_views where view_name = 'mv0'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("view_sql\n\n" + queries[0][2] + "\n\n");
             assertQuery("mv0")
                     .timestamp("ts")
                     .expectSize()
@@ -12995,8 +12994,10 @@ public class MatViewTest extends AbstractCairoTest {
             execute(ddl);
             drainQueues();
             // SHOW CREATE prints the query on lines of its own, and the re-created view stores those line breaks.
-            printSql("select view_sql from materialized_views where view_name = 'price_copy'");
-            Assert.assertEquals(viewSql, sink.toString().substring("view_sql\n".length()).trim());
+            assertQuery("select view_sql from materialized_views where view_name = 'price_copy'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("view_sql\n\n" + viewSql + "\n\n");
             assertQuery("select view_status from materialized_views where view_name = 'price_copy'")
                     .noRandomAccess()
                     .noLeakCheck()

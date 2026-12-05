@@ -482,15 +482,22 @@ public class MatViewExplicitColumnNamesTest extends AbstractCairoTest {
             createOlderView("counts", "SELECT ts, sym, count FROM base SAMPLE BY 1h");
             execute("CREATE MATERIALIZED VIEW maxes AS (SELECT ts, sym, max(price) AS max_price FROM base SAMPLE BY 1h) PARTITION BY DAY");
             drainWalAndMatViewQueues();
-            printSql("SHOW CREATE DATABASE");
-            TestUtils.assertContains(sink, """
+            // the base table, then the views by name
+            assertQuery("SHOW CREATE DATABASE").noLeakCheck().noRandomAccess().returns("""
+                    ddl
+                    CREATE TABLE 'base' (\s
+                    	sym SYMBOL,
+                    	price DOUBLE,
+                    	amount DOUBLE,
+                    	ts TIMESTAMP
+                    ) timestamp(ts) PARTITION BY DAY;
                     CREATE MATERIALIZED VIEW 'counts' WITH BASE 'base' REFRESH IMMEDIATE AS (
                     SELECT ts, sym, count() AS count FROM base SAMPLE BY 1h
-                    ) PARTITION BY DAY;""");
-            TestUtils.assertContains(sink, """
+                    ) PARTITION BY DAY;
                     CREATE MATERIALIZED VIEW 'maxes' WITH BASE 'base' REFRESH IMMEDIATE AS (
                     SELECT ts, sym, max(price) AS max_price FROM base SAMPLE BY 1h
-                    ) PARTITION BY DAY;""");
+                    ) PARTITION BY DAY;
+                    """);
         });
     }
 

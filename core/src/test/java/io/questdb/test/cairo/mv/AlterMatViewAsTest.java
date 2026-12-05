@@ -266,10 +266,10 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             Assert.assertEquals("base", viewDefinition().getBaseTableName());
             Assert.assertEquals(secondSql, viewDefinition().getMatViewSql());
             assertViewStatus("invalid", "base table changed");
-            Assert.assertEquals(
-                    "CREATE MATERIALIZED VIEW 'price_1h' WITH BASE 'base' REFRESH IMMEDIATE AS (\n" + secondSql + "\n) PARTITION BY DAY;\n",
-                    queryShowCreate("price_1h")
-            );
+            assertQuery("SHOW CREATE MATERIALIZED VIEW price_1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("ddl\nCREATE MATERIALIZED VIEW 'price_1h' WITH BASE 'base' REFRESH IMMEDIATE AS (\n" + secondSql + "\n) PARTITION BY DAY;\n");
             assertDependents("base", "price_1h");
             assertDependents("base2");
 
@@ -1318,11 +1318,11 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                     ('b', 2.0, 2.0, '2024-01-01T01:10:00.000000Z')
                     """);
             drainWalAndMatViewQueues();
-            final String showCreate = queryShowCreate("counts");
-            final int lo = showCreate.indexOf("AS (\n") + "AS (\n".length();
-            final int hi = showCreate.indexOf("\n)", lo);
-            final String sql = showCreate.substring(lo, hi);
-            Assert.assertEquals("SELECT ts, sym, count() AS count FROM base SAMPLE BY 1h", sql);
+            final String sql = "SELECT ts, sym, count() AS count FROM base SAMPLE BY 1h";
+            assertQuery("SHOW CREATE MATERIALIZED VIEW counts")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("ddl\nCREATE MATERIALIZED VIEW 'counts' WITH BASE 'base' REFRESH IMMEDIATE AS (\n" + sql + "\n) PARTITION BY DAY;\n");
 
             execute("ALTER MATERIALIZED VIEW counts AS (" + sql + ")");
             drainWalAndMatViewQueues();

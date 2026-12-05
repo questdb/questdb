@@ -1251,9 +1251,7 @@ public class MatViewColumnListTest extends AbstractCairoTest {
                     final String expected = sink.toString()
                             .replace("'" + noList + "'", "'" + list + "' (\n\tts TIMESTAMP,\n\tsym SYMBOL CACHE,\n\tprice DOUBLE\n)")
                             .replace("\n) PARTITION BY ", "\n) TIMESTAMP(ts) PARTITION BY ");
-                    sink.clear();
-                    printSql("SHOW CREATE MATERIALIZED VIEW " + list, sink);
-                    TestUtils.assertEquals(form[0] + form[1], expected, sink);
+                    assertQuery("SHOW CREATE MATERIALIZED VIEW " + list).noLeakCheck().noRandomAccess().returns(expected);
                     assertSqlCursors("SELECT ts, sym, price FROM " + noList, "SELECT ts, sym, price FROM " + list);
                 }
             }

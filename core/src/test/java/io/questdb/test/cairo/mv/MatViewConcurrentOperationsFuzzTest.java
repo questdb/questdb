@@ -667,13 +667,22 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
                 .$(", hours=").$(hourAlterCounts.size())
                 .I$();
         Assert.assertTrue("no hour written after the last ALTER ... AS", hours.size() >= 3);
-        TestUtils.assertEquals(
-                printDefinitionHours("SELECT ts, sym, x FROM (" + lastSql[0] + ") ORDER BY ts, sym", hours, context),
-                printDefinitionHours("SELECT ts, sym, x FROM dv ORDER BY ts, sym", hours, context)
-        );
+        assertQuery("SELECT ts, sym, x FROM dv WHERE " + definitionHourFilter(hours) + " ORDER BY ts, sym")
+                .withContext(context)
+                .noLeakCheck()
+                .timestamp("ts")
+                .withPlanContaining("Frame forward scan on: dv")
+                .returns(printDefinitionHours("SELECT ts, sym, x FROM (" + lastSql[0] + ") ORDER BY ts, sym", hours, context));
         engine.execute("DROP MATERIALIZED VIEW dv", context);
         engine.execute("DROP TABLE dbase", context);
         drainAll();
+    }
+
+    // Selects the rows whose printed timestamp starts with one of the hours, see printDefinitionHours(). to_str() keeps
+    // the view's full scan that printing its rows takes: the where-clause analysis turns timestamp_floor('1h', ts) IN
+    // of a single hour into an interval scan.
+    private static String definitionHourFilter(TreeSet<String> hours) {
+        return "to_str(ts, 'yyyy-MM-ddTHH') IN ('" + String.join("', '", hours) + "')";
     }
 
     // The rows of the query in the hours, which the rows' first column, the timestamp, starts with.

@@ -86,10 +86,11 @@ public class MatViewAlterAsEdgeCasesTest extends AbstractCairoTest {
                     + "valid\t\tv < 2.0\t" + newSql + '\n';
             assertQuery("SELECT view_status, invalidation_reason, expire_clause, view_sql FROM materialized_views()")
                     .noLeakCheck().noRandomAccess().returns(catalogue);
-            sink.clear();
-            printSql("SHOW CREATE MATERIALIZED VIEW pt", sink);
-            TestUtils.assertContains(sink, newSql);
-            TestUtils.assertContains(sink, "EXPIRE ROWS WHEN v < 2.0");
+            // pt takes the base table's PARTITION BY
+            assertQuery("SHOW CREATE MATERIALIZED VIEW pt").noLeakCheck().noRandomAccess().returns(
+                    "ddl\nCREATE MATERIALIZED VIEW 'pt' WITH BASE 'base' REFRESH IMMEDIATE AS (\n" + newSql
+                            + "\n) PARTITION BY DAY EXPIRE ROWS WHEN v < 2.0;\n"
+            );
 
             restartEngine((restarted, context) -> {
                 drainWalAndMatViewQueues(restarted);
