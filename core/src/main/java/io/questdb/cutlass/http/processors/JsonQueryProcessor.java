@@ -541,7 +541,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 // (and the parquet-export temp-table DROP exemption) lives in ReadOnlyStatementGate so
                 // the pg-wire gate in PGPipelineEntry and this one cannot drift apart.
                 if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(cc.getType(), cc.getOperation(), engine.getConfiguration())) {
+                        && ReadOnlyStatementGate.isRefusedOnReadOnly(cc.getType(), cc.getOperation(), engine)) {
                     // The compiled query holds a native op (InsertOperation, UpdateOperation,
                     // AlterOperation, or an Operation subtype for CREATE/DROP). The per-type
                     // executors that normally free these ops are not reached when we throw here,
@@ -712,7 +712,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             long awaitTimeout
     ) throws SqlException {
         if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
             throw CairoException.readOnlyAccess();
         }
         final Lock lock = engine.getRoleSwitchReadLock();
@@ -723,7 +723,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
             // cannot interleave (its write acquire waits), while other commits share the read side.
             if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
+                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine)) {
                 throw CairoException.readOnlyAccess();
             }
             future = op.execute(sqlExecutionContext, eventSubSequence);

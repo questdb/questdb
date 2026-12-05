@@ -3458,6 +3458,16 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Whether a {@code DROP TABLE} of the table of this name drops only this node's copy, which a read-only node
+     * then accepts: {@link io.questdb.griffin.ReadOnlyStatementGate} lets it through, and the edition's drop path
+     * takes it. Only consulted while {@link #isReadOnlyMode()} is true. The base engine has no such table;
+     * Enterprise lets a replica drop its copy of a table that no longer replicates.
+     */
+    public boolean isLocalTableDrop(CharSequence tableName) {
+        return false;
+    }
+
+    /**
      * Whether materialized-view refresh task execution is temporarily suspended (e.g. a role promote
      * has built and hydrated the real store but has not yet opened writes). Default: never suspended.
      * Enterprise overrides this for the promote window so a hydrate-enqueued task is not consumed and

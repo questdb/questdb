@@ -25,13 +25,16 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.engine.ops.GenericDropOperation;
 import io.questdb.griffin.engine.ops.Operation;
+import io.questdb.std.Chars;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
@@ -64,6 +67,8 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
      * type must be allowed. Keyed by the constant name so a reflection mismatch reports which type.
      */
     private static final Set<String> EXPECTED_REFUSED = new HashSet<>();
+    // the one table whose drop the engine below reports as local
+    private static final String LOCAL_DROP_TABLE = "local_copy";
 
     static {
         EXPECTED_REFUSED.add("INSERT");
@@ -81,6 +86,17 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
         EXPECTED_REFUSED.add("ALTER_VIEW");
         EXPECTED_REFUSED.add("ALTER_STORAGE_POLICY");
         EXPECTED_REFUSED.add("DROP");
+    }
+
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        engineFactory = configuration -> new CairoEngine(configuration) {
+            @Override
+            public boolean isLocalTableDrop(CharSequence tableName) {
+                return Chars.equals(tableName, LOCAL_DROP_TABLE);
+            }
+        };
+        AbstractCairoTest.setUpStatic();
     }
 
     /**
@@ -208,6 +224,29 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
                 EXPECTED_REFUSED,
                 seenRefused
         );
+    }
+
+    /**
+     * A DROP TABLE of a table the engine reports as local (CairoEngine.isLocalTableDrop) passes the gate on a
+     * read-only node; a DROP of any other table, a DROP ALL TABLES, and every other write
+     * type stay refused. The configuration-only overload knows no engine and refuses it.
+     */
+    @Test
+    public void testLocalTableDropExemption() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertFalse(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, dropOperation(LOCAL_DROP_TABLE), engine));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, dropOperation(LOCAL_DROP_TABLE), engine.getConfiguration()));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, dropOperation("other"), engine));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, null, engine));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(
+                    CompiledQuery.DROP,
+                    new GenericDropOperation(io.questdb.cairo.OperationCodes.DROP_ALL, null, LOCAL_DROP_TABLE, 0, false),
+                    engine
+            ));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.TRUNCATE, dropOperation(LOCAL_DROP_TABLE), engine));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.ALTER, null, engine));
+            Assert.assertFalse(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.SELECT, null, engine));
+        });
     }
 
     private static TreeMap<String, Short> declaredCompiledQueryTypes() throws IllegalAccessException {
