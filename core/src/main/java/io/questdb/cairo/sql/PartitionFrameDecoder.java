@@ -134,6 +134,15 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
     }
 
     /**
+     * Whether {@code windowIndex} has its base and Run rows in the key order of one dedup
+     * version given the base's {@code baseDedupSortVersion}, so a backward cut does not need
+     * to align to a timestamp boundary.
+     */
+    default boolean isKeyOrderedWindow(int windowIndex, long baseDedupSortVersion) {
+        return false;
+    }
+
+    /**
      * Materialize the requested remaining columns in the supplied order for a previously
      * discovered subframe. Install the views into {@code buffers} at {@code columnOffset}
      * and return the owning, non-zero decode-resource handle. Columns must belong to the
@@ -176,6 +185,37 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
     );
 
     /**
+     * Prepare a native window cursor over a cut base row range {@code [baseRowLo, baseRowHi)}.
+     * {@code baseRowLo == 0} and {@code baseRowHi < 0} opens the full window;
+     * {@code baseRowLo == 0} and {@code baseRowHi > 0} opens a forward cut {@code [0, baseRowHi)};
+     * {@code baseRowLo > 0} and {@code baseRowHi < 0} opens a backward cut {@code [baseRowLo, baseRows)}.
+     */
+    default void prepareWindow(
+            int windowIndex,
+            DirectIntList projectionPairs,
+            int primaryColumnCount,
+            long baseViewsAddress,
+            int baseViewCount,
+            long baseDedupSortVersion,
+            long memoryTrackerAddress,
+            int baseRowLo,
+            int baseRowHi
+    ) {
+        if (baseRowLo != 0 || baseRowHi >= 0) {
+            throw new UnsupportedOperationException();
+        }
+        prepareWindow(
+                windowIndex,
+                projectionPairs,
+                primaryColumnCount,
+                baseViewsAddress,
+                baseViewCount,
+                baseDedupSortVersion,
+                memoryTrackerAddress
+        );
+    }
+
+    /**
      * Earlier base window needed to resolve a shared timestamp, or -1 when ready.
      */
     default int requiredBaseWindow() {
@@ -200,4 +240,12 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
     }
 
     void releaseWindow();
+
+    /**
+     * Whether this decoder supports opening a window on a cut base row range via
+     * {@link #prepareWindow(int, DirectIntList, int, long, int, long, long, int, int)}.
+     */
+    default boolean supportsBaseCut() {
+        return false;
+    }
 }
