@@ -164,6 +164,11 @@ public interface IndexReader extends Closeable {
         throw new UnsupportedOperationException();
     }
 
+    /**
+     * Opens a cursor over the row IDs of the key from {@code minValue} on, as frames of raw addresses.
+     * A frame is not cut at {@code maxValue}: it may end with row IDs past it, or hold only such row
+     * IDs, so the caller must stop at {@code maxValue} itself.
+     */
     default IndexFrameCursor getFrameCursor(int key, long minValue, long maxValue) {
         throw new UnsupportedOperationException();
     }
@@ -281,6 +286,13 @@ public interface IndexReader extends Closeable {
          */
         int find(long timestamp, long sourceRowRef);
 
+        /**
+         * Next output slot supplied by the same stored row, strictly after {@code after}.
+         */
+        default int findNext(long timestamp, long sourceRowRef, int after) {
+            return -1;
+        }
+
         default long getBaseRowHi() {
             return -1;
         }
@@ -312,6 +324,13 @@ public interface IndexReader extends Closeable {
 
         default boolean isAvailable() {
             return this != NONE;
+        }
+
+        /**
+         * Whether this frame is exact, with each source row occurring at most once.
+         */
+        default boolean isExactRowCount() {
+            return false;
         }
     }
 }

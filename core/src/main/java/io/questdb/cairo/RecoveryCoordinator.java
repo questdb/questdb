@@ -32,6 +32,7 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.wal.WalUtils;
+import io.questdb.griffin.engine.table.parquet.ParquetMetadataWriter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Files;
@@ -216,6 +217,75 @@ public class RecoveryCoordinator {
             ff.fsync(fd);
         } finally {
             ff.close(fd);
+        }
+    }
+
+    // Rewrites the geometry record of each composite partition in the format 10.2.0 reads, drops the dedup sort
+    // section from the _pm footer of each local parquet partition, then clears the dedup sorted bit of every
+    // partition in _txn, and makes all of it durable. path is at _txn on entry and is left at the table root.
+    // Returns false, and the table stays locked, when _txn has a torn live area: its writer repairs that on open, and
+    // the next downgrade start unlocks it.
+    private boolean clearDedupSortedBits(TableToken token, Path path, int tableRootLen) {
+        try (TxWriter txWriter = new TxWriter(ff, configuration)) {
+            txWriter.ofRW(path.$(), true);
+            if (txWriter.getTornLiveVersion() > -1) {
+                LOG.advisory().$("table stays locked for downgrade, its _txn has a torn live area [table=").$(token).I$();
+                return false;
+            }
+            rewriteCompositeGeometryForDowngrade(token, txWriter, path, tableRootLen);
+            dropParquetDedupSortVersions(txWriter, path, tableRootLen);
+            if (txWriter.clearPartitionsDedupSortedAndCommit()) {
+                LOG.info().$("cleared dedup sorted bits for downgrade [table=").$(token).I$();
+            }
+            return true;
+        }
+    }
+
+    // The dedup sort section of a _pm footer (flag bit 2) sits before the index row map section (bit 32). 10.2.0 knows
+    // the map, not the section, and its Rust reader walks the sections forward skipping only those it knows: it would
+    // read the map from the start of the section, and its O3 update would write that wrong map into the partition.
+    // So each local parquet partition gets a footer without the section; a missing claim only costs the key-ordered
+    // read. A missing _pm is skipped (remote _pm files stay as they are), and so is a read-only partition, which no
+    // release writes into. So is a Delta partition: 10.2.0 refuses a table that holds one, and its _pm, once base
+    // compaction adopts a base into it, has no footer for the parquet size in _txn. The delta-write bit is never
+    // cleared in place, so the table can open in 10.2.0 only after the partition is dropped. path is left at the
+    // table root.
+    private void dropParquetDedupSortVersions(TxReader txReader, Path path, int tableRootLen) {
+        TableReaderMetadata metadata = null;
+        try {
+            for (int i = 0, n = txReader.getPartitionCount(); i < n; i++) {
+                if (!txReader.isPartitionParquet(i) || txReader.isPartitionReadOnly(i) || txReader.isPartitionDeltaActive(i)) {
+                    continue;
+                }
+                if (metadata == null) {
+                    metadata = new TableReaderMetadata(configuration);
+                    metadata.loadMetadata(path.trimTo(tableRootLen).concat(TableUtils.META_FILE_NAME).$());
+                }
+                TableUtils.setPathForParquetPartitionMetadata(
+                        path.trimTo(tableRootLen),
+                        metadata.getTimestampType(),
+                        metadata.getPartitionBy(),
+                        txReader.getPartitionTimestampByIndex(i),
+                        txReader.getPartitionNameTxn(i)
+                );
+                // openRW would bring back a missing _pm as an empty one, which no footer describes.
+                final long fd = ff.openRWExisting(path.$());
+                if (fd < 0) {
+                    final int errno = ff.errno();
+                    if (!ff.exists(path.$())) {
+                        continue;
+                    }
+                    throw CairoException.critical(errno).put("could not open _pm [path=").put(path).put(']');
+                }
+                try {
+                    ParquetMetadataWriter.dropDedupSortVersions(Files.toOsFd(fd), txReader.getPartitionParquetFileSize(i));
+                } finally {
+                    ff.close(fd);
+                }
+            }
+        } finally {
+            Misc.free(metadata);
+            path.trimTo(tableRootLen);
         }
     }
 
@@ -532,6 +602,122 @@ public class RecoveryCoordinator {
                     .put("could not repair interrupted metadata swap [table=").put(token.getTableName())
                     .put(", from=").put(prevPath).put(", to=").put(metaPath).put(']');
         }
+    }
+
+    // Rewrites the current geometry record of each composite partition in the format before the dedup sort version
+    // (PartitionGeometryFile.LEGACY_MAGIC), the only one 10.2.0 reads, dropping the pieces' dedup sort versions, and
+    // publishes the new records in _txn, durable. Each new record is published as a writer publishes one: written
+    // and synced past the record _txn names, or at the start of a fresh generation, before _txn names it, so a crash
+    // in between leaves the old record named and the table locked. A record already in that format stays. Then, with
+    // _txn durable, rewrites the record at offset 0 of every _geometry file of every partition in place, see
+    // rewriteFirstGeometryRecordsForDowngrade. path is left at the table root.
+    private void rewriteCompositeGeometryForDowngrade(TableToken token, TxWriter txWriter, Path path, int tableRootLen) {
+        final int partitionCount = txWriter.getPartitionCount();
+        if (partitionCount == 0) {
+            return;
+        }
+        TableReaderMetadata metadata = null;
+        PartitionGeometry geometry = null;
+        PartitionGeometryFile geometryFile = null;
+        try {
+            metadata = new TableReaderMetadata(configuration);
+            metadata.loadMetadata(path.trimTo(tableRootLen).concat(TableUtils.META_FILE_NAME).$());
+            int rewriteCount = 0;
+            for (int i = 0; i < partitionCount; i++) {
+                if (!txWriter.isPartitionComposite(i)) {
+                    continue;
+                }
+                if (geometry == null) {
+                    geometry = new PartitionGeometry().of(
+                            ff,
+                            txWriter,
+                            path.trimTo(tableRootLen).toString(),
+                            metadata.getTimestampType(),
+                            metadata.getPartitionBy(),
+                            MemoryTag.NATIVE_DEFAULT
+                    );
+                }
+                geometry.resolve(i);
+                // A legacy record is narrower on disk than the current format of the same piece count.
+                if (geometry.getCommittedRecordSize(i) != PartitionGeometryFile.recordSize(geometry.getPieceCount(i))) {
+                    continue;
+                }
+                // The same snapshot under the txn that publishes it; SYNC makes the record durable before _txn names it.
+                final long geometryRef = geometry.publish(
+                        i,
+                        txWriter.getTxn() + 1,
+                        geometry.getSeqTxn(i),
+                        geometry.getLastWriteMicros(i),
+                        CommitMode.SYNC,
+                        true
+                );
+                txWriter.setPartitionGeometryRef(txWriter.getPartitionTimestampByIndex(i), geometryRef);
+                rewriteCount++;
+            }
+            if (rewriteCount > 0) {
+                txWriter.commitPartitionRange(CommitMode.NOSYNC, 0, partitionCount, partitionCount);
+                txWriter.fsync();
+                LOG.info().$("rewrote composite geometry records for downgrade [table=").$(token)
+                        .$(", partitions=").$(rewriteCount).I$();
+            }
+
+            geometryFile = new PartitionGeometryFile(MemoryTag.NATIVE_DEFAULT);
+            int firstRecordRewriteCount = 0;
+            for (int i = 0; i < partitionCount; i++) {
+                TableUtils.setPathForNativePartition(
+                        path.trimTo(tableRootLen),
+                        metadata.getTimestampType(),
+                        metadata.getPartitionBy(),
+                        txWriter.getPartitionTimestampByIndex(i),
+                        txWriter.getPartitionNameTxn(i)
+                );
+                firstRecordRewriteCount += rewriteFirstGeometryRecordsForDowngrade(geometryFile, path);
+            }
+            if (firstRecordRewriteCount > 0) {
+                LOG.info().$("rewrote first geometry records of generations for downgrade [table=").$(token)
+                        .$(", generations=").$(firstRecordRewriteCount).I$();
+            }
+        } finally {
+            Misc.free(geometryFile);
+            Misc.free(geometry);
+            Misc.free(metadata);
+            path.trimTo(tableRootLen);
+        }
+    }
+
+    // Rewrites in place, in the format before the dedup sort version, the record at offset 0 of each _geometry file in
+    // the partition directory at partitionDir that holds one in the current format, keeping its writer txn. 10.2.0's
+    // purge of a retired generation reads that record for the txn the generation became current at; a record there
+    // that it cannot verify lets it delete the file without asking whether a reader or a save point still holds the
+    // generation. Runs only once _txn is durable and names no such record: the record _txn names is in the older
+    // format, or it was appended past the offset-0 record, whose narrower rewrite cannot reach it. A crash mid-write
+    // leaves a record that does not verify, as 10.2.0 found the record before the rewrite; such a record is skipped.
+    // Returns the number of records rewritten; partitionDir is left as it is.
+    private int rewriteFirstGeometryRecordsForDowngrade(PartitionGeometryFile geometryFile, Path partitionDir) {
+        final int partitionDirLen = partitionDir.size();
+        int rewriteCount = 0;
+        for (int generation = 0; generation <= TxReader.PARTITION_GEOMETRY_MAX_GENERATION; generation++) {
+            final long fileSize = ff.length(PartitionGeometryFile.geometryFileName(partitionDir, generation));
+            partitionDir.trimTo(partitionDirLen);
+            if (fileSize < PartitionGeometryFile.MIN_RECORD_SIZE) {
+                continue;
+            }
+            try {
+                geometryFile.read(ff, partitionDir, generation, 0);
+            } catch (CairoException e) {
+                // errno 0: the record does not verify, for this release and 10.2.0 alike.
+                if (e.getErrno() != 0) {
+                    throw e;
+                }
+                continue;
+            }
+            if (geometryFile.getReadRecordSize() != PartitionGeometryFile.recordSize(geometryFile.getPieceCount())) {
+                continue;
+            }
+            geometryFile.append(ff, partitionDir, generation, 0, CommitMode.SYNC, true);
+            rewriteCount++;
+        }
+        return rewriteCount;
     }
 
     /**
@@ -1007,6 +1193,10 @@ public class RecoveryCoordinator {
         if (!ColumnType.isDowngradeLockedStorageVersion(storageVersion)) {
             return;
         }
+        path.trimTo(tableRootLen).concat(TableUtils.TXN_FILE_NAME);
+        if (ff.exists(path.$()) && !clearDedupSortedBits(token, path, tableRootLen)) {
+            return;
+        }
         path.trimTo(tableRootLen).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
         if (ff.exists(path.$())) {
             clearColumnVersionTrailers(path, tempMem8b);
@@ -1030,12 +1220,18 @@ public class RecoveryCoordinator {
 
     /**
      * The way back to an older release. For every table whose {@code _meta} carries the downgrade lock
-     * ({@link ColumnType#isDowngradeLockedStorageVersion}): clears every {@code _cv} checksum trailer, so an
-     * older binary that rewrites an area in place leaves no magic next to data it never checksummed, then
-     * drops the lock from {@code _meta}, so the older binary opens the table. Trailers first and durable, lock
-     * last: a crash in between leaves the table locked, and the next downgrade start repeats this. Runs before
-     * any writer opens, on a start with {@code cairo.commit.mode.adaptive.downgrade=true} only, which writes no
-     * trailer itself.
+     * ({@link ColumnType#isDowngradeLockedStorageVersion}): rewrites the current geometry record of each composite
+     * partition, and the first record of each geometry generation, which an older binary's purge reads, in the
+     * {@link PartitionGeometryFile#LEGACY_MAGIC} format, the only one an older binary reads, drops
+     * the dedup sort section from the {@code _pm} footer of each local parquet partition, since an older binary
+     * reads the index row map after it from the wrong offset,
+     * clears the dedup sorted bit of every partition in {@code _txn}, which an older binary keeps when it writes the
+     * partition's rows, and every {@code _cv} checksum trailer, so an older binary that rewrites an area in place
+     * leaves no magic next to data it never checksummed, then drops the lock from {@code _meta}, so the older binary
+     * opens the table. Geometry records, footers, bits and trailers first and durable, lock last: a crash in between
+     * leaves the table locked, and the next downgrade start repeats this. Runs before any writer opens, on a start
+     * with {@code cairo.commit.mode.adaptive.downgrade=true} only, which sets no bit, writes no dedup sort section,
+     * no trailer and only legacy geometry records itself.
      */
     private void unlockTablesForDowngrade(ObjHashSet<TableToken> tokens, Path path) {
         final long tempMem8b = Unsafe.malloc(Long.BYTES, MemoryTag.NATIVE_DEFAULT);

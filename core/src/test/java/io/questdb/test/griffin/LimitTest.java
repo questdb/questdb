@@ -1747,6 +1747,91 @@ public class LimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReversePageFrameNegativeLimitIntervalAndEdgeCases() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table t as (" +
+                    "  select x, (to_timestamp('2024-01-01', 'yyyy-MM-dd') + (x - 1) * 60_000_000L) ts, 's' || x s" +
+                    "  from long_sequence(200)" +
+                    ") timestamp(ts) partition by hour");
+
+            // Interval scan has unknown base size (-1), so unfiltered negative LIMIT takes reverse page-frame path.
+            assertQuery("select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T02:50:00' limit -1")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts\ts
+                            171\t2024-01-01T02:50:00.000000Z\ts171
+                            """);
+
+            assertQuery("select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T02:50:00' limit -5, -2")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts\ts
+                            167\t2024-01-01T02:46:00.000000Z\ts167
+                            168\t2024-01-01T02:47:00.000000Z\ts168
+                            169\t2024-01-01T02:48:00.000000Z\ts169
+                            """);
+
+            assertQuery("select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T02:50:00' order by ts desc limit -1")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts\ts
+                            11\t2024-01-01T00:10:00.000000Z\ts11
+                            """);
+
+            assertQuery("select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T02:50:00' order by ts desc limit -5, -2")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts\ts
+                            15\t2024-01-01T00:14:00.000000Z\ts15
+                            14\t2024-01-01T00:13:00.000000Z\ts14
+                            13\t2024-01-01T00:12:00.000000Z\ts13
+                            """);
+
+            // Equal negative bounds -> empty cursor; oversized negative limit -> whole interval.
+            assertQuery("select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T02:50:00' limit -5, -5")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("x\tts\ts\n");
+
+            assertQuery("select count() from (select * from t where ts between '2024-01-01T00:10:00' and '2024-01-01T02:50:00' limit -10)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n10\n");
+
+            // Verify calculateSize() -> toTop() -> skipRows() -> hasNext() -> recordAt() lifecycle.
+            try (RecordCursorFactory factory = select("select x, ts, s from t where ts between '2024-01-01T00:10:00' and '2024-01-01T02:50:00' limit -5");
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                Assert.assertEquals(5L, counter.get());
+                Assert.assertEquals(5L, cursor.size());
+
+                cursor.toTop();
+                counter.set(2);
+                cursor.skipRows(counter, Long.MAX_VALUE);
+                Assert.assertEquals(0L, counter.get());
+                Assert.assertTrue(cursor.hasNext());
+                final io.questdb.cairo.sql.Record rec = cursor.getRecord();
+                Assert.assertEquals(169L, rec.getLong(0));
+                final long rowId = rec.getRowId();
+                final io.questdb.cairo.sql.Record recB = cursor.getRecordB();
+                cursor.recordAt(recB, rowId);
+                Assert.assertEquals(169L, recB.getLong(0));
+            }
+        });
+    }
+
+    @Test
     public void testTopKThroughVirtualProjection() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table tab as (" +
