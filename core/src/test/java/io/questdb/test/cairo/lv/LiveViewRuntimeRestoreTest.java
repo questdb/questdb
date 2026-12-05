@@ -524,7 +524,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             assertNoRefreshFaults("lv");
             final LiveViewInstance instance = instance("lv");
             Assert.assertEquals("a capacity growth must not restore the runtime", 0, instance.getCheckpointRuntimeRestores());
-            events.assertNotLogged(LiveViewEvent.MID_SEED_BASE_METADATA_CHANGED);
+            events.assertNotLogged("base table metadata change");
             assertViewRows(SIX_ROWS_OUTPUT + CAPACITY_GROWING_COMMIT_OUTPUT);
         });
     }
