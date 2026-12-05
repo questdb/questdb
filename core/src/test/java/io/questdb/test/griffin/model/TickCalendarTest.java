@@ -3606,6 +3606,11 @@ public class TickCalendarTest {
             final String oneYear30m = "[$today-1y..$today]T[09:30,12:00,15:30]@America/New_York#XNYS;30m";
             assertCompiledStaticDate(configuration, driver, oneYearNoDur, yearEnd, expectedNoDurStr, true);
             assertCompiledStaticDate(configuration, driver, oneYear30m, yearEnd, expected30mStr, true);
+            if (timestampType == ColumnType.TIMESTAMP_MICRO) {
+                // Zero-delta cancelling duration enters applyMonotoneForwardFixedDuration() loop
+                // (maxSafeTimestamp < Long.MAX_VALUE) and preserves all 747 intervals when it fits.
+                assertCompiledStaticDate(configuration, driver, oneYearNoDur + ";100_000d-100_000d", yearEnd, expectedNoDurStr, true);
+            }
             assertBareDateVariableMatchesDateList(driver, "$today-1y..$todayT[09:30,12:00,15:30]@America/New_York#XNYS", yearEnd, expectedNoDurStr);
             assertBareDateVariableMatchesDateList(driver, "$today-1y..$todayT[09:30,12:00,15:30]@America/New_York#XNYS;30m", yearEnd, expected30mStr);
 
@@ -3654,6 +3659,95 @@ public class TickCalendarTest {
                     "2025-01-01T00:00:00.000000", "2025-02-01T00:00:59.999999"
             );
             assertCompiledStaticDate(smallLimits, driver, touching24h, jan31, expectedTouching, true);
+
+            // 5. Exact 1-tick adjacency coalescing (lo == prevHi + 1) in applyMonotoneForwardFixedDuration():
+            //    1-minute hourly slots + ';59m' and 1-second 30-second slots + ';29s' touch the next slot
+            //    with zero overlap and must coalesce across prefix and tail flushes, while 1 tick shorter
+            //    (lo == prevHi + 2) must stay disjoint and trip the cap.
+            final long fiftyNineMin = driver.fromMinutes(59);
+            final long[] hourlyOffsets = {
+                    driver.fromHours(14) + driver.fromMinutes(30),
+                    driver.fromHours(15) + driver.fromMinutes(30),
+                    driver.fromHours(16) + driver.fromMinutes(30),
+                    driver.fromHours(17) + driver.fromMinutes(30),
+                    driver.fromHours(18) + driver.fromMinutes(30),
+                    driver.fromHours(19) + driver.fromMinutes(30),
+                    driver.fromHours(20) + driver.fromMinutes(30)
+            };
+            final long jan11Start = driver.parseFloorLiteral("2025-01-11T00:00:00.000000Z");
+            final long jan31End = driver.parseFloorLiteral("2025-02-01T00:00:00.000000Z") - 1;
+            final LongList expected59m = new LongList();
+            final LongList expectedJan59m = new LongList();
+            for (int i = 0, n = xnysSessions.size(); i < n; i += 2) {
+                final long sLo = xnysSessions.getQuick(i);
+                final long sHi = xnysSessions.getQuick(i + 1);
+                final long dayStart = driver.startOfDay(sLo, 0);
+                for (long offset : hourlyOffsets) {
+                    final long lo = Math.max(dayStart + offset, sLo);
+                    final long hi = Math.min(dayStart + offset + oneMinMinusTick, sHi);
+                    if (lo <= hi) {
+                        expected59m.add(lo, hi + fiftyNineMin);
+                        if (lo >= jan11Start && hi <= jan31End) {
+                            expectedJan59m.add(lo, hi + fiftyNineMin);
+                        }
+                    }
+                }
+            }
+            final LongList merged59m = union(expected59m);
+            Assert.assertEquals(context, 250, merged59m.size() / 2);
+            final String expected59mStr = intervalToString(driver, merged59m);
+            final LongList mergedJan59m = union(expectedJan59m);
+            Assert.assertEquals(context, 14, mergedJan59m.size() / 2);
+            final String expectedJan59mStr = intervalToString(driver, mergedJan59m);
+
+            final String yearHourly59m = "[$today-365d..$today]T[14:30,15:30,16:30,17:30,18:30,19:30,20:30]#XNYS;59m";
+            assertCompiledStaticDate(configuration, driver, yearHourly59m, yearEnd, expected59mStr, true);
+            assertBareDateVariableMatchesDateList(driver, "$today-365d..$todayT[14:30,15:30,16:30,17:30,18:30,19:30,20:30]#XNYS;59m", yearEnd, expected59mStr);
+
+            final String janHourly59m = "[$today-20d..$today]T[14:30,15:30,16:30,17:30,18:30,19:30,20:30]#XNYS;59m";
+            assertCompiledStaticDate(smallLimits, driver, janHourly59m, jan31, expectedJan59mStr, true);
+
+            final String oneTickShortSuffix = timestampType == ColumnType.TIMESTAMP_NANO ? ";59m-1n" : ";59m-1u";
+            final String janHourlyShortGap = "[$today-20d..$today]T[14:30,15:30,16:30,17:30,18:30,19:30,20:30]#XNYS" + oneTickShortSuffix;
+            final String rangeError16 = "error: Date range expansion produces too many intervals (max 16)";
+            assertCompiledStaticDateFails(smallLimits, driver, janHourlyShortGap, jan31, false, rangeError16);
+            Assert.assertEquals(context, rangeError16, parseTickExpr(smallLimits, driver, janHourlyShortGap, jan31, IntervalUtils.TICK_CHECK_ALL));
+
+            final long oneSecMinusTick = driver.fromSeconds(1) - 1;
+            final long twentyNineSec = driver.fromSeconds(29);
+            final long range200Start = driver.parseFloorLiteral("2025-06-14T00:00:00.000000Z");
+            final LongList expected29sIr = new LongList();
+            for (int i = 0, n = xnysSessions.size(); i < n; i += 2) {
+                final long sLo = xnysSessions.getQuick(i);
+                final long sHi = xnysSessions.getQuick(i + 1);
+                if (sHi < range200Start) {
+                    continue;
+                }
+                final long dayStart = driver.startOfDay(sLo, 0);
+                for (int slot = 0; slot < 8; slot++) {
+                    final long offset = driver.fromHours(14) + driver.fromMinutes(30) + slot * driver.fromSeconds(30);
+                    final long lo = Math.max(dayStart + offset, sLo);
+                    final long hi = Math.min(dayStart + offset + oneSecMinusTick, sHi);
+                    if (lo <= hi) {
+                        expected29sIr.add(lo, hi + twentyNineSec);
+                    }
+                }
+            }
+            final LongList merged29sIr = union(expected29sIr);
+            Assert.assertEquals(context, 138, merged29sIr.size() / 2);
+            final String expr29sIr = "[$today-200d..$today]T[14:30:00,14:30:30,14:31:00,14:31:30,14:32:00,14:32:30,14:33:00,14:33:30]#XNYS;29s";
+            assertCompiledStaticDate(configuration, driver, expr29sIr, yearEnd, intervalToString(driver, merged29sIr), true, false);
+
+            // 3 days x 720 30-second slots = 2,160 raw slots; the prefix flush receives 1,440 kept
+            // slots (> 1,024) and must coalesce each day down to 1 interval under default max 1024.
+            final String expr29sPrefixCap = "[$today-2d..$today]T[15..20]:[00..59]:[00,30]#XNYS;29s";
+            final String expected29sPrefixCap = expectedIntervals(
+                    timestampType,
+                    "2025-12-29T15:00:00.000000", "2025-12-29T20:59:59.999999",
+                    "2025-12-30T15:00:00.000000", "2025-12-30T20:59:59.999999",
+                    "2025-12-31T15:00:00.000000", "2025-12-31T20:59:59.999999"
+            );
+            assertCompiledStaticDate(configuration, driver, expr29sPrefixCap, yearEnd, expected29sPrefixCap, true, true);
         }
         Assert.assertEquals(pooledBefore, IntervalUtils.getPooledObjectsInUseCountForTesting());
     }
@@ -3863,22 +3957,94 @@ public class TickCalendarTest {
         assertCompiledStaticDate(nearMaxConfig, nanos, fitsNetDelta, maxWholeDayNanos, fitsResult, true);
 
         final String overflowMsg = "Date expression timestamp is outside valid TIMESTAMP_NS range [1677-09-21T00:12:43.145224193Z, 2262-04-11T23:47:16.854775807Z]";
-        Assert.assertEquals("error: " + overflowMsg, parseTickExpr(nearMaxConfig, nanos, overflowMaxPrefix, maxWholeDayNanos, IntervalUtils.TICK_CHECK_ALL));
-        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, nearMaxConfig, overflowMaxPrefix, 0, overflowMaxPrefix.length(), 13)) {
+        // Test both tail-batch overflow (single range) and post-loop tail overflow (trailing element
+        // after a lazily flushed range prefix).
+        final String overflowPostLoopTail = "[$today-19d..$today-1d, $today]T[00:00,12:00,23:59]#XMAX;24h-2h";
+        for (String overflowExpr : new String[]{overflowMaxPrefix, overflowPostLoopTail}) {
+            Assert.assertEquals(overflowExpr, "error: " + overflowMsg, parseTickExpr(nearMaxConfig, nanos, overflowExpr, maxWholeDayNanos, IntervalUtils.TICK_CHECK_ALL));
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, nearMaxConfig, overflowExpr, 0, overflowExpr.length(), 13)) {
+                final LongList out = new LongList();
+                out.add(1L, 2L);
+                try {
+                    compiled.evaluate(out, maxWholeDayNanos);
+                    Assert.fail("expected intermediate maxPrefix overflow for " + overflowExpr);
+                } catch (CairoException e) {
+                    Assert.assertEquals(13, e.getPosition());
+                    Assert.assertEquals(overflowMsg, e.getFlyweightMessage().toString());
+                    Assert.assertEquals(2, out.size());
+                    Assert.assertEquals(1L, out.getQuick(0));
+                    Assert.assertEquals(2L, out.getQuick(1));
+                }
+                // In lenient mode, overflow rolls back cleanly without throwing.
+                compiled.init(null, tickContext(maxWholeDayNanos, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+                compiled.evaluate(out);
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(1L, out.getQuick(0));
+                Assert.assertEquals(2L, out.getQuick(1));
+            }
+        }
+
+        // Cancelling zero-delta durations (delta == 0L && maxSafeTimestamp < Long.MAX_VALUE) must not
+        // short-circuit the overflow check in applyMonotoneForwardFixedDuration() during prefix flush:
+        // TIMESTAMP_NS ';100_000d-100_000d' and TIMESTAMP ';106_751_900d-106_751_900d' overflow on
+        // 2025 dates (matching the non-lazy short range), while TIMESTAMP ';100_000d-100_000d' fits.
+        final TimestampDriver micros = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO);
+        final long yearEndNanos = nanos.parseFloorLiteral("2025-12-31T12:00:00.000000Z");
+        final long yearEndMicros = micros.parseFloorLiteral("2025-12-31T12:00:00.000000Z");
+        final String zeroDeltaPrefixNano = "[$today-1y..$today]T[09:30,12:00,15:30]@America/New_York#XNYS;100_000d-100_000d";
+        final String zeroDeltaShortNano = "[$today-2d..$today]T[09:30,12:00,15:30]@America/New_York#XNYS;100_000d-100_000d";
+        final String zeroDeltaOverCapNano = "[$today-365d..$today]T[14:30,15:30,16:30,17:30,18:30,19:30,20:30]#XNYS;100_000d-100_000d";
+        Assert.assertEquals("error: " + overflowMsg, parseTickExpr(configuration, nanos, zeroDeltaShortNano, yearEndNanos, IntervalUtils.TICK_CHECK_ALL));
+        for (String expr : new String[]{zeroDeltaPrefixNano, zeroDeltaOverCapNano}) {
+            Assert.assertEquals(expr, "error: " + overflowMsg, parseTickExpr(configuration, nanos, expr, yearEndNanos, IntervalUtils.TICK_CHECK_ALL));
+            assertCompiledStaticDateFails(configuration, nanos, expr, yearEndNanos, false, "error: " + overflowMsg);
+        }
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(nanos, configuration, zeroDeltaPrefixNano, 0, zeroDeltaPrefixNano.length(), 17)) {
             final LongList out = new LongList();
             out.add(1L, 2L);
             try {
-                compiled.evaluate(out, maxWholeDayNanos);
-                Assert.fail("expected intermediate maxPrefix overflow");
+                compiled.evaluate(out, yearEndNanos);
+                Assert.fail("expected zero-delta intermediate overflow in TIMESTAMP_NS");
             } catch (CairoException e) {
-                Assert.assertEquals(13, e.getPosition());
+                Assert.assertEquals(17, e.getPosition());
                 Assert.assertEquals(overflowMsg, e.getFlyweightMessage().toString());
                 Assert.assertEquals(2, out.size());
                 Assert.assertEquals(1L, out.getQuick(0));
                 Assert.assertEquals(2L, out.getQuick(1));
             }
-            // In lenient mode, overflow rolls back cleanly without throwing.
-            compiled.init(null, tickContext(maxWholeDayNanos, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+            compiled.init(null, tickContext(yearEndNanos, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
+            compiled.evaluate(out);
+            Assert.assertEquals(2, out.size());
+            Assert.assertEquals(1L, out.getQuick(0));
+            Assert.assertEquals(2L, out.getQuick(1));
+        }
+        {
+            final LongList out = new LongList();
+            out.add(1L, 2L);
+            try {
+                IntervalUtils.parseTickExpr(nanos, configuration, zeroDeltaPrefixNano, 0, zeroDeltaPrefixNano.length(), 19, out, new StringSink(), yearEndNanos, IntervalUtils.TICK_CHECK_ALL);
+                Assert.fail("expected zero-delta intermediate overflow in parseTickExpr");
+            } catch (SqlException e) {
+                Assert.assertEquals(19, e.getPosition());
+                Assert.assertEquals(overflowMsg, e.getFlyweightMessage().toString());
+                Assert.assertEquals(2, out.size());
+                Assert.assertEquals(1L, out.getQuick(0));
+                Assert.assertEquals(2L, out.getQuick(1));
+            }
+        }
+
+        // In TIMESTAMP (micros), ';106_751_900d-106_751_900d' overflows on 2025 dates
+        // (testDateVariableRangeWithTickCalendarLazyFlush verifies ';100_000d-100_000d' fits).
+        final String overflowMicroMsg = "Date expression timestamp is outside valid TIMESTAMP range [-290308-12-21T19:59:05.224193Z, 294247-01-10T04:00:54.775807Z]";
+        final String zeroDeltaPrefixMicro = "[$today-1y..$today]T[09:30,12:00,15:30]@America/New_York#XNYS;106_751_900d-106_751_900d";
+        final String zeroDeltaShortMicro = "[$today-2d..$today]T[09:30,12:00,15:30]@America/New_York#XNYS;106_751_900d-106_751_900d";
+        Assert.assertEquals("error: " + overflowMicroMsg, parseTickExpr(configuration, micros, zeroDeltaShortMicro, yearEndMicros, IntervalUtils.TICK_CHECK_ALL));
+        Assert.assertEquals("error: " + overflowMicroMsg, parseTickExpr(configuration, micros, zeroDeltaPrefixMicro, yearEndMicros, IntervalUtils.TICK_CHECK_ALL));
+        assertCompiledStaticDateFails(configuration, micros, zeroDeltaPrefixMicro, yearEndMicros, false, "error: " + overflowMicroMsg);
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(micros, configuration, zeroDeltaPrefixMicro, 0, zeroDeltaPrefixMicro.length(), 23)) {
+            final LongList out = new LongList();
+            out.add(1L, 2L);
+            compiled.init(null, tickContext(yearEndMicros, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, true));
             compiled.evaluate(out);
             Assert.assertEquals(2, out.size());
             Assert.assertEquals(1L, out.getQuick(0));
@@ -3886,7 +4052,6 @@ public class TickCalendarTest {
         }
 
         // 7. maxExpandedLeaves budget still bounds total work during lazy calendar range flushing.
-        final TimestampDriver micros = ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO);
         final CairoConfiguration tinyLeaves = new DefaultCairoConfiguration(System.getProperty("java.io.tmpdir")) {
             private final FactoryProvider fp = new DefaultFactoryProvider() {
                 @Override
@@ -3917,7 +4082,6 @@ public class TickCalendarTest {
         };
         final String leafOverBudget = "[$today-200d..$today]T[09:00,09:30,10:00,10:30,11:00,11:30,12:00]#XNYS;30m";
         final String leafError = "error: Interval expansion exceeds maximum leaf count (max 100)";
-        final long yearEndMicros = micros.parseFloorLiteral("2025-12-31T12:00:00.000000Z");
         assertCompiledStaticDateFails(tinyLeaves, micros, leafOverBudget, yearEndMicros, false, leafError);
         Assert.assertEquals(leafError, parseTickExpr(tinyLeaves, micros, leafOverBudget, yearEndMicros, IntervalUtils.TICK_CHECK_ALL));
 
